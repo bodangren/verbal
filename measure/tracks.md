@@ -10,9 +10,9 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
 
 > The Fable 5.2 and Astra radical-rethink reports (2026-11-27) both chose the same first move: replace the removed-word-id edit model with a sequence of source ranges. Script-first recording and one live renderer follow as separate tracks after this track's Phase S1 results.
 
-- [ ] **Track: Range Sequence Foundation** [created: 2026-11-28]
+- [~] **Track: Range Sequence Foundation** [created: 2026-11-28]
   *Focus: An edit is an ordered sequence of source ranges in one SQLite operation log per project; the transcript is a view of it; plain export compiles it. Phase S1 measures Thai alignment, half words and render speed first.*
-  *Status: Not started. Main user: scripted Thai and English creator. No importer for old projects.*
+  *Status: In progress — Phase S1. Thai takes come from `mmx` speech with the standard voices (voice IDs asked of the PR session, 2026-11-28). Main user: scripted Thai and English creator. No importer for old projects.*
   *Link: [./tracks/range_sequence_20261128](./tracks/range_sequence_20261128/)*
 
 > **Primary direction (Daniel, 2026-11-22): UI/UX.** The six UX tracks come first. See [the UX review](./review-ux-2026-11-22.md).

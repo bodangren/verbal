@@ -43,17 +43,18 @@ _Story ref: spec.md#story-s1-measure-the-three-risks-first_
 
 Report-only phase. Results go to `measure/tracks/range_sequence_20261128/findings.md` (orchestrator). Scratch scripts live in `/home/daniebo/.cache/verbal-s1/`, outside the repository. No product file changes.
 
-- [ ] Task: Define the three tests and the pass rules
-    - [ ] Write the method, the inputs and the pass rule of each test at the top of `findings.md`.
+- [x] Task: Define the three tests and the pass rules
+    - [x] Write the method, the inputs and the pass rule of each test at the top of `findings.md`.
+      Evidence: `measure/tracks/range_sequence_20261128/findings.md` (Tests 1–3, inputs, methods, pass rules).
 - [ ] Task: Thai alignment test
-    - [ ] Pick three Thai takes (a real recording, or FLEURS clips with a script that has planned word changes).
+    - [b] Make three synthetic Thai takes with `mmx speech` and the standard voices (Daniel, 2026-11-28). deferred:pr (standard voice IDs asked of the PR session, 2026-11-28)
     - [ ] Run the current `alignTake` and a Thai-aware tokenizer (syllable or character tokens) in a scratch script.
     - [ ] Record the beats with the correct status for each tokenizer.
 - [ ] Task: Half-word test
     - [ ] Transcribe one real Thai take with two free, local engines or settings.
     - [ ] Project 20 cuts at fixed source times onto each transcript; count the half words under the midpoint rule.
     - [ ] Propose the final projection rules (partial words, equal distance, a new transcript version).
-- [ ] Task: Render speed test
+- [~] Task: Render speed test
     - [ ] Render a 10-minute 1080p source with one overlay through `renderMedia` under the heavy lock.
     - [ ] Record the time, the peak memory and pass or fail (two times real time, 1,500 MB).
 - [ ] Task: Decide the next two tracks

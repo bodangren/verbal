@@ -1,0 +1,71 @@
+# Findings: Phase S1, the three risks
+
+**Track:** `range_sequence_20261128`
+**Started:** 2026-11-28
+**Scratch directory:** `/home/daniebo/.cache/verbal-s1/` (outside the repository; nothing in it is committed)
+**Rules:** every render, transcription and test command runs through the heavy lock with `TMPDIR=/home/daniebo/.cache/verbal-tmp`. No paid cloud transcription. The `mmx` speech calls are approved by Daniel for this test (2026-11-28) and are kept to the takes below.
+
+---
+
+## Test 1: Thai alignment
+
+**Question:** Can the take aligner give the correct beat status for a Thai script? Today `normalizeToken` (`packages/takes/src/align.ts:29`) keeps only `a-z0-9`, so a Thai script gives zero tokens.
+
+**Inputs:**
+- One Thai script of six beats, one beat per line (`splitBeats` splits Thai only at a newline, because Thai sentences have no `.`, `!` or `?`). The topic is neutral (a train trip). It is internal test text, not company-facing text. Numbers are written as words. Beats are numbered b0 to b5.
+- Three synthetic takes from `mmx speech synthesize` with the standard Thai voice (voice ID from the PR session). Each take reads a changed copy of the script, so the expected status of every beat is known before the run. The statuses follow `alignTake`: `good` at coverage 0.85 or more, `bungled` below it, `skipped` for a silent beat, `improvised` for a beat with no match whose slot holds other words.
+  - **Take A:** b3 stops after its first half. b5 says "three thousand" for "five thousand". Expected: b3 `bungled`; b5 `good` with coverage under 1.0 (one wrong number does not reach the bungled rule: a known limit, recorded, not a failure); the others `good`.
+  - **Take B:** b4 is left out. Expected: b4 `skipped`, the others `good`.
+  - **Take C:** b2 is replaced by a different sentence. Expected: b2 `improvised`, the others `good`.
+- Audio converted to 16 kHz mono WAV with FFmpeg.
+- Script and take texts: `/home/daniebo/.cache/verbal-s1/thai/script.txt` and `take-a.txt`, `take-b.txt`, `take-c.txt`.
+
+**Method:**
+1. Transcribe each take with local Typhoon (`packages/ai`, windowed worker).
+2. Run `alignTake(splitBeats(script), words)` with the current `normalizeToken`.
+3. Run the same alignment with a Thai-aware tokenizer: `Intl.Segmenter("th", {granularity: "word"})`, built into Node 24 (no new dependency), lower case, punctuation removed, Latin and digits kept.
+4. Compare each beat status with the expected status.
+
+**Pass rule:** the Thai-aware tokenizer gives the expected status for at least 16 of the 18 beat checks (3 takes × 6 beats) and finds the Take C extra sentence. The current tokenizer's result is the baseline.
+
+**Result:** pending.
+
+---
+
+## Test 2: Half words at cuts
+
+**Question:** How often does a cut at a fixed source time fall inside a word when the transcript changes? This decides the projection rules (spec "Projection rules").
+
+**Inputs:** one Thai take from Test 1. Two transcripts of it from free, local runs: Typhoon with two different window settings, or Typhoon and local whisper when a whisper binary is on this machine.
+
+**Method:**
+1. Choose 20 cut boundaries with the boundary rule on transcript 1.
+2. Project the same source times onto transcript 2 with the midpoint rule.
+3. Count each boundary that falls strictly inside a word of transcript 2 (a half word), and each word whose kept state changes.
+
+**Pass rule:** none. This test measures. It proposes the final projection rules (partial words, equal distance, a new transcript version) for the S1 contract approval.
+
+**Result:** pending.
+
+---
+
+## Test 3: Render speed
+
+**Question:** Can one Remotion composition render a long take with an overlay fast enough to be the export path of the live renderer track? The only measurement today is 10.6 s for 3 s of slides at 320×180 (`measure/tech-stack.md`).
+
+**Inputs:** a 10-minute 1080p30 source made with FFmpeg `lavfi` (`testsrc2` and a sine tone). One composition: the source as video, and one title card over the first 5 seconds.
+
+**Method:** render with `renderMedia` to H.264 under the heavy lock, with the system Chrome (as `tools/remotion/render.mjs` does). Measure the wall time. Measure the peak memory as the largest sum of resident memory over the whole process group (Node, Chrome and FFmpeg), sampled every 500 ms. `/usr/bin/time -v` reports only the largest single process, so it misses the Chrome helper processes. The scratch composition uses the `tools/remotion` packages through a symlink; nothing in the repository changes.
+
+**Pass rule:** the wall time is 20 minutes or less (two times real time), and the peak memory is under 1,500 MB.
+
+**Result:** pending.
+
+---
+
+## Decision for the next tracks
+
+| Track | Result | Reason |
+|---|---|---|
+| Script-first recording | pending | Depends on Test 1. |
+| One live renderer | pending | Depends on Test 3. |
