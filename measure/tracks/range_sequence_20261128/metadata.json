@@ -1,0 +1,72 @@
+{
+  "track_id": "range_sequence_20261128",
+  "id": "range_sequence_20261128",
+  "title": "Range Sequence Foundation (radical rethink 2026-11-27)",
+  "type": "feature",
+  "status": "new",
+  "priority": "high",
+  "created": "2026-11-28",
+  "created_at": "2026-11-28T00:00:00Z",
+  "updated_at": "2026-11-28T00:00:00Z",
+  "source": "Fable 5.2 and Astra radical-rethink reports, 2026-11-27 (recommendation 1 of each)",
+  "description": "Replace the removed-word-id edit model with an ordered sequence of source ranges, stored as an operation log in one SQLite file per project; the transcript is a view of the sequence.",
+  "estimated_tasks": 42,
+  "actual_tasks": null,
+  "deviation_notes": "Spec revised after spec review round 1 (16 findings fixed) and round 2 (12 findings fixed), 2026-11-28.",
+  "sprint": {
+    "goal": "An edit is an ordered sequence of source time ranges, stored as an operation log in one SQLite file per project. The transcript is a view of that sequence. Plain export compiles the same sequence.",
+    "stories": [
+      {
+        "id": "S1",
+        "title": "Measure the three risks first",
+        "size": "M",
+        "priority": "Must",
+        "status": "pending"
+      },
+      {
+        "id": "S2",
+        "title": "Edit a sequence of source ranges",
+        "size": "L",
+        "priority": "Must",
+        "status": "pending"
+      },
+      {
+        "id": "S3",
+        "title": "Keep every edit in one project database",
+        "size": "L",
+        "priority": "Must",
+        "status": "pending"
+      },
+      {
+        "id": "S4",
+        "title": "Transcribe again and change media without losing the cut",
+        "size": "M",
+        "priority": "Must",
+        "status": "pending"
+      },
+      {
+        "id": "S5",
+        "title": "Edit the transcript through operations",
+        "size": "L",
+        "priority": "Must",
+        "status": "pending"
+      },
+      {
+        "id": "S6",
+        "title": "Export the sequence",
+        "size": "M",
+        "priority": "Must",
+        "status": "pending"
+      },
+      {
+        "id": "S7",
+        "title": "Retire the old edit model and correct the product definition",
+        "size": "S",
+        "priority": "Should",
+        "status": "pending"
+      }
+    ],
+    "demo_notes": null,
+    "retro_ref": null
+  }
+}

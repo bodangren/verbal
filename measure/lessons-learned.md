@@ -149,3 +149,11 @@
 
 - **Every error needs a next step.** The picker's missing-folder alert said only "no folder at …"; the dialog still had Home and Up, but the text did not say so. Append the recovery action to the alert.
 - **Empty and error are different states.** An empty media folder explains what it is and what to do; a missing folder must show the failure and the way back, and should not fall through to the empty-state copy.
+
+## Model Approval (Daniel, 2026-11-28)
+
+- **Use only models Daniel names exactly.** Never infer a model from a provider name. Ask when a name is unclear.
+- **Approved DeepSeek models: flash models only, on any provider.** No other DeepSeek model is approved on any provider. Example: `deepseek/deepseek-flash`.
+- **Balance the work across the approved models.** Cap any one model at about 25% of worker tokens. Check each model's share after every round and report it.
+- **Fix reviewer gaps by default (Daniel, 2026-11-28).** Treat each reviewer finding as correct and fix it. Do not ask Daniel each round. Ask only for one of his four gates.
+- **Incident.** In the 27 Nov run, 34 worker sessions used `deepseek/deepseek-v4-pro` without approval. They cost $12.02 and used 69% of all worker tokens. Do not repeat this.
