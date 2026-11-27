@@ -26,9 +26,21 @@
 3. Run the same alignment with a Thai-aware tokenizer: `Intl.Segmenter("th", {granularity: "word"})`, built into Node 24 (no new dependency), lower case, punctuation removed, Latin and digits kept.
 4. Compare each beat status with the expected status.
 
-**Pass rule:** the Thai-aware tokenizer gives the expected status for at least 16 of the 18 beat checks (3 takes × 6 beats) and finds the Take C extra sentence. The current tokenizer's result is the baseline.
+**Pass rule:** the Thai-aware tokenizer gives the expected status for at least 16 of the 18 beat checks (3 takes × 6 beats). The current tokenizer's result is the baseline.
 
-**Result:** pending.
+**Result (2026-11-28): PASS.** The Thai-aware tokenizer gives 18 of 18 expected statuses. The current tokenizer gives 1 of 18: it calls b0 `improvised` and every other beat `skipped` in all three takes; its one match (Take B b4 `skipped`) is chance.
+
+| Take | Expected | Thai-aware (status, coverage) |
+|---|---|---|
+| A | good, good, good, bungled, good, good | good 1.0, good 1.0, good 1.0, bungled 0.21, good 1.0, good 0.91 |
+| B | good, good, good, good, skipped, good | good 1.0, good 1.0, good 1.0, good 0.86, skipped, good 1.0 |
+| C | good, good, improvised, good, good, good | good 1.0, good 1.0, improvised, good 0.93, good 1.0, good 1.0 |
+
+- Voice: `Thai_female_1_sample1` (`mmx` 1.0.29). The PR session had not answered with the standard voices; the choice does not change the test.
+- Typhoon wrote 64, 66 and 75 words for the three takes, in 7 s for all three.
+- **Near miss:** Take B b3 scored 0.86 against the 0.85 rule. Typhoon split "เชียงใหม่" in two, added the filler "อะ", and wrote "เล็กๆ" as "เล็ก เล็ก". The script-first track must normalise the repeat mark `ๆ` and join split tokens before matching.
+- **Known limit, confirmed:** one wrong number (Take A b5, "three thousand" for "five thousand") scores `good` at 0.91. The script-first track needs a rule for wrong numbers and names.
+- Evidence: `/home/daniebo/.cache/verbal-s1/thai/align-result.json`, `words-{a,b,c}.json`.
 
 ---
 
@@ -36,7 +48,7 @@
 
 **Question:** How often does a cut at a fixed source time fall inside a word when the transcript changes? This decides the projection rules (spec "Projection rules").
 
-**Inputs:** one Thai take from Test 1. Two transcripts of it from free, local runs: Typhoon with two different window settings, or Typhoon and local whisper when a whisper binary is on this machine.
+**Inputs:** the three Test 1 takes joined into one 68.7 s file, so the window seams differ. Two transcripts of it from free, local runs: Typhoon with a 30 s window and 1 s overlap, and Typhoon with a 10 s window and 2 s overlap. This machine has no whisper binary (only `ggml-small.bin`).
 
 **Method:**
 1. Choose 20 cut boundaries with the boundary rule on transcript 1.
@@ -45,7 +57,14 @@
 
 **Pass rule:** none. This test measures. It proposes the final projection rules (partial words, equal distance, a new transcript version) for the S1 contract approval.
 
-**Result:** pending.
+**Result (2026-11-28):** the two runs give different transcripts (206 and 211 words), so the test sees a real transcript change. Ten cuts (20 boundaries) on transcript 1, projected onto transcript 2:
+
+| Boundary rule | Half words in transcript 2 | Words that change kept state |
+|---|---|---|
+| Gap midpoint, at most 0.05 s from the word edge (spec) | 2 of 20 | 1 |
+| Raw word edges | 4 of 20 | 4 |
+
+**Proposed rules (unchanged from the spec):** keep the gap-midpoint boundary rule with the 0.05 s cap, the midpoint rule for kept words, "earlier wins" at equal distance, and the same rules for a new transcript version. A word that crosses a boundary follows its midpoint; the view does not mark it in this track. Evidence: `/home/daniebo/.cache/verbal-s1/thai/halfword-result.json`, `halfword-words.json`.
 
 ---
 

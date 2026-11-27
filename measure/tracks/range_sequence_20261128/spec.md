@@ -71,7 +71,7 @@ History is linear. The state is the fold of the log with these undo and redo rul
 - **Selection.** `resolveSelection(projection, keys)` turns selected kept words into `cut` or `move` targets with the boundary rule. Selected removed words give one `restore` range, with the same boundary rule at both ends. A cut and a restore of the same words therefore use the same source range.
 - **Paragraphs.** A paragraph starts at the first kept word whose start is at or after a paragraph break.
 - **A new transcript version** uses the same rules. Clips, gaps and paragraph breaks keep their source times.
-- **S1 can change these rules.** The S1 half-word test can replace the midpoint rule. The contract approval task records the final rules here before S2 starts.
+- **Approved after S1 (2026-11-28).** The S1 half-word test kept these rules: the gap-midpoint boundary gave 2 half words in 20 boundaries, raw word edges gave 4 (`findings.md`, Test 2). A word that crosses a boundary follows its midpoint, and the view does not mark it in this track. Approved by the orchestrator under Daniel's "complete the track autonomously" (2026-11-28); Daniel can reverse it.
 
 ## Adapter limits (D8)
 
