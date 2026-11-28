@@ -137,7 +137,7 @@ Legacy take entries in `takes.json` without a verified source association stay l
 **I want** the aligner to understand Thai text
 **So that** beat statuses are right for Thai takes
 
-**Acceptance Criteria:**
+**Acceptance Criteria:** (beat numbers count from zero, as in `range_sequence_20261128/findings.md`)
 - Given the S1 Thai takes of `range_sequence_20261128` (`/home/daniebo/.cache/verbal-s1/thai/`) and the baseline fixture, When the aligner runs with language `th` and without the D6 check, Then all 18 beat statuses match the original Test 1 table.
 - Given the same takes and the final fixture, When the aligner runs with the D6 check, Then Take A beat 5 is `bungled` with a `number` reason, and the other 17 statuses do not change.
 - Given Take B beat 3 (Typhoon wrote "เชียง ใหม่" and "เล็ก เล็ก"), When it aligns, Then its coverage is at least 0.95.
