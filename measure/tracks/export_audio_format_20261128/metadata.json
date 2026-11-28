@@ -1,0 +1,14 @@
+{
+  "track_id": "export_audio_format_20261128",
+  "id": "export_audio_format_20261128",
+  "title": "Export Audio Format",
+  "type": "bug",
+  "status": "in_progress",
+  "priority": "high",
+  "created": "2026-11-28",
+  "created_at": "2026-11-28T19:30:00Z",
+  "updated_at": "2026-11-28T19:30:00Z",
+  "source": "Daniel, 2026-11-28: the YouTube recut audio is noise after 0:22",
+  "description": "Every storyboard export step writes one audio format, so the stream-copy join never breaks the sound.",
+  "estimated_tasks": 6
+}

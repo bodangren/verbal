@@ -10,6 +10,16 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
 
 > The Fable 5.2 and Astra radical-rethink reports (2026-11-27) both chose the same first move: replace the removed-word-id edit model with a sequence of source ranges. Script-first recording and one live renderer follow as separate tracks after this track's Phase S1 results.
 
+- [~] **Track: Export Audio Format** [created: 2026-11-28]
+  *Focus: Every storyboard export step writes one audio format (AAC, 48 kHz, stereo), so the stream-copy join never breaks the sound (Daniel, 2026-11-28: the YouTube recut is noise after 0:22).*
+  *Status: In progress.*
+  *Link: [./tracks/export_audio_format_20261128](./tracks/export_audio_format_20261128/)*
+
+- [ ] **Track: Script-First Recording** [created: 2026-11-28]
+  *Focus: Record against a script, retry a beat on the spot, and get a draft cut (best attempt per beat, long pauses trimmed) with review cards after Stop. Thai and English.*
+  *Status: Spec written; spec review next.*
+  *Link: [./tracks/script_first_20261128](./tracks/script_first_20261128/)*
+
 - [x] **Track: Range Sequence Foundation** [created: 2026-11-28] [completed: 2026-11-28]
   *Focus: An edit is an ordered sequence of source ranges in one SQLite operation log per project; the transcript is a view of it; plain export compiles it. Phase S1 measures Thai alignment, half words and render speed first.*
   *Status: Complete — S1–S7. An edit is an ordered sequence of source ranges (clips, gaps, removed-range markers) in one `project.db` operation log; the transcript is a view; export compiles the revision on screen. Typhoon Thai alignment test 18/18 (script-first: go with a change); Remotion full-length export fails (live renderer: preview only). Sol, GLM 5.4 and Opus accepted every phase. Final gates at 8fc112c: 1,882 tests, e2e PASS, UX gate PASS; a real Thai take passed import → transcription → cut/move/gap/split → reload → undo → second transcription → export.*
