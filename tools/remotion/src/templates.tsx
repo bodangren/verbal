@@ -5,6 +5,7 @@ import {
   useCurrentFrame,
   useVideoConfig,
 } from "remotion";
+import { safeInset, titleFontSize } from "./layout.mjs";
 
 export type SceneProps = {
   durationSeconds: number;
@@ -41,7 +42,7 @@ function rise(frame: number, fps: number, delay = 0): string {
 /** Big centered title. No background: the frame stays transparent for keying. */
 export const Title: React.FC<SceneProps> = ({ title = "Title", subtitle }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
+  const { fps, width } = useVideoConfig();
 
   return (
     <AbsoluteFill
@@ -54,10 +55,31 @@ export const Title: React.FC<SceneProps> = ({ title = "Title", subtitle }) => {
         transform: rise(frame, fps),
       }}
     >
-      <div style={{ fontSize: 96, fontWeight: 700, letterSpacing: "-0.02em" }}>{title}</div>
-      {subtitle !== undefined && (
-        <div style={{ color: MUTED, fontSize: 36, marginTop: 16 }}>{subtitle}</div>
-      )}
+      <div
+        style={{
+          boxSizing: "border-box",
+          padding: `0 ${safeInset(width)}px`,
+          textAlign: "center",
+          width: "100%",
+        }}
+      >
+        <div
+          style={{
+            fontSize: titleFontSize(title, width),
+            fontWeight: 700,
+            letterSpacing: "-0.02em",
+            lineHeight: 1.1,
+            textWrap: "balance",
+          }}
+        >
+          {title}
+        </div>
+        {subtitle !== undefined && (
+          <div style={{ color: MUTED, fontSize: 36, marginTop: 16, textWrap: "balance" }}>
+            {subtitle}
+          </div>
+        )}
+      </div>
     </AbsoluteFill>
   );
 };
@@ -65,7 +87,7 @@ export const Title: React.FC<SceneProps> = ({ title = "Title", subtitle }) => {
 /** Section break: a numbered marker plus a heading. */
 export const Section: React.FC<SceneProps> = ({ title = "Section", subtitle }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
+  const { fps, width } = useVideoConfig();
 
   return (
     <AbsoluteFill
@@ -74,7 +96,7 @@ export const Section: React.FC<SceneProps> = ({ title = "Section", subtitle }) =
         color: TEXT,
         fontFamily: FONT,
         justifyContent: "center",
-        padding: "0 160px",
+        padding: `0 ${safeInset(width)}px`,
       }}
     >
       <div
@@ -89,7 +111,7 @@ export const Section: React.FC<SceneProps> = ({ title = "Section", subtitle }) =
       />
       <div
         style={{
-          fontSize: 72,
+          fontSize: titleFontSize(title, width, 72),
           fontWeight: 700,
           letterSpacing: "-0.02em",
           opacity: fadeIn(frame, fps, 6),
@@ -108,7 +130,7 @@ export const Section: React.FC<SceneProps> = ({ title = "Section", subtitle }) =
 /** Staggered bullet reveal. */
 export const Bullets: React.FC<SceneProps> = ({ title, bullets = [] }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
+  const { fps, width } = useVideoConfig();
 
   return (
     <AbsoluteFill
@@ -116,7 +138,7 @@ export const Bullets: React.FC<SceneProps> = ({ title, bullets = [] }) => {
         color: TEXT,
         fontFamily: FONT,
         justifyContent: "center",
-        padding: "0 160px",
+        padding: `0 ${safeInset(width)}px`,
       }}
     >
       {title !== undefined && (
@@ -154,7 +176,7 @@ export const Bullets: React.FC<SceneProps> = ({ title, bullets = [] }) => {
 /** Large pull quote. */
 export const Quote: React.FC<SceneProps> = ({ quote = "", attribution }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
+  const { fps, width } = useVideoConfig();
 
   return (
     <AbsoluteFill
@@ -162,7 +184,7 @@ export const Quote: React.FC<SceneProps> = ({ quote = "", attribution }) => {
         color: TEXT,
         fontFamily: FONT,
         justifyContent: "center",
-        padding: "0 180px",
+        padding: `0 ${safeInset(width)}px`,
       }}
     >
       <div style={{ color: ACCENT, fontSize: 120, lineHeight: 0.6 }}>“</div>
