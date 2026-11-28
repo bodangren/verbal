@@ -792,6 +792,205 @@ describe("storyboard export API", () => {
     expect(starts).toEqual(["0.000", "2.000", "1.000"]);
   });
 
+  it("assembles scenes in sequence order, not document order", async () => {
+    const { fs, root, registry, renderer, run } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "late",
+            anchor: { startWordId: "w2", endWordId: "w2" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+          {
+            id: "early",
+            anchor: { startWordId: "w0", endWordId: "w0" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      },
+    });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, includeBrand: false },
+    );
+
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const status = registry.get(jobId)?.status;
+      if (status === "done" || status === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(registry.get(jobId)).toMatchObject({ status: "done" });
+    const starts = (run.mock.calls as unknown as [string, string[]][])
+      .filter(([, args]) => args.includes("-ss"))
+      .map(([, args]) => args[args.indexOf("-ss") + 1]);
+    expect(starts).toEqual(["0.000", "2.000"]);
+  });
+
+  it("plays each scene's slice once for talk, slide and talk", async () => {
+    const { fs, root, registry, renderer, run } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "intro",
+            anchor: { startWordId: "w0", endWordId: "w0" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+          {
+            id: "title",
+            anchor: { startWordId: "w1", endWordId: "w1" },
+            visual: "slide",
+            layer: "speaker-inset",
+            template: "title",
+            props: { title: "Hello" },
+          },
+          {
+            id: "outro",
+            anchor: { startWordId: "w2", endWordId: "w2" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      },
+    });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, includeBrand: false },
+    );
+
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const status = registry.get(jobId)?.status;
+      if (status === "done" || status === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(registry.get(jobId)).toMatchObject({ status: "done" });
+    const calls = run.mock.calls as unknown as [string, string[]][];
+    const stepSeconds = calls
+      .filter(
+        ([, args]) =>
+          args.includes("-t") && args.some((arg) => /step-\d{3}\.mp4$/.test(arg)),
+      )
+      .map(([, args]) => Number(args[args.indexOf("-t") + 1]));
+    expect(stepSeconds.reduce((sum, value) => sum + value, 0)).toBeCloseTo(10, 3);
+
+    const ranges: { startSeconds: number; endSeconds: number }[] = [];
+    for (const [, args] of calls) {
+      const seek = args.indexOf("-ss");
+      if (seek !== -1 && args.includes("-t")) {
+        const startSeconds = Number(args[seek + 1]);
+        ranges.push({
+          startSeconds,
+          endSeconds: startSeconds + Number(args[args.indexOf("-t") + 1]),
+        });
+      }
+      const filterIndex = args.indexOf("-filter_complex");
+      const filter = filterIndex === -1 ? "" : (args[filterIndex + 1] ?? "");
+      for (const match of filter.matchAll(/atrim=start=([\d.]+):end=([\d.]+)/g)) {
+        const startSeconds = Number(match[1]);
+        const endSeconds = Number(match[2]);
+        if (Number.isFinite(startSeconds) && Number.isFinite(endSeconds)) {
+          ranges.push({ startSeconds, endSeconds });
+        }
+      }
+    }
+    ranges.sort((left, right) => left.startSeconds - right.startSeconds);
+    expect(ranges).toEqual([
+      { startSeconds: 0, endSeconds: 1 },
+      { startSeconds: 1, endSeconds: 2 },
+      { startSeconds: 2, endSeconds: 10 },
+    ]);
+  });
+
+  it("exports when a move reverses a scene's anchors", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "b",
+            anchor: { startWordId: "w0", endWordId: "w0" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+          {
+            id: "a",
+            anchor: { startWordId: "w1", endWordId: "w2" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      },
+    });
+    editProject(project, {
+      kind: "move",
+      targets: [{ itemId: clipId(project), inSeconds: 2, outSeconds: 3 }],
+      to: { itemId: clipId(project), atSeconds: 1 },
+    });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, includeBrand: false },
+    );
+
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const status = registry.get(jobId)?.status;
+      if (status === "done" || status === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(registry.get(jobId)).toMatchObject({ status: "done" });
+    const starts = (run.mock.calls as unknown as [string, string[]][])
+      .filter(([, args]) => args.includes("-ss"))
+      .map(([, args]) => args[args.indexOf("-ss") + 1]);
+    expect(starts).toEqual(["0.000", "2.000", "1.000", "3.000"]);
+  });
+
+  it("answers 422 unknown-revision when the source has no transcript", async () => {
+    const { fs, root, project } = newProject({ media: MEDIA });
+    await saveStoryboard(root, STORYBOARD);
+    const registry = await jobRegistry();
+    const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
+    const run = vi.fn(concatWritingRun(fs));
+    const { sequenceId } = currentSequence(project);
+
+    const response = await startStoryboardExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, sequenceId, revision: 9 },
+    );
+
+    expect(response.status).toBe(422);
+    expect(response.body).toEqual({
+      code: "unknown-revision",
+      error: "revision 9 does not exist",
+    });
+  });
+
   it("renders inserted silence in a talk scene", async () => {
     const { fs, root, registry, renderer, run, project } = await setup({
       media: true,
@@ -1099,14 +1298,24 @@ describe("storyboard export API", () => {
       const VIDEO_ID = "c".repeat(64);
       const { fs, root, registry, renderer, run } = await setup({
         media: true,
-        words: THREE_WORDS,
+        words: FOUR_WORDS,
         storyboard: {
           schemaVersion: 1,
           scenes: [
-            scene("talk", "talk"),
-            scene("title", "slide", { template: "title", props: { title: "Hello" } }),
-            scene("hero", "generated-image", { assetId: ASSET_ID }),
-            scene("clip", "generated-video", { assetId: VIDEO_ID }),
+            scene("talk", "talk", { anchor: { startWordId: "w0", endWordId: "w0" } }),
+            scene("title", "slide", {
+              template: "title",
+              props: { title: "Hello" },
+              anchor: { startWordId: "w1", endWordId: "w1" },
+            }),
+            scene("hero", "generated-image", {
+              assetId: ASSET_ID,
+              anchor: { startWordId: "w2", endWordId: "w2" },
+            }),
+            scene("clip", "generated-video", {
+              assetId: VIDEO_ID,
+              anchor: { startWordId: "w3", endWordId: "w3" },
+            }),
           ],
         },
       });
@@ -1146,7 +1355,7 @@ describe("storyboard export API", () => {
     it("keeps a document scene id equal to an old derived talk piece id apart", async () => {
       const { fs, root, registry, renderer, run, project } = await setup({
         media: true,
-        words: THREE_WORDS,
+        words: FOUR_WORDS,
         storyboard: {
           schemaVersion: 1,
           scenes: [
@@ -1156,7 +1365,10 @@ describe("storyboard export API", () => {
               visual: "talk",
               layer: "full-frame",
             },
-            scene("talk#2", "generated-image", { assetId: ASSET_ID }),
+            scene("talk#2", "generated-image", {
+              assetId: ASSET_ID,
+              anchor: { startWordId: "w3", endWordId: "w3" },
+            }),
           ],
         },
       });
@@ -1607,18 +1819,27 @@ describe("storyboard export API", () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
 
-      const filters = run.mock.calls
-        .map((call) => (call as unknown as [string, string[]])[1])
+      const calls = run.mock.calls.map(
+        (call) => (call as unknown as [string, string[]])[1],
+      );
+      const filters = calls
         .filter((args) => args.includes("-filter_complex") && args.includes(sourcePath(project)))
         .map((args) => args[args.indexOf("-filter_complex") + 1] ?? "");
-      return { status: registry.get(jobId)?.status, filters };
+      const composites = calls.filter(
+        (args) =>
+          args.includes("-filter_complex") &&
+          args.some((arg) => arg.includes("slice-audio-")),
+      );
+      return { status: registry.get(jobId)?.status, filters, composites };
     }
 
-    it("mixes the speaker audio when the probed source has an audio stream", async () => {
-      const { status, filters } = await exportWith(async () => WITH_AUDIO);
+    it("plays the slice audio under the slide when the source has audio", async () => {
+      const { status, filters, composites } = await exportWith(async () => WITH_AUDIO);
 
       expect(status).toBe("done");
-      expect(filters.some((filter) => filter.includes("[1:a]"))).toBe(true);
+      expect(filters.some((filter) => filter.includes("[0:a]"))).toBe(true);
+      expect(composites.length).toBeGreaterThan(0);
+      expect(composites[0]?.some((arg) => arg.includes("slice-audio-"))).toBe(true);
     });
 
     it("feeds silence when the probed source has no audio stream", async () => {
@@ -1626,7 +1847,7 @@ describe("storyboard export API", () => {
 
       expect(status).toBe("done");
       expect(filters.length).toBeGreaterThan(0);
-      expect(filters.some((filter) => filter.includes("[1:a]"))).toBe(false);
+      expect(filters.some((filter) => filter.includes("[0:a]"))).toBe(false);
       expect(filters.some((filter) => filter.includes("anullsrc"))).toBe(true);
     });
 
@@ -1636,7 +1857,7 @@ describe("storyboard export API", () => {
       });
 
       expect(status).toBe("done");
-      expect(filters.some((filter) => filter.includes("[1:a]"))).toBe(true);
+      expect(filters.some((filter) => filter.includes("[0:a]"))).toBe(true);
     });
   });
 

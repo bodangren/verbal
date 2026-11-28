@@ -157,6 +157,32 @@ describe("frameRoundItems", () => {
     expect(rounded.length).toBe(500);
   });
 
+  it("moves a tail start back onto the source's last real frame", () => {
+    const items: CompiledItem[] = [
+      { kind: "video", startSeconds: 0, endSeconds: 59.98 },
+      { kind: "video", startSeconds: 59.98, endSeconds: 60 },
+    ];
+
+    const rounded = frameRoundItems(items, 30, 60);
+
+    const last = rounded[1];
+    expect(last?.kind).toBe("video");
+    if (last?.kind === "video") {
+      expect(last.startSeconds).toBeCloseTo(60 - 1 / 30, 9);
+      expect(last.endSeconds).toBeCloseTo(60, 9);
+    }
+  });
+
+  it("keeps a start that already lies on a real source frame", () => {
+    const rounded = frameRoundItems(
+      [{ kind: "video", startSeconds: 1, endSeconds: 2 }],
+      30,
+      60,
+    );
+
+    expect(rounded).toEqual([{ kind: "video", startSeconds: 1, endSeconds: 2 }]);
+  });
+
   it("refuses a frame rate that is not above zero", () => {
     expect(() =>
       frameRoundItems([{ kind: "video", startSeconds: 0, endSeconds: 1 }], 0),

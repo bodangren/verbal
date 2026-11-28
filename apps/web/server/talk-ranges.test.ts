@@ -9,7 +9,7 @@ import {
   type SourceWord,
 } from "@verbal/sequence";
 import { frameRoundItems } from "./export-job";
-import { computeTalkScenes } from "./talk-ranges";
+import { computeSceneSlices } from "./talk-ranges";
 
 const WORDS: SourceWord[] = [
   { id: "w0", text: "one", start: 0.1, end: 0.9 },
@@ -36,11 +36,11 @@ const ONE_CLIP: SequenceItem[] = [{ kind: "clip", id: "c0", inSeconds: 0, outSec
 
 function scenes(
   state: SequenceState,
-  anchors: { id: string; startWordId: string; endWordId: string }[],
+  anchors: { id: string; startWordId: string; endWordId?: string }[],
   words: readonly SourceWord[] = WORDS,
   fps?: number,
 ) {
-  return computeTalkScenes({ state, words, scenes: anchors, fps });
+  return computeSceneSlices({ state, words, scenes: anchors, fps });
 }
 
 /** Merges touching video fragments back into the ranges they came from. */
@@ -78,12 +78,12 @@ function totalSeconds(items: readonly { kind: string; startSeconds?: number; end
   );
 }
 
-describe("computeTalkScenes", () => {
+describe("computeSceneSlices", () => {
   it("returns the whole compiled timeline in one scene", () => {
     const state = initial(3);
 
     expect(scenes(state, [{ id: "a", startWordId: "w0", endWordId: "w2" }])).toEqual([
-      { id: "a", items: [{ kind: "video", startSeconds: 0, endSeconds: 3 }] },
+      { id: "a", startUs: 0, items: [{ kind: "video", startSeconds: 0, endSeconds: 3 }] },
     ]);
   });
 
@@ -96,8 +96,8 @@ describe("computeTalkScenes", () => {
     ]);
 
     expect(split).toEqual([
-      { id: "a", items: [{ kind: "video", startSeconds: 0, endSeconds: 1.1 }] },
-      { id: "b", items: [{ kind: "video", startSeconds: 1.1, endSeconds: 3 }] },
+      { id: "a", startUs: 0, items: [{ kind: "video", startSeconds: 0, endSeconds: 1.1 }] },
+      { id: "b", startUs: 1_100_000, items: [{ kind: "video", startSeconds: 1.1, endSeconds: 3 }] },
     ]);
     expect(totalSeconds(split.flatMap((scene) => scene.items))).toBeCloseTo(
       compiledDuration(compileSequence(state)),
@@ -301,18 +301,48 @@ describe("computeTalkScenes", () => {
     expect(scenes(initial(3), [])).toEqual([]);
   });
 
-  it("refuses an unknown anchor", () => {
-    expect(() => scenes(initial(3), [{ id: "a", startWordId: "w9", endWordId: "w0" }])).toThrow(
-      StoryboardError,
-    );
-    expect(() => scenes(initial(3), [{ id: "a", startWordId: "w9", endWordId: "w0" }])).toThrow(
-      /unknown anchor/,
-    );
+  it("orders scenes by their sequence start, not by document order", () => {
+    const state = stateWith(ONE_CLIP);
+
+    const split = scenes(state, [
+      { id: "late", startWordId: "w1" },
+      { id: "early", startWordId: "w0" },
+    ]);
+
+    expect(split.map((scene) => scene.id)).toEqual(["early", "late"]);
+    expect(split[0]?.items).toEqual([{ kind: "video", startSeconds: 0, endSeconds: 1.1 }]);
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 1.1, endSeconds: 3 }]);
   });
 
-  it("refuses a reversed anchor pair", () => {
-    expect(() => scenes(initial(3), [{ id: "a", startWordId: "w2", endWordId: "w0" }])).toThrow(
-      /reversed anchor/,
+  it("places a scene by its start anchor even when its end anchor precedes it", () => {
+    const state = stateWith(ONE_CLIP);
+
+    const split = scenes(state, [
+      { id: "a", startWordId: "w0", endWordId: "w0" },
+      { id: "b", startWordId: "w2", endWordId: "w0" },
+    ]);
+
+    expect(split[1]?.id).toBe("b");
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 2.1, endSeconds: 3 }]);
+  });
+
+  it("falls back to the end anchor when the start word left the view", () => {
+    const state = stateWith(ONE_CLIP);
+
+    const split = scenes(state, [
+      { id: "a", startWordId: "w0" },
+      { id: "b", startWordId: "w9", endWordId: "w1" },
+    ]);
+
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 1.1, endSeconds: 3 }]);
+  });
+
+  it("refuses an unknown anchor", () => {
+    expect(() => scenes(initial(3), [{ id: "a", startWordId: "w9", endWordId: "w8" }])).toThrow(
+      StoryboardError,
+    );
+    expect(() => scenes(initial(3), [{ id: "a", startWordId: "w9", endWordId: "w8" }])).toThrow(
+      /unknown anchor/,
     );
   });
 });

@@ -6,6 +6,7 @@ import { buildCompositeArgs } from "./composite";
 import { buildSilenceArgs, buildVideoRangeArgs } from "./video-range";
 import type { PreviewGeometry } from "./preview";
 import { renderSceneSlide } from "./slides";
+import { buildSliceAudioArgs, type SliceAudioItem } from "./slice-audio";
 import type { SlideRenderer } from "./types";
 
 /** Template and props for one scene, or an already-rendered asset. */
@@ -20,6 +21,13 @@ export type StepScene = {
   videoRange?: { input: string; startSeconds: number; durationSeconds: number };
   /** Render a black frame with silent audio (inserted air). */
   silence?: boolean;
+  /**
+   * Programme audio of this scene's compiled slice (spec S6-14).
+   *
+   * A slide or asset scene shows its visual over this audio, so the slice's
+   * speech plays once and never twice.
+   */
+  sliceAudio?: { input: string; items: readonly SliceAudioItem[]; hasAudio?: boolean };
 };
 
 /** Runs one ffmpeg subprocess; the signal aborts the child when cancelled. */
@@ -169,9 +177,31 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
       return outputPath;
     }
 
+    // A slide or asset scene shows its visual over the audio of its slice, so
+    // the source speech of that slice plays exactly once (spec S6-14).
+    let speaker = speakerFor(step, deps.speaker);
+    if (scene?.sliceAudio !== undefined) {
+      const audioPath = path.join(
+        deps.workDirectory,
+        `slice-audio-${String(index).padStart(3, "0")}.m4a`,
+      );
+      await deps.run(
+        "ffmpeg",
+        buildSliceAudioArgs({
+          input: scene.sliceAudio.input,
+          items: scene.sliceAudio.items,
+          outputPath: audioPath,
+          ...(scene.sliceAudio.hasAudio === undefined
+            ? {}
+            : { hasAudio: scene.sliceAudio.hasAudio }),
+        }),
+        { signal: deps.signal },
+      );
+      speaker = { input: audioPath, hasAudio: true };
+    }
+
     // An asset-backed scene skips the renderer entirely: the image already
-    // exists, so it only needs the composite. The speaker starts at the
-    // scene start, so the slide plays the anchored speech.
+    // exists, so it only needs the composite.
     if (scene?.assetPath !== undefined) {
       const assetRequest: CompositeRequest = {
         outputPath,
@@ -184,7 +214,7 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
           scene.assetKind === "video"
             ? { input: scene.assetPath }
             : { input: scene.assetPath, loop: true },
-        speaker: speakerFor(step, deps.speaker),
+        speaker,
         key: {},
         audio: deps.audio,
         ...(deps.codecs === undefined ? {} : { codecs: deps.codecs }),
@@ -229,7 +259,7 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
         input: path.join(outcome.directory, outcome.manifest.pattern),
         frameRate: outcome.manifest.fps,
       },
-      speaker: speakerFor(step, deps.speaker),
+      speaker,
       key: {},
       audio: deps.audio,
       ...(deps.codecs === undefined ? {} : { codecs: deps.codecs }),

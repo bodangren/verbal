@@ -39,6 +39,10 @@ function argsOf(run: ReturnType<typeof vi.fn>): string[] {
   return (run.mock.calls[0]?.[1] as string[] | undefined) ?? [];
 }
 
+function argsAt(run: ReturnType<typeof vi.fn>, index: number): string[] {
+  return ((run.mock.calls[index] as unknown as [string, string[]] | undefined)?.[1]) ?? [];
+}
+
 function filterOf(run: ReturnType<typeof vi.fn>): string {
   const args = argsOf(run);
   return args[args.indexOf("-filter_complex") + 1] ?? "";
@@ -269,6 +273,70 @@ describe("createStepRenderer", () => {
     await render({ kind: "scene", sceneId: "s1", durationSeconds: 1 }, 1);
 
     expect(argsOf(run)).not.toContain("-ss");
+  });
+
+  it("renders the slice audio and composites the slide over it", async () => {
+    const { deps, run } = makeDeps({
+      scenes: new Map([
+        [
+          "s1",
+          {
+            template: "bullets",
+            props: { title: "Point" },
+            sliceAudio: {
+              input: "/media/speaker.mp4",
+              items: [
+                { kind: "video", startSeconds: 1, endSeconds: 2 },
+                { kind: "silence", durationSeconds: 0.5 },
+              ],
+              hasAudio: true,
+            },
+          },
+        ],
+      ]),
+    });
+    const render = createStepRenderer(deps);
+
+    await render({ kind: "scene", sceneId: "s1", durationSeconds: 1.5 }, 0);
+
+    expect(run).toHaveBeenCalledTimes(2);
+    const audioArgs = argsAt(run, 0);
+    const audioFilter = audioArgs[audioArgs.indexOf("-filter_complex") + 1] ?? "";
+    expect(audioFilter).toContain("atrim=start=1.000000:end=2.000000");
+    expect(audioFilter).toContain("anullsrc=r=48000:cl=stereo:d=0.500000");
+    expect(audioArgs).toContain("/media/speaker.mp4");
+
+    const compositeArgs = argsAt(run, 1);
+    expect(compositeArgs).toContain("/tmp/work/slice-audio-000.m4a");
+    expect(compositeArgs).not.toContain("-ss");
+    const compositeFilter = compositeArgs[compositeArgs.indexOf("-filter_complex") + 1] ?? "";
+    expect(compositeFilter).toContain("[1:a]");
+  });
+
+  it("renders the slice audio for an asset scene", async () => {
+    const { deps, renderer, run } = makeDeps({
+      scenes: new Map([
+        [
+          "img",
+          {
+            assetPath: "/project/assets/generated/abc",
+            sliceAudio: {
+              input: "/media/speaker.mp4",
+              items: [{ kind: "video", startSeconds: 4, endSeconds: 6 }],
+            },
+          },
+        ],
+      ]),
+    });
+    const render = createStepRenderer(deps);
+
+    await render({ kind: "scene", sceneId: "img", durationSeconds: 2 }, 0);
+
+    expect(renderer.render).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(2);
+    const compositeArgs = argsAt(run, 1);
+    expect(compositeArgs).toContain("/tmp/work/slice-audio-000.m4a");
+    expect(compositeArgs).toContain("/project/assets/generated/abc");
   });
 
   it("passes the abort signal to the slide renderer and the composite run", async () => {

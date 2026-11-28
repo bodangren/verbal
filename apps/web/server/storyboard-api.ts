@@ -20,7 +20,6 @@ import {
   StoryboardError,
   anchorIndexFromTranscript,
   parseStoryboard,
-  resolveScene,
   serializeStoryboard,
   validateStoryboard,
   type Scene,
@@ -69,7 +68,7 @@ import {
   resolveRendererPath,
 } from "./remotion-renderer";
 import { runStoryboardExport } from "./storyboard-export";
-import { computeTalkScenes, type TalkSceneAnchor } from "./talk-ranges";
+import { computeSceneSlices, type SceneAnchor } from "./talk-ranges";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
 function isNotFound(error: unknown): boolean {
@@ -159,15 +158,17 @@ export function readProjectSequence(
     if (source === null) {
       return { source: null, snapshot: notFound(root) };
     }
-    const transcript = db.latestTranscript(source.id);
-    if (transcript === null) {
-      return { source, snapshot: notFound(root) };
-    }
+    // The revision check runs before the transcript check, so an unknown
+    // revision answers 422 even on a source without a transcript (S6-15).
     const sequenceId = at.sequenceId ?? view.sequenceId;
     const revision = at.revision ?? view.revision;
     const state = db.stateAt(sequenceId, revision);
     if (state === null || state.sourceId !== source.id) {
       return { source, snapshot: { ok: false, response: unknownRevision(revision) } };
+    }
+    const transcript = db.latestTranscript(source.id);
+    if (transcript === null) {
+      return { source, snapshot: notFound(root) };
     }
     const projection = projectWords(state, transcript.words);
     return {
@@ -195,18 +196,24 @@ function requireRevisionField(value: unknown): number {
   return value;
 }
 
-/** The talk scenes of a storyboard, in document order. */
-function talkSceneAnchors(storyboard: StoryboardDocument): TalkSceneAnchor[] {
-  return storyboard.scenes.flatMap((scene) =>
-    scene.visual === "talk"
-      ? [
-          {
-            id: scene.id,
-            startWordId: scene.anchor.startWordId,
-            endWordId: scene.anchor.endWordId,
-          },
-        ]
-      : [],
+/** Every scene of a storyboard, with the anchors that place it. */
+function sceneAnchors(storyboard: StoryboardDocument): SceneAnchor[] {
+  return storyboard.scenes.map((scene) => ({
+    id: scene.id,
+    startWordId: scene.anchor.startWordId,
+    endWordId: scene.anchor.endWordId,
+  }));
+}
+
+/** The playable seconds of one slice. */
+function sliceDurationSeconds(items: readonly { kind: string; startSeconds?: number; endSeconds?: number; durationSeconds?: number }[]): number {
+  return items.reduce(
+    (sum, item) =>
+      sum +
+      (item.kind === "video"
+        ? (item.endSeconds ?? 0) - (item.startSeconds ?? 0)
+        : (item.durationSeconds ?? 0)),
+    0,
   );
 }
 
@@ -281,20 +288,20 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
 
         // A talk scene plays its kept words plus inserted silence, so the
         // list shows what the export will contain, not the source span.
-        const talkItems = new Map(
-          computeTalkScenes({
+        const sceneSlices = new Map(
+          computeSceneSlices({
             state,
             words,
-            scenes: talkSceneAnchors(storyboard),
+            scenes: sceneAnchors(storyboard),
             fps: geometry.fps,
-          }).map((scene) => [scene.id, scene.items] as const),
+          }).map((slice) => [slice.id, slice.items] as const),
         );
         const scenes = plan.scenes.map((entry) => {
           const scene = storyboard.scenes.find((candidate) => candidate.id === entry.sceneId);
           if (scene === undefined || scene.visual !== "talk") {
             return entry;
           }
-          const items = talkItems.get(scene.id) ?? [];
+          const items = sceneSlices.get(scene.id) ?? [];
           const playSeconds = items.reduce(
             (sum, item) =>
               sum +
@@ -464,13 +471,12 @@ export async function startStoryboardExport(
     if (!snapshot.ok) {
       return snapshot.response;
     }
-    const { state, words, transcript } = snapshot.snapshot;
+    const { state, words } = snapshot.snapshot;
 
     const storyboard = await readStoryboard(deps.fs, root);
     for (const scene of storyboard.scenes) {
       assertExportable(scene);
     }
-    const anchors = anchorIndexFromTranscript(transcript);
     const otherInputs: string[] = [];
     const audioBrand =
       brand.music === undefined
@@ -486,29 +492,39 @@ export async function startStoryboardExport(
       otherInputs.push(audioBrand.music.assetPath);
     }
 
+    const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
+    const hasAudio = await sourceHasAudio(probe, mediaPath);
+
     const scenes = new Map<string, StepScene>();
     const resolved: { sceneId: string; startSeconds: number; endSeconds: number }[] = [];
     let talkPieces = 0;
     // The requested revision compiles once; the scenes only cut that timeline.
-    const talkItems = new Map(
-      computeTalkScenes({
-        state,
-        words,
-        scenes: talkSceneAnchors(storyboard),
-        fps: geometry.fps,
-      }).map((scene) => [scene.id, scene.items] as const),
-    );
+    // Slices come back in sequence order, so the assembly follows the sequence,
+    // not the document order (spec S6-12, S6-14).
+    const slices = computeSceneSlices({
+      state,
+      words,
+      scenes: sceneAnchors(storyboard),
+      fps: geometry.fps,
+      sourceDurationSeconds: state.sourceDurationSeconds,
+    });
 
-    for (const scene of storyboard.scenes) {
-      // A talk scene is the source video itself: cut the anchored range and
-      // let the assembly concatenate it with the rendered slides.
+    for (const slice of slices) {
+      const scene = storyboard.scenes.find((candidate) => candidate.id === slice.id);
+      if (scene === undefined || slice.items.length === 0) {
+        continue;
+      }
+      const sliceSeconds = sliceDurationSeconds(slice.items);
+
+      // A talk scene is the source video itself: cut the slice's ranges and
+      // let the assembly concatenate them with the rendered slides.
       if (scene.visual === "talk") {
-        const items = talkItems.get(scene.id) ?? [];
-
-        items.forEach((item) => {
+        slice.items.forEach((item) => {
           talkPieces += 1;
           const sceneId =
-            items.length === 1 ? scene.id : `${RESERVED_SCENE_ID_PREFIX}talk-piece-${talkPieces}`;
+            slice.items.length === 1
+              ? scene.id
+              : `${RESERVED_SCENE_ID_PREFIX}talk-piece-${talkPieces}`;
           if (item.kind === "silence") {
             scenes.set(sceneId, { silence: true });
             resolved.push({
@@ -534,14 +550,15 @@ export async function startStoryboardExport(
         continue;
       }
 
+      // A slide or generated scene shows its visual for the slice's duration
+      // over the slice's audio, so no speech plays twice (spec S6-14).
       if (scene.visual === "slide" && scene.template !== undefined) {
-        const times = resolveScene(scene, anchors);
-        scenes.set(scene.id, { template: scene.template, props: scene.props ?? {} });
-        resolved.push({
-          sceneId: scene.id,
-          startSeconds: times.startSeconds,
-          endSeconds: times.endSeconds,
+        scenes.set(scene.id, {
+          template: scene.template,
+          props: scene.props ?? {},
+          sliceAudio: { input: mediaPath, items: slice.items, hasAudio },
         });
+        resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });
         continue;
       }
 
@@ -549,7 +566,6 @@ export async function startStoryboardExport(
         (scene.visual === "generated-image" || scene.visual === "generated-video") &&
         scene.assetId !== undefined
       ) {
-        const times = resolveScene(scene, anchors);
         const assetPath = await resolveContainedFile(
           root,
           `assets/generated/${scene.assetId}`,
@@ -558,13 +574,10 @@ export async function startStoryboardExport(
         scenes.set(scene.id, {
           assetPath,
           assetKind: scene.visual === "generated-video" ? "video" : "image",
+          sliceAudio: { input: mediaPath, items: slice.items, hasAudio },
         });
         otherInputs.push(assetPath);
-        resolved.push({
-          sceneId: scene.id,
-          startSeconds: times.startSeconds,
-          endSeconds: times.endSeconds,
-        });
+        resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });
       }
     }
 
@@ -611,8 +624,6 @@ export async function startStoryboardExport(
     }
 
     const cache = createFileSlideCache(deps.fs, path.join(root, "cache", "slides"));
-    const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
-    const hasAudio = await sourceHasAudio(probe, mediaPath);
 
     const job = await deps.registry.create("export");
     const signal = deps.registry.signalOf(job.id);

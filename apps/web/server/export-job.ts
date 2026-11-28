@@ -12,16 +12,44 @@ export type FrameItem = {
 };
 
 /**
+ * Moves a video start back onto the source's last real frame (spec S6-13).
+ *
+ * A source of `durationSeconds` holds frames before its end; a trim that starts
+ * at or after `durationSeconds - 1/fps` can begin after the last frame and
+ * encode nothing, so FFmpeg fails. The rounded frame count stays the same, and
+ * the item then overlaps a real frame.
+ */
+function sourceFrameStart(
+  startSeconds: number,
+  sourceDurationSeconds: number | undefined,
+  fps: number,
+): number {
+  if (
+    sourceDurationSeconds === undefined ||
+    !Number.isFinite(sourceDurationSeconds) ||
+    sourceDurationSeconds <= 0
+  ) {
+    return startSeconds;
+  }
+  const lastFrameStart = Math.max(0, sourceDurationSeconds - 1 / fps);
+  return Math.min(startSeconds, lastFrameStart);
+}
+
+/**
  * Rounds a timeline to whole frames and keeps each item's frame range.
  *
  * This is the one rounding step of an export (spec D10): the cumulative
  * boundaries come from `frameBoundaries`, so the total error stays below one
  * frame for any item count. An item whose boundaries round to the same frame
- * plays nothing and is dropped. A video item keeps its source start.
+ * plays nothing and is dropped. A video item keeps its source start, unless
+ * that start lies past the source's last frame; it then moves back onto that
+ * frame (spec S6-13). `sourceDurationSeconds` is optional, so a caller without
+ * a source keeps the plain rounding.
  */
 export function frameRoundTimeline(
   items: readonly TimelineItem[],
   fps: number,
+  sourceDurationSeconds?: number,
 ): FrameItem[] {
   const bounds = frameBoundaries(items, fps);
   const rounded: FrameItem[] = [];
@@ -32,13 +60,17 @@ export function frameRoundTimeline(
     const frames = bound.endFrame - bound.startFrame;
     if (frames < 1) return;
     const durationSeconds = frames / fps;
+    const startSeconds =
+      item.kind === "video"
+        ? sourceFrameStart(item.startSeconds, sourceDurationSeconds, fps)
+        : 0;
     rounded.push({
       item:
         item.kind === "video"
           ? {
               kind: "video",
-              startSeconds: item.startSeconds,
-              endSeconds: item.startSeconds + durationSeconds,
+              startSeconds,
+              endSeconds: startSeconds + durationSeconds,
             }
           : { kind: "silence", durationSeconds },
       startFrame: bound.startFrame,
@@ -61,8 +93,9 @@ export function frameRoundTimeline(
 export function frameRoundItems(
   items: readonly TimelineItem[],
   fps: number,
+  sourceDurationSeconds?: number,
 ): TimelineItem[] {
-  return frameRoundTimeline(items, fps).map((entry) => entry.item);
+  return frameRoundTimeline(items, fps, sourceDurationSeconds).map((entry) => entry.item);
 }
 
 /**

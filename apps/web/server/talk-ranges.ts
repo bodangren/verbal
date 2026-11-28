@@ -14,31 +14,38 @@ import { frameRoundTimeline } from "./export-job";
 /** One second holds this many integer microseconds (spec D10). */
 const MICROSECONDS = 1_000_000;
 
-/** An item of a talk scene's export timeline, in sequence order. */
+/** An item of one scene's export slice, in sequence order. */
 export type TalkItem = TimelineItem;
 
-/** The anchor pair of one talk scene, by transcript document id. */
-export type TalkSceneAnchor = {
+/** One scene and the anchor words its document id names. */
+export type SceneAnchor = {
   id: string;
+  /** Places the scene. */
   startWordId: string;
-  endWordId: string;
+  /** Fallback placement when the start word is no longer in the view. */
+  endWordId?: string;
 };
 
-/** The items one talk scene plays. */
-export type TalkSceneItems = {
+/** One scene's slice of the compiled timeline. */
+export type SceneSlice = {
   id: string;
+  /** Sequence start of the slice, in whole microseconds. */
+  startUs: number;
+  /** The slice's items, in sequence order. */
   items: TalkItem[];
 };
 
-export type TalkScenesInput = {
+export type SceneSlicesInput = {
   /** The sequence state of the exported revision. */
   state: SequenceState;
   /** Every word of the source's newest transcript version, in source order. */
   words: readonly SourceWord[];
-  /** The talk scenes of the storyboard, in document order. */
-  scenes: readonly TalkSceneAnchor[];
+  /** Every scene of the storyboard, in document order. */
+  scenes: readonly SceneAnchor[];
   /** Output frame rate. The whole timeline rounds once at this rate (spec D10). */
   fps?: number;
+  /** Source length, so a rounded start stays on a real source frame (spec S6-13). */
+  sourceDurationSeconds?: number;
 };
 
 function toMicroseconds(value: number): number {
@@ -85,7 +92,7 @@ function wordPosition(
 }
 
 /** One scene's slice of the timeline, as a frame range at the export rate. */
-type SceneBounds = { id: string; startFrame: number; endFrame: number };
+type SceneBounds = { id: string; startUs: number; startFrame: number; endFrame: number };
 
 /** One scene's slice of the timeline, as a microsecond range without an fps. */
 type SceneMicroBounds = { id: string; startUs: number; endUs: number };
@@ -183,20 +190,24 @@ function splitByMicroseconds(
 }
 
 /**
- * Splits the compiled timeline of one revision into talk scenes.
+ * Splits the compiled timeline of one revision into one slice per scene.
  *
  * `compileSequence` runs once, so no scene infers media from word times and no
- * clip is played twice (spec S6-01, S6-02). A scene starts at the sequence
- * position of its first anchor word: the offset of the clip that holds the word
- * plus the word start inside that clip. The first scene starts at 0, so it
- * holds leading gaps and clips before the first anchor. Every playable
- * microsecond then belongs to exactly one scene, in sequence order.
+ * clip is played twice (spec S6-01, S6-02). A scene is placed by the sequence
+ * position of its start anchor word, or of its end anchor word when the start
+ * word is no longer in the view: the offset of the clip that holds the word
+ * plus the word start inside that clip. End anchors never cut a slice and
+ * their order never refuses an export (spec S6-16).
+ *
+ * The first scene starts at 0, and each scene owns the timeline slice up to the
+ * next scene's start, so every playable microsecond belongs to exactly one
+ * scene. Scenes come back in sequence order, not document order (spec S6-12).
  *
  * With `fps`, the cumulative boundaries of the whole timeline round once at
  * that rate and scenes split on frame boundaries; the concatenated scenes equal
  * the plain export items of the same revision (spec S6-03).
  */
-export function computeTalkScenes(input: TalkScenesInput): TalkSceneItems[] {
+export function computeSceneSlices(input: SceneSlicesInput): SceneSlice[] {
   if (input.scenes.length === 0) {
     return [];
   }
@@ -207,16 +218,14 @@ export function computeTalkScenes(input: TalkScenesInput): TalkSceneItems[] {
   const offsets = itemOffsets(input.state);
 
   const starts = input.scenes.map((scene) => {
-    const anchors = `${scene.startWordId}..${scene.endWordId}`;
-    const from = indexById.get(scene.startWordId);
-    const to = indexById.get(scene.endWordId);
-    if (from === undefined || to === undefined) {
+    const anchors = `${scene.startWordId}..${scene.endWordId ?? scene.startWordId}`;
+    const index =
+      indexById.get(scene.startWordId) ??
+      (scene.endWordId === undefined ? undefined : indexById.get(scene.endWordId));
+    if (index === undefined) {
       throw new StoryboardError("unknown-anchor", `unknown anchor: ${anchors}`);
     }
-    if (to < from) {
-      throw new StoryboardError("invalid-anchor", `reversed anchor: ${anchors}`);
-    }
-    const entry = projection[from];
+    const entry = projection[index];
     return {
       id: scene.id,
       startUs: entry === undefined ? 0 : wordPosition(entry, input.state, offsets),
@@ -236,20 +245,30 @@ export function computeTalkScenes(input: TalkScenesInput): TalkSceneItems[] {
     });
     const totalUs = compiled.reduce((sum, item) => sum + itemMicroseconds(item), 0);
     bounds.forEach((bound, index) => {
-      bound.endUs = index + 1 < bounds.length ? Math.min(totalUs, bounds[index + 1]!.startUs) : totalUs;
+      bound.endUs =
+        index + 1 < bounds.length ? Math.min(totalUs, bounds[index + 1]!.startUs) : totalUs;
     });
     const split = splitByMicroseconds(compiled, bounds);
-    return input.scenes.map((scene) => ({ id: scene.id, items: split.get(scene.id) ?? [] }));
+    return ordered.map((scene, index) => ({
+      id: scene.id,
+      startUs: bounds[index]?.startUs ?? scene.startUs,
+      items: split.get(scene.id) ?? [],
+    }));
   }
 
   const fps = input.fps;
-  const entries = frameRoundTimeline(compiled, fps);
+  const entries = frameRoundTimeline(
+    compiled,
+    fps,
+    input.sourceDurationSeconds ?? input.state.sourceDurationSeconds,
+  );
   const totalFrames = entries.length > 0 ? (entries[entries.length - 1]?.endFrame ?? 0) : 0;
   let previousFrame = 0;
   const bounds: SceneBounds[] = ordered.map((scene, index) => {
-    const frame = index === 0 ? 0 : Math.max(previousFrame, Math.round((scene.startUs * fps) / MICROSECONDS));
+    const frame =
+      index === 0 ? 0 : Math.max(previousFrame, Math.round((scene.startUs * fps) / MICROSECONDS));
     previousFrame = frame;
-    return { id: scene.id, startFrame: frame, endFrame: 0 };
+    return { id: scene.id, startUs: scene.startUs, startFrame: frame, endFrame: 0 };
   });
   bounds.forEach((bound, index) => {
     bound.endFrame =
@@ -258,5 +277,9 @@ export function computeTalkScenes(input: TalkScenesInput): TalkSceneItems[] {
         : totalFrames;
   });
   const split = splitByFrames(entries, bounds, fps);
-  return input.scenes.map((scene) => ({ id: scene.id, items: split.get(scene.id) ?? [] }));
+  return ordered.map((scene, index) => ({
+    id: scene.id,
+    startUs: bounds[index]?.startUs ?? scene.startUs,
+    items: split.get(scene.id) ?? [],
+  }));
 }

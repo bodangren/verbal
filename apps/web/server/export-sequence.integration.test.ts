@@ -218,6 +218,35 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
   let sequenceId = "";
   let words: SourceWord[] = [];
   let geometry = { width: 160, height: 120, fps: FPS };
+  let longSourcePromise: Promise<string> | undefined;
+
+  /** Builds the 60 s source once, for the long exports. */
+  function ensureLongSource(): Promise<string> {
+    longSourcePromise ??= (async () => {
+      const longSource = path.join(directory, "long.mp4");
+      await runCommand("ffmpeg", [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        `color=c=gray:s=160x120:r=${FPS}:d=60`,
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=60",
+        "-c:v",
+        "mpeg4",
+        "-q:v",
+        "3",
+        "-c:a",
+        "aac",
+        "-shortest",
+        longSource,
+      ]);
+      return longSource;
+    })();
+    return longSourcePromise;
+  }
 
   beforeAll(async () => {
     directory = await mkdtemp(path.join(process.env.TMPDIR ?? tmpdir(), "verbal-s6-"));
@@ -465,27 +494,33 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     setJobRegistry(undefined);
   }, 180_000);
 
+  it("exports a 20 ms clip at the very end of a long source", async () => {
+    const longSource = await ensureLongSource();
+    const items = frameRoundItems(
+      [
+        { kind: "video", startSeconds: 0, endSeconds: 59.98 },
+        { kind: "video", startSeconds: 59.98, endSeconds: 60 },
+      ],
+      FPS,
+      60,
+    );
+
+    const output = path.join(projectRoot, "exports", "tail.mp4");
+    await runExport({
+      inputPath: longSource,
+      outputPath: output,
+      items,
+      hasAudio: true,
+      codecs: EXPORT_CODECS,
+      video: geometry,
+    });
+
+    const info = await probeMedia(runCommand, output);
+    expect(Math.abs((info.durationSeconds ?? 0) - 60)).toBeLessThan(1 / FPS);
+  }, 180_000);
+
   it("keeps both stream durations within one frame for 500 short items", async () => {
-    const longSource = path.join(directory, "long.mp4");
-    await runCommand("ffmpeg", [
-      "-y",
-      "-f",
-      "lavfi",
-      "-i",
-      `color=c=gray:s=160x120:r=${FPS}:d=60`,
-      "-f",
-      "lavfi",
-      "-i",
-      "sine=frequency=440:duration=60",
-      "-c:v",
-      "mpeg4",
-      "-q:v",
-      "3",
-      "-c:a",
-      "aac",
-      "-shortest",
-      longSource,
-    ]);
+    const longSource = await ensureLongSource();
 
     const items: CompiledItem[] = [];
     let cursor = 0;
