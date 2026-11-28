@@ -93,22 +93,82 @@ function groupOf(groups: readonly WordGroup[], index: number): number {
   return groups.length - 1;
 }
 
-/** Adds every word of each touched group to the selection. */
-function expandToGroups(groups: readonly WordGroup[], indices: ReadonlySet<number>): Set<number> {
-  const expanded = new Set<number>();
-  for (const group of groups) {
-    let hit = false;
-    for (let index = group.start; index <= group.end; index += 1) {
-      if (indices.has(index)) {
-        hit = true;
-        break;
-      }
-    }
-    if (hit) {
-      for (let index = group.start; index <= group.end; index += 1) expanded.add(index);
+/** One view entry with its sorted word index. */
+type PlacedEntry = { viewIndex: number; sourceIndex: number; entry: ProjectedWord };
+
+/**
+ * The one source-ordered group occurrence around `center`: the maximal
+ * view-adjacent run of same-group words with distinct source indices. A
+ * repeated source index ends the run, so another occurrence of the same
+ * source range elsewhere in the sequence never joins.
+ */
+function occurrenceAround(
+  projection: readonly ProjectedWord[],
+  groups: readonly WordGroup[],
+  indexOfWord: ReadonlyMap<string, number>,
+  center: number,
+): PlacedEntry[] {
+  const centerEntry = projection[center];
+  if (!centerEntry) return [];
+  const centerIndex = indexOfWord.get(centerEntry.wordId);
+  if (centerIndex === undefined) return [];
+  const gi = groupOf(groups, centerIndex);
+  const out: PlacedEntry[] = [{ viewIndex: center, sourceIndex: centerIndex, entry: centerEntry }];
+  const seen = new Set([centerIndex]);
+  for (let viewIndex = center - 1; viewIndex >= 0; viewIndex -= 1) {
+    const entry = projection[viewIndex]!;
+    const sourceIndex = indexOfWord.get(entry.wordId);
+    if (sourceIndex === undefined || groupOf(groups, sourceIndex) !== gi || seen.has(sourceIndex)) break;
+    seen.add(sourceIndex);
+    out.unshift({ viewIndex, sourceIndex, entry });
+  }
+  for (let viewIndex = center + 1; viewIndex < projection.length; viewIndex += 1) {
+    const entry = projection[viewIndex]!;
+    const sourceIndex = indexOfWord.get(entry.wordId);
+    if (sourceIndex === undefined || groupOf(groups, sourceIndex) !== gi || seen.has(sourceIndex)) break;
+    seen.add(sourceIndex);
+    out.push({ viewIndex, sourceIndex, entry });
+  }
+  return out;
+}
+
+/** The source range of group `gi`, from before its first word to after its last. */
+function groupRange(
+  sorted: readonly SourceWord[],
+  groups: readonly WordGroup[],
+  gi: number,
+  durationSeconds: number,
+): [number, number] {
+  const group = groups[gi]!;
+  return [boundaryBefore(sorted, group.start, durationSeconds), boundaryAfter(sorted, group.end, durationSeconds)];
+}
+
+/** One item range, clamped to whole microseconds. */
+type ItemRange = { itemId: string; from: number; to: number };
+
+/** Clamps `[from, to]` to the item bounds, or null when nothing remains. */
+function clampToItem(
+  item: { id: string; inSeconds: number; outSeconds: number },
+  from: number,
+  to: number,
+): ItemRange | null {
+  const fromSeconds = roundSeconds(Math.max(item.inSeconds, from));
+  const toSeconds = roundSeconds(Math.min(item.outSeconds, to));
+  return fromSeconds < toSeconds ? { itemId: item.id, from: fromSeconds, to: toSeconds } : null;
+}
+
+/** Merges the touching ranges of one item, in range order. */
+function mergeItemRanges(ranges: ItemRange[]): ItemRange[] {
+  const merged: ItemRange[] = [];
+  for (const range of [...ranges].sort((a, b) => a.from - b.from)) {
+    const last = merged[merged.length - 1];
+    if (last && toMicro(range.from) <= toMicro(last.to)) {
+      last.to = Math.max(last.to, range.to);
+    } else {
+      merged.push({ ...range });
     }
   }
-  return expanded;
+  return merged;
 }
 
 /**
@@ -179,11 +239,14 @@ export function boundaryBefore(
 
 /**
  * Resolves selected kept keys of the view into cut targets (spec
- * "Selection"). Selecting any word of an inseparable group selects the whole
- * group. Each range runs from the boundary before the first selected word of
- * a clip to the boundary after its last, clamped to the clip. Targets come in
- * sequence order. A cut and a restore of the same words use the same source
- * range.
+ * "Selection"). A selected key expands to its whole group occurrence: the
+ * maximal view-adjacent run of same-group words, stopping at a repeated
+ * source index, so another occurrence of the same source range elsewhere in
+ * the sequence stays untouched. The group's boundaries are computed at group
+ * level first, then clamped to each clip that holds a member occurrence;
+ * only empty results are dropped. Refuses with a clear message when no
+ * target remains. Targets come in sequence order. A cut and a restore of the
+ * same words use the same source range.
  */
 export function resolveCut(
   state: SequenceState,
@@ -196,9 +259,9 @@ export function resolveCut(
   const groups = buildGroups(sorted);
   const indexOfWord = sourceIndexById(sorted);
   const byKey = new Map(projection.map((entry) => [entry.key, entry]));
-  const selectedByItem = new Map<string, Set<number>>();
-  const selected = new Set<number>();
+  const viewIndexByKey = new Map(projection.map((entry, index) => [entry.key, index]));
   const seen = new Set<string>();
+  const ranges: ItemRange[] = [];
 
   for (const key of keys) {
     if (seen.has(key)) continue;
@@ -211,63 +274,29 @@ export function resolveCut(
     if (state.items.find((item) => item.id === entry.itemId)?.kind !== "clip") {
       return refusal("That clip is not in the sequence.");
     }
+    const viewIndex = viewIndexByKey.get(key);
+    if (viewIndex === undefined) return refusal("That selection is not in the view.");
     const sourceIndex = indexOfWord.get(entry.wordId);
     if (sourceIndex === undefined) return refusal("That selection is not in the transcript.");
-    selected.add(sourceIndex);
-    const bucket = selectedByItem.get(entry.itemId);
-    if (bucket) bucket.add(sourceIndex);
-    else selectedByItem.set(entry.itemId, new Set([sourceIndex]));
-  }
-
-  // Selecting any word of an inseparable group selects the whole group, but
-  // only inside the selected occurrences: another occurrence of the same word
-  // in another item stays untouched.
-  const expanded = expandToGroups(groups, selected);
-  const indicesByItem = new Map<string, number[]>();
-  for (const entry of projection) {
-    if (entry.state !== "kept" || entry.itemId === null) continue;
-    if (!selectedByItem.has(entry.itemId)) continue;
-    const sourceIndex = indexOfWord.get(entry.wordId);
-    if (sourceIndex === undefined || !expanded.has(sourceIndex)) continue;
-    const bucket = indicesByItem.get(entry.itemId);
-    if (bucket) bucket.push(sourceIndex);
-    else indicesByItem.set(entry.itemId, [sourceIndex]);
+    const [from, to] = groupRange(sorted, groups, groupOf(groups, sourceIndex), state.sourceDurationSeconds);
+    for (const placed of occurrenceAround(projection, groups, indexOfWord, viewIndex)) {
+      if (placed.entry.state !== "kept" || placed.entry.itemId === null) continue;
+      const item = state.items.find((candidate) => candidate.id === placed.entry.itemId);
+      if (!item || item.kind !== "clip") continue;
+      const clamped = clampToItem(item, from, to);
+      if (clamped) ranges.push(clamped);
+    }
   }
 
   const targets: Target[] = [];
   for (const item of state.items) {
     if (item.kind !== "clip") continue;
-    const indices = indicesByItem.get(item.id);
-    if (!indices) continue;
-    indices.sort((a, b) => a - b);
-    let runStart = 0;
-    while (runStart < indices.length) {
-      let runEnd = runStart;
-      while (runEnd + 1 < indices.length) {
-        const current = indices[runEnd];
-        const following = indices[runEnd + 1];
-        if (current === undefined || following !== current + 1) break;
-        runEnd += 1;
-      }
-      const firstIndex = indices[runStart] ?? 0;
-      const lastIndex = indices[runEnd] ?? 0;
-      const inSeconds = roundSeconds(
-        Math.max(
-          item.inSeconds,
-          boundaryBefore(sorted, firstIndex, state.sourceDurationSeconds),
-        ),
-      );
-      const outSeconds = roundSeconds(
-        Math.min(
-          item.outSeconds,
-          boundaryAfter(sorted, lastIndex, state.sourceDurationSeconds),
-        ),
-      );
-      if (inSeconds < outSeconds) targets.push({ itemId: item.id, inSeconds, outSeconds });
-      runStart = runEnd + 1;
+    for (const range of mergeItemRanges(ranges.filter((candidate) => candidate.itemId === item.id))) {
+      targets.push({ itemId: range.itemId, inSeconds: range.from, outSeconds: range.to });
     }
   }
 
+  if (targets.length === 0) return refusal("The selection gives an empty range.");
   return targets;
 }
 
@@ -275,16 +304,17 @@ type Occurrence = { itemId: string; viewIndex: number; sourceIndex: number };
 
 /**
  * Resolves selected kept keys of the view into move targets (spec
- * "Selection"). Selecting any word of an inseparable group selects the whole
- * group. A move needs one contiguous span: the selection may leave no kept
- * word unselected between its first and last occurrence in view order. The
- * targets cover the whole span in sequence order so `apply` accepts them:
- * the first clip runs from the boundary before its selected words to its
- * clip end, the last clip runs from its clip start to the boundary after its
- * selected words, every clip between them moves whole as its full range, and
- * every gap or removed range between them moves as `{itemId}`. Refuses an
- * empty selection, an unknown or removed key, a hole, and a clip that is not
- * in the sequence.
+ * "Selection"). A selected key expands to its whole group occurrence: the
+ * maximal view-adjacent run of same-group words, stopping at a repeated
+ * source index. A move needs one contiguous span: the selection may leave no
+ * kept word unselected between its first and last occurrence in view order.
+ * The targets cover the whole span in sequence order so `apply` accepts
+ * them: the first clip runs from the boundary before its selected words to
+ * its clip end, the last clip runs from its clip start to the boundary after
+ * its selected words, every clip between them moves whole as its full range,
+ * and every gap or removed range between them moves as `{itemId}`. Refuses
+ * an empty selection, an unknown or removed key, a hole, and a clip that is
+ * not in the sequence.
  */
 export function resolveMove(
   state: SequenceState,
@@ -298,9 +328,9 @@ export function resolveMove(
   const indexOfWord = sourceIndexById(sorted);
   const byKey = new Map(projection.map((entry) => [entry.key, entry]));
   const viewIndexByKey = new Map(projection.map((entry, index) => [entry.key, index]));
-  const selected = new Set<number>();
-  const selectedItems = new Set<string>();
   const seen = new Set<string>();
+  const byItem = new Map<string, Occurrence[]>();
+  const inOccurrence = new Set<number>();
 
   for (const key of keys) {
     if (seen.has(key)) continue;
@@ -313,28 +343,18 @@ export function resolveMove(
     if (state.items.find((item) => item.id === entry.itemId)?.kind !== "clip") {
       return refusal("That clip is not in the sequence.");
     }
+    const viewIndex = viewIndexByKey.get(key);
+    if (viewIndex === undefined) return refusal("That selection is not in the view.");
     const sourceIndex = indexOfWord.get(entry.wordId);
     if (sourceIndex === undefined) return refusal("That selection is not in the transcript.");
-    selected.add(sourceIndex);
-    selectedItems.add(entry.itemId);
-  }
-
-  // Selecting any word of an inseparable group selects the whole group, but
-  // only inside the selected occurrences: another occurrence of the same word
-  // in another item stays untouched.
-  const expanded = expandToGroups(groups, selected);
-  const byItem = new Map<string, Occurrence[]>();
-  for (const entry of projection) {
-    if (entry.state !== "kept" || entry.itemId === null) continue;
-    if (!selectedItems.has(entry.itemId)) continue;
-    const sourceIndex = indexOfWord.get(entry.wordId);
-    if (sourceIndex === undefined || !expanded.has(sourceIndex)) continue;
-    const viewIndex = viewIndexByKey.get(entry.key);
-    if (viewIndex === undefined) return refusal("That selection is not in the view.");
-    const occurrence = { itemId: entry.itemId, viewIndex, sourceIndex };
-    const bucket = byItem.get(entry.itemId);
-    if (bucket) bucket.push(occurrence);
-    else byItem.set(entry.itemId, [occurrence]);
+    for (const placed of occurrenceAround(projection, groups, indexOfWord, viewIndex)) {
+      if (placed.entry.state !== "kept" || placed.entry.itemId === null) continue;
+      inOccurrence.add(placed.viewIndex);
+      const occurrence = { itemId: placed.entry.itemId, viewIndex: placed.viewIndex, sourceIndex: placed.sourceIndex };
+      const bucket = byItem.get(placed.entry.itemId);
+      if (bucket) bucket.push(occurrence);
+      else byItem.set(placed.entry.itemId, [occurrence]);
+    }
   }
 
   for (const itemId of byItem.keys()) {
@@ -344,13 +364,16 @@ export function resolveMove(
     }
   }
 
-  const ordered = [...byItem.values()].flat().sort((a, b) => a.viewIndex - b.viewIndex);
+  const ordered = [...byItem.values()]
+    .flat()
+    .filter((occurrence, position, all) => all.findIndex((other) => other.viewIndex === occurrence.viewIndex) === position)
+    .sort((a, b) => a.viewIndex - b.viewIndex);
   for (let position = 1; position < ordered.length; position += 1) {
     const previous = ordered[position - 1];
     const current = ordered[position];
     if (!previous || !current) continue;
     for (let index = previous.viewIndex + 1; index < current.viewIndex; index += 1) {
-      if (projection[index]?.state === "kept") {
+      if (projection[index]?.state === "kept" && !inOccurrence.has(index)) {
         return refusal(
           "Move needs a continuous selection: unselected words sit between the selected words.",
         );
@@ -422,13 +445,14 @@ export function resolveMove(
 
 /**
  * Resolves selected removed keys of the view into restore targets (spec
- * "Selection"). Selecting any word of an inseparable group selects the whole
- * group. Every key must name a removed word of the current view, as
- * `<wordId>@<removedId>`. Keys group by removed range; within one range, runs
- * of selected words that are next to each other in source order give one
- * target each, from the boundary before the first to the boundary after the
- * last, clamped to the removed range. A removed word between two selected
- * words that is not selected stays removed.
+ * "Selection"). A selected key expands to its whole group occurrence: the
+ * maximal view-adjacent run of same-group words, stopping at a repeated
+ * source index, so another occurrence of the same source range in another
+ * removed range stays removed. The group's boundaries are computed at group
+ * level first, then clamped to each removed range that holds a member
+ * occurrence; only empty results are dropped. Refuses with a clear message
+ * when no target remains. A removed word between two selected words that is
+ * not selected stays removed.
  */
 export function resolveRestoreKeys(
   state: SequenceState,
@@ -441,9 +465,9 @@ export function resolveRestoreKeys(
   const groups = buildGroups(sorted);
   const indexOfWord = sourceIndexById(sorted);
   const byKey = new Map(projection.map((entry) => [entry.key, entry]));
-  const selected = new Set<number>();
-  const selectedItems = new Set<string>();
+  const viewIndexByKey = new Map(projection.map((entry, index) => [entry.key, index]));
   const seen = new Set<string>();
+  const ranges: ItemRange[] = [];
 
   for (const key of keys) {
     if (seen.has(key)) continue;
@@ -457,61 +481,30 @@ export function resolveRestoreKeys(
     if (!item || item.kind !== "removed") {
       return refusal(`The word ${key} is kept; restore only removed words.`);
     }
+    const viewIndex = viewIndexByKey.get(key);
+    if (viewIndex === undefined) return refusal(`The word ${key} is not in the transcript view.`);
     const sourceIndex = indexOfWord.get(entry.wordId);
     if (sourceIndex === undefined) return refusal("That selection is not in the transcript.");
-    selected.add(sourceIndex);
-    selectedItems.add(item.id);
-  }
-
-  // Selecting any word of an inseparable group selects the whole group, but
-  // only inside the selected removed ranges: another occurrence of the same
-  // word in another range stays removed.
-  const expanded = expandToGroups(groups, selected);
-  const indicesByItem = new Map<string, number[]>();
-  for (const entry of projection) {
-    if (entry.state !== "removed" || entry.itemId === null) continue;
-    if (!selectedItems.has(entry.itemId)) continue;
-    const item = state.items.find((candidate) => candidate.id === entry.itemId);
-    if (!item || item.kind !== "removed") continue;
-    const sourceIndex = indexOfWord.get(entry.wordId);
-    if (sourceIndex === undefined || !expanded.has(sourceIndex)) continue;
-    const bucket = indicesByItem.get(item.id);
-    if (bucket) bucket.push(sourceIndex);
-    else indicesByItem.set(item.id, [sourceIndex]);
+    const [from, to] = groupRange(sorted, groups, groupOf(groups, sourceIndex), state.sourceDurationSeconds);
+    for (const placed of occurrenceAround(projection, groups, indexOfWord, viewIndex)) {
+      if (placed.entry.state !== "removed" || placed.entry.itemId === null) continue;
+      const member = state.items.find((candidate) => candidate.id === placed.entry.itemId);
+      if (!member || member.kind !== "removed") continue;
+      const clamped = clampToItem(member, from, to);
+      if (clamped) ranges.push(clamped);
+    }
   }
 
   const targets: Target[] = [];
   for (const item of state.items) {
     if (item.kind !== "removed") continue;
-    const indices = indicesByItem.get(item.id);
-    if (!indices) continue;
-    indices.sort((a, b) => a - b);
-    let runStart = 0;
-    while (runStart < indices.length) {
-      let runEnd = runStart;
-      while (runEnd + 1 < indices.length && indices[runEnd + 1] === (indices[runEnd] ?? 0) + 1) runEnd += 1;
-      const firstIndex = indices[runStart] ?? 0;
-      const lastIndex = indices[runEnd] ?? 0;
-      const inSeconds = roundSeconds(
-        Math.max(
-          item.inSeconds,
-          boundaryBefore(sorted, firstIndex, state.sourceDurationSeconds),
-        ),
-      );
-      const outSeconds = roundSeconds(
-        Math.min(
-          item.outSeconds,
-          boundaryAfter(sorted, lastIndex, state.sourceDurationSeconds),
-        ),
-      );
-      if (inSeconds >= outSeconds) return refusal("The selection gives an empty range.");
-      targets.push({ itemId: item.id, inSeconds, outSeconds });
-      runStart = runEnd + 1;
+    for (const range of mergeItemRanges(ranges.filter((candidate) => candidate.itemId === item.id))) {
+      targets.push({ itemId: range.itemId, inSeconds: range.from, outSeconds: range.to });
     }
   }
 
   if (targets.length === 0) {
-    return refusal("That removed range is not in the sequence.");
+    return refusal("The selection gives an empty range.");
   }
   return { targets };
 }

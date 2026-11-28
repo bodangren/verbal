@@ -238,6 +238,68 @@ describe("word boundaries for overlapping words (S2-03)", () => {
     expect(project(restored.state, words).every((word) => word.state === "kept")).toBe(true);
   });
 
+  it("cuts an inseparable group across a clip boundary (S2-21)", () => {
+    for (const text of [["outer", "inner"], ["ข้างนอก", "ข้างใน"]]) {
+      const words: SourceWord[] = [
+        { id: "outer", text: text[0]!, start: 0, end: 4 },
+        { id: "inner", text: text[1]!, start: 1, end: 1.5 },
+      ];
+      const state = makeState([clip("a", 0, 1.5), gapItem("g", 1), clip("b", 1.5, 10)]);
+      const view = project(state, words);
+      expect(view.find((word) => word.wordId === "inner")?.state).toBe("kept");
+      const targets = asTargets(resolveCut(state, view, words, ["inner@a"]));
+      expect(targets).toEqual([
+        { itemId: "a", inSeconds: 0, outSeconds: 1.5 },
+        { itemId: "b", inSeconds: 1.5, outSeconds: 4.05 },
+      ]);
+      const cut = apply(state, { kind: "cut", targets }, "cut");
+      if (!cut.ok) throw new Error(cut.message);
+      expect(project(cut.state, words).filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["inner", "outer"]);
+    }
+  });
+
+  it("restores an inseparable group across distinct removed markers (S2-21)", () => {
+    for (const text of [["outer", "inner"], ["ข้างนอก", "ข้างใน"]]) {
+      const words: SourceWord[] = [
+        { id: "outer", text: text[0]!, start: 0, end: 4 },
+        { id: "inner", text: text[1]!, start: 1, end: 1.5 },
+      ];
+      const state = makeState([removed("a", 0, 1.5), removed("b", 1.5, 4.05), clip("c", 4.05, 10)]);
+      const view = project(state, words);
+      const restore = resolveRestoreKeys(state, view, words, ["inner@a"]);
+      expect("targets" in restore).toBe(true);
+      if (!("targets" in restore)) continue;
+      expect(restore.targets).toEqual([
+        { itemId: "a", inSeconds: 0, outSeconds: 1.5 },
+        { itemId: "b", inSeconds: 1.5, outSeconds: 4.05 },
+      ]);
+      const restored = apply(state, { kind: "restore", targets: restore.targets }, "rs");
+      if (!restored.ok) throw new Error(restored.message);
+      expect(project(restored.state, words).every((word) => word.state === "kept")).toBe(true);
+    }
+  });
+
+  it("cuts only the selected duplicate occurrences (S2-22)", () => {
+    for (const text of [["x", "y"], ["ก", "ข"]]) {
+      const words: SourceWord[] = [
+        { id: "x", text: text[0]!, start: 0.5, end: 1 },
+        { id: "y", text: text[1]!, start: 2, end: 2.5 },
+      ];
+      const state = makeState([clip("a", 0, 4), clip("b", 0, 4)]);
+      const view = project(state, words);
+      const targets = asTargets(resolveCut(state, view, words, ["x@a", "y@b"]));
+      expect(targets).toEqual([
+        { itemId: "a", inSeconds: 0.45, outSeconds: 1.05 },
+        { itemId: "b", inSeconds: 1.05, outSeconds: 2.55 },
+      ]);
+      const cut = apply(state, { kind: "cut", targets }, "cut");
+      if (!cut.ok) throw new Error(cut.message);
+      const after = project(cut.state, words);
+      expect(after.filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["x", "y"]);
+      expect(after.filter((word) => word.state === "kept").map((word) => word.wordId)).toEqual(["y", "x"]);
+    }
+  });
+
   it("places the English boundary after the first midpoint", () => {
     const boundary = boundaryAfter(ENGLISH_OVERLAP_WORDS, 0, ENGLISH_DURATION_SECONDS);
     expect(boundary).toBeGreaterThan(1.5);
