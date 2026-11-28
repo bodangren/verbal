@@ -20,4 +20,4 @@
     Evidence so far: registered in `tools/remotion/src/Root.tsx` (6aedb8e); `npm run check` exit 0 (1,970 tests). Opus look review running.
 - [x] Task: Storyboard, export and hand the video to the PM
     Evidence: `~/.cache/verbal-e2e-media/verbal-true-crime-demo-2026-11-28.mp4` (134.5 s, 4,035 frames = plan, AAC 48 kHz stereo, -15.8 LUFS, no stuck audio pattern); 12 scenes anchored to the narration; stills in `~/.cache/verbal-e2e-media/halloway-stills/`. Sent to the PM (2026-11-28).
-    - [b] Drive link on Daniel's Task. deferred:pm
+    - [x] Drive link on Daniel's Task: https://drive.google.com/file/d/1ahmwVq232kWYU1o0ZkPk31FE2N0K3wxQ/view (PM, 2026-11-28).
