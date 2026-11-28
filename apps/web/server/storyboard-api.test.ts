@@ -1085,9 +1085,14 @@ describe("storyboard export API", () => {
 
   it("follows the preset's container and codecs", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
+    // WebM steps carry Opus; the pre-join audio check must accept them (AUD-01).
+    const probeStep = async (): Promise<MediaInfo> => ({
+      ...STEREO_STEP,
+      streams: [{ index: 1, kind: "audio", codec: "opus", sampleRate: 48_000, channels: 2 }],
+    });
 
     const response = await startExport(
-      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { fs, registry, renderer, run, now, rendererReady: () => true, probeStep },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND, preset: "webm-vp9" },
     );
 

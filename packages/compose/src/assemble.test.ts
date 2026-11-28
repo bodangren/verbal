@@ -133,8 +133,17 @@ describe("describeStepAudioMismatch", () => {
 
   it("names the first step with another channel count", () => {
     expect(describeStepAudioMismatch([stereo, { ...stereo, channels: 1 }, stereo])).toBe(
-      "Step 2 has audio as aac, 48000 Hz, 1 channels, not AAC, 48000 Hz, 2 channels. Export again; if it fails again, report this step.",
+      "Step 2 has audio as aac, 48000 Hz, 1 channels, not aac, 48000 Hz, 2 channels. Export again; if it fails again, report this step.",
     );
+  });
+
+  it("accepts Opus steps for a WebM export", () => {
+    const opus = { codec: "opus", sampleRate: 48_000, channels: 2 };
+    expect(describeStepAudioMismatch([opus, opus])).toBeNull();
+  });
+
+  it("names a step whose codec differs from the first step", () => {
+    expect(describeStepAudioMismatch([stereo, { ...stereo, codec: "opus" }])).toContain("Step 2 has audio as opus");
   });
 
   it("names a step without audio or with another rate", () => {

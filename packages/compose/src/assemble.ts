@@ -117,8 +117,8 @@ export function buildConcatListContent(files: readonly string[]): string {
   return `${files.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join("\n")}\n`;
 }
 
-/** The audio format every rendered step writes: AAC, 48 kHz, stereo. */
-export const STEP_AUDIO_FORMAT = { codec: "aac", sampleRate: 48_000, channels: 2 } as const;
+/** The audio every rendered step writes: 48 kHz stereo, in the preset's one codec. */
+export const STEP_AUDIO_FORMAT = { sampleRate: 48_000, channels: 2 } as const;
 
 export type StepAudioFormat = {
   codec: string | null;
@@ -127,20 +127,23 @@ export type StepAudioFormat = {
 };
 
 /**
- * Returns a sentence that names the first step whose audio is not the step
- * format, or null when every step matches. The stream-copy join plays noise
- * after a step with another channel count, so the export must stop instead.
+ * Returns a sentence that names the first step whose audio differs from the
+ * step format, or null when every step matches. Every step must carry the
+ * first step's codec (AAC for MP4, Opus for WebM) at 48 kHz stereo. The
+ * stream-copy join plays noise after a step with another channel count, so the
+ * export must stop instead.
  */
 export function describeStepAudioMismatch(formats: readonly StepAudioFormat[]): string | null {
+  const codec = formats[0]?.codec ?? null;
   for (const [index, format] of formats.entries()) {
-    const expected = STEP_AUDIO_FORMAT;
     if (
-      format.codec !== expected.codec ||
-      format.sampleRate !== expected.sampleRate ||
-      format.channels !== expected.channels
+      format.codec === null ||
+      format.codec !== codec ||
+      format.sampleRate !== STEP_AUDIO_FORMAT.sampleRate ||
+      format.channels !== STEP_AUDIO_FORMAT.channels
     ) {
       const found = `${format.codec ?? "no audio"}, ${format.sampleRate ?? "?"} Hz, ${format.channels ?? "?"} channels`;
-      return `Step ${index + 1} has audio as ${found}, not AAC, 48000 Hz, 2 channels. Export again; if it fails again, report this step.`;
+      return `Step ${index + 1} has audio as ${found}, not ${codec ?? "one codec"}, 48000 Hz, 2 channels. Export again; if it fails again, report this step.`;
     }
   }
   return null;
