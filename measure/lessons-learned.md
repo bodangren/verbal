@@ -162,3 +162,8 @@
 ## Demo Servers (PM, 2026-11-28)
 
 - **A demo server is not a heavy job.** Start `node dist/standalone/server.js` outside `heavy-run.sh`; run only the heavy steps (transcription, renders, export, `npm run check`) inside it; stop the server when the run ends. A server left inside heavy-run holds a slot that other projects wait for.
+
+## Narration Voice (PM, 2026-11-28)
+
+- **Daniel's own voice is available for narration.** MiniMax `speech-2.8-hd` (`POST https://api.minimaxi.com/v1/t2a_v2`, provider `minimax-cn-coding-plan`), voice `moss_audio_30c60331-eb22-11f1-a529-aac3beb84f85` for English and Thai scripts, `language_boost` per script. Working call: `~/.cache/voice-clone/mm_tts.py tts`. Thai scripts go to Daniel's Thai check before a render leaves the machine. Use it when a video needs a narrator.
+- **Normalize a narration before import.** The TTS output measured -38 LUFS; slide composites normalize to -16, so the level jumped at every cut until the source was normalized.
