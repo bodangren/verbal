@@ -1,6 +1,6 @@
 # Plan: Script-First Recording
 
-**Status:** NOT STARTED
+**Status:** IN PROGRESS
 **Created:** 2026-11-28
 **Spec:** [spec.md](./spec.md)
 **Check command:** targeted `npx vitest run <files>` per task; then `npm run check`, the UX gate and `npm run e2e` through the heavy lock (orchestrator).
@@ -34,7 +34,7 @@
 
 ## Phase S0: Spec review
 
-- [ ] Task: Independent spec review, fix every finding
+- [~] Task: Independent spec review, fix every finding (Sol)
     - [ ] Sol reviews `spec.md` against the code (report-only); the orchestrator fixes each finding and records the rounds in `spec-review.md`.
 
 ## Phase S1: Align Thai and English scripts correctly

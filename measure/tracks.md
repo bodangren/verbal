@@ -10,9 +10,9 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
 
 > The Fable 5.2 and Astra radical-rethink reports (2026-11-27) both chose the same first move: replace the removed-word-id edit model with a sequence of source ranges. Script-first recording and one live renderer follow as separate tracks after this track's Phase S1 results.
 
-- [~] **Track: True Crime Demo and Story Templates** [created: 2026-11-28]
+- [x] **Track: True Crime Demo and Story Templates** [created: 2026-11-28] [completed: 2026-11-28]
   *Focus: Eight story motion templates (case file, timeline, evidence board, redacted document, map pin, typewriter letter, stat counter, glitch title) and a fictional true-crime demo narrated in Daniel's cloned voice (Daniel, 2026-11-28).*
-  *Status: In progress.*
+  *Status: Complete. Eight story templates with word cues (`cueWordId`), bundled fonts, Opus findings fixed; demo v2 in Drive (voice direction, local score).*
   *Link: [./tracks/true_crime_demo_20261128](./tracks/true_crime_demo_20261128/)*
 
 - [x] **Track: Export Audio Format** [created: 2026-11-28] [completed: 2026-11-28]
@@ -20,9 +20,9 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
   *Status: Complete. Every export step writes 48 kHz stereo in one codec; the export checks each step before the join. Sol accepted (round 2). The fixed recut went to the PM.*
   *Link: [./tracks/export_audio_format_20261128](./tracks/export_audio_format_20261128/)*
 
-- [ ] **Track: Script-First Recording** [created: 2026-11-28]
+- [~] **Track: Script-First Recording** [created: 2026-11-28]
   *Focus: Record against a script, retry a beat on the spot, and get a draft cut (best attempt per beat, long pauses trimmed) with review cards after Stop. Thai and English.*
-  *Status: Spec written; spec review next.*
+  *Status: In progress — Phase S0 spec review.*
   *Link: [./tracks/script_first_20261128](./tracks/script_first_20261128/)*
 
 - [x] **Track: Range Sequence Foundation** [created: 2026-11-28] [completed: 2026-11-28]

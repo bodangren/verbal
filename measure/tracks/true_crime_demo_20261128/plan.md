@@ -1,6 +1,6 @@
 # Plan: True Crime Demo and Story Templates
 
-**Status:** IN PROGRESS
+**Status:** COMPLETE (2026-11-28)
 **Created:** 2026-11-28
 **Spec:** [spec.md](./spec.md)
 
@@ -32,5 +32,5 @@
     Evidence: `~/.cache/verbal-crime/narrate.py` (per-paragraph emotion, breaths; 126.1 s); MiniMax music refused (HTTP 410: not available to new users; nothing charged), so `music/score_local.py` synthesizes a D-minor score with hits on the cue words, ducked under the voice (pauses about -33 dBFS); `broll.py` v2 figure (TC-15). Source in `project5`, 224 words; storyboard v2 with 22 word cues.
 - [x] Task: Export v2, check it, and hand it to the PM
     Evidence: `~/.cache/verbal-e2e-media/verbal-true-crime-demo-2026-11-28-v2.mp4` (133.6 s, 4,008 frames = plan, AAC 48 kHz stereo, -15.3 LUFS); frames before and on five cue words show each item landing on its word (`halloway-v2-stills/`). Exported on a short-lived server inside heavy-run. Sent to the PM (2026-11-28).
-    - [b] Drive file replaced and Daniel's Task noted. deferred:pm
+    - [x] Drive file replaced and Daniel's Task noted: same link https://drive.google.com/file/d/1ahmwVq232kWYU1o0ZkPk31FE2N0K3wxQ/view holds v2 (42,951,005 bytes); the Task starts with "v2: graphics land on the spoken words; score added; voice direction" (PM, 2026-11-28).
 
