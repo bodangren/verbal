@@ -26,6 +26,7 @@
 
 - Workers use only the approved models: claude haiku, codex luna, opencode-go hy4 flash free, opencode-go muse spark contributor, opencode-go mimo 2.6 flash, DeepSeek flash models, and `volcengine-agent-plan/glm-5.3-flash` (added by Daniel, 2026-11-28). No other DeepSeek model.
 - No model takes more than about 25% of worker tokens. The orchestrator records each model's share at the end of each phase.
+- Check `ra-quota status` before each dispatch; start no work on a route that shows WAIT (Daniel via the PM, 2026-11-28). On 2026-11-28: `ark-agent` (GLM 5.3 Flash, GLM 5.4) is WAIT until about 1 Dec; `opencode-go` (mimo 2.6 flash) is WAIT on its monthly pace; claude, codex, deepseek, `opencode-go-contributor` (muse spark) and `opencode-go-hy-free` (hy4 flash free) are GO. The S3 round-3 review moved from GLM 5.4 to Sol.
 - Acceptance: Sol (`openai/gpt-6.2-sol`) for the store, the server and export; Opus (`claude-agent/opus`) for the UI; `volcengine-agent-plan/glm-5.4` is also an approved reviewer (added by Daniel, 2026-11-28).
 
 ## Migration window (Daniel, 2026-11-28: switch in S3)
@@ -114,7 +115,7 @@ Pure code only. The app does not change in this phase.
     - [x] Sol rounds 3 and 4: round 3 left S2-02, S2-03 open and found S2-19, S2-20 (fixed ea91c8e); round 4 confirms those fixed and finds S2-21 (a group across items gives empty targets) and S2-22 (group expansion takes other occurrences); muse spark contributor fixing.
     - [x] Redesign 18e3550 (decision 2026-11-28; `packages/sequence` 265/265, 315 with store and search): a cut leaves a removed-range marker in place and restore turns it back into a clip (spec D4, D4a, `cut`/`restore` rows). This makes restore the exact inverse of a cut and closes S2-02, S2-17, S2-18; S2-03 gets integer-microsecond bounds; S2-15 gets a redo test (muse spark contributor; deepseek flash is at 26% of worker tokens and gets no new task for now). Spec decisions: round trip is word-level plus compiled-timeline equality (S2-01, S2-02); EPSILON is half a microsecond (S2-05, S2-09); paragraph marks in source order (S2-08); overlapping-word boundaries (S2-03); `opId` is a UUID (S2-14). Fixes: apply and validate (claude haiku), projection and selection (mimo 2.6 flash), compile (muse spark), adapter (hy4 flash free), round-trip and history integration tests S2-12 and S2-15 (codex luna, after the others).
 
-## Phase S3: Keep every edit in one project database
+## Phase S3: Keep every edit in one project database [checkpoint: 752acb7]
 _Story ref: spec.md#story-s3-keep-every-edit-in-one-project-database_
 
 The migration window opens in this phase. The first two tasks only add code. Tasks 3 to 6 are the storage switch and land as one commit (see "Migration window").
@@ -147,28 +148,32 @@ The migration window opens in this phase. The first two tasks only add code. Tas
     - [x] Reason: `replaceProjectMedia` plus `saveProject` cannot create a source (no hash, no duration in `packages/core`), so without this group the app cannot import media between S3 and S4.
     - [x] Files: `apps/web/server/project-sources.ts` and its test (`registerProjectMedia`: hash first, reuse or link/copy to `assets/sources/<hash>.<ext>`, probe with `@verbal/media`, `ProjectDb.addSource`), `apps/web/server/media-api.ts`, `apps/web/server/capture-api.ts`, `apps/web/server/take-api.ts`, `apps/web/pages/api/assembly.ts`, `packages/media/src/import.ts`, and their tests.
       Evidence: deepseek flash, 74 tests; orchestrator change: `importMedia` compares sizes, then streamed SHA-256, instead of reading both files into memory; orchestrator rewrote `apps/web/server/e2e.test.ts` for the store (real FFmpeg export of a compiled sequence). `npm run check` exit 0 at 3b26955 (190 test files, 1,814 tests, typecheck, lint, build).
-- [~] Task: Measure - User Manual Verification 'Phase S3: Keep every edit in one project database' (Protocol in workflow.md)
+- [x] Task: Measure - User Manual Verification 'Phase S3: Keep every edit in one project database' (Protocol in workflow.md) 752acb7
     - [x] GLM 5.4 acceptance review of S3 (report-only): ACCEPT WITH FIXES, 3 Majors (S3-01 body limit bypassed by vinext's pre-parsed body, S3-02 import still copies to `assets/<name>` and hard-links, S3-03 one bad project.db fails the folder listing), 11 Minors; probes in `/home/daniebo/.cache/verbal-review-s3/`.
     - [x] Fixes committed: 80d307f (S3-01, S3-10, caption), f7d0324 (S3-02, S3-08; orchestrator change: the result is the stored source row), 55d6612 (S3-03 to S3-07, S3-11 to S3-14; orchestrator: `addTranscriptVersion` normalises words). Store, server and browser suites 942/942.
     - [x] GLM 5.4 S3 review, round 2: ACCEPT WITH FIXES. S3-01 to S3-08, S3-10 to S3-14 fixed; S3-09 deferred to S5; new S3-15 (create erased a foreign database with user_version 0), S3-16 to S3-19 (raw error on a non-database file; schema version for `state_json`; copy before the hash lookup; a truncated copy at the final path is trusted). Spec updated (schema version 2, `state_json`, `sourceWarning`).
-    - [~] Fix S3-15 to S3-17 and `sourceWarning` by `view.sourceId` (GLM 5.3 Flash); S3-18, S3-19 (mimo 2.6 flash). Note for S7 tech debt: capture and assembly outputs stay in `assets/` after registration, so each is a second full copy on disk.
+    - [x] Fix S3-15 to S3-17 and `sourceWarning` by `view.sourceId` (GLM 5.3 Flash) 0d5d5de, plus an orchestrator fix: `open()` on a damaged file gives a plain `invalid-document`; S3-18, S3-19 (mimo 2.6 flash) ddfdbb6, plus an orchestrator fix: `ProjectDb.sourceByHash` replaces an id-scheme guess.
+    - [x] GLM 5.4 S3 review, round 3: S3-15 to S3-19 and the sourceWarning note FIXED, no regression; one Minor S3-20 (a fixed 20 ms timing limit fails under load) fixed 66197c7 (undo and redo must cost under a third of a replay of the same log). Checkpoint 752acb7. Note for S7 tech debt: capture and assembly outputs stay in `assets/` after registration, so each is a second full copy on disk.
     - [x] Fix S3-01 to S3-14 (assignment): import and sources S3-02, S3-08 (mimo 2.6 flash); body limit, batch skip, walkthrough caption S3-01, S3-10 (claude haiku); store, lifecycle and listing S3-03 to S3-07, S3-11 to S3-14 (GLM 5.3 Flash, after its S4 task, which edits the same files). S3-09 (delete `saveTranscript` and `PUT /api/transcript`) moves to S5: it needs the editor on operations; the migration window accepts the 410 until then.
 
-## Phase S4: Transcribe again and change media without losing the cut
+## Phase S4: Transcribe again and change media without losing the cut [checkpoint: 56441e5]
 _Story ref: spec.md#story-s4-transcribe-again-and-change-media-without-losing-the-cut_
 
-- [ ] Task: Transcription writes a version
-    - [ ] Files: `apps/web/server/transcribe-service.ts`, `apps/web/server/transcribe-service.test.ts`.
-    - [ ] A job records its source id at start and writes `addTranscriptVersion` for that source only; the sequence and its revision do not change.
-    - [ ] A test changes the active source during a job: the version goes to the job's source, the active view does not change, and the result has the spec message.
-- [ ] Task: Media changes create sources (moved into S3 as Switch group E; this task keeps only the S4 tests below)
+- [x] Task: Transcription writes a version 3b26955
+    - [x] Files: `apps/web/server/transcribe-service.ts`, `apps/web/server/transcribe-service.test.ts`.
+    - [x] A job records its source id at start and writes `addTranscriptVersion` for that source only; the sequence and its revision do not change.
+    - [x] A test changes the active source during a job: the version goes to the job's source, the active view does not change, and the result has the spec message.
+      Evidence: landed with Switch group C (hy4 flash free) in 3b26955; `transcribe-service.test.ts` covers both cases.
+- [x] Task: Media changes create sources (moved into S3 as Switch group E; this task keeps only the S4 tests below) 3b26955
     - [ ] Files: `apps/web/server/media-api.ts`, `apps/web/server/media-api.test.ts`, `apps/web/server/capture-api.ts`, `apps/web/server/capture-api.test.ts`, `apps/web/server/take-api.ts`, `apps/web/server/take-api.test.ts`, `apps/web/server/take-store.ts`, `apps/web/server/take-store.test.ts`, `apps/web/pages/api/assembly.ts`, `apps/web/server/assembly-route.test.ts`, `packages/media/src/import.ts`, `packages/media/src/import.test.ts`.
-    - [ ] Each media change calls `addSource` (spec D2a: hash first, reuse or copy, never replace); `activeSourceId` moves. A repeated import reuses its source. Take files stay in the take store.
+    - [x] Each media change calls `addSource` (spec D2a: hash first, reuse or copy, never replace); `activeSourceId` moves. A repeated import reuses its source. Take files stay in the take store.
+      Evidence: 3b26955 (group E), f7d0324 and ddfdbb6 (copy once to the hashed path through a `.part` file, hash lookup first); media, capture, take, assembly and import tests pass (98/98 at ddfdbb6).
 - [x] Task: Linked-source check and media revision removal (GLM 5.3 Flash) 0fe730a
       Evidence: `checkLinkedSource` (size and rounded mtime; missing file has its own message); plain and storyboard export refuse 409 `source-changed` before a job; `GET /api/sequence` carries `sourceWarning`; seven media-revision symbols deleted with no caller left; 328 targeted tests, `tsc` and `eslint` clean.
-    - [ ] Files: `packages/core/src/project-db.ts`, `packages/core/src/project-db.test.ts`, `packages/core/src/project.ts`, `packages/core/src/transcript.ts`, `apps/web/pages/api/export.ts`, `apps/web/pages/api/transcript.ts`, `apps/web/server/storyboard-api.ts`, `apps/web/server/transcribe-service.ts`.
-    - [ ] The D3 check with its message. Delete `computeMediaRevision`, `mediaRevisionMismatch` and the `mediaRevision` field; the content hash replaces them.
-- [ ] Task: Measure - User Manual Verification 'Phase S4: Transcribe again and change media without losing the cut' (Protocol in workflow.md)
+    - [x] Files: `packages/core/src/project-db.ts`, `packages/core/src/project-db.test.ts`, `packages/core/src/project.ts`, `packages/core/src/transcript.ts`, `apps/web/pages/api/export.ts`, `apps/web/pages/api/transcript.ts`, `apps/web/server/storyboard-api.ts`, `apps/web/server/transcribe-service.ts`.
+    - [x] The D3 check with its message. Delete `computeMediaRevision`, `mediaRevisionMismatch` and the `mediaRevision` field; the content hash replaces them.
+- [x] Task: Measure - User Manual Verification 'Phase S4: Transcribe again and change media without losing the cut' (Protocol in workflow.md) 56441e5
+      Evidence: reviewed inside the GLM 5.4 S3 rounds 2 and 3 (D3 check, transcription source, repeated import); checkpoint 56441e5 with a git note.
 
 ## Phase S5: Edit the transcript through operations
 _Story ref: spec.md#story-s5-edit-the-transcript-through-operations_
