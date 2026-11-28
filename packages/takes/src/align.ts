@@ -1,4 +1,5 @@
 import type { Beat } from "./beats";
+import { tokenize } from "./tokens";
 
 export type TakeWord = {
   text: string;
@@ -25,18 +26,67 @@ export type TakeAlignment = {
   beats: BeatAlignment[];
 };
 
-/** Lower case, drop punctuation and apostrophes, keep digits. */
+export type AlignOptions = {
+  /** BCP 47 tag for the segmenter. Without a tag, Thai still segments. */
+  language?: string;
+};
+
+/** Lower case, drop punctuation and apostrophes, keep letters and digits. */
 export function normalizeToken(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[’']/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+  return tokenize(text)
+    .map((token) => token.norm)
+    .join(" ");
 }
 
-function tokenize(text: string): string[] {
-  const normalized = normalizeToken(text);
-  return normalized === "" ? [] : normalized.split(/\s+/);
+type ScriptUnit = {
+  norm: string;
+  beat: number;
+  /** Script tokens this unit covers. */
+  count: number;
+};
+
+type TakeUnit = {
+  norm: string;
+  firstWord: number;
+  lastWord: number;
+};
+
+const MIN_RUN = 2;
+const MAX_RUN = 4;
+
+/**
+ * Merges runs of two to four units whose joined norm is a target norm.
+ *
+ * The scan is greedy and longest first, so the result is deterministic.
+ */
+function mergeRuns<T extends { norm: string }>(
+  units: readonly T[],
+  targets: ReadonlySet<string>,
+  canJoin: (run: readonly T[]) => boolean,
+  join: (run: readonly T[]) => T,
+): T[] {
+  const merged: T[] = [];
+  let index = 0;
+
+  while (index < units.length) {
+    let joined = false;
+    for (let length = Math.min(MAX_RUN, units.length - index); length >= MIN_RUN; length -= 1) {
+      const run = units.slice(index, index + length);
+      if (targets.has(run.map((unit) => unit.norm).join("")) && canJoin(run)) {
+        merged.push(join(run));
+        index += length;
+        joined = true;
+        break;
+      }
+    }
+
+    if (!joined) {
+      merged.push(units[index]!);
+      index += 1;
+    }
+  }
+
+  return merged;
 }
 
 type Pair = {
@@ -109,40 +159,76 @@ function alignTokens(script: readonly string[], take: readonly string[]): Pair[]
  * beats are bungled, silent beats are skipped, and extra words between matched
  * beats are improvised.
  */
-export function alignTake(beats: readonly Beat[], words: readonly TakeWord[]): TakeAlignment {
+export function alignTake(
+  beats: readonly Beat[],
+  words: readonly TakeWord[],
+  options: AlignOptions = {},
+): TakeAlignment {
   if (beats.length === 0) {
     return { beats: [] };
   }
 
-  const scriptTokens: string[] = [];
-  const tokenBeat: number[] = [];
+  const scriptTokens: ScriptUnit[] = [];
   beats.forEach((beat, beatIndex) => {
-    for (const token of tokenize(beat.text)) {
-      scriptTokens.push(token);
-      tokenBeat.push(beatIndex);
+    for (const token of tokenize(beat.text, options.language)) {
+      scriptTokens.push({ norm: token.norm, beat: beatIndex, count: 1 });
     }
   });
 
-  const takeTokens = words.map((word) => normalizeToken(word.text));
-  const pairs = alignTokens(scriptTokens, takeTokens);
-  const matchedByBeat = new Map<number, number[]>();
+  const takeTokens: TakeUnit[] = [];
+  words.forEach((word, wordIndex) => {
+    for (const token of tokenize(word.text, options.language)) {
+      takeTokens.push({ norm: token.norm, firstWord: wordIndex, lastWord: wordIndex });
+    }
+  });
+
+  const takeUnits = mergeRuns(
+    takeTokens,
+    new Set(scriptTokens.map((unit) => unit.norm)),
+    () => true,
+    (run) => ({
+      norm: run.map((unit) => unit.norm).join(""),
+      firstWord: run[0]!.firstWord,
+      lastWord: run[run.length - 1]!.lastWord,
+    }),
+  );
+  const scriptUnits = mergeRuns(
+    scriptTokens,
+    new Set(takeUnits.map((unit) => unit.norm)),
+    (run) => run.every((unit) => unit.beat === run[0]!.beat),
+    (run) => ({
+      norm: run.map((unit) => unit.norm).join(""),
+      beat: run[0]!.beat,
+      count: run.reduce((total, unit) => total + unit.count, 0),
+    }),
+  );
+
+  const pairs = alignTokens(
+    scriptUnits.map((unit) => unit.norm),
+    takeUnits.map((unit) => unit.norm),
+  );
+  const matchedByBeat = new Map<number, { covered: number; firstWord: number; lastWord: number }>();
 
   for (const pair of pairs) {
-    if (pair.take === null || scriptTokens[pair.script] !== takeTokens[pair.take]) {
+    if (pair.take === null) {
       continue;
     }
-    const beatIndex = tokenBeat[pair.script];
-    if (beatIndex === undefined) {
+    const scriptUnit = scriptUnits[pair.script];
+    const takeUnit = takeUnits[pair.take];
+    if (scriptUnit === undefined || takeUnit === undefined || scriptUnit.norm !== takeUnit.norm) {
       continue;
     }
-    const matches = matchedByBeat.get(beatIndex) ?? [];
-    matches.push(pair.take);
-    matchedByBeat.set(beatIndex, matches);
+    const current = matchedByBeat.get(scriptUnit.beat);
+    matchedByBeat.set(scriptUnit.beat, {
+      covered: (current?.covered ?? 0) + scriptUnit.count,
+      firstWord: Math.min(current?.firstWord ?? Infinity, takeUnit.firstWord),
+      lastWord: Math.max(current?.lastWord ?? -1, takeUnit.lastWord),
+    });
   }
 
   const tokenCounts = beats.map(() => 0);
-  for (const beatIndex of tokenBeat) {
-    tokenCounts[beatIndex] = (tokenCounts[beatIndex] ?? 0) + 1;
+  for (const unit of scriptTokens) {
+    tokenCounts[unit.beat] = (tokenCounts[unit.beat] ?? 0) + 1;
   }
 
   const result: BeatAlignment[] = [];
@@ -150,7 +236,7 @@ export function alignTake(beats: readonly Beat[], words: readonly TakeWord[]): T
 
   for (let index = 0; index < beats.length; index += 1) {
     const beat = beats[index]!;
-    const matched = [...(matchedByBeat.get(index) ?? [])].sort((a, b) => a - b);
+    const matched = matchedByBeat.get(index);
     const tokenCount = tokenCounts[index] ?? 0;
     let status: BeatStatus;
     let coverage = 0;
@@ -158,10 +244,10 @@ export function alignTake(beats: readonly Beat[], words: readonly TakeWord[]): T
     let endSeconds: number | null = null;
     let spoken: string[] = [];
 
-    if (matched.length > 0) {
-      coverage = tokenCount === 0 ? 0 : matched.length / tokenCount;
-      const first = matched[0]!;
-      const last = matched[matched.length - 1]!;
+    if (matched !== undefined) {
+      coverage = tokenCount === 0 ? 0 : matched.covered / tokenCount;
+      const first = matched.firstWord;
+      const last = matched.lastWord;
       const span = words.slice(first, last + 1);
       spoken = span.map((word) => word.text);
       startSeconds = words[first]?.start ?? null;
@@ -171,9 +257,9 @@ export function alignTake(beats: readonly Beat[], words: readonly TakeWord[]): T
     } else {
       let nextMatched = words.length;
       for (let later = index + 1; later < beats.length; later += 1) {
-        const laterMatches = matchedByBeat.get(later);
-        if (laterMatches !== undefined && laterMatches.length > 0) {
-          nextMatched = Math.min(...laterMatches);
+        const laterMatch = matchedByBeat.get(later);
+        if (laterMatch !== undefined) {
+          nextMatched = laterMatch.firstWord;
           break;
         }
       }
