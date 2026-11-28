@@ -22,6 +22,7 @@ import {
 import type {
   Clip,
   Point,
+  ProjectedWord,
   Refusal,
   Removed,
   SequenceItem,
@@ -143,6 +144,36 @@ describe("boundaryBefore walks back to the previous word", () => {
   });
 });
 
+/** Cuts one key and returns the targets, the new state and the view after the cut. */
+function cutOne(state: SequenceState, words: readonly SourceWord[], key: string) {
+  const view = project(state, words);
+  const targets = asTargets(resolveCut(state, view, words, [key]));
+  const cut = apply(state, { kind: "cut", targets }, "cut");
+  if (!cut.ok) throw new Error(cut.message);
+  const after = project(cut.state, words);
+  return {
+    targets,
+    state: cut.state,
+    after,
+    removed: after.filter((entry) => entry.state === "removed").map((entry) => entry.wordId),
+    kept: after.filter((entry) => entry.state === "kept").map((entry) => entry.wordId),
+  };
+}
+
+/** Restores every removed key of `view` and returns the state after the restore. */
+function restoreAll(
+  state: SequenceState,
+  words: readonly SourceWord[],
+  view: readonly ProjectedWord[],
+): SequenceState {
+  const keys = view.filter((entry) => entry.state === "removed").map((entry) => entry.key);
+  const restore = resolveRestoreKeys(state, view, words, keys);
+  if (!("targets" in restore)) throw new Error(restore.message);
+  const restored = apply(state, { kind: "restore", targets: restore.targets }, "rs");
+  if (!restored.ok) throw new Error(restored.message);
+  return restored.state;
+}
+
 describe("word boundaries for overlapping words (S2-03)", () => {
   it("clamps the boundary into (midpoint, next midpoint] in whole microseconds", () => {
     const words: SourceWord[] = [
@@ -152,130 +183,69 @@ describe("word boundaries for overlapping words (S2-03)", () => {
     expect(boundaryAfter(words, 0, 10)).toBe(1.000001);
   });
 
-  it("keeps nearly aligned overlapping midpoints in separate groups", () => {
+  it("cuts and restores nearly aligned overlapping midpoints apart", () => {
     const words: SourceWord[] = [
       { id: "a", text: "one", start: 0, end: 2.000001 },
       { id: "b", text: "two", start: 0.1, end: 1.900003 },
     ];
     const state = makeState([clip("a", 0, 10)]);
-    const view = project(state, words);
-    const target = asTargets(resolveCut(state, view, words, ["b@a"]))[0];
-    if (!target || !("inSeconds" in target)) throw new Error("expected a ranged target");
-    expect(target.inSeconds).toBeGreaterThan(1.0000005);
-    const cut = apply(state, { kind: "cut", targets: [target!] }, "cut");
-    if (!cut.ok) throw new Error(cut.message);
-    const after = project(cut.state, words);
-    expect(after.find((word) => word.wordId === "a")?.state).toBe("kept");
-    expect(after.find((word) => word.wordId === "b")?.state).toBe("removed");
+    const outcome = cutOne(state, words, "b@a");
+    expect(outcome.targets).toEqual([{ itemId: "a", inSeconds: 1.000001, outSeconds: 1.950003 }]);
+    expect(outcome.removed).toEqual(["b"]);
+    expect(outcome.kept).toEqual(["a"]);
+    expect(restoreAll(outcome.state, words, outcome.after)).toEqual(state);
   });
 
-  it("cuts and restores nested words together when the first is selected", () => {
-    for (const text of [["one", "two"], ["สวัสดี", "ครับ"]]) {
-      const words: SourceWord[] = [
-        { id: "a", text: text[0]!, start: 0, end: 4 },
-        { id: "b", text: text[1]!, start: 1, end: 1.5 },
-      ];
-      const state = makeState([clip("a", 0, 10)]);
-      const cut = apply(state, { kind: "cut", targets: asTargets(resolveCut(state, project(state, words), words, ["a@a"])) }, "cut");
-      if (!cut.ok) throw new Error(cut.message);
-      const after = project(cut.state, words);
-      expect(after.filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["a", "b"]);
-      const removedId = after[0]!.itemId!;
-      const restore = resolveRestoreKeys(cut.state, after, words, [`a@${removedId}`, `b@${removedId}`]);
-      expect("targets" in restore).toBe(true);
-      if (!("targets" in restore)) continue;
-      const restored = apply(cut.state, { kind: "restore", targets: restore.targets }, "rs");
-      if (!restored.ok) throw new Error(restored.message);
-      expect(project(restored.state, words).every((word) => word.state === "kept")).toBe(true);
-    }
+  it("cuts and restores the earlier English overlap word", () => {
+    const state = makeState([clip("a", 0, ENGLISH_DURATION_SECONDS)]);
+    const outcome = cutOne(state, ENGLISH_OVERLAP_WORDS, "o0@a");
+    expect(outcome.targets).toEqual([{ itemId: "a", inSeconds: 0.95, outSeconds: 1.500001 }]);
+    expect(outcome.removed).toEqual(["o0"]);
+    expect(outcome.kept).toEqual(["o1", "o2"]);
+    expect(restoreAll(outcome.state, ENGLISH_OVERLAP_WORDS, outcome.after)).toEqual(state);
   });
 
-  it("cuts nested words together when the second is selected", () => {
-    for (const text of [["one", "two"], ["สวัสดี", "ครับ"]]) {
-      const words: SourceWord[] = [
-        { id: "a", text: text[0]!, start: 0, end: 4 },
-        { id: "b", text: text[1]!, start: 1, end: 1.5 },
-      ];
-      const state = makeState([clip("a", 0, 10)]);
-      const cut = apply(state, { kind: "cut", targets: asTargets(resolveCut(state, project(state, words), words, ["b@a"])) }, "cut");
-      if (!cut.ok) throw new Error(cut.message);
-      expect(project(cut.state, words).filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["a", "b"]);
-    }
+  it("cuts and restores the later English overlap word", () => {
+    const state = makeState([clip("a", 0, ENGLISH_DURATION_SECONDS)]);
+    const outcome = cutOne(state, ENGLISH_OVERLAP_WORDS, "o1@a");
+    expect(outcome.targets).toEqual([{ itemId: "a", inSeconds: 1.500001, outSeconds: 2.35 }]);
+    expect(outcome.removed).toEqual(["o1"]);
+    expect(outcome.kept).toEqual(["o0", "o2"]);
+    expect(restoreAll(outcome.state, ENGLISH_OVERLAP_WORDS, outcome.after)).toEqual(state);
   });
 
-  it("cuts equal-midpoint words together when the second is selected", () => {
-    for (const text of [["one", "two"], ["สวัสดี", "ครับ"]]) {
-      const words: SourceWord[] = [
-        { id: "a", text: text[0]!, start: 1, end: 2 },
-        { id: "b", text: text[1]!, start: 1, end: 2 },
-      ];
-      const state = makeState([clip("a", 0, 10)]);
-      const cut = apply(state, { kind: "cut", targets: asTargets(resolveCut(state, project(state, words), words, ["b@a"])) }, "cut");
-      if (!cut.ok) throw new Error(cut.message);
-      expect(project(cut.state, words).filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["a", "b"]);
-    }
+  it("cuts and restores the earlier Thai overlap word", () => {
+    const state = makeState([clip("a", 0, THAI_DURATION_SECONDS)]);
+    const outcome = cutOne(state, THAI_OVERLAP_WORDS, "o0@a");
+    expect(outcome.targets).toEqual([{ itemId: "a", inSeconds: 0.95, outSeconds: 1.500001 }]);
+    expect(outcome.removed).toEqual(["o0"]);
+    expect(outcome.kept).toEqual(["o1", "o2"]);
+    expect(restoreAll(outcome.state, THAI_OVERLAP_WORDS, outcome.after)).toEqual(state);
   });
 
-  it("cuts and restores crossed words together", () => {
-    const words: SourceWord[] = [
-      { id: "a", text: "one", start: 1, end: 2 },
-      { id: "b", text: "two", start: 1.2, end: 1.7 },
-    ];
-    const state = makeState([clip("a", 0.95, 12.5)]);
-    const view = project(state, words);
-    const target = asTargets(resolveCut(state, view, words, ["a@a"]))[0];
-    expect(target).toEqual({ itemId: "a", inSeconds: 0.95, outSeconds: 2.05 });
-    const cut = apply(state, { kind: "cut", targets: [target!] }, "cut");
-    if (!cut.ok) throw new Error(cut.message);
-    const removedId = cut.state.items.find((item) => item.kind === "removed")!.id;
-    const after = project(cut.state, words);
-    expect(after.filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["a", "b"]);
-    const restore = resolveRestoreKeys(cut.state, after, words, [`a@${removedId}`, `b@${removedId}`]);
-    expect("targets" in restore).toBe(true);
-    if (!("targets" in restore)) return;
-    const restored = apply(cut.state, { kind: "restore", targets: restore.targets }, "rs");
-    if (!restored.ok) throw new Error(restored.message);
-    expect(project(restored.state, words).every((word) => word.state === "kept")).toBe(true);
+  it("cuts and restores the later Thai overlap word", () => {
+    const state = makeState([clip("a", 0, THAI_DURATION_SECONDS)]);
+    const outcome = cutOne(state, THAI_OVERLAP_WORDS, "o1@a");
+    expect(outcome.targets).toEqual([{ itemId: "a", inSeconds: 1.500001, outSeconds: 2.35 }]);
+    expect(outcome.removed).toEqual(["o1"]);
+    expect(outcome.kept).toEqual(["o0", "o2"]);
+    expect(restoreAll(outcome.state, THAI_OVERLAP_WORDS, outcome.after)).toEqual(state);
   });
 
-  it("cuts an inseparable group across a clip boundary (S2-21)", () => {
+  it("cuts and restores an overlapping word across a clip boundary", () => {
     for (const text of [["outer", "inner"], ["ข้างนอก", "ข้างใน"]]) {
       const words: SourceWord[] = [
         { id: "outer", text: text[0]!, start: 0, end: 4 },
-        { id: "inner", text: text[1]!, start: 1, end: 1.5 },
+        { id: "inner", text: text[1]!, start: 2.5, end: 3.5 },
       ];
-      const state = makeState([clip("a", 0, 1.5), gapItem("g", 1), clip("b", 1.5, 10)]);
+      const state = makeState([clip("a", 0, 2.5), gapItem("g", 1), clip("b", 2.5, 10)]);
       const view = project(state, words);
       expect(view.find((word) => word.wordId === "inner")?.state).toBe("kept");
-      const targets = asTargets(resolveCut(state, view, words, ["inner@a"]));
-      expect(targets).toEqual([
-        { itemId: "a", inSeconds: 0, outSeconds: 1.5 },
-        { itemId: "b", inSeconds: 1.5, outSeconds: 4.05 },
-      ]);
-      const cut = apply(state, { kind: "cut", targets }, "cut");
-      if (!cut.ok) throw new Error(cut.message);
-      expect(project(cut.state, words).filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["inner", "outer"]);
-    }
-  });
-
-  it("restores an inseparable group across distinct removed markers (S2-21)", () => {
-    for (const text of [["outer", "inner"], ["ข้างนอก", "ข้างใน"]]) {
-      const words: SourceWord[] = [
-        { id: "outer", text: text[0]!, start: 0, end: 4 },
-        { id: "inner", text: text[1]!, start: 1, end: 1.5 },
-      ];
-      const state = makeState([removed("a", 0, 1.5), removed("b", 1.5, 4.05), clip("c", 4.05, 10)]);
-      const view = project(state, words);
-      const restore = resolveRestoreKeys(state, view, words, ["inner@a"]);
-      expect("targets" in restore).toBe(true);
-      if (!("targets" in restore)) continue;
-      expect(restore.targets).toEqual([
-        { itemId: "a", inSeconds: 0, outSeconds: 1.5 },
-        { itemId: "b", inSeconds: 1.5, outSeconds: 4.05 },
-      ]);
-      const restored = apply(state, { kind: "restore", targets: restore.targets }, "rs");
-      if (!restored.ok) throw new Error(restored.message);
-      expect(project(restored.state, words).every((word) => word.state === "kept")).toBe(true);
+      const outcome = cutOne(state, words, "inner@b");
+      expect(outcome.targets).toEqual([{ itemId: "b", inSeconds: 2.5, outSeconds: 3.55 }]);
+      expect(outcome.removed).toEqual(["inner"]);
+      expect(outcome.kept).toEqual(["outer"]);
+      expect(restoreAll(outcome.state, words, outcome.after)).toEqual(state);
     }
   });
 
@@ -297,6 +267,7 @@ describe("word boundaries for overlapping words (S2-03)", () => {
       const after = project(cut.state, words);
       expect(after.filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["x", "y"]);
       expect(after.filter((word) => word.state === "kept").map((word) => word.wordId)).toEqual(["y", "x"]);
+      expect(restoreAll(cut.state, words, after)).toEqual(state);
     }
   });
 
@@ -360,6 +331,34 @@ describe("word boundaries for overlapping words (S2-03)", () => {
     expect(afterView.find((word) => word.wordId === "o0")?.state).toBe("kept");
     expect(afterView.find((word) => word.wordId === "o1")?.state).toBe("removed");
     expect(afterView.find((word) => word.wordId === "o2")?.state).toBe("kept");
+  });
+});
+
+describe("selection refuses a transcript that is not normalised", () => {
+  const words: SourceWord[] = [
+    { id: "a", text: "one", start: 0, end: 4 },
+    { id: "b", text: "two", start: 1, end: 1.5 },
+  ];
+
+  it("refuses a cut first, before the empty selection", () => {
+    const state = makeState([clip("a", 0, 10)]);
+    const result = resolveCut(state, project(state, words), words, []);
+    expectRefusal(result);
+    expect(result).toMatchObject({ message: "The transcript words are not normalised." });
+  });
+
+  it("refuses a move", () => {
+    const state = makeState([clip("a", 0, 10)]);
+    const result = resolveMove(state, project(state, words), words, ["a@a"]);
+    expectRefusal(result);
+    expect(result).toMatchObject({ message: "The transcript words are not normalised." });
+  });
+
+  it("refuses a restore", () => {
+    const state = makeState([removed("r", 0, 10)]);
+    const result = resolveRestoreKeys(state, project(state, words), words, ["a@r"]);
+    expectRefusal(result);
+    expect(result).toMatchObject({ message: "The transcript words are not normalised." });
   });
 });
 

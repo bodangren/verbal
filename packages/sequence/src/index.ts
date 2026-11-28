@@ -7,3 +7,4 @@ export * from "./select";
 export * from "./time";
 export * from "./types";
 export * from "./validate";
+export * from "./words";

@@ -8,9 +8,16 @@ import {
   type SourceWord,
   type Target,
 } from "./types";
+import { isNormalized } from "./words";
 
 /** One second holds this many integer microseconds (spec D10). */
 const MICROSECONDS = 1_000_000;
+
+/** The boundary handle in whole microseconds. */
+const HANDLE_US = Math.round(BOUNDARY_HANDLE_SECONDS * MICROSECONDS);
+
+/** The message of every resolver that needs a normalised transcript. */
+const NOT_NORMALISED = "The transcript words are not normalised.";
 
 /** Rounds seconds to whole microseconds. */
 const toMicro = (seconds: number): number => Math.round(seconds * MICROSECONDS);
@@ -20,127 +27,97 @@ function refusal(message: string): Refusal {
   return { ok: false, code: "invalid-operation", message };
 }
 
-/** A copy of `words` sorted by start (stable). */
+/** A copy of `words` sorted by start, then end, in whole microseconds. */
 function sortedWords(words: readonly SourceWord[]): SourceWord[] {
-  return [...words].sort((a, b) => a.start - b.start);
+  return [...words].sort(
+    (a, b) => toMicro(a.start) - toMicro(b.start) || toMicro(a.end) - toMicro(b.end),
+  );
+}
+
+/** Twice a word's midpoint in whole microseconds, so the .5 case stays exact. */
+const midSum = (word: SourceWord): number => toMicro(word.start) + toMicro(word.end);
+
+/** The source position of each word id in the sorted transcript. */
+function sourceIndexById(sorted: readonly SourceWord[]): Map<string, number> {
+  const indexOfWord = new Map<string, number>();
+  sorted.forEach((word, index) => {
+    if (!indexOfWord.has(word.id)) indexOfWord.set(word.id, index);
+  });
+  return indexOfWord;
 }
 
 /**
- * One inseparable group of source-time neighbours (spec "Word boundaries for
- * overlapping words"): a contiguous run of sorted word indices. A word joins
- * the current group when no integer microsecond lies after the group's
- * largest midpoint and at or before the word's midpoint; otherwise it starts
- * a new group. Consecutive groups that still cannot be separated merge back.
+ * The end boundary of the sorted word at `index`, in start order (spec
+ * "Boundary rule" and "Word boundaries for overlapping words"). Between two
+ * words it is the gap midpoint under the handle cap, in whole microseconds,
+ * clamped into `[floor(midpoint of the word) + 1, floor(midpoint of the next
+ * word)]`: later than the first midpoint and at most the second. On equal
+ * distance the earlier position wins. The caller passes normalised words, so
+ * the clamp range is never empty.
  */
-type WordGroup = {
-  /** First sorted index of the group. */
-  start: number;
-  /** Last sorted index of the group. */
-  end: number;
-  /** Largest `(start_µs + end_µs)` of the group. */
-  maxMid2: number;
-  /** Smallest `(start_µs + end_µs)` of the group. */
-  minMid2: number;
-  /** Largest word end of the group, in whole microseconds. */
-  maxEndUs: number;
-  /** Smallest word start of the group, in whole microseconds. */
-  minStartUs: number;
-};
-
-/** Two groups form one when no boundary can lie between them. */
-function inseparable(left: WordGroup, right: WordGroup): boolean {
-  return Math.floor(right.minMid2 / 2) <= Math.floor(left.maxMid2 / 2);
-}
-
-/** Builds the inseparable groups of `sorted` in start order. */
-function buildGroups(sorted: readonly SourceWord[]): WordGroup[] {
-  const groups: WordGroup[] = [];
-  for (let index = 0; index < sorted.length; index += 1) {
-    const word = sorted[index]!;
-    const mid2 = toMicro(word.start) + toMicro(word.end);
-    const endUs = toMicro(word.end);
-    const startUs = toMicro(word.start);
-    const top = groups[groups.length - 1];
-    if (top && Math.floor(mid2 / 2) <= Math.floor(top.maxMid2 / 2)) {
-      top.end = index;
-      top.maxMid2 = Math.max(top.maxMid2, mid2);
-      top.minMid2 = Math.min(top.minMid2, mid2);
-      top.maxEndUs = Math.max(top.maxEndUs, endUs);
-      top.minStartUs = Math.min(top.minStartUs, startUs);
-    } else {
-      groups.push({ start: index, end: index, maxMid2: mid2, minMid2: mid2, maxEndUs: endUs, minStartUs: startUs });
-    }
-    while (groups.length >= 2) {
-      const next = groups[groups.length - 1]!;
-      const prev = groups[groups.length - 2]!;
-      if (!inseparable(prev, next)) break;
-      groups.pop();
-      prev.end = next.end;
-      prev.maxMid2 = Math.max(prev.maxMid2, next.maxMid2);
-      prev.minMid2 = Math.min(prev.minMid2, next.minMid2);
-      prev.maxEndUs = Math.max(prev.maxEndUs, next.maxEndUs);
-      prev.minStartUs = Math.min(prev.minStartUs, next.minStartUs);
-    }
-  }
-  return groups;
-}
-
-/** The group that holds the sorted `index`. Every index belongs to one group. */
-function groupOf(groups: readonly WordGroup[], index: number): number {
-  for (let gi = 0; gi < groups.length; gi += 1) {
-    if (index <= (groups[gi]?.end ?? -1)) return gi;
-  }
-  return groups.length - 1;
-}
-
-/** One view entry with its sorted word index. */
-type PlacedEntry = { viewIndex: number; sourceIndex: number; entry: ProjectedWord };
-
-/**
- * The one source-ordered group occurrence around `center`: the maximal
- * view-adjacent run of same-group words with distinct source indices. A
- * repeated source index ends the run, so another occurrence of the same
- * source range elsewhere in the sequence never joins.
- */
-function occurrenceAround(
-  projection: readonly ProjectedWord[],
-  groups: readonly WordGroup[],
-  indexOfWord: ReadonlyMap<string, number>,
-  center: number,
-): PlacedEntry[] {
-  const centerEntry = projection[center];
-  if (!centerEntry) return [];
-  const centerIndex = indexOfWord.get(centerEntry.wordId);
-  if (centerIndex === undefined) return [];
-  const gi = groupOf(groups, centerIndex);
-  const out: PlacedEntry[] = [{ viewIndex: center, sourceIndex: centerIndex, entry: centerEntry }];
-  const seen = new Set([centerIndex]);
-  for (let viewIndex = center - 1; viewIndex >= 0; viewIndex -= 1) {
-    const entry = projection[viewIndex]!;
-    const sourceIndex = indexOfWord.get(entry.wordId);
-    if (sourceIndex === undefined || groupOf(groups, sourceIndex) !== gi || seen.has(sourceIndex)) break;
-    seen.add(sourceIndex);
-    out.unshift({ viewIndex, sourceIndex, entry });
-  }
-  for (let viewIndex = center + 1; viewIndex < projection.length; viewIndex += 1) {
-    const entry = projection[viewIndex]!;
-    const sourceIndex = indexOfWord.get(entry.wordId);
-    if (sourceIndex === undefined || groupOf(groups, sourceIndex) !== gi || seen.has(sourceIndex)) break;
-    seen.add(sourceIndex);
-    out.push({ viewIndex, sourceIndex, entry });
-  }
-  return out;
-}
-
-/** The source range of group `gi`, from before its first word to after its last. */
-function groupRange(
+function boundaryAfterSorted(
   sorted: readonly SourceWord[],
-  groups: readonly WordGroup[],
-  gi: number,
+  index: number,
   durationSeconds: number,
-): [number, number] {
-  const group = groups[gi]!;
-  return [boundaryBefore(sorted, group.start, durationSeconds), boundaryAfter(sorted, group.end, durationSeconds)];
+): number {
+  const position = Math.min(Math.max(index, 0), sorted.length - 1);
+  const word = sorted[position]!;
+  const next = sorted[position + 1];
+  if (next === undefined) {
+    return roundSeconds(
+      Math.min(durationSeconds, (toMicro(word.end) + HANDLE_US) / MICROSECONDS),
+    );
+  }
+  const gapMid = Math.round((toMicro(word.end) + toMicro(next.start)) / 2);
+  const candidate = Math.min(gapMid, toMicro(word.end) + HANDLE_US, toMicro(next.start));
+  const lower = Math.floor(midSum(word) / 2) + 1;
+  const upper = Math.floor(midSum(next) / 2);
+  return Math.min(Math.max(candidate, lower), upper) / MICROSECONDS;
+}
+
+/** The boundary before the sorted word at `index`, clamped to the source start. */
+function boundaryBeforeSorted(
+  sorted: readonly SourceWord[],
+  index: number,
+  durationSeconds: number,
+): number {
+  if (index <= 0) {
+    const first = sorted[0]!;
+    return roundSeconds(
+      Math.max(0, toMicro(first.start) / MICROSECONDS - BOUNDARY_HANDLE_SECONDS),
+    );
+  }
+  return boundaryAfterSorted(sorted, index - 1, durationSeconds);
+}
+
+/**
+ * The boundary after `words[index]` (spec "Boundary rule" and "Word
+ * boundaries for overlapping words"), with `index` clamped into range. The
+ * caller passes the words sorted by start. Returns 0 for an empty transcript.
+ */
+export function boundaryAfter(
+  words: readonly SourceWord[],
+  index: number,
+  durationSeconds: number,
+): number {
+  const sorted = sortedWords(words);
+  if (sorted.length === 0) return 0;
+  return boundaryAfterSorted(sorted, index, durationSeconds);
+}
+
+/**
+ * The boundary before `words[index]`: the boundary after the previous word,
+ * or one handle before the first word, never before the source start. The
+ * caller passes the words sorted by start. Returns 0 for an empty transcript.
+ */
+export function boundaryBefore(
+  words: readonly SourceWord[],
+  index: number,
+  durationSeconds: number,
+): number {
+  const sorted = sortedWords(words);
+  if (sorted.length === 0) return 0;
+  return boundaryBeforeSorted(sorted, index, durationSeconds);
 }
 
 /** One item range, clamped to whole microseconds. */
@@ -172,81 +149,12 @@ function mergeItemRanges(ranges: ItemRange[]): ItemRange[] {
 }
 
 /**
- * The end boundary of group `gi`: the gap midpoint of the group's largest
- * end and the next group's smallest start, capped at the handle and the next
- * start, clamped after the group's largest midpoint and at or before the
- * next group's smallest midpoint. The last group ends at the source duration
- * or one handle past its largest end.
- */
-function groupEndBoundary(groups: readonly WordGroup[], gi: number, durationSeconds: number): number {
-  const group = groups[gi]!;
-  const next = groups[gi + 1];
-  if (!next) {
-    return roundSeconds(Math.min(durationSeconds, group.maxEndUs / MICROSECONDS + BOUNDARY_HANDLE_SECONDS));
-  }
-  const gapMid = Math.round((group.maxEndUs + next.minStartUs) / 2);
-  const candidate = Math.min(gapMid, group.maxEndUs + toMicro(BOUNDARY_HANDLE_SECONDS), next.minStartUs);
-  const lower = Math.floor(group.maxMid2 / 2) + 1;
-  const upper = Math.floor(next.minMid2 / 2);
-  return Math.min(Math.max(candidate, lower), upper) / MICROSECONDS;
-}
-
-/** The source position of each word id in the sorted transcript. */
-function sourceIndexById(sorted: readonly SourceWord[]): Map<string, number> {
-  const indexOfWord = new Map<string, number>();
-  sorted.forEach((word, index) => {
-    if (!indexOfWord.has(word.id)) indexOfWord.set(word.id, index);
-  });
-  return indexOfWord;
-}
-
-/**
- * The boundary after `words[index]` (spec "Boundary rule" and "Word
- * boundaries for overlapping words"): the end boundary of the word's
- * inseparable group. On equal distance the earlier position wins. The caller
- * passes the words sorted by start.
- */
-export function boundaryAfter(
-  words: readonly SourceWord[],
-  index: number,
-  durationSeconds: number,
-): number {
-  const sorted = sortedWords(words);
-  if (sorted.length === 0) return 0;
-  const position = Math.min(Math.max(index, 0), sorted.length - 1);
-  const groups = buildGroups(sorted);
-  return groupEndBoundary(groups, groupOf(groups, position), durationSeconds);
-}
-
-/**
- * The boundary before `words[index]`: the end boundary of the previous
- * group, or one handle before the first group, never before the source
- * start. The caller passes the words sorted by start.
- */
-export function boundaryBefore(
-  words: readonly SourceWord[],
-  index: number,
-  durationSeconds: number,
-): number {
-  const sorted = sortedWords(words);
-  if (sorted.length === 0) return 0;
-  if (index <= 0) {
-    const first = buildGroups(sorted)[0]!;
-    return roundSeconds(Math.max(0, first.minStartUs / MICROSECONDS - BOUNDARY_HANDLE_SECONDS));
-  }
-  return boundaryAfter(sorted, index - 1, durationSeconds);
-}
-
-/**
  * Resolves selected kept keys of the view into cut targets (spec
- * "Selection"). A selected key expands to its whole group occurrence: the
- * maximal view-adjacent run of same-group words, stopping at a repeated
- * source index, so another occurrence of the same source range elsewhere in
- * the sequence stays untouched. The group's boundaries are computed at group
- * level first, then clamped to each clip that holds a member occurrence;
- * only empty results are dropped. Refuses with a clear message when no
- * target remains. Targets come in sequence order. A cut and a restore of the
- * same words use the same source range.
+ * "Selection"). Each selected key becomes one target: the source range from
+ * the boundary before its word to the boundary after it, clamped to each clip
+ * that holds its occurrence; only empty results are dropped. Refuses with a
+ * clear message when no target remains. Targets come in sequence order. A cut
+ * and a restore of the same words use the same source range.
  */
 export function resolveCut(
   state: SequenceState,
@@ -254,12 +162,11 @@ export function resolveCut(
   words: readonly SourceWord[],
   keys: readonly string[],
 ): Target[] | Refusal {
+  if (!isNormalized(words)) return refusal(NOT_NORMALISED);
   if (keys.length === 0) return refusal("Select at least one kept word.");
   const sorted = sortedWords(words);
-  const groups = buildGroups(sorted);
   const indexOfWord = sourceIndexById(sorted);
   const byKey = new Map(projection.map((entry) => [entry.key, entry]));
-  const viewIndexByKey = new Map(projection.map((entry, index) => [entry.key, index]));
   const seen = new Set<string>();
   const ranges: ItemRange[] = [];
 
@@ -271,21 +178,18 @@ export function resolveCut(
     if (entry.state !== "kept" || entry.itemId === null) {
       return refusal("Restore removed words instead of cutting them.");
     }
-    if (state.items.find((item) => item.id === entry.itemId)?.kind !== "clip") {
+    const item = state.items.find((candidate) => candidate.id === entry.itemId);
+    if (!item || item.kind !== "clip") {
       return refusal("That clip is not in the sequence.");
     }
-    const viewIndex = viewIndexByKey.get(key);
-    if (viewIndex === undefined) return refusal("That selection is not in the view.");
     const sourceIndex = indexOfWord.get(entry.wordId);
     if (sourceIndex === undefined) return refusal("That selection is not in the transcript.");
-    const [from, to] = groupRange(sorted, groups, groupOf(groups, sourceIndex), state.sourceDurationSeconds);
-    for (const placed of occurrenceAround(projection, groups, indexOfWord, viewIndex)) {
-      if (placed.entry.state !== "kept" || placed.entry.itemId === null) continue;
-      const item = state.items.find((candidate) => candidate.id === placed.entry.itemId);
-      if (!item || item.kind !== "clip") continue;
-      const clamped = clampToItem(item, from, to);
-      if (clamped) ranges.push(clamped);
-    }
+    const clamped = clampToItem(
+      item,
+      boundaryBeforeSorted(sorted, sourceIndex, state.sourceDurationSeconds),
+      boundaryAfterSorted(sorted, sourceIndex, state.sourceDurationSeconds),
+    );
+    if (clamped) ranges.push(clamped);
   }
 
   const targets: Target[] = [];
@@ -304,9 +208,7 @@ type Occurrence = { itemId: string; viewIndex: number; sourceIndex: number };
 
 /**
  * Resolves selected kept keys of the view into move targets (spec
- * "Selection"). A selected key expands to its whole group occurrence: the
- * maximal view-adjacent run of same-group words, stopping at a repeated
- * source index. A move needs one contiguous span: the selection may leave no
+ * "Selection"). A move needs one contiguous span: the selection may leave no
  * kept word unselected between its first and last occurrence in view order.
  * The targets cover the whole span in sequence order so `apply` accepts
  * them: the first clip runs from the boundary before its selected words to
@@ -322,9 +224,9 @@ export function resolveMove(
   words: readonly SourceWord[],
   keys: readonly string[],
 ): Target[] | Refusal {
+  if (!isNormalized(words)) return refusal(NOT_NORMALISED);
   if (keys.length === 0) return refusal("Select at least one kept word.");
   const sorted = sortedWords(words);
-  const groups = buildGroups(sorted);
   const indexOfWord = sourceIndexById(sorted);
   const byKey = new Map(projection.map((entry) => [entry.key, entry]));
   const viewIndexByKey = new Map(projection.map((entry, index) => [entry.key, index]));
@@ -347,14 +249,11 @@ export function resolveMove(
     if (viewIndex === undefined) return refusal("That selection is not in the view.");
     const sourceIndex = indexOfWord.get(entry.wordId);
     if (sourceIndex === undefined) return refusal("That selection is not in the transcript.");
-    for (const placed of occurrenceAround(projection, groups, indexOfWord, viewIndex)) {
-      if (placed.entry.state !== "kept" || placed.entry.itemId === null) continue;
-      inOccurrence.add(placed.viewIndex);
-      const occurrence = { itemId: placed.entry.itemId, viewIndex: placed.viewIndex, sourceIndex: placed.sourceIndex };
-      const bucket = byItem.get(placed.entry.itemId);
-      if (bucket) bucket.push(occurrence);
-      else byItem.set(placed.entry.itemId, [occurrence]);
-    }
+    inOccurrence.add(viewIndex);
+    const occurrence = { itemId: entry.itemId, viewIndex, sourceIndex };
+    const bucket = byItem.get(entry.itemId);
+    if (bucket) bucket.push(occurrence);
+    else byItem.set(entry.itemId, [occurrence]);
   }
 
   for (const itemId of byItem.keys()) {
@@ -364,10 +263,7 @@ export function resolveMove(
     }
   }
 
-  const ordered = [...byItem.values()]
-    .flat()
-    .filter((occurrence, position, all) => all.findIndex((other) => other.viewIndex === occurrence.viewIndex) === position)
-    .sort((a, b) => a.viewIndex - b.viewIndex);
+  const ordered = [...byItem.values()].flat().sort((a, b) => a.viewIndex - b.viewIndex);
   for (let position = 1; position < ordered.length; position += 1) {
     const previous = ordered[position - 1];
     const current = ordered[position];
@@ -411,22 +307,22 @@ export function resolveMove(
         return refusal("That clip is not in the sequence.");
       }
       inSeconds = roundSeconds(
-        Math.max(item.inSeconds, boundaryBefore(sorted, lowest, duration)),
+        Math.max(item.inSeconds, boundaryBeforeSorted(sorted, lowest, duration)),
       );
       outSeconds = roundSeconds(
-        Math.min(item.outSeconds, boundaryAfter(sorted, highest, duration)),
+        Math.min(item.outSeconds, boundaryAfterSorted(sorted, highest, duration)),
       );
     } else if (index === firstIndex) {
       if (lowest === undefined) return refusal("That clip is not in the sequence.");
       inSeconds = roundSeconds(
-        Math.max(item.inSeconds, boundaryBefore(sorted, lowest, duration)),
+        Math.max(item.inSeconds, boundaryBeforeSorted(sorted, lowest, duration)),
       );
       outSeconds = item.outSeconds;
     } else if (index === lastIndex) {
       if (highest === undefined) return refusal("That clip is not in the sequence.");
       inSeconds = item.inSeconds;
       outSeconds = roundSeconds(
-        Math.min(item.outSeconds, boundaryAfter(sorted, highest, duration)),
+        Math.min(item.outSeconds, boundaryAfterSorted(sorted, highest, duration)),
       );
     } else {
       inSeconds = item.inSeconds;
@@ -445,14 +341,11 @@ export function resolveMove(
 
 /**
  * Resolves selected removed keys of the view into restore targets (spec
- * "Selection"). A selected key expands to its whole group occurrence: the
- * maximal view-adjacent run of same-group words, stopping at a repeated
- * source index, so another occurrence of the same source range in another
- * removed range stays removed. The group's boundaries are computed at group
- * level first, then clamped to each removed range that holds a member
- * occurrence; only empty results are dropped. Refuses with a clear message
- * when no target remains. A removed word between two selected words that is
- * not selected stays removed.
+ * "Selection"). Each selected key becomes one target: the source range from
+ * the boundary before its word to the boundary after it, clamped to the
+ * removed range that holds its occurrence; only empty results are dropped.
+ * Refuses with a clear message when no target remains. A removed word between
+ * two selected words that is not selected stays removed.
  */
 export function resolveRestoreKeys(
   state: SequenceState,
@@ -460,12 +353,11 @@ export function resolveRestoreKeys(
   words: readonly SourceWord[],
   keys: readonly string[],
 ): { targets: Target[] } | Refusal {
+  if (!isNormalized(words)) return refusal(NOT_NORMALISED);
   if (keys.length === 0) return refusal("Select at least one removed word.");
   const sorted = sortedWords(words);
-  const groups = buildGroups(sorted);
   const indexOfWord = sourceIndexById(sorted);
   const byKey = new Map(projection.map((entry) => [entry.key, entry]));
-  const viewIndexByKey = new Map(projection.map((entry, index) => [entry.key, index]));
   const seen = new Set<string>();
   const ranges: ItemRange[] = [];
 
@@ -481,18 +373,14 @@ export function resolveRestoreKeys(
     if (!item || item.kind !== "removed") {
       return refusal(`The word ${key} is kept; restore only removed words.`);
     }
-    const viewIndex = viewIndexByKey.get(key);
-    if (viewIndex === undefined) return refusal(`The word ${key} is not in the transcript view.`);
     const sourceIndex = indexOfWord.get(entry.wordId);
     if (sourceIndex === undefined) return refusal("That selection is not in the transcript.");
-    const [from, to] = groupRange(sorted, groups, groupOf(groups, sourceIndex), state.sourceDurationSeconds);
-    for (const placed of occurrenceAround(projection, groups, indexOfWord, viewIndex)) {
-      if (placed.entry.state !== "removed" || placed.entry.itemId === null) continue;
-      const member = state.items.find((candidate) => candidate.id === placed.entry.itemId);
-      if (!member || member.kind !== "removed") continue;
-      const clamped = clampToItem(member, from, to);
-      if (clamped) ranges.push(clamped);
-    }
+    const clamped = clampToItem(
+      item,
+      boundaryBeforeSorted(sorted, sourceIndex, state.sourceDurationSeconds),
+      boundaryAfterSorted(sorted, sourceIndex, state.sourceDurationSeconds),
+    );
+    if (clamped) ranges.push(clamped);
   }
 
   const targets: Target[] = [];
