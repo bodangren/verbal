@@ -1,0 +1,169 @@
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { registerProjectMedia, type MediaProbe } from "./project-sources";
+import { makeTestProject, type TestProject } from "./test-project";
+
+const SCRATCH = process.env.TMPDIR ?? os.tmpdir();
+const projects: TestProject[] = [];
+const parents: string[] = [];
+
+function setup(): TestProject {
+  const parent = mkdtempSync(path.join(SCRATCH, "verbal-sources-"));
+  parents.push(parent);
+  const project = makeTestProject({ parent });
+  projects.push(project);
+  return project;
+}
+
+function writeMedia(directory: string, name: string, bytes: string): string {
+  const file = path.join(directory, name);
+  writeFileSync(file, bytes);
+  return file;
+}
+
+function probeResult(): { durationSeconds: number; hasVideo: boolean; hasAudio: boolean } {
+  return { durationSeconds: 12, hasVideo: true, hasAudio: true };
+}
+
+function sourcesDirectory(root: string): string {
+  return path.join(root, "assets", "sources");
+}
+
+afterEach(() => {
+  for (const project of projects.splice(0)) project.cleanup();
+  for (const parent of parents.splice(0)) rmSync(parent, { recursive: true, force: true });
+});
+
+describe("registerProjectMedia", () => {
+  it("copies a new file under assets/sources and makes it active", async () => {
+    const project = setup();
+    const source = writeMedia(project.root, "in.mp4", "hello media");
+    const hash = createHash("sha256").update("hello media").digest("hex");
+    const probe = vi.fn(async () => probeResult());
+
+    const result = await registerProjectMedia(project.root, source, {
+      mode: "copy",
+      probe,
+    });
+
+    expect(result.reused).toBe(false);
+    expect(result.source.path).toBe(`assets/sources/${hash}.mp4`);
+    expect(result.source.mode).toBe("copy");
+    expect(result.source.sizeBytes).toBe(Buffer.byteLength("hello media"));
+    expect(result.source.durationSeconds).toBe(12);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(existsSync(path.join(sourcesDirectory(project.root), `${hash}.mp4`))).toBe(true);
+
+    const db = project.open();
+    try {
+      expect(db.project().activeSourceId).toBe(result.source.id);
+      const view = db.view();
+      expect(view.sequenceId).toBe(result.sequenceId);
+      expect(view.revision).toBe(0);
+      expect(view.items).toHaveLength(1);
+      expect(view.items[0]).toMatchObject({ kind: "clip", inSeconds: 0, outSeconds: 12 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reuses the same bytes without a second copy", async () => {
+    const project = setup();
+    const source = writeMedia(project.root, "in.mp4", "same bytes");
+    const probe = vi.fn(async () => probeResult());
+
+    const first = await registerProjectMedia(project.root, source, { mode: "copy", probe });
+    const second = await registerProjectMedia(project.root, source, { mode: "copy", probe });
+
+    expect(second.reused).toBe(true);
+    expect(second.source.id).toBe(first.source.id);
+    expect(second.sequenceId).toBe(first.sequenceId);
+    expect(readdirSync(sourcesDirectory(project.root))).toHaveLength(1);
+
+    const db = project.open();
+    try {
+      expect(db.project().activeSourceId).toBe(first.source.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps an external path and copies nothing", async () => {
+    const project = setup();
+    const external = writeMedia(project.root, "linked.mp4", "linked bytes");
+    const probe = vi.fn(async () => probeResult());
+
+    const result = await registerProjectMedia(project.root, external, {
+      mode: "external",
+      probe,
+    });
+
+    expect(result.source.mode).toBe("external");
+    expect(result.source.path).toBe(external);
+    expect(readdirSync(sourcesDirectory(project.root))).toEqual([]);
+
+    const db = project.open();
+    try {
+      expect(db.project().activeSourceId).toBe(result.source.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("makes a second different file active and keeps the first sequence", async () => {
+    const project = setup();
+    const first = await registerProjectMedia(
+      project.root,
+      writeMedia(project.root, "a.mp4", "first bytes"),
+      { mode: "copy", probe: async () => probeResult() },
+    );
+    const second = await registerProjectMedia(
+      project.root,
+      writeMedia(project.root, "b.mp4", "second bytes"),
+      { mode: "copy", probe: async () => probeResult() },
+    );
+
+    expect(second.source.id).not.toBe(first.source.id);
+    expect(second.sequenceId).not.toBe(first.sequenceId);
+
+    const db = project.open();
+    try {
+      expect(db.project().activeSourceId).toBe(second.source.id);
+      expect(db.source(first.source.id)).not.toBeNull();
+      expect(db.stateAt(first.sequenceId, 0)?.sourceId).toBe(first.source.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("uses the injected probe for duration and streams", async () => {
+    const project = setup();
+    const source = writeMedia(project.root, "quiet.mp4", "quiet bytes");
+    const probe: MediaProbe = vi.fn(async () => ({
+      durationSeconds: 7.5,
+      hasVideo: false,
+      hasAudio: true,
+    }));
+
+    const result = await registerProjectMedia(project.root, source, {
+      mode: "copy",
+      probe,
+    });
+
+    expect(probe).toHaveBeenCalledWith(source);
+    expect(result.source).toMatchObject({
+      durationSeconds: 7.5,
+      hasVideo: false,
+      hasAudio: true,
+    });
+  });
+});

@@ -1,13 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { realpath } from "node:fs/promises";
-import {
-  mediaRevisionMismatch,
-  nodeFileSystem,
-  openProject,
-  parseTranscript,
-  projectPaths,
-  resolveInsideProject,
-} from "@verbal/core";
+import { ProjectError, nodeFileSystem, openProject, resolveInsideProject } from "@verbal/core";
+import { readProjectTranscriptView } from "../../server/cleanup-api";
 import { buildTimeline, probeMedia, resolveExportDestination, runCommand, runExport } from "@verbal/media";
 import { resolvePreset, withPresetExtension } from "@verbal/media/presets";
 import { failure } from "../../server/api-errors";
@@ -59,15 +53,9 @@ export default async function handler(
       throw error;
     }
 
-    const transcript = parseTranscript(
-      await nodeFileSystem.readFile(projectPaths(projectRoot).transcript),
-    );
-    if (mediaRevisionMismatch(project.media?.mediaRevision, transcript.mediaRevision)) {
-      sendJson(response, {
-        status: 409,
-        body: { error: "The transcript belongs to different media. Transcribe again." },
-      });
-      return;
+    const transcript = readProjectTranscriptView(projectRoot);
+    if (transcript === null) {
+      throw new ProjectError("not-found", `no transcript at ${projectRoot}`);
     }
     const info = await probeMedia(runCommand, mediaPath);
     const items = buildTimeline({ transcript, durationSeconds: info.durationSeconds ?? 0 });

@@ -1,22 +1,24 @@
 import { readdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { sequenceDuration } from "@verbal/sequence";
 import {
   parseProjectDocument,
-  parseTranscript,
   ProjectError,
-  projectPaths,
 } from "@verbal/core";
+import { PROJECT_DB_FILE, ProjectDb } from "@verbal/core/project-db";
 
 /** What a project row shows without opening it. */
 export type FsEntrySummary = {
-  /** Name from project.json, which can differ from the folder name. */
+  /** Name from the project database, which can differ from the folder name. */
   name: string;
   transcriptWords: number;
   hasMedia: boolean;
   createdAt: string;
-  /** End of the last transcript word, in seconds; 0 without a transcript. */
+  /** End of the active sequence in seconds; 0 without a source. */
   durationSeconds: number;
+  /** True for a folder with `project.json` only; open it read-only. */
+  oldVersion?: boolean;
 };
 
 export type FsEntryKind = "directory" | "file";
@@ -63,44 +65,79 @@ function isNotFound(error: unknown): boolean {
 }
 
 /**
- * Reads a folder's project metadata, or null when it is not a project.
+ * Reads a folder's project metadata from its `project.db`, or null when it is
+ * not a project. A folder with a `project.json` only is an old project: it
+ * lists with `oldVersion` instead of failing the browse.
  *
- * The summary is best-effort: a damaged transcript costs the word count, not
+ * The summary is best-effort: a missing transcript costs the word count, not
  * the row, because the project is still openable and transcribable.
  */
 async function summariseProject(directory: string): Promise<FsEntrySummary | null> {
-  const paths = projectPaths(directory);
-
-  let project;
   try {
-    project = parseProjectDocument(await readFile(paths.project, "utf8"));
+    await readFile(path.join(directory, PROJECT_DB_FILE));
+  } catch {
+    return summariseOldProject(directory);
+  }
+
+  const db = ProjectDb.open(directory);
+  try {
+    const row = db.project();
+    const source = db.activeSource();
+    const view = db.view();
+    const transcript = db.readTranscriptView();
+    return {
+      name: row.name,
+      transcriptWords: transcript
+        ? transcript.words.length - transcript.removedWordIds.length
+        : 0,
+      hasMedia: source !== null,
+      createdAt: row.createdAt,
+      durationSeconds: sequenceDuration({
+        sequenceId: view.sequenceId ?? "",
+        sourceId: view.sourceId ?? "",
+        sourceDurationSeconds: 0,
+        items: view.items,
+        paragraphBreaks: view.paragraphBreaks,
+      }),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/** Summarises an old folder, or null when it holds no `project.json` either. */
+async function summariseOldProject(directory: string): Promise<FsEntrySummary | null> {
+  let raw: string;
+  try {
+    raw = await readFile(path.join(directory, "project.json"), "utf8");
   } catch {
     return null;
   }
 
-  let transcriptWords = 0;
-  let durationSeconds = 0;
+  let name = path.basename(directory);
+  let createdAt = "1970-01-01T00:00:00.000Z";
   try {
-    const transcript = parseTranscript(await readFile(paths.transcript, "utf8"));
-    transcriptWords = transcript.words.length - transcript.removedWordIds.length;
-    durationSeconds = transcript.words[transcript.words.length - 1]?.end ?? 0;
+    const document = parseProjectDocument(raw);
+    name = document.name;
+    createdAt = document.createdAt;
   } catch {
-    // No transcript yet.
+    // Best effort: the folder is still an old project.
   }
 
   return {
-    name: project.name,
-    transcriptWords,
-    hasMedia: project.media !== undefined,
-    createdAt: project.createdAt,
-    durationSeconds,
+    name,
+    transcriptWords: 0,
+    hasMedia: false,
+    createdAt,
+    durationSeconds: 0,
+    oldVersion: true,
   };
 }
 
 /**
  * Lists the subdirectories of one folder so a user can browse to a project.
  *
- * Directories that hold a project.json are flagged, which is what lets the UI
+ * Directories that hold a project database are flagged, which is what lets the UI
  * offer "open" on a project and "enter" on everything else — no path typing.
  * Local-only by design: the server binds to localhost, and this endpoint exists
  * so the page never needs a native file dialog it cannot use.

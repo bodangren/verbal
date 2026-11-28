@@ -1,27 +1,25 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rename as renameFile, rm, symlink, link, unlink as unlinkFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { link, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   JobRegistry,
   createMemoryJobStore,
-  createProject,
-  createTranscript,
-  insertSilence,
-  moveRange,
-  openProject,
-  projectPaths,
-  removeRange,
-  saveProject,
-  saveTranscript,
+  type FileSystem,
 } from "@verbal/core";
+import type { Operation } from "@verbal/sequence";
 import type { SlideManifest, SlideRenderer } from "@verbal/compose";
 import { ExportError, type MediaInfo } from "@verbal/media";
 import { createStoryboardApi, startStoryboardExport } from "./storyboard-api";
-import { createFakeFileSystem } from "./test-support";
+import { makeTestProject, sampleWords, type TestProject, type TestProjectOptions } from "./test-project";
+
+/** Real-disk file system with small maps so publication assertions stay readable. */
+type DiskFs = FileSystem & { files: Map<string, string>; directories: Set<string> };
 
 const now = () => new Date("2026-11-20T00:00:00.000Z");
 const identity = async (value: string) => value;
+const jobRegistry = () => JobRegistry.open(createMemoryJobStore(), now);
 const ASSET_ID = "b".repeat(64);
 
 const MANIFEST: SlideManifest = {
@@ -55,20 +53,118 @@ const STORYBOARD = {
   ],
 };
 
-async function seed(fs: ReturnType<typeof createFakeFileSystem>, root: string) {
-  await createProject(fs, root, { name: "Demo", id: "p1" });
-  await saveTranscript(
-    fs,
-    projectPaths(root).transcript,
-    createTranscript([
-      { text: "one", start: 0, end: 1 },
-      { text: "two", start: 1, end: 2 },
-    ]),
-  );
+const SEED_WORDS = sampleWords(["one", "two"]);
+const THREE_WORDS = [
+  { id: "w0", text: "one", start: 0, end: 1 },
+  { id: "w1", text: "two", start: 1, end: 2 },
+  { id: "w2", text: "three", start: 2, end: 3 },
+];
+const FOUR_WORDS = [
+  ...THREE_WORDS,
+  { id: "w3", text: "four", start: 3, end: 4 },
+];
+const MEDIA: NonNullable<TestProjectOptions["media"]> = {
+  fileName: "take.mp4",
+  durationSeconds: 10,
+};
+
+const projects: TestProject[] = [];
+
+afterEach(() => {
+  while (projects.length > 0) {
+    projects.pop()?.cleanup();
+  }
+  vi.restoreAllMocks();
+});
+
+function diskFs(): DiskFs {
+  const files = new Map<string, string>();
+  const directories = new Set<string>();
+  return {
+    files,
+    directories,
+    async mkdir(target: string) {
+      await mkdir(target, { recursive: true });
+      directories.add(target);
+    },
+    async readFile(target: string) {
+      return readFile(target, "utf8");
+    },
+    async writeFileDurable(target: string, data: string) {
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, data);
+      files.set(target, data);
+    },
+    async rename(from: string, to: string) {
+      const data = await readFile(from, "utf8");
+      await mkdir(path.dirname(to), { recursive: true });
+      await renameFile(from, to);
+      files.delete(from);
+      files.set(to, data);
+    },
+    async unlink(target: string) {
+      await unlinkFile(target);
+      files.delete(target);
+    },
+  };
+}
+
+function newProject(options: TestProjectOptions = {}) {
+  const project = makeTestProject(options);
+  projects.push(project);
+  return { project, root: project.root, fs: diskFs() };
+}
+
+function seeded(options: TestProjectOptions = {}) {
+  return newProject({ media: MEDIA, words: SEED_WORDS, ...options });
+}
+
+function out(root: string, name: string): string {
+  return path.join(root, "exports", name);
+}
+
+function saveStoryboard(root: string, document: unknown): Promise<void> {
+  return writeFile(path.join(root, "storyboard.json"), JSON.stringify(document));
+}
+
+function editProject(project: TestProject, op: Operation): void {
+  const db = project.open();
+  try {
+    const view = db.view();
+    const outcome = db.applyOperation(
+      { opId: randomUUID(), sequenceId: view.sequenceId!, expectedRevision: view.revision, op },
+      "test edit",
+    );
+    if (outcome.status !== 200) throw new Error(`edit refused: ${outcome.code}`);
+  } finally {
+    db.close();
+  }
+}
+
+function sourcePath(project: TestProject): string {
+  const db = project.open();
+  try {
+    const source = db.activeSource();
+    if (source === null) throw new Error("no source");
+    return source.mode === "copy" ? path.join(project.root, source.path) : source.path;
+  } finally {
+    db.close();
+  }
+}
+
+function clipId(project: TestProject): string {
+  const db = project.open();
+  try {
+    const item = db.view().items[0];
+    if (item === undefined || item.kind !== "clip") throw new Error("no clip");
+    return item.id;
+  } finally {
+    db.close();
+  }
 }
 
 /** Mocks ffmpeg for the concat step by writing the output file it names. */
-function concatWritingRun(fs: ReturnType<typeof createFakeFileSystem>) {
+function concatWritingRun(fs: DiskFs) {
   return async (_file: string, args: readonly string[]) => {
     const f = args.indexOf("-f");
     if (f !== -1 && args[f + 1] === "concat") {
@@ -82,37 +178,34 @@ function concatWritingRun(fs: ReturnType<typeof createFakeFileSystem>) {
 
 describe("storyboard document API", () => {
   it("loads an empty storyboard when none exists", async () => {
-    const fs = createFakeFileSystem();
-    await seed(fs, "/projects/demo");
+    const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
 
-    const response = await api.load({ root: "/projects/demo" });
+    const response = await api.load({ root: root });
 
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ schemaVersion: 1, scenes: [] });
   });
 
   it("saves and reloads a storyboard", async () => {
-    const fs = createFakeFileSystem();
-    await seed(fs, "/projects/demo");
+    const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
 
-    expect((await api.save({ root: "/projects/demo", document: STORYBOARD })).status).toBe(200);
-    expect((await api.load({ root: "/projects/demo" })).body).toEqual(STORYBOARD);
+    expect((await api.save({ root: root, document: STORYBOARD })).status).toBe(200);
+    expect((await api.load({ root: root })).body).toEqual(STORYBOARD);
   });
 
   it("rejects an invalid storyboard", async () => {
-    const fs = createFakeFileSystem();
-    await seed(fs, "/projects/demo");
+    const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
 
-    expect((await api.save({ root: "/projects/demo", document: { scenes: [] } })).status).toBe(
+    expect((await api.save({ root: root, document: { scenes: [] } })).status).toBe(
       400,
     );
   });
 
   it("rejects a relative root", async () => {
-    const api = createStoryboardApi({ fs: createFakeFileSystem() });
+    const api = createStoryboardApi({ fs: diskFs() });
 
     expect((await api.load({ root: "demo" })).status).toBe(400);
   });
@@ -120,13 +213,12 @@ describe("storyboard document API", () => {
 
 describe("storyboard preview API", () => {
   it("plans a fast preview with placeholders", async () => {
-    const fs = createFakeFileSystem();
-    await seed(fs, "/projects/demo");
+    const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
-    await api.save({ root: "/projects/demo", document: STORYBOARD });
+    await api.save({ root: root, document: STORYBOARD });
 
     const response = await api.preview({
-      root: "/projects/demo",
+      root: root,
       tier: "fast",
       geometry: { fps: 10, width: 320, height: 180 },
     });
@@ -136,43 +228,71 @@ describe("storyboard preview API", () => {
   });
 
   it("plans renders on the full tier", async () => {
-    const fs = createFakeFileSystem();
-    await seed(fs, "/projects/demo");
+    const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
-    await api.save({ root: "/projects/demo", document: STORYBOARD });
+    await api.save({ root: root, document: STORYBOARD });
 
-    const response = await api.preview({ root: "/projects/demo", tier: "full" });
+    const response = await api.preview({ root: root, tier: "full" });
 
     expect(response.body).toMatchObject({ tier: "full", scenes: [{ source: "render" }] });
   });
 
   it("reports a missing transcript as not found", async () => {
-    const fs = createFakeFileSystem();
-    await createProject(fs, "/projects/demo", { name: "Demo" });
+    const { fs, root } = newProject();
     const api = createStoryboardApi({ fs });
 
-    expect((await api.preview({ root: "/projects/demo" })).status).toBe(404);
+    expect((await api.preview({ root })).status).toBe(404);
+  });
+
+  it("reads Thai and English words from the adapter view", async () => {
+    const { fs, root, project } = seeded({
+      words: sampleWords(["สวัสดี", "hello", "world"]),
+    });
+    const api = createStoryboardApi({ fs });
+    await api.save({
+      root,
+      document: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "t1",
+            anchor: { startWordId: "w0", endWordId: "w2" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      },
+    });
+
+    const response = await api.preview({ root, tier: "fast" });
+
+    expect(response.status).toBe(200);
+    const db = project.open();
+    try {
+      expect(db.readTranscriptView()?.words.map((word) => word.text)).toEqual([
+        "สวัสดี",
+        "hello",
+        "world",
+      ]);
+    } finally {
+      db.close();
+    }
+    const scene = (response.body as { scenes: { playSeconds?: number }[] }).scenes[0];
+    expect(scene?.playSeconds).toBeGreaterThan(0);
   });
 
   it("reports the cut length of a talk scene, not its source span", async () => {
-    const fs = createFakeFileSystem();
-    const root = "/projects/demo";
-    await createProject(fs, root, { name: "Demo", id: "p1" });
-    const transcript = removeRange(
-      insertSilence(
-        createTranscript([
-          { text: "one", start: 0, end: 1 },
-          { text: "two", start: 1, end: 2 },
-          { text: "three", start: 2, end: 3 },
-          { text: "four", start: 3, end: 4 },
-        ]),
-        "w3",
-        1.5,
-      ),
-      1,
-      1,
-    );
-    await saveTranscript(fs, projectPaths(root).transcript, transcript);
+    const fixture = seeded({ words: FOUR_WORDS });
+    const { fs, root, project } = fixture;
+    editProject(project, {
+      kind: "insertGap",
+      at: { itemId: clipId(project), atSeconds: 3.5 },
+      seconds: 1.5,
+    });
+    editProject(project, {
+      kind: "cut",
+      targets: [{ itemId: clipId(project), inSeconds: 1, outSeconds: 2 }],
+    });
     const api = createStoryboardApi({ fs });
     await api.save({
       root,
@@ -201,12 +321,11 @@ describe("storyboard preview API", () => {
   });
 
   it("leaves playSeconds off a slide scene", async () => {
-    const fs = createFakeFileSystem();
-    await seed(fs, "/projects/demo");
+    const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
-    await api.save({ root: "/projects/demo", document: STORYBOARD });
+    await api.save({ root: root, document: STORYBOARD });
 
-    const response = await api.preview({ root: "/projects/demo", tier: "fast" });
+    const response = await api.preview({ root: root, tier: "fast" });
 
     expect(
       (response.body as { scenes: { playSeconds?: number }[] }).scenes[0]?.playSeconds,
@@ -215,29 +334,16 @@ describe("storyboard preview API", () => {
 });
 
 describe("storyboard export API", () => {
-  async function setup(options: { media: boolean; storyboard?: unknown }) {
-    const fs = createFakeFileSystem();
-    const root = "/projects/demo";
-    await seed(fs, root);
-
-    if (options.media) {
-      const project = await openProject(fs, root);
-      await saveProject(fs, root, {
-        ...project,
-        media: { assetPath: "assets/take.mp4" },
-      });
-    }
-
-    await fs.writeFileDurable(
-      projectPaths(root).storyboard,
-      JSON.stringify(options.storyboard ?? STORYBOARD),
-    );
-
-    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+  async function setup(options: { media: boolean; storyboard?: unknown; words?: typeof THREE_WORDS }) {
+    const fixture = options.media
+      ? seeded(options.words === undefined ? {} : { words: options.words })
+      : newProject();
+    const { fs, root } = fixture;
+    await saveStoryboard(root, options.storyboard ?? STORYBOARD);
+    const registry = await jobRegistry();
     const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
     const run = vi.fn(concatWritingRun(fs));
-
-    return { fs, root, registry, renderer, run };
+    return { ...fixture, registry, renderer, run };
   }
 
   it("rejects a project without media", async () => {
@@ -245,75 +351,10 @@ describe("storyboard export API", () => {
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
 
     expect(response.status).toBe(400);
-  });
-
-  async function setupRevision(
-    mediaRevision: string | undefined,
-    transcriptRevision: string | undefined,
-  ) {
-    const fs = createFakeFileSystem();
-    const root = "/projects/demo";
-    await seed(fs, root);
-    const project = await openProject(fs, root);
-    await saveProject(fs, root, {
-      ...project,
-      media:
-        mediaRevision === undefined
-          ? { assetPath: "assets/take.mp4" }
-          : { assetPath: "assets/take.mp4", mediaRevision },
-    });
-    await saveTranscript(fs, projectPaths(root).transcript, {
-      ...createTranscript([
-        { text: "one", start: 0, end: 1 },
-        { text: "two", start: 1, end: 2 },
-      ]),
-      ...(transcriptRevision === undefined ? {} : { mediaRevision: transcriptRevision }),
-    });
-    await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(STORYBOARD));
-    const registry = await JobRegistry.open(createMemoryJobStore(), now);
-    const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
-    const run = vi.fn(concatWritingRun(fs));
-    return { fs, root, registry, renderer, run };
-  }
-
-  it("rejects a storyboard export when the transcript belongs to different media", async () => {
-    const { fs, root, registry, renderer, run } = await setupRevision("rev-a", "rev-b");
-    const create = vi.spyOn(registry, "create");
-
-    const response = await startStoryboardExport(
-      { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
-    );
-
-    expect(response.status).toBe(409);
-    expect((response.body as { error: string }).error).toBe(
-      "The transcript belongs to different media. Transcribe again.",
-    );
-    expect(create).not.toHaveBeenCalled();
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["matching revisions", "rev-a", "rev-a"],
-    ["missing media revision", undefined, "rev-a"],
-    ["missing transcript revision", "rev-a", undefined],
-    ["missing both revisions", undefined, undefined],
-  ])("exports when the revisions are %s", async (_label, mediaRevision, transcriptRevision) => {
-    const { fs, root, registry, renderer, run } = await setupRevision(
-      mediaRevision,
-      transcriptRevision,
-    );
-
-    const response = await startStoryboardExport(
-      { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
-    );
-
-    expect(response.status).toBe(202);
   });
 
   it("refuses a renderer-dependent export when Remotion is not installed", async () => {
@@ -322,7 +363,7 @@ describe("storyboard export API", () => {
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => false },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
 
     expect(response.status).toBe(503);
@@ -335,7 +376,7 @@ describe("storyboard export API", () => {
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
 
     expect(response.status).toBe(202);
@@ -359,7 +400,7 @@ describe("storyboard export API", () => {
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
 
     expect(response.status).toBe(202);
@@ -382,8 +423,9 @@ describe("storyboard export API", () => {
   });
 
   it("applies transcript deletions to talk ranges", async () => {
-    const { fs, root, registry, renderer, run } = await setup({
+    const { fs, root, registry, renderer, run, project } = await setup({
       media: true,
+      words: THREE_WORDS,
       storyboard: {
         schemaVersion: 1,
         scenes: [
@@ -396,21 +438,14 @@ describe("storyboard export API", () => {
         ],
       },
     });
-
-    const transcript = removeRange(
-      createTranscript([
-        { text: "one", start: 0, end: 1 },
-        { text: "two", start: 1, end: 2 },
-        { text: "three", start: 2, end: 3 },
-      ]),
-      1,
-      1,
-    );
-    await saveTranscript(fs, projectPaths(root).transcript, transcript);
+    editProject(project, {
+      kind: "cut",
+      targets: [{ itemId: clipId(project), inSeconds: 1, outSeconds: 2 }],
+    });
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
 
     expect(response.status).toBe(202);
@@ -433,8 +468,9 @@ describe("storyboard export API", () => {
   });
 
   it("keeps moved talk ranges in transcript order", async () => {
-    const { fs, root, registry, renderer, run } = await setup({
+    const { fs, root, registry, renderer, run, project } = await setup({
       media: true,
+      words: THREE_WORDS,
       storyboard: {
         schemaVersion: 1,
         scenes: [
@@ -447,22 +483,15 @@ describe("storyboard export API", () => {
         ],
       },
     });
-
-    const transcript = moveRange(
-      createTranscript([
-        { text: "one", start: 0, end: 1 },
-        { text: "two", start: 1, end: 2 },
-        { text: "three", start: 2, end: 3 },
-      ]),
-      1,
-      1,
-      2,
-    );
-    await saveTranscript(fs, projectPaths(root).transcript, transcript);
+    editProject(project, {
+      kind: "move",
+      targets: [{ itemId: clipId(project), inSeconds: 1, outSeconds: 2 }],
+      to: null,
+    });
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
 
     expect(response.status).toBe(202);
@@ -483,8 +512,9 @@ describe("storyboard export API", () => {
   });
 
   it("renders inserted silence in a talk scene", async () => {
-    const { fs, root, registry, renderer, run } = await setup({
+    const { fs, root, registry, renderer, run, project } = await setup({
       media: true,
+      words: THREE_WORDS.slice(0, 2),
       storyboard: {
         schemaVersion: 1,
         scenes: [
@@ -497,20 +527,15 @@ describe("storyboard export API", () => {
         ],
       },
     });
-
-    const transcript = insertSilence(
-      createTranscript([
-        { text: "one", start: 0, end: 1 },
-        { text: "two", start: 1, end: 2 },
-      ]),
-      "w0",
-      1.5,
-    );
-    await saveTranscript(fs, projectPaths(root).transcript, transcript);
+    editProject(project, {
+      kind: "insertGap",
+      at: { itemId: clipId(project), atSeconds: 1 },
+      seconds: 1.5,
+    });
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
 
     expect(response.status).toBe(202);
@@ -542,7 +567,7 @@ describe("storyboard export API", () => {
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND, preset: "webm-vp9" },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, preset: "webm-vp9" },
     );
 
     expect(response.status).toBe(202);
@@ -558,7 +583,7 @@ describe("storyboard export API", () => {
 
     expect(registry.get(jobId)).toMatchObject({
       status: "done",
-      result: { outputPath: "/out/final.webm" },
+      result: { outputPath: out(root, "final.webm") },
     });
     const codecCall = run.mock.calls.find((call) => {
       const args = (call as unknown[])[1];
@@ -574,7 +599,7 @@ describe("storyboard export API", () => {
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
-        outputPath: "/out/final.mp4",
+        outputPath: out(root, "final.mp4"),
         brand: BRAND,
         geometry: { fps: 10, width: 320, height: 180 },
       },
@@ -595,12 +620,12 @@ describe("storyboard export API", () => {
       status: "done",
       message: "Export complete",
       result: {
-        outputPath: "/out/final.mp4",
-        manifestPath: "/out/final.mp4.provenance.json",
+        outputPath: out(root, "final.mp4"),
+        manifestPath: out(root, "final.mp4.provenance.json"),
         files: 3,
       },
     });
-    expect(fs.files.has("/out/final.mp4.provenance.json")).toBe(true);
+    expect(fs.files.has(out(root, "final.mp4.provenance.json"))).toBe(true);
   });
 
   it("omits the brand bookends when includeBrand is false", async () => {
@@ -610,7 +635,7 @@ describe("storyboard export API", () => {
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
-        outputPath: "/out/final.mp4",
+        outputPath: out(root, "final.mp4"),
         brand: BRAND,
         includeBrand: false,
       },
@@ -638,7 +663,7 @@ describe("storyboard export API", () => {
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
-        outputPath: "/out/final.mp4",
+        outputPath: out(root, "final.mp4"),
         brand: {
           ...BRAND,
           outro: { text: "" },
@@ -670,7 +695,7 @@ describe("storyboard export API", () => {
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
-        outputPath: "/out/final.mp4",
+        outputPath: out(root, "final.mp4"),
         brand: BRAND,
         includeBrand: "no",
       },
@@ -708,7 +733,7 @@ describe("storyboard export API", () => {
       },
       {
         root,
-        outputPath: "/out/final.mp4",
+        outputPath: out(root, "final.mp4"),
         brand: BRAND,
         geometry: { fps: 10, width: 320, height: 180 },
       },
@@ -728,7 +753,7 @@ describe("storyboard export API", () => {
     expect(registry.get(jobId)?.status).toBe("done");
     const calls = run.mock.calls as unknown as [string, string[]][];
     const usedAsset = calls.some(([, args]) =>
-      args.includes(`/projects/demo/assets/generated/${ASSET_ID}`),
+      args.includes(`${root}/assets/generated/${ASSET_ID}`),
     );
     expect(usedAsset).toBe(true);
   });
@@ -747,7 +772,7 @@ describe("storyboard export API", () => {
       const create = vi.spyOn(registry, "create");
       const response = await startStoryboardExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
-        { root, outputPath: "/out/final.mp4", brand: BRAND },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
       return { response, create, run };
     }
@@ -771,6 +796,7 @@ describe("storyboard export API", () => {
     it("rejects a reserved scene id before a job starts", async () => {
       const { fs, root, registry, renderer, run } = await setup({
         media: true,
+        words: THREE_WORDS,
         storyboard: {
           schemaVersion: 1,
           scenes: [scene("__talk-piece-1", "talk")],
@@ -780,7 +806,7 @@ describe("storyboard export API", () => {
 
       const response = await startStoryboardExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
-        { root, outputPath: "/out/final.mp4", brand: BRAND },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
 
       expect(response.status).toBe(400);
@@ -792,6 +818,7 @@ describe("storyboard export API", () => {
       const VIDEO_ID = "c".repeat(64);
       const { fs, root, registry, renderer, run } = await setup({
         media: true,
+        words: THREE_WORDS,
         storyboard: {
           schemaVersion: 1,
           scenes: [
@@ -805,7 +832,7 @@ describe("storyboard export API", () => {
 
       const response = await startStoryboardExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
-        { root, outputPath: "/out/final.mp4", brand: BRAND },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
 
       expect(response.status).toBe(202);
@@ -836,8 +863,9 @@ describe("storyboard export API", () => {
     });
 
     it("keeps a document scene id equal to an old derived talk piece id apart", async () => {
-      const { fs, root, registry, renderer, run } = await setup({
+      const { fs, root, registry, renderer, run, project } = await setup({
         media: true,
+        words: THREE_WORDS,
         storyboard: {
           schemaVersion: 1,
           scenes: [
@@ -851,23 +879,14 @@ describe("storyboard export API", () => {
           ],
         },
       });
-      await saveTranscript(
-        fs,
-        projectPaths(root).transcript,
-        removeRange(
-          createTranscript([
-            { text: "one", start: 0, end: 1 },
-            { text: "two", start: 1, end: 2 },
-            { text: "three", start: 2, end: 3 },
-          ]),
-          1,
-          1,
-        ),
-      );
+      editProject(project, {
+        kind: "cut",
+        targets: [{ itemId: clipId(project), inSeconds: 1, outSeconds: 2 }],
+      });
 
       const response = await startStoryboardExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
-        { root, outputPath: "/out/final.mp4", brand: BRAND },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
 
       expect(response.status).toBe(202);
@@ -914,7 +933,7 @@ describe("storyboard export API", () => {
 
       const response = await startStoryboardExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
-        { root, outputPath: "/out/final.mp4", brand: BRAND },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
 
       expect(response.status).toBe(400);
@@ -932,7 +951,7 @@ describe("storyboard export API", () => {
 
       const response = await startStoryboardExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: escaping },
-        { root, outputPath: "/out/final.mp4", brand: BRAND },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
 
       expect(response.status).toBe(400);
@@ -947,7 +966,7 @@ describe("storyboard export API", () => {
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
         {
           root,
-          outputPath: "/out/final.mp4",
+          outputPath: out(root, "final.mp4"),
           brand: { ...BRAND, music: { assetPath: "../../etc/passwd", volume: 0.25 } },
         },
       );
@@ -965,7 +984,7 @@ describe("storyboard export API", () => {
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: escaping },
         {
           root,
-          outputPath: "/out/final.mp4",
+          outputPath: out(root, "final.mp4"),
           brand: { ...BRAND, music: { assetPath: "assets/music.mp3", volume: 0.25 } },
         },
       );
@@ -1000,7 +1019,7 @@ describe("storyboard export API", () => {
       }
     }
 
-    function delayedRunner(fs: ReturnType<typeof createFakeFileSystem>, failConcat = false) {
+    function delayedRunner(fs: DiskFs, failConcat = false) {
       const concatLists: { dir: string; content: string | undefined }[] = [];
       const run = vi.fn(async (_file: string, args: readonly string[]) => {
         if (args[args.indexOf("-f") + 1] !== "concat") {
@@ -1022,7 +1041,7 @@ describe("storyboard export API", () => {
     }
 
     function exportDeps(
-      fs: ReturnType<typeof createFakeFileSystem>,
+      fs: DiskFs,
       registry: JobRegistry,
       renderer: SlideRenderer,
       run: (file: string, args: readonly string[]) => Promise<unknown>,
@@ -1039,27 +1058,23 @@ describe("storyboard export API", () => {
     const GEOMETRY = { fps: 10, width: 320, height: 180 };
 
     it("gives two overlapping exports of one project separate work directories", async () => {
-      const fs = createFakeFileSystem();
-      const root = "/projects/demo";
-      await seed(fs, root);
-      const project = await openProject(fs, root);
-      await saveProject(fs, root, { ...project, media: { assetPath: "assets/take.mp4" } });
-      const registry = await JobRegistry.open(createMemoryJobStore(), now);
+      const { fs, root } = seeded();
+      const registry = await jobRegistry();
       const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
       const { run, concatLists } = delayedRunner(fs);
       const { deps } = exportDeps(fs, registry, renderer, run);
 
-      await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(STORYBOARD));
+      await saveStoryboard(root, STORYBOARD);
       const first = await startStoryboardExport(deps, {
         root,
-        outputPath: "/out/a.mp4",
+        outputPath: out(root, "a.mp4"),
         brand: BRAND,
         geometry: GEOMETRY,
       });
-      await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(TALK_STORYBOARD));
+      await saveStoryboard(root, TALK_STORYBOARD);
       const second = await startStoryboardExport(deps, {
         root,
-        outputPath: "/out/b.mp4",
+        outputPath: out(root, "b.mp4"),
         brand: BRAND,
         geometry: GEOMETRY,
       });
@@ -1080,20 +1095,16 @@ describe("storyboard export API", () => {
     });
 
     it("removes the work directory after a successful export", async () => {
-      const fs = createFakeFileSystem();
-      const root = "/projects/demo";
-      await seed(fs, root);
-      const project = await openProject(fs, root);
-      await saveProject(fs, root, { ...project, media: { assetPath: "assets/take.mp4" } });
-      await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(STORYBOARD));
-      const registry = await JobRegistry.open(createMemoryJobStore(), now);
+      const { fs, root } = seeded();
+      await saveStoryboard(root, STORYBOARD);
+      const registry = await jobRegistry();
       const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
       const { run } = delayedRunner(fs);
       const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
 
       const response = await startStoryboardExport(deps, {
         root,
-        outputPath: "/out/final.mp4",
+        outputPath: out(root, "final.mp4"),
         brand: BRAND,
         geometry: GEOMETRY,
       });
@@ -1106,20 +1117,16 @@ describe("storyboard export API", () => {
     });
 
     it("removes the work directory after a failed export", async () => {
-      const fs = createFakeFileSystem();
-      const root = "/projects/demo";
-      await seed(fs, root);
-      const project = await openProject(fs, root);
-      await saveProject(fs, root, { ...project, media: { assetPath: "assets/take.mp4" } });
-      await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(STORYBOARD));
-      const registry = await JobRegistry.open(createMemoryJobStore(), now);
+      const { fs, root } = seeded();
+      await saveStoryboard(root, STORYBOARD);
+      const registry = await jobRegistry();
       const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
       const { run } = delayedRunner(fs, true);
       const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
 
       const response = await startStoryboardExport(deps, {
         root,
-        outputPath: "/out/final.mp4",
+        outputPath: out(root, "final.mp4"),
         brand: BRAND,
         geometry: GEOMETRY,
       });
@@ -1144,11 +1151,10 @@ describe("storyboard export API", () => {
       }
     }
 
-    async function seedExport(fs: ReturnType<typeof createFakeFileSystem>, root: string) {
-      await seed(fs, root);
-      const project = await openProject(fs, root);
-      await saveProject(fs, root, { ...project, media: { assetPath: "assets/take.mp4" } });
-      await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(STORYBOARD));
+    async function seedExport() {
+      const fixture = seeded();
+      await saveStoryboard(fixture.root, STORYBOARD);
+      return fixture;
     }
 
     function isConcat(args: readonly string[]): boolean {
@@ -1157,7 +1163,7 @@ describe("storyboard export API", () => {
     }
 
     function exportDeps(
-      fs: ReturnType<typeof createFakeFileSystem>,
+      fs: DiskFs,
       registry: JobRegistry,
       renderer: SlideRenderer,
       run: (file: string, args: readonly string[], options?: { signal?: AbortSignal }) => Promise<unknown>,
@@ -1172,10 +1178,8 @@ describe("storyboard export API", () => {
     }
 
     it("kills a hanging concat and publishes nothing on cancel", async () => {
-      const fs = createFakeFileSystem();
-      const root = "/projects/demo";
-      await seedExport(fs, root);
-      const registry = await JobRegistry.open(createMemoryJobStore(), now);
+      const { fs, root } = await seedExport();
+      const registry = await jobRegistry();
       const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
 
       let concatSawAbort = false;
@@ -1205,7 +1209,7 @@ describe("storyboard export API", () => {
       const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
       const response = await startStoryboardExport(deps, {
         root,
-        outputPath: "/out/final.mp4",
+        outputPath: out(root, "final.mp4"),
         brand: BRAND,
         geometry: { fps: 10, width: 320, height: 180 },
       });
@@ -1220,17 +1224,15 @@ describe("storyboard export API", () => {
 
       expect(concatSawAbort).toBe(true);
       expect(registry.get(jobId)?.status).toBe("cancelled");
-      expect(fs.files.has("/out/final.mp4")).toBe(false);
-      expect(fs.files.has("/out/final.mp4.provenance.json")).toBe(false);
+      expect(fs.files.has(out(root, "final.mp4"))).toBe(false);
+      expect(fs.files.has(out(root, "final.mp4.provenance.json"))).toBe(false);
       expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`);
       expect(fs.directories.has(`${root}/cache/assembly/${jobId}`)).toBe(false);
     });
 
     it("kills a hanging segment render and publishes nothing on cancel", async () => {
-      const fs = createFakeFileSystem();
-      const root = "/projects/demo";
-      await seedExport(fs, root);
-      const registry = await JobRegistry.open(createMemoryJobStore(), now);
+      const { fs, root } = await seedExport();
+      const registry = await jobRegistry();
       const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
 
       let segmentSawAbort = false;
@@ -1260,7 +1262,7 @@ describe("storyboard export API", () => {
       const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
       const response = await startStoryboardExport(deps, {
         root,
-        outputPath: "/out/final.mp4",
+        outputPath: out(root, "final.mp4"),
         brand: BRAND,
         geometry: { fps: 10, width: 320, height: 180 },
       });
@@ -1277,8 +1279,8 @@ describe("storyboard export API", () => {
 
       expect(segmentSawAbort).toBe(true);
       expect(registry.get(jobId)?.status).toBe("cancelled");
-      expect(fs.files.has("/out/final.mp4")).toBe(false);
-      expect(fs.files.has("/out/final.mp4.provenance.json")).toBe(false);
+      expect(fs.files.has(out(root, "final.mp4"))).toBe(false);
+      expect(fs.files.has(out(root, "final.mp4.provenance.json"))).toBe(false);
       expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`);
       expect(fs.directories.has(`${root}/cache/assembly/${jobId}`)).toBe(false);
     });
@@ -1300,13 +1302,9 @@ describe("storyboard export API", () => {
     };
 
     async function exportWith(probe: (file: string) => Promise<MediaInfo>) {
-      const fs = createFakeFileSystem();
-      const root = "/projects/demo";
-      await seed(fs, root);
-      const project = await openProject(fs, root);
-      await saveProject(fs, root, { ...project, media: { assetPath: "assets/take.mp4" } });
-      await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(STORYBOARD));
-      const registry = await JobRegistry.open(createMemoryJobStore(), now);
+      const { fs, root, project } = seeded();
+      await saveStoryboard(root, STORYBOARD);
+      const registry = await jobRegistry();
       const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
       const run = vi.fn(concatWritingRun(fs));
 
@@ -1314,7 +1312,7 @@ describe("storyboard export API", () => {
         { fs, registry, renderer, run, now, rendererReady: () => true, probe, realpath: identity },
         {
           root,
-          outputPath: "/out/final.mp4",
+          outputPath: out(root, "final.mp4"),
           brand: BRAND,
           geometry: { fps: 10, width: 320, height: 180 },
         },
@@ -1330,7 +1328,7 @@ describe("storyboard export API", () => {
 
       const filters = run.mock.calls
         .map((call) => (call as unknown as [string, string[]])[1])
-        .filter((args) => args.includes("-filter_complex") && args.includes("/projects/demo/assets/take.mp4"))
+        .filter((args) => args.includes("-filter_complex") && args.includes(sourcePath(project)))
         .map((args) => args[args.indexOf("-filter_complex") + 1] ?? "");
       return { status: registry.get(jobId)?.status, filters };
     }
@@ -1363,9 +1361,9 @@ describe("storyboard export API", () => {
 
   describe("destination alias safety", () => {
     it("rejects a destination equal to the take file before creating a job", async () => {
-      const { fs, root, registry, renderer, run } = await setup({ media: true });
+      const { fs, root, registry, renderer, run, project } = await setup({ media: true });
       const create = vi.spyOn(registry, "create");
-      const takePath = "/projects/demo/assets/take.mp4";
+      const takePath = sourcePath(project);
 
       const response = await startStoryboardExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
@@ -1383,6 +1381,7 @@ describe("storyboard export API", () => {
     it("rejects a destination that resolves to a generated asset before creating a job", async () => {
       const { fs, root, registry, renderer, run } = await setup({
         media: true,
+        words: THREE_WORDS,
         storyboard: {
           schemaVersion: 1,
           scenes: [
@@ -1397,13 +1396,13 @@ describe("storyboard export API", () => {
         },
       });
       const create = vi.spyOn(registry, "create");
-      const assetPath = `/projects/demo/assets/generated/${ASSET_ID}`;
+      const assetPath = `${root}/assets/generated/${ASSET_ID}`;
       const aliasAsset = async (value: string) =>
-        value === "/out/final.mp4" ? assetPath : value;
+        value === out(root, "final.mp4") ? assetPath : value;
 
       const response = await startStoryboardExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: aliasAsset },
-        { root, outputPath: "/out/final.mp4", brand: BRAND },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
 
       expect(response.status).toBe(400);
@@ -1417,15 +1416,15 @@ describe("storyboard export API", () => {
     it("rejects a destination that resolves to the brand music before creating a job", async () => {
       const { fs, root, registry, renderer, run } = await setup({ media: true });
       const create = vi.spyOn(registry, "create");
-      const musicPath = "/projects/demo/assets/music.mp3";
+      const musicPath = `${root}/assets/music.mp3`;
       const aliasMusic = async (value: string) =>
-        value === "/out/final.mp4" ? musicPath : value;
+        value === out(root, "final.mp4") ? musicPath : value;
 
       const response = await startStoryboardExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: aliasMusic },
         {
           root,
-          outputPath: "/out/final.mp4",
+          outputPath: out(root, "final.mp4"),
           brand: { ...BRAND, music: { assetPath: "assets/music.mp3", volume: 0.25 } },
         },
       );
@@ -1456,13 +1455,25 @@ describe("storyboard export atomic publication", () => {
   async function externalProject(directory: string) {
     const source = path.join(directory, "take.mp4");
     await writeFile(source, "source");
-    const fs = createFakeFileSystem();
-    const root = "/projects/demo";
-    await seed(fs, root);
-    const project = await openProject(fs, root);
-    await saveProject(fs, root, { ...project, media: { externalPath: source } });
-    await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(STORYBOARD));
-    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const { fs, root, project } = seeded();
+    const hash = createHash("sha256").update(source).digest("hex");
+    const db = project.open();
+    try {
+      db.addSource({
+        contentHash: hash,
+        path: source,
+        mode: "external",
+        sizeBytes: Buffer.byteLength("source"),
+        mtimeMs: 0,
+        durationSeconds: 10,
+        hasVideo: true,
+        hasAudio: true,
+      });
+    } finally {
+      db.close();
+    }
+    await saveStoryboard(root, STORYBOARD);
+    const registry = await jobRegistry();
     const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
     return { fs, root, registry, renderer, source };
   }
@@ -1541,16 +1552,13 @@ describe("storyboard export atomic publication", () => {
   });
 
   it("leaves a pre-existing destination byte-identical and no partial when the concat fails", async () => {
-    const fs = createFakeFileSystem();
-    const root = "/projects/demo";
-    await seed(fs, root);
-    const project = await openProject(fs, root);
-    await saveProject(fs, root, { ...project, media: { assetPath: "assets/take.mp4" } });
-    await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(STORYBOARD));
-    const destination = "/out/final.mp4";
+    const { fs, root } = seeded();
+    await saveStoryboard(root, STORYBOARD);
+    const destination = out(root, "final.mp4");
     fs.files.set(destination, "old-bytes");
+    await writeFile(destination, "old-bytes");
 
-    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const registry = await jobRegistry();
     const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
     const run = vi.fn(async (_file: string, args: readonly string[]) => {
       if (args[args.indexOf("-f") + 1] === "concat") {
@@ -1578,14 +1586,10 @@ describe("storyboard export atomic publication", () => {
   });
 
   it("renames the partial over the destination before writing provenance", async () => {
-    const fs = createFakeFileSystem();
-    const root = "/projects/demo";
-    await seed(fs, root);
-    const project = await openProject(fs, root);
-    await saveProject(fs, root, { ...project, media: { assetPath: "assets/take.mp4" } });
-    await fs.writeFileDurable(projectPaths(root).storyboard, JSON.stringify(STORYBOARD));
+    const { fs, root } = seeded();
+    await saveStoryboard(root, STORYBOARD);
 
-    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const registry = await jobRegistry();
     const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
     const run = vi.fn(concatWritingRun(fs));
 
@@ -1598,7 +1602,7 @@ describe("storyboard export atomic publication", () => {
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: "/out/final.mp4", brand: BRAND },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
 
     expect(response.status).toBe(202);
@@ -1606,11 +1610,11 @@ describe("storyboard export atomic publication", () => {
     await waitForJob(registry, jobId);
 
     expect(registry.get(jobId)?.status).toBe("done");
-    expect(fs.files.get("/out/final.mp4")).toBe("assembled");
-    expect(fs.files.has("/out/final.mp4.provenance.json")).toBe(true);
-    expect(renamed.indexOf("/out/final.mp4")).toBeGreaterThan(-1);
-    expect(renamed.indexOf("/out/final.mp4.provenance.json")).toBeGreaterThan(
-      renamed.indexOf("/out/final.mp4"),
+    expect(fs.files.get(out(root, "final.mp4"))).toBe("assembled");
+    expect(fs.files.has(out(root, "final.mp4.provenance.json"))).toBe(true);
+    expect(renamed.indexOf(out(root, "final.mp4"))).toBeGreaterThan(-1);
+    expect(renamed.indexOf(out(root, "final.mp4.provenance.json"))).toBeGreaterThan(
+      renamed.indexOf(out(root, "final.mp4")),
     );
   });
 });

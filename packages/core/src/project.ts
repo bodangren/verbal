@@ -1,8 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import path from "node:path";
-import { writeFileAtomic, type FileSystem } from "./atomic";
+import type { FileSystem } from "./atomic";
 import { ProjectError } from "./errors";
 import { assertRelativePath } from "./paths";
+import { ProjectDb } from "./project-db";
 
 export { ProjectError } from "./errors";
 export type { ProjectErrorCode } from "./errors";
@@ -114,15 +115,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isNotFound(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "ENOENT"
-  );
-}
-
 function nonEmptyString(value: unknown, field: string): string {
   if (typeof value !== "string" || value.trim() === "") {
     throw new ProjectError("invalid-document", `${field} must be a non-empty string`);
@@ -230,76 +222,90 @@ export type CreateProjectOptions = {
 };
 
 /**
- * Creates a project directory and its document.
+ * Creates a project database and its folders.
  *
- * Refuses to overwrite an existing project: clobbering a `project.json` is
- * never the intent of "create".
+ * The `fs` parameter stays so every caller keeps its shape; the store touches
+ * real disk directly. Refuses an existing `project.db` or `project.json`:
+ * clobbering a project is never the intent of "create".
  */
 export async function createProject(
-  fs: FileSystem,
+  _fs: FileSystem,
   root: string,
   options: CreateProjectOptions,
 ): Promise<ProjectDocument> {
-  const name = options.name.trim();
-  if (name === "") {
-    throw new ProjectError("invalid-document", "project name must not be empty");
-  }
-
-  const paths = projectPaths(root);
-
+  const db = ProjectDb.create(root, { name: options.name, id: options.id, now: options.now });
   try {
-    await fs.readFile(paths.project);
-    throw new ProjectError("already-exists", `a project already exists at ${root}`);
-  } catch (error) {
-    if (error instanceof ProjectError) {
-      throw error;
-    }
-    if (!isNotFound(error)) {
-      throw error;
-    }
+    const row = db.project();
+    return {
+      schemaVersion: PROJECT_SCHEMA_VERSION,
+      id: row.id,
+      name: row.name,
+      createdAt: row.createdAt,
+    };
+  } finally {
+    db.close();
   }
-
-  await fs.mkdir(paths.root);
-  await fs.mkdir(paths.assets);
-  await fs.mkdir(paths.cache);
-  await fs.mkdir(paths.exports);
-
-  const document: ProjectDocument = {
-    schemaVersion: PROJECT_SCHEMA_VERSION,
-    id: options.id ?? randomUUID(),
-    name,
-    createdAt: (options.now?.() ?? new Date()).toISOString(),
-  };
-
-  await writeFileAtomic(fs, paths.project, serializeProjectDocument(document));
-
-  return document;
 }
 
-/** Reads and validates the project document in `root`. */
-export async function openProject(fs: FileSystem, root: string): Promise<ProjectDocument> {
-  const paths = projectPaths(root);
-  let raw: string;
-
+/** Reads the project document from `project.db`. */
+export async function openProject(_fs: FileSystem, root: string): Promise<ProjectDocument> {
+  const db = ProjectDb.open(root);
   try {
-    raw = await fs.readFile(paths.project);
-  } catch (error) {
-    if (isNotFound(error)) {
-      throw new ProjectError("not-found", `no project at ${root}`);
+    const row = db.project();
+    const source = db.activeSource();
+    const document: ProjectDocument = {
+      schemaVersion: PROJECT_SCHEMA_VERSION,
+      id: row.id,
+      name: row.name,
+      createdAt: row.createdAt,
+    };
+    if (source !== null) {
+      document.media =
+        source.mode === "copy"
+          ? { assetPath: source.path }
+          : { externalPath: source.path };
     }
-    throw error;
+    return document;
+  } finally {
+    db.close();
   }
-
-  return parseProjectDocument(raw);
 }
 
-/** Writes a validated project document atomically. */
+/** True when both media references point at the same path. The revision plays no part. */
+function sameMediaPath(left: ProjectMedia | undefined, right: ProjectMedia | undefined): boolean {
+  return left?.assetPath === right?.assetPath && left?.externalPath === right?.externalPath;
+}
+
+/**
+ * Renames the project when the name changed.
+ *
+ * The media comes from the active source, so a document with different media
+ * is refused: register a new source instead of editing the document.
+ */
 export async function saveProject(
-  fs: FileSystem,
+  _fs: FileSystem,
   root: string,
   document: ProjectDocument,
 ): Promise<void> {
-  const paths = projectPaths(root);
-  await fs.mkdir(paths.root);
-  await writeFileAtomic(fs, paths.project, serializeProjectDocument(document));
+  const db = ProjectDb.open(root);
+  try {
+    if (document.name !== db.project().name) {
+      db.rename(document.name);
+    }
+    const source = db.activeSource();
+    const current =
+      source === null
+        ? undefined
+        : source.mode === "copy"
+          ? { assetPath: source.path }
+          : { externalPath: source.path };
+    if (!sameMediaPath(current, document.media)) {
+      throw new ProjectError(
+        "invalid-document",
+        "saveProject cannot change the media. Register a new source instead.",
+      );
+    }
+  } finally {
+    db.close();
+  }
 }

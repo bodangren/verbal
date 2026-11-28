@@ -1,10 +1,7 @@
 import {
   nodeFileSystem,
   openProject,
-  replaceProjectMedia,
-  saveProject,
   type FileSystem,
-  type MediaRevisionStat,
 } from "@verbal/core";
 import {
   importMedia as importMediaIntoProject,
@@ -18,10 +15,10 @@ import {
 } from "@verbal/media";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
-import { withProjectLock } from "./project-lock";
+import { registerProjectMedia, summariseMediaInfo } from "./project-sources";
 import { asRecord, requireAbsolutePath } from "./validation";
-import { stat as statFile } from "node:fs/promises";
 
+/** Dependencies of the probing and import endpoints. */
 export type MediaApiDeps = {
   fs: FileSystem;
   importFs: ImportFileSystem;
@@ -30,7 +27,6 @@ export type MediaApiDeps = {
     fs: ImportFileSystem,
     request: { mode: ImportMode; sourcePath: string; projectRoot: string },
   ) => Promise<ImportResult>;
-  stat: (path: string) => Promise<MediaRevisionStat>;
 };
 
 /** Probing and import endpoints. */
@@ -40,10 +36,6 @@ export function createMediaApi(overrides: Partial<MediaApiDeps> = {}) {
     importFs: nodeImportFileSystem,
     probe: (file) => probeMedia(runCommand, file),
     importMedia: (fs, request) => importMediaIntoProject(fs, request),
-    stat: async (file) => {
-      const info = await statFile(file);
-      return { size: info.size, mtimeMs: info.mtimeMs };
-    },
     ...overrides,
   };
 
@@ -64,27 +56,18 @@ export function createMediaApi(overrides: Partial<MediaApiDeps> = {}) {
         const sourcePath = requireAbsolutePath(body.sourcePath, "sourcePath");
         const mode: ImportMode = body.mode === "reference" ? "reference" : "copy";
 
+        // Fail fast before the copy touches the disk of a folder with no project.
         await openProject(deps.fs, projectRoot);
         const result = await deps.importMedia(deps.importFs, { mode, sourcePath, projectRoot });
 
         const mediaPath = result.mode === "copy" ? result.absolutePath : result.externalPath;
-        const newMedia =
-          result.mode === "copy"
-            ? { assetPath: result.assetPath }
-            : { externalPath: result.externalPath };
-
-        const updated = await withProjectLock(projectRoot, async () => {
-          // Re-read inside the lock: the copy ran since the fail-fast read.
-          const current = await openProject(deps.fs, projectRoot);
-          const next = await replaceProjectMedia(current, newMedia, {
-            mediaPath,
-            stat: deps.stat,
-          });
-          await saveProject(deps.fs, projectRoot, next);
-          return next;
+        await registerProjectMedia(projectRoot, mediaPath, {
+          mode: result.mode === "copy" ? "copy" : "external",
+          probe: async (file) => summariseMediaInfo(await deps.probe(file)),
         });
 
-        return { status: 200, body: { project: updated, import: result } };
+        const project = await openProject(deps.fs, projectRoot);
+        return { status: 200, body: { project, import: result } };
       } catch (error) {
         return failure(error);
       }

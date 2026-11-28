@@ -10,25 +10,19 @@ import {
 } from "@verbal/ai";
 import {
   ProjectError,
-  computeMediaRevision,
   createTranscript,
-  mediaRevisionMismatch,
-  nodeFileSystem,
-  openProject,
-  projectPaths,
-  resolveMediaPath,
-  saveProject,
-  saveTranscript,
-  type FileSystem,
   type JobRecord,
   type JobRegistry,
-  type MediaRevisionStat,
 } from "@verbal/core";
+import { ProjectDb } from "@verbal/core/project-db";
 import { resolveAsr, type AsrResolution } from "./asr-resolve";
 import { getJobRegistry, verbalDataDir } from "./registry";
 import { withProjectLock } from "./project-lock";
 import { runTranscriptionJob } from "./transcribe-job";
-import { stat as statFile } from "node:fs/promises";
+
+/** The message on a job whose active source changed while it transcribed. */
+export const INACTIVE_SOURCE_MESSAGE =
+  "This transcript is for media that is no longer active.";
 
 /** What the UI says about the provider the environment selected. */
 export type TranscriptionProviderInfo = {
@@ -98,7 +92,6 @@ export function systemTranscriptionInfo(): TranscriptionProviderInfo {
 }
 
 export type TranscribeServiceDeps = {
-  fs: FileSystem;
   registry: () => Promise<JobRegistry>;
   apiKey: () => string;
   baseUrl: () => string | undefined;
@@ -115,7 +108,19 @@ export type TranscribeServiceDeps = {
     language?: string;
   }) => TranscriptionProvider;
   createTyphoonProvider: (config: { modelDir: string }) => TranscriptionProvider;
-  stat: (mediaPath: string) => Promise<MediaRevisionStat>;
+};
+
+/** The source a job records when it starts. Its media never changes. */
+type StartedSource = {
+  sourceId: string;
+  mediaPath: string;
+  requestedLanguage?: string;
+};
+
+/** The result of storing one transcript version. */
+type StoredVersion = {
+  words: number;
+  message?: string;
 };
 
 /**
@@ -127,7 +132,6 @@ export type TranscribeServiceDeps = {
  */
 export function createTranscribeService(overrides: Partial<TranscribeServiceDeps> = {}) {
   const deps: TranscribeServiceDeps = {
-    fs: nodeFileSystem,
     registry: getJobRegistry,
     apiKey: () => process.env.OPENAI_API_KEY ?? "",
     baseUrl: () => process.env.OPENAI_BASE_URL,
@@ -136,10 +140,6 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
     dataDir: () => verbalDataDir(),
     createLocalProvider: (config) => createLocalWhisperProvider(config),
     createTyphoonProvider: (config) => createTyphoonProvider(config),
-    stat: async (mediaPath) => {
-      const info = await statFile(mediaPath);
-      return { size: info.size, mtimeMs: info.mtimeMs };
-    },
     ...overrides,
   };
 
@@ -179,75 +179,86 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
     });
   }
 
+  /** Finds the absolute media path of a stored source. */
+  function mediaPathOf(root: string, source: { mode: "copy" | "external"; path: string }): string {
+    return source.mode === "copy" ? path.join(root, source.path) : source.path;
+  }
+
   /**
-   * Resolves the media path and returns the revision the transcription starts
-   * from. A project without a revision is stamped first, so a later import
-   * that writes a new revision is detected as a mismatch.
+   * Records the active source under the project lock.
+   *
+   * The id and the media path stay fixed for this job, even when another source
+   * becomes active before the result arrives.
    */
-  async function startingRevision(root: string): Promise<{
-    mediaPath: string;
-    startRevision: string;
-  }> {
+  async function startingSource(root: string): Promise<StartedSource> {
     return withProjectLock(root, async () => {
-      const startProject = await openProject(deps.fs, root);
-      const mediaPath = resolveMediaPath(startProject, root);
-      if (mediaPath === null) {
-        throw new ProjectError("invalid-document", "project has no media");
+      const resolved = deps.resolveAsr();
+      const language = "language" in resolved ? resolved.language : undefined;
+      const db = ProjectDb.open(root);
+      try {
+        const source = db.activeSource();
+        if (source === null) {
+          throw new ProjectError("invalid-document", "project has no media");
+        }
+        return {
+          sourceId: source.id,
+          mediaPath: mediaPathOf(root, source),
+          ...(language === undefined ? {} : { requestedLanguage: language }),
+        };
+      } finally {
+        db.close();
       }
-
-      const media = startProject.media;
-      if (media === undefined) {
-        throw new ProjectError("invalid-document", "project has no media");
-      }
-
-      const existing = media.mediaRevision;
-      if (existing !== undefined) {
-        return { mediaPath, startRevision: existing };
-      }
-
-      const startRevision = await computeMediaRevision({ mediaPath, stat: deps.stat });
-      await saveProject(deps.fs, root, {
-        ...startProject,
-        media: { ...media, mediaRevision: startRevision },
-      });
-      return { mediaPath, startRevision };
     });
   }
 
   /**
-   * Re-reads the project, drops a stale result, and stamps the transcript.
+   * Stores the version for the job's own source, never for the active one.
    *
-   * The revision is recorded at start and checked again before the save, so a
-   * media import that lands mid-transcription invalidates the result.
+   * Changing the active source mid-job does not discard the result. The job
+   * then names the media that is no longer active.
    */
-  async function saveStampedTranscript(
+  async function storeVersion(
     root: string,
-    startRevision: string,
+    started: StartedSource,
     result: TranscriptionResult,
-  ): Promise<number> {
+    engine: string,
+  ): Promise<StoredVersion> {
     return withProjectLock(root, async () => {
-      const currentProject = await openProject(deps.fs, root);
-      const currentRevision = currentProject.media?.mediaRevision;
-
-      if (mediaRevisionMismatch(startRevision, currentRevision)) {
-        throw new Error("transcription is stale: media changed during transcription");
+      const words = createTranscript(result.words).words;
+      const db = ProjectDb.open(root);
+      try {
+        db.addTranscriptVersion(started.sourceId, {
+          engine,
+          language: result.language ?? started.requestedLanguage ?? "und",
+          words,
+        });
+        const active = db.activeSource();
+        const changed = active !== null && active.id !== started.sourceId;
+        return {
+          words: words.length,
+          ...(changed ? { message: INACTIVE_SOURCE_MESSAGE } : {}),
+        };
+      } finally {
+        db.close();
       }
-
-      await saveTranscript(
-        deps.fs,
-        projectPaths(root).transcript,
-        { ...createTranscript(result.words), mediaRevision: startRevision },
-      );
-
-      return result.words.length;
     });
   }
 
   return {
     /** Resolves the media file a project would transcribe. */
     async mediaPathFor(root: string): Promise<string | null> {
-      const project = await openProject(deps.fs, root);
-      return resolveMediaPath(project, root);
+      const db = ProjectDb.open(root);
+      try {
+        const source = db.activeSource();
+        return source === null ? null : mediaPathOf(root, source);
+      } finally {
+        db.close();
+      }
+    },
+
+    /** Builds the provider the environment selects, for a non-project file. */
+    provider(): TranscriptionProvider {
+      return providerFor();
     },
 
     /**
@@ -256,28 +267,23 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
      * The batch runner awaits each project, so it needs a call that settles
      * rather than a job record to poll.
      */
-    /** Builds the provider the environment selects, for a non-project file. */
-    provider(): TranscriptionProvider {
-      return providerFor();
-    },
-
     async transcribeNow(root: string, signal?: AbortSignal, jobId?: string): Promise<number> {
       if (signal?.aborted) throw new Error("transcription cancelled");
       const provider = providerFor();
 
-      const { mediaPath, startRevision } = await startingRevision(root);
+      const started = await startingSource(root);
 
       const result = await provider.transcribe(
-        { filePath: mediaPath },
+        { filePath: started.mediaPath },
         signal === undefined ? undefined : { signal },
       );
 
       if (signal?.aborted) throw new Error("transcription cancelled");
 
-      const save = () => saveStampedTranscript(root, startRevision, result);
+      const save = () => storeVersion(root, started, result, provider.id);
 
       if (jobId === undefined) {
-        return save();
+        return (await save()).words;
       }
 
       const registry = await deps.registry();
@@ -285,7 +291,11 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
         throw new Error("transcription cancelled");
       }
       try {
-        return await save();
+        const stored = await save();
+        if (stored.message !== undefined) {
+          await registry.progress(jobId, 1, stored.message);
+        }
+        return stored.words;
       } finally {
         registry.endPublish(jobId);
       }
@@ -294,7 +304,7 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
     async start(root: string): Promise<JobRecord> {
       const provider = providerFor();
 
-      const { mediaPath, startRevision } = await startingRevision(root);
+      const started = await startingSource(root);
 
       const registry = await deps.registry();
       const job = await registry.create("transcribe");
@@ -323,11 +333,14 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
         registry,
         jobId: job.id,
         provider,
-        request: { filePath: mediaPath },
+        request: { filePath: started.mediaPath },
         onProgress,
         flushProgress: () => pending,
         onTranscript: async (result) => {
-          await saveStampedTranscript(root, startRevision, result);
+          const stored = await storeVersion(root, started, result, provider.id);
+          if (stored.message !== undefined) {
+            await registry.progress(job.id, 1, stored.message);
+          }
         },
       });
 

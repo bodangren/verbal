@@ -1,29 +1,52 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { nodeFileSystem, openProject } from "@verbal/core";
 import type { MediaInfo } from "@verbal/media";
-import { computeMediaRevision } from "@verbal/core";
-import { createProjectApi } from "./project-api";
 import { createMediaApi } from "./media-api";
-import { createFakeFileSystem } from "./test-support";
+import { makeTestProject, type TestProject } from "./test-project";
+
+const SCRATCH = process.env.TMPDIR ?? os.tmpdir();
+const parents: string[] = [];
+const projects: TestProject[] = [];
 
 const INFO: MediaInfo = {
   durationSeconds: 3,
   formatName: "mp4",
   sizeBytes: 100,
-  streams: [],
+  streams: [
+    { index: 0, kind: "video", codec: "h264" },
+    { index: 1, kind: "audio", codec: "aac" },
+  ],
 };
 
-function makeApi(fs = createFakeFileSystem()) {
-  return createMediaApi({
-    fs,
-    probe: async () => INFO,
-    importMedia: async () => ({
-      mode: "copy",
-      assetPath: "assets/a.mp4",
-      absolutePath: "/projects/demo/assets/a.mp4",
-    }),
-    stat: async () => ({ size: 100, mtimeMs: 456 }),
-  });
+function makeApi() {
+  return createMediaApi({ probe: async () => INFO });
 }
+
+function tempParent(): string {
+  const parent = mkdtempSync(path.join(SCRATCH, "verbal-media-api-"));
+  parents.push(parent);
+  return parent;
+}
+
+function setupProject(): TestProject {
+  const project = makeTestProject({ parent: tempParent() });
+  projects.push(project);
+  return project;
+}
+
+function writeMedia(directory: string, name: string, bytes: string): string {
+  const file = path.join(directory, name);
+  writeFileSync(file, bytes);
+  return file;
+}
+
+afterEach(() => {
+  for (const project of projects.splice(0)) project.cleanup();
+  for (const parent of parents.splice(0)) rmSync(parent, { recursive: true, force: true });
+});
 
 describe("media API", () => {
   it("probes a media file", async () => {
@@ -47,40 +70,88 @@ describe("media API", () => {
     expect((await api.probe({})).status).toBe(400);
   });
 
-  it("imports media and records it on the project", async () => {
-    const fs = createFakeFileSystem();
-    const projects = createProjectApi(fs);
-    await projects.create({ root: "/projects/demo", name: "Demo" });
-    const api = makeApi(fs);
+  it("imports media as a source and returns the project document", async () => {
+    const project = setupProject();
+    const source = writeMedia(tempParent(), "clip.mp4", "clip bytes");
+    const api = makeApi();
 
     const response = await api.import({
-      projectRoot: "/projects/demo",
-      sourcePath: "/media/a.mp4",
+      projectRoot: project.root,
+      sourcePath: source,
       mode: "copy",
     });
 
     expect(response.status).toBe(200);
 
-    const opened = await projects.open({ root: "/projects/demo" });
-    const expectedRevision = await computeMediaRevision({
-      mediaPath: "/projects/demo/assets/a.mp4",
-      stat: async () => ({ size: 100, mtimeMs: 456 }),
-    });
-    expect((opened.body as { media?: unknown }).media).toEqual({
-      assetPath: "assets/a.mp4",
-      mediaRevision: expectedRevision,
-    });
+    const opened = await openProject(nodeFileSystem, project.root);
+    expect(opened.media?.assetPath).toMatch(/^assets\/sources\/[0-9a-f]{64}\.mp4$/);
+    expect((response.body as { project: unknown }).project).toEqual(opened);
+
+    const db = project.open();
+    try {
+      const active = db.activeSource();
+      expect(active?.durationSeconds).toBe(3);
+      expect(active?.hasVideo).toBe(true);
+      expect(active?.hasAudio).toBe(true);
+      expect(db.view().items).toHaveLength(1);
+    } finally {
+      db.close();
+    }
   });
 
-  it("returns 404 when the project does not exist", async () => {
+  it("reuses the source when the same bytes are imported twice", async () => {
+    const project = setupProject();
+    const source = writeMedia(tempParent(), "clip.mp4", "the same bytes");
+    const api = makeApi();
+
+    await api.import({ projectRoot: project.root, sourcePath: source, mode: "copy" });
+    const first = project.open();
+    const firstId = first.activeSource()?.id;
+    const firstSequence = first.view().sequenceId;
+    first.close();
+
+    await api.import({ projectRoot: project.root, sourcePath: source, mode: "copy" });
+
+    expect(readdirSync(path.join(project.root, "assets", "sources"))).toHaveLength(1);
+
+    const db = project.open();
+    try {
+      expect(db.activeSource()?.id).toBe(firstId);
+      expect(db.view().sequenceId).toBe(firstSequence);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("links a referenced file in place", async () => {
+    const project = setupProject();
+    const external = writeMedia(tempParent(), "linked.mp4", "linked bytes");
     const api = makeApi();
 
     const response = await api.import({
-      projectRoot: "/projects/missing",
-      sourcePath: "/media/a.mp4",
+      projectRoot: project.root,
+      sourcePath: external,
+      mode: "reference",
+    });
+
+    expect(response.status).toBe(200);
+    const opened = await openProject(nodeFileSystem, project.root);
+    expect(opened.media).toEqual({ externalPath: path.resolve(external) });
+    expect(readdirSync(path.join(project.root, "assets", "sources"))).toEqual([]);
+  });
+
+  it("returns 404 when the project does not exist", async () => {
+    const missing = tempParent();
+    const source = writeMedia(tempParent(), "clip.mp4", "clip bytes");
+    const api = makeApi();
+
+    const response = await api.import({
+      projectRoot: missing,
+      sourcePath: source,
       mode: "copy",
     });
 
     expect(response.status).toBe(404);
+    expect(readdirSync(missing)).toEqual([]);
   });
 });

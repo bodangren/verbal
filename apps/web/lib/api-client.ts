@@ -1,4 +1,6 @@
 import type { JobRecord, ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
+import type { SequenceView } from "@verbal/core/project-db";
+import type { Operation } from "@verbal/sequence";
 import type { CleanupProposal } from "@verbal/cleanup";
 import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose";
 import type { MediaInfo } from "@verbal/media";
@@ -75,6 +77,75 @@ export function saveTranscript(
   document: TranscriptDocument,
 ): Promise<TranscriptDocument> {
   return putJson<TranscriptDocument>("/api/transcript", { root, document });
+}
+
+/** The body of one operation request for POST /api/sequence/ops. */
+export type SequenceOperationRequest = {
+  root: string;
+  opId: string;
+  sequenceId: string;
+  expectedRevision: number;
+  op: Operation;
+};
+
+/** The codes a refused operation request can carry. */
+type OperationRefusalCode =
+  | "invalid-operation"
+  | "nothing-to-undo"
+  | "nothing-to-redo"
+  | "no-source";
+
+/** The result of one operation request; a 409 or a 422 comes back as a value. */
+export type SequenceOperationResult =
+  | { ok: true; view: SequenceView }
+  | { ok: false; status: 409; revision: number }
+  | { ok: false; status: 422; code: OperationRefusalCode; message: string };
+
+/** Reads the Edit view of the project at `root`. */
+export function getSequence(root: string): Promise<SequenceView> {
+  return request<SequenceView>(`/api/sequence?root=${encodeURIComponent(root)}`);
+}
+
+function bodyRecord(data: unknown): Record<string, unknown> {
+  return typeof data === "object" && data !== null ? (data as Record<string, unknown>) : {};
+}
+
+/**
+ * Applies one operation. A stale revision (409) or a refused operation (422)
+ * comes back as a result value, because the editor reacts to both. Any other
+ * failure throws, as the other helpers do.
+ */
+export async function postSequenceOperation(
+  body: SequenceOperationRequest,
+): Promise<SequenceOperationResult> {
+  const response = await fetch("/api/sequence/ops", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data: unknown = await response.json().catch(() => ({}));
+  const record = bodyRecord(data);
+
+  if (response.ok) {
+    return { ok: true, view: record as unknown as SequenceView };
+  }
+  if (response.status === 409) {
+    return {
+      ok: false,
+      status: 409,
+      revision: typeof record.revision === "number" ? record.revision : 0,
+    };
+  }
+  if (response.status === 422) {
+    return {
+      ok: false,
+      status: 422,
+      code: (typeof record.code === "string" ? record.code : "invalid-operation") as OperationRefusalCode,
+      message: typeof record.message === "string" ? record.message : "The operation was refused.",
+    };
+  }
+  const message = typeof record.error === "string" ? record.error : `HTTP ${response.status}`;
+  throw new Error(message);
 }
 
 export function getCleanup(root: string): Promise<{ proposals: CleanupProposal[] }> {

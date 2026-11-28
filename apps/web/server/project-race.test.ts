@@ -1,146 +1,71 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  computeMediaRevision,
-  nodeFileSystem,
-  openProject,
-  saveProject,
-  type FileSystem,
-  type JobKind,
-  type JobRecord,
-  type JobRegistry,
-} from "@verbal/core";
-import { createMediaApi } from "./media-api";
-import { createTakeApi } from "./take-api";
+import { afterEach, describe, expect, it } from "vitest";
+import { createProject, nodeFileSystem, openProject, saveProject } from "@verbal/core";
 
-const roots: string[] = [];
+const SCRATCH = process.env.TMPDIR ?? tmpdir();
+const parents: string[] = [];
 
-afterEach(async () => {
-  await Promise.all(roots.map((root) => rm(root, { recursive: true, force: true })));
-  roots.length = 0;
-});
-
-function delayingFs(delays: readonly number[]): FileSystem {
-  let index = 0;
-  const wait = async () => {
-    const ms = delays[index % delays.length] ?? 0;
-    index += 1;
-    await new Promise((resolve) => setTimeout(resolve, ms));
-  };
-  return {
-    async mkdir(p) {
-      await wait();
-      return nodeFileSystem.mkdir(p);
-    },
-    async readFile(p) {
-      await wait();
-      return nodeFileSystem.readFile(p);
-    },
-    async writeFileDurable(p, d) {
-      await wait();
-      return nodeFileSystem.writeFileDurable(p, d);
-    },
-    async rename(f, t) {
-      await wait();
-      return nodeFileSystem.rename(f, t);
-    },
-    async unlink(p) {
-      await wait();
-      return nodeFileSystem.unlink(p);
-    },
-  };
+function tempRoot(): string {
+  const parent = mkdtempSync(path.join(SCRATCH, "verbal-race-"));
+  parents.push(parent);
+  return path.join(parent, "demo");
 }
 
-describe("project media replacement races", () => {
-  it("an import and a take upload racing end with the newer reference and a matching revision", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "verbal-race-"));
-    roots.push(root);
-    await saveProject(nodeFileSystem, root, {
-      schemaVersion: 1,
-      id: "p1",
-      name: "Race",
-      createdAt: "2026-11-28T00:00:00.000Z",
-    });
+afterEach(() => {
+  for (const parent of parents.splice(0)) {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
 
-    const fs = delayingFs([4, 1, 8, 2, 6, 1]);
+describe("project races on project.db", () => {
+  it("concurrent creates leave one project and one already-exists refusal", async () => {
+    const root = tempRoot();
 
-    // The import holds the lock on its stat, so the take upload activation is
-    // queued behind it and becomes the newer reference.
-    let importStarted = false;
-    let releaseImport!: () => void;
-    const importGate = new Promise<void>((resolve) => {
-      releaseImport = resolve;
-    });
+    const [left, right] = await Promise.allSettled([
+      createProject(nodeFileSystem, root, { name: "Left", id: "p1" }),
+      createProject(nodeFileSystem, root, { name: "Right", id: "p2" }),
+    ]);
 
-    const mediaApi = createMediaApi({
-      fs,
-      importMedia: async () => ({
-        mode: "copy",
-        assetPath: "assets/imported.mp4",
-        absolutePath: path.join(root, "assets", "imported.mp4"),
-      }),
-      stat: async () => {
-        importStarted = true;
-        await importGate;
-        return { size: 111, mtimeMs: 222 };
-      },
-    });
-
-    const registry = {
-      create: async (kind: JobKind): Promise<JobRecord> => ({
-        id: "job-1",
-        kind,
-        status: "queued",
-        createdAt: "2026-11-28T00:00:00.000Z",
-        updatedAt: "2026-11-28T00:00:00.000Z",
-        progress: 0,
-        message: null,
-        result: null,
-        error: null,
-      }),
-    } as unknown as JobRegistry;
-
-    const takeApi = createTakeApi({
-      registry,
-      fs,
-      now: () => new Date("2026-11-28T00:00:00.000Z"),
-      runNormalize: async (input) => {
-        await input.onOutput?.(input.outputPath);
-      },
-      stat: async () => ({ size: 333, mtimeMs: 444 }),
-    });
-
-    const importing = mediaApi.import({
-      projectRoot: root,
-      sourcePath: "/media/source.mp4",
-      mode: "copy",
-    });
-    await vi.waitFor(() => expect(importStarted).toBe(true));
-
-    const uploading = takeApi.upload({
-      root,
-      takeId: "take-1",
-      durationSeconds: 2,
-      dataBase64: Buffer.from("recorded bytes").toString("base64"),
-    });
-    await expect(uploading).resolves.toMatchObject({ status: 202 });
-
-    releaseImport();
-    await importing;
-
-    // Wait for the queued take upload activation to settle.
-    await vi.waitFor(async () => {
-      const project = await openProject(nodeFileSystem, root);
-      expect(project.media?.assetPath).toBe("takes/take-1.mp4");
-    });
+    const fulfilled = [left, right].filter((outcome) => outcome.status === "fulfilled");
+    const rejected = [left, right].filter((outcome) => outcome.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    const refusal = rejected[0];
+    expect(refusal?.status).toBe("rejected");
+    expect(
+      refusal?.status === "rejected" &&
+        typeof refusal.reason === "object" &&
+        refusal.reason !== null &&
+        "code" in refusal.reason,
+    ).toBe(true);
 
     const project = await openProject(nodeFileSystem, root);
-    const expected = await computeMediaRevision({
-      mediaPath: path.join(root, "takes", "take-1.mp4"),
-      stat: async () => ({ size: 333, mtimeMs: 444 }),
-    });
-    expect(project.media?.mediaRevision).toBe(expected);
+    expect(["Left", "Right"]).toContain(project.name);
+  });
+
+  it("an open racing renames always reads a complete document", async () => {
+    const root = tempRoot();
+    const created = await createProject(nodeFileSystem, root, { name: "Demo", id: "p1" });
+
+    const renames = (async () => {
+      for (let n = 0; n < 25; n += 1) {
+        const project = await openProject(nodeFileSystem, root);
+        await saveProject(nodeFileSystem, root, {
+          ...project,
+          name: n % 2 === 0 ? "Even" : "Odd",
+        });
+      }
+    })();
+
+    const opens = Array.from({ length: 25 }, () => openProject(nodeFileSystem, root));
+    const [opened] = await Promise.all([Promise.all(opens), renames]).then(([docs]) => [docs]);
+    expect(opened).toHaveLength(25);
+
+    for (const document of opened ?? []) {
+      expect(document).toMatchObject({ id: created.id, createdAt: created.createdAt });
+      expect(["Demo", "Even", "Odd"]).toContain(document.name);
+    }
   });
 });

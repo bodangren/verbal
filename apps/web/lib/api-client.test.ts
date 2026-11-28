@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api-client";
+import type { SequenceOperationRequest } from "./api-client";
 
 function reply(body: unknown, status = 200) {
   return { ok: status < 400, status, json: async () => body };
@@ -263,5 +264,54 @@ describe("error mapping", () => {
     await expect(
       api.uploadTake({ root: "/p", takeId: "t", durationSeconds: 1, dataBase64: "x" }),
     ).rejects.toThrow("upload 500");
+  });
+});
+
+describe("sequence endpoints", () => {
+  const operationBody: SequenceOperationRequest = {
+    root: "/p/x",
+    opId: "0b9e6c1e-7f2a-4c3d-9e8f-1a2b3c4d5e6f",
+    sequenceId: "seq_1",
+    expectedRevision: 2,
+    op: { kind: "cut", targets: [{ itemId: "seq_1:c0", inSeconds: 0, outSeconds: 1 }] },
+  };
+
+  it("reads the sequence view", async () => {
+    fetchMock.mockResolvedValue(reply({ sequenceId: "seq_1", revision: 2 }));
+    const view = await api.getSequence("/p/x");
+    expect(lastCall()).toMatchObject({ url: "/api/sequence?root=%2Fp%2Fx", method: "GET" });
+    expect(view).toEqual({ sequenceId: "seq_1", revision: 2 });
+  });
+
+  it("posts an operation and returns the view on success", async () => {
+    fetchMock.mockResolvedValue(reply({ sequenceId: "seq_1", revision: 3 }));
+    const result = await api.postSequenceOperation(operationBody);
+    expect(lastCall()).toMatchObject({ url: "/api/sequence/ops", method: "POST" });
+    expect(JSON.parse(String(lastCall().body))).toEqual(operationBody);
+    expect(result).toEqual({ ok: true, view: { sequenceId: "seq_1", revision: 3 } });
+  });
+
+  it("returns a stale revision as a value", async () => {
+    fetchMock.mockResolvedValue(reply({ code: "stale-revision", revision: 4 }, 409));
+    const result = await api.postSequenceOperation(operationBody);
+    expect(result).toEqual({ ok: false, status: 409, revision: 4 });
+  });
+
+  it("returns a refused operation as a value", async () => {
+    fetchMock.mockResolvedValue(
+      reply({ code: "nothing-to-undo", message: "No edit is left to undo." }, 422),
+    );
+    const result = await api.postSequenceOperation(operationBody);
+    expect(result).toEqual({
+      ok: false,
+      status: 422,
+      code: "nothing-to-undo",
+      message: "No edit is left to undo.",
+    });
+  });
+
+  it("throws on other failures", async () => {
+    fetchMock.mockResolvedValue(reply({ error: "no project" }, 404));
+    await expect(api.postSequenceOperation(operationBody)).rejects.toThrow("no project");
   });
 });

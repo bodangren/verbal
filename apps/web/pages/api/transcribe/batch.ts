@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { nodeFileSystem, planBatch, projectPaths, type BatchProject } from "@verbal/core";
+import { planBatch, type BatchProject } from "@verbal/core";
+import { ProjectDb } from "@verbal/core/project-db";
 import { failure } from "../../../server/api-errors";
 import { createBatchProgressWriter } from "../../../server/batch-progress";
 import { runBatch } from "../../../server/batch-runner";
@@ -10,8 +11,13 @@ import { asRecord, requireAbsolutePath } from "../../../server/validation";
 
 async function hasTranscript(root: string): Promise<boolean> {
   try {
-    await nodeFileSystem.readFile(projectPaths(root).transcript);
-    return true;
+    const db = ProjectDb.open(root);
+    try {
+      const source = db.activeSource();
+      return source !== null && db.latestTranscript(source.id) !== null;
+    } finally {
+      db.close();
+    }
   } catch {
     return false;
   }

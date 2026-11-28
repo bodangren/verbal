@@ -1,11 +1,10 @@
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
-  computeMediaRevision,
   nodeFileSystem,
   openProject,
-  saveProject,
   type FileSystem,
   type JobKind,
   type JobRecord,
@@ -13,8 +12,25 @@ import {
 } from "@verbal/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NormalizeJobInput } from "./normalize-job";
-import { createTakeApi, normalizeTakeId, normalizedTakePath, uploadedTakePath } from "./take-api";
+import {
+  registerProjectMedia,
+  type MediaProbe,
+  type RegisterProjectMediaOptions,
+  type RegisterProjectMediaResult,
+} from "./project-sources";
+import { createTakeApi, normalizeTakeId, uploadedTakePath } from "./take-api";
 import { addTake, readTakes, takeMediaPath } from "./take-store";
+import { makeTestProject } from "./test-project";
+
+const SCRATCH = process.env.TMPDIR ?? os.tmpdir();
+const NOW = () => new Date("2026-11-23T10:00:00.000Z");
+const probe: MediaProbe = async () => ({ durationSeconds: 12, hasVideo: true, hasAudio: true });
+
+type RegisterFn = (
+  root: string,
+  mediaPath: string,
+  options: RegisterProjectMediaOptions,
+) => Promise<RegisterProjectMediaResult>;
 
 function jobRecord(id: string, kind: JobKind): JobRecord {
   return {
@@ -37,10 +53,9 @@ function jobRecord(id: string, kind: JobKind): JobRecord {
  */
 function createUploader(
   root: string,
-  opts: { fs?: FileSystem; statValue?: { size: number; mtimeMs: number } } = {},
+  opts: { fs?: FileSystem; register?: RegisterFn } = {},
 ) {
   const fs = opts.fs ?? nodeFileSystem;
-  const statValue = opts.statValue ?? { size: 111, mtimeMs: 111 };
   const normalizes: Promise<void>[] = [];
   const errors: unknown[] = [];
   let jobCount = 0;
@@ -50,9 +65,10 @@ function createUploader(
     registry: {
       create: async (kind: JobKind) => jobRecord(`job-${++jobCount}`, kind),
     } as unknown as JobRegistry,
-    now: () => new Date("2026-11-23T10:00:00.000Z"),
+    now: NOW,
     fs,
-    stat: async () => statValue,
+    probe,
+    register: opts.register,
     runNormalize: async (input) => {
       const task = (async () => {
         uploadCount += 1;
@@ -90,40 +106,29 @@ afterEach(async () => {
   roots.length = 0;
 });
 
+async function freshProject(): Promise<string> {
+  const parent = await mkdtemp(path.join(SCRATCH, "verbal-take-api-"));
+  roots.push(parent);
+  return makeTestProject({ parent, name: "Take" }).root;
+}
+
 async function setup() {
-  const root = await mkdtemp(path.join(os.tmpdir(), "verbal-take-api-"));
-  roots.push(root);
-  await saveProject(nodeFileSystem, root, {
-    schemaVersion: 1,
-    id: "project-1",
-    name: "Take",
-    createdAt: "2026-11-23T09:00:00.000Z",
-  });
+  const root = await freshProject();
 
   const normalized: NormalizeJobInput[] = [];
   const registry = {
-    create: async (kind: JobKind): Promise<JobRecord> => ({
-      id: "job-1",
-      kind,
-      status: "queued",
-      createdAt: "2026-11-23T10:00:00.000Z",
-      updatedAt: "2026-11-23T10:00:00.000Z",
-      progress: 0,
-      message: null,
-      result: null,
-      error: null,
-    }),
+    create: async (kind: JobKind): Promise<JobRecord> => jobRecord("job-1", kind),
   } as unknown as JobRegistry;
 
   const api = createTakeApi({
     registry,
-    now: () => new Date("2026-11-23T10:00:00.000Z"),
+    now: NOW,
+    probe,
     runNormalize: async (input) => {
       normalized.push(input);
       await writeFile(input.outputPath, "normalized bytes");
       await input.onOutput?.(input.outputPath);
     },
-    stat: async () => ({ size: 123, mtimeMs: 456 }),
   });
 
   return { root, api, normalized };
@@ -136,7 +141,7 @@ describe("take api", () => {
     expect(await api.list({ root })).toEqual({ status: 200, body: { takes: [] } });
   });
 
-  it("stores and activates an uploaded take", async () => {
+  it("stores and activates an uploaded take as a source", async () => {
     const { api, root, normalized } = await setup();
 
     const response = await api.upload({
@@ -160,13 +165,9 @@ describe("take api", () => {
         durationSeconds: 12,
       },
     ]);
-    const expectedRevision = await computeMediaRevision({
-      mediaPath: normalizedTakePath(root, "take-1"),
-      stat: async () => ({ size: 123, mtimeMs: 456 }),
-    });
+    const hash = createHash("sha256").update("normalized bytes").digest("hex");
     expect((await openProject(nodeFileSystem, root)).media).toEqual({
-      assetPath: "takes/take-1.mp4",
-      mediaRevision: expectedRevision,
+      assetPath: `assets/sources/${hash}.mp4`,
     });
     await expect(readFile(uploadedTakePath(root, "take-1"))).rejects.toMatchObject({
       code: "ENOENT",
@@ -215,17 +216,7 @@ describe("take api", () => {
 
   it("writes the decoded recording to a temporary file before the rename", async () => {
     const registry = {
-      create: async (kind: JobKind): Promise<JobRecord> => ({
-        id: "job-2",
-        kind,
-        status: "queued",
-        createdAt: "2026-11-23T10:00:00.000Z",
-        updatedAt: "2026-11-23T10:00:00.000Z",
-        progress: 0,
-        message: null,
-        result: null,
-        error: null,
-      }),
+      create: async (kind: JobKind): Promise<JobRecord> => jobRecord("job-2", kind),
     } as unknown as JobRegistry;
     const { root } = await setup();
     const bytes = Buffer.alloc(5 * 1024 * 1024 + 7, 0x5a);
@@ -259,15 +250,8 @@ describe("take api", () => {
     expect(() => normalizeTakeId("UPPER")).toThrow(/slug/);
   });
 
-  it("leaves the old take and manifest intact when the project save fails", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "verbal-take-api-fail-"));
-    roots.push(root);
-    await saveProject(nodeFileSystem, root, {
-      schemaVersion: 1,
-      id: "project-1",
-      name: "Take",
-      createdAt: "2026-11-23T09:00:00.000Z",
-    });
+  it("leaves the old take and manifest intact when the source registration fails", async () => {
+    const root = await freshProject();
     await mkdir(path.join(root, "takes"), { recursive: true });
     await writeFile(path.join(root, "takes", "take-1.mp4"), "old take bytes");
     await addTake(nodeFileSystem, root, {
@@ -277,25 +261,17 @@ describe("take api", () => {
       durationSeconds: 12,
     });
 
-    const failingFs: FileSystem = {
-      ...nodeFileSystem,
-      async rename(from: string, to: string) {
-        if (to.endsWith("project.json")) {
-          throw new Error("save failed");
-        }
-        return nodeFileSystem.rename(from, to);
-      },
-    };
-
-    const normalizes: Promise<void>[] = [];
     let normalizeError: unknown;
+    const normalizes: Promise<void>[] = [];
     const api = createTakeApi({
       registry: {
         create: async (kind: JobKind) => jobRecord("job-2", kind),
       } as unknown as JobRegistry,
-      now: () => new Date("2026-11-23T10:00:00.000Z"),
-      fs: failingFs,
-      stat: async () => ({ size: 123, mtimeMs: 456 }),
+      now: NOW,
+      probe,
+      register: async () => {
+        throw new Error("save failed");
+      },
       runNormalize: async (input) => {
         const task = (async () => {
           await writeFile(input.outputPath, "new take bytes");
@@ -335,14 +311,7 @@ describe("take api", () => {
   });
 
   it("a re-upload lands the new bytes at the canonical path and leaves no temporary", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "verbal-take-api-reup-"));
-    roots.push(root);
-    await saveProject(nodeFileSystem, root, {
-      schemaVersion: 1,
-      id: "project-1",
-      name: "Take",
-      createdAt: "2026-11-23T09:00:00.000Z",
-    });
+    const root = await freshProject();
 
     const uploader = createUploader(root);
     await uploader.upload("take-1", 12);
@@ -362,17 +331,11 @@ describe("take api", () => {
     expect(takes).toHaveLength(1);
     expect(takes[0]?.fileName).toBe("take-1.mp4");
     expect(takes[0]?.durationSeconds).toBe(20);
+    expect((await readdir(path.join(root, "assets", "sources"))).sort()).toHaveLength(2);
   });
 
-  it("keeps the old canonical bytes until the save commits", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "verbal-take-api-gate-"));
-    roots.push(root);
-    await saveProject(nodeFileSystem, root, {
-      schemaVersion: 1,
-      id: "project-1",
-      name: "Take",
-      createdAt: "2026-11-23T09:00:00.000Z",
-    });
+  it("keeps the old canonical bytes until the source registration commits", async () => {
+    const root = await freshProject();
     await mkdir(path.join(root, "takes"), { recursive: true });
     await writeFile(path.join(root, "takes", "take-1.mp4"), "old bytes");
     await addTake(nodeFileSystem, root, {
@@ -382,20 +345,15 @@ describe("take api", () => {
       durationSeconds: 12,
     });
 
-    let releaseSave!: () => void;
-    const saveGate = new Promise<void>((resolve) => {
-      releaseSave = resolve;
+    let releaseRegistration!: () => void;
+    let registrationStarted = false;
+    const registrationGate = new Promise<void>((resolve) => {
+      releaseRegistration = resolve;
     });
-    let saveStarted = false;
-    const gatedFs: FileSystem = {
-      ...nodeFileSystem,
-      async rename(from: string, to: string) {
-        if (to.endsWith("project.json")) {
-          saveStarted = true;
-          await saveGate;
-        }
-        return nodeFileSystem.rename(from, to);
-      },
+    const gatedRegister: RegisterFn = async (projectRoot, mediaPath, options) => {
+      registrationStarted = true;
+      await registrationGate;
+      return registerProjectMedia(projectRoot, mediaPath, options);
     };
 
     const normalizes: Promise<void>[] = [];
@@ -403,9 +361,9 @@ describe("take api", () => {
       registry: {
         create: async (kind: JobKind) => jobRecord("job-2", kind),
       } as unknown as JobRegistry,
-      now: () => new Date("2026-11-23T10:00:00.000Z"),
-      fs: gatedFs,
-      stat: async () => ({ size: 222, mtimeMs: 222 }),
+      now: NOW,
+      probe,
+      register: gatedRegister,
       runNormalize: async (input) => {
         const task = (async () => {
           await writeFile(input.outputPath, "new bytes");
@@ -424,10 +382,10 @@ describe("take api", () => {
     });
     expect(response.status).toBe(202);
 
-    await vi.waitFor(() => expect(saveStarted).toBe(true));
+    await vi.waitFor(() => expect(registrationStarted).toBe(true));
     expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("old bytes");
 
-    releaseSave();
+    releaseRegistration();
     await Promise.all(normalizes);
 
     expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("new bytes");
@@ -437,14 +395,7 @@ describe("take api", () => {
   });
 
   it("a failing final rename keeps the old bytes, removes the temporary, and fails the job", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "verbal-take-api-renf-"));
-    roots.push(root);
-    await saveProject(nodeFileSystem, root, {
-      schemaVersion: 1,
-      id: "project-1",
-      name: "Take",
-      createdAt: "2026-11-23T09:00:00.000Z",
-    });
+    const root = await freshProject();
     await mkdir(path.join(root, "takes"), { recursive: true });
     await writeFile(path.join(root, "takes", "take-1.mp4"), "old bytes");
     await addTake(nodeFileSystem, root, {
@@ -476,14 +427,7 @@ describe("take api", () => {
   });
 
   it("a consumer resolving takeMediaPath after a re-upload finds the new file", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "verbal-take-api-consumer-"));
-    roots.push(root);
-    await saveProject(nodeFileSystem, root, {
-      schemaVersion: 1,
-      id: "project-1",
-      name: "Take",
-      createdAt: "2026-11-23T09:00:00.000Z",
-    });
+    const root = await freshProject();
 
     const uploader = createUploader(root);
     await uploader.upload("take-1", 12);

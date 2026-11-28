@@ -1,17 +1,19 @@
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import handler from "../pages/api/media/file";
-import { createFakeFileSystem } from "./test-support";
 import {
   createMediaFileApi,
   mimeTypeFor,
   planMediaResponse,
   type MediaFileDeps,
 } from "./media-file";
+import { makeTestProject, type TestProject } from "./test-project";
 
 describe("mimeTypeFor", () => {
   it("maps the container extensions the app imports", () => {
@@ -114,20 +116,20 @@ describe("planMediaResponse", () => {
   });
 });
 
-/** A project document as stored on disk, with optional media. */
-function projectDocument(media?: { assetPath?: string; externalPath?: string }) {
-  return JSON.stringify({
-    schemaVersion: 1,
-    id: "p1",
-    name: "Demo",
-    createdAt: "2026-11-21T00:00:00.000Z",
-    ...(media === undefined ? {} : { media }),
-  });
+const SCRATCH = process.env.TMPDIR ?? tmpdir();
+const projects: TestProject[] = [];
+
+function newProject(options: Parameters<typeof makeTestProject>[0] = {}): TestProject {
+  const project = makeTestProject(options);
+  projects.push(project);
+  return project;
 }
 
-describe("media file resolution", () => {
-  const root = path.join(path.sep, "tmp", "project");
+afterEach(() => {
+  for (const project of projects.splice(0)) project.cleanup();
+});
 
+describe("media file resolution", () => {
   function makeApi(overrides: Partial<MediaFileDeps> = {}) {
     return createMediaFileApi({
       statSize: async () => 4242,
@@ -135,39 +137,37 @@ describe("media file resolution", () => {
     });
   }
 
-  function fakeProject(contents: string | null) {
-    const fs = createFakeFileSystem();
-    if (contents !== null) {
-      fs.files.set(path.join(root, "project.json"), contents);
-    }
-    return fs;
-  }
+  it("resolves the copied source inside the project", async () => {
+    const project = newProject({ media: { fileName: "take.mp4", bytes: "media bytes" } });
+    const hash = createHash("sha256").update("media bytes").digest("hex");
 
-  it("resolves the copied asset inside the project", async () => {
-    const fs = fakeProject(projectDocument({ assetPath: "assets/take.mp4" }));
+    const file = await makeApi().resolve(project.root);
 
-    const file = await makeApi({ fs }).resolve(root);
-
-    expect(file.path).toBe(path.join(root, "assets", "take.mp4"));
+    expect(file.path).toBe(path.join(project.root, "assets", "sources", `${hash}.mp4`));
     expect(file.size).toBe(4242);
   });
 
   it("reports a project without media as not found", async () => {
-    await expect(makeApi({ fs: fakeProject(projectDocument()) }).resolve(root)).rejects.toThrow(
-      /no media/i,
-    );
+    const project = newProject();
+
+    await expect(makeApi().resolve(project.root)).rejects.toThrow(/no media/i);
   });
 
   it("reports a missing project as not found", async () => {
-    await expect(makeApi({ fs: fakeProject(null) }).resolve(root)).rejects.toThrow(/no project/i);
+    const empty = await mkdtemp(path.join(SCRATCH, "verbal-media-empty-"));
+    await rm(empty, { recursive: true, force: true });
+
+    await expect(makeApi().resolve(empty)).rejects.toThrow(/no project/i);
   });
 
   it("reports a missing file as not found", async () => {
-    const fs = fakeProject(projectDocument({ assetPath: "assets/take.mp4" }));
+    const project = newProject({ media: { fileName: "take.mp4", bytes: "media bytes" } });
+    if (project.mediaPath === null) throw new Error("the fixture wrote no media");
+    rmSync(project.mediaPath);
     const missing = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
 
     await expect(
-      makeApi({ fs, statSize: async () => Promise.reject(missing) }).resolve(root),
+      makeApi({ statSize: async () => Promise.reject(missing) }).resolve(project.root),
     ).rejects.toThrow(/no media file/i);
   });
 });
@@ -177,12 +177,11 @@ describe("media file route", () => {
   let server: ReturnType<typeof createServer>;
   let base = "";
   const BYTES = Buffer.from(Array.from({ length: 1000 }, (_unused, index) => index % 251));
+  let routeProject: TestProject;
 
   beforeAll(async () => {
-    root = await mkdtemp(path.join(tmpdir(), "verbal-media-"));
-    await mkdir(path.join(root, "assets"), { recursive: true });
-    await writeFile(path.join(root, "project.json"), projectDocument({ assetPath: "assets/take.mp4" }));
-    await writeFile(path.join(root, "assets", "take.mp4"), BYTES);
+    routeProject = makeTestProject({ media: { fileName: "take.mp4", bytes: BYTES } });
+    root = routeProject.root;
 
     server = createServer((request, response) => {
       void handler(request, response);
@@ -194,7 +193,7 @@ describe("media file route", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    routeProject.cleanup();
   });
 
   it("serves the whole file with the right headers", async () => {
@@ -258,9 +257,8 @@ describe("media file route", () => {
   });
 
   it("reports a project with no media as 404", async () => {
-    const empty = await mkdtemp(path.join(tmpdir(), "verbal-empty-"));
-    const response = await fetch(`${base}/api/media/file?root=${encodeURIComponent(empty)}`);
+    const empty = newProject();
+    const response = await fetch(`${base}/api/media/file?root=${encodeURIComponent(empty.root)}`);
     expect(response.status).toBe(404);
-    await rm(empty, { recursive: true, force: true });
   });
 });

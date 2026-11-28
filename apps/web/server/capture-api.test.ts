@@ -1,219 +1,235 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { rename, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   JobRegistry,
-  computeMediaRevision,
   createMemoryJobStore,
-  createProject,
+  nodeFileSystem,
+  openProject,
 } from "@verbal/core";
 import { startCapture } from "./capture-api";
 import { runCaptureJob, type CaptureJobInput, type CaptureSpawner } from "./capture-job";
-import { createFakeFileSystem } from "./test-support";
+import { registerProjectMedia, type RegisterProjectMediaOptions } from "./project-sources";
+import { makeTestProject, type TestProject } from "./test-project";
 
 const now = () => new Date("2026-11-20T00:00:00.000Z");
-const stat = async () => ({ size: 123, mtimeMs: 456 });
+const probe = async () => ({ durationSeconds: 5, hasVideo: true, hasAudio: true });
+const SCRATCH = process.env.TMPDIR ?? os.tmpdir();
 
-async function setup() {
-  const fs = createFakeFileSystem();
-  const root = "/projects/demo";
-  await createProject(fs, root, { name: "Demo", id: "p1" });
+const projects: TestProject[] = [];
+const parents: string[] = [];
+
+async function createSetup(): Promise<{ project: TestProject; registry: JobRegistry }> {
+  const parent = mkdtempSync(path.join(SCRATCH, "verbal-capture-"));
+  parents.push(parent);
+  const project = makeTestProject({ parent });
+  projects.push(project);
   const registry = await JobRegistry.open(createMemoryJobStore(), now);
-  return { fs, root, registry };
+  return { project, registry };
 }
+
+function emptyDirectory(): string {
+  const parent = mkdtempSync(path.join(SCRATCH, "verbal-capture-empty-"));
+  parents.push(parent);
+  return parent;
+}
+
+/** A spawner that writes bytes to the partial path FFmpeg would fill. */
+function writingSpawn(bytes = "capture bytes"): CaptureSpawner {
+  return vi.fn(async (_file: string, args: readonly string[]) => {
+    const output = args[args.length - 1];
+    if (output === undefined) throw new Error("no output path in the capture args");
+    writeFileSync(output, bytes);
+  });
+}
+
+function jobRunner(registry: JobRegistry, spawn: CaptureSpawner) {
+  return (_jobId: string, input: CaptureJobInput): Promise<void> =>
+    runCaptureJob(
+      {
+        registry,
+        spawn,
+        unlink: async (file) => {
+          await rm(file, { force: true });
+        },
+        rename,
+      },
+      input,
+    );
+}
+
+function draftFiles(root: string): string[] {
+  try {
+    return readdirSync(path.join(root, "assets")).filter((name) => name.endsWith(".mp4"));
+  } catch {
+    return [];
+  }
+}
+
+afterEach(() => {
+  for (const project of projects.splice(0)) project.cleanup();
+  for (const parent of parents.splice(0)) rmSync(parent, { recursive: true, force: true });
+});
 
 describe("startCapture", () => {
   it("starts a capture job", async () => {
-    const { fs, root, registry } = await setup();
-    const runCapture = vi.fn(async (jobId: string, input: CaptureJobInput) => {
-      await registry.start(jobId);
-      await registry.complete(jobId, { outputPath: input.request.outputPath });
-    });
+    const { project, registry } = await createSetup();
 
     const response = await startCapture(
-      { fs, registry, now, runCapture, stat },
-      { projectRoot: root, durationSeconds: 5 },
+      { fs: nodeFileSystem, registry, now, probe, runCapture: jobRunner(registry, writingSpawn()) },
+      { projectRoot: project.root, durationSeconds: 5 },
     );
 
     expect(response.status).toBe(202);
     expect(response.body).toMatchObject({ kind: "capture" });
+
+    const jobId = (response.body as { id: string }).id;
+    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"));
   });
 
-  it("records the captured file as the project media with a fresh revision", async () => {
-    const { fs, root, registry } = await setup();
-    const spawn: CaptureSpawner = vi.fn(async () => undefined);
+  it("records the captured file as a new active source", async () => {
+    const { project, registry } = await createSetup();
 
     const response = await startCapture(
       {
-        fs,
+        fs: nodeFileSystem,
         registry,
         now,
-        stat,
-        runCapture: (_jobId, input) =>
-          runCaptureJob(
-            {
-              registry,
-              spawn,
-              unlink: vi.fn(async () => undefined),
-              rename: vi.fn(async () => undefined),
-            },
-            input,
-          ),
+        probe,
+        runCapture: jobRunner(registry, writingSpawn("captured bytes")),
       },
-      { projectRoot: root, durationSeconds: 5 },
+      { projectRoot: project.root, durationSeconds: 5 },
     );
 
     const jobId = (response.body as { id: string }).id;
     await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"));
 
-    const project = JSON.parse(fs.files.get("/projects/demo/project.json") ?? "{}") as {
-      media?: { assetPath?: string; mediaRevision?: string };
-    };
-    expect(project.media?.assetPath).toMatch(/^assets\/capture-.*\.mp4$/);
-    const mediaPath = path.join("/projects/demo", project.media?.assetPath ?? "");
-    expect(project.media?.mediaRevision).toBe(
-      await computeMediaRevision({ mediaPath, stat }),
-    );
+    const opened = await openProject(nodeFileSystem, project.root);
+    expect(opened.media?.assetPath).toMatch(/^assets\/sources\/[0-9a-f]{64}\.mp4$/);
+
+    const db = project.open();
+    try {
+      const active = db.activeSource();
+      expect(active?.mode).toBe("copy");
+      expect(active?.durationSeconds).toBe(5);
+      expect(db.view().items).toHaveLength(1);
+    } finally {
+      db.close();
+    }
   });
 
-  it("marks the job done only after the project save completed", async () => {
-    const { fs, root, registry } = await setup();
-    const spawn: CaptureSpawner = vi.fn(async () => undefined);
+  it("marks the job done only after the source registration completed", async () => {
+    const { project, registry } = await createSetup();
 
-    let releaseStat!: () => void;
-    let statStarted = false;
+    let releaseRegistration!: () => void;
+    let registrationStarted = false;
     const gate = new Promise<void>((resolve) => {
-      releaseStat = resolve;
+      releaseRegistration = resolve;
     });
-    const slowStat = vi.fn(async () => {
-      statStarted = true;
+    const gatedRegister = async (
+      root: string,
+      mediaPath: string,
+      options: RegisterProjectMediaOptions,
+    ) => {
+      registrationStarted = true;
       await gate;
-      return { size: 123, mtimeMs: 456 };
-    });
+      return registerProjectMedia(root, mediaPath, options);
+    };
 
     const response = await startCapture(
       {
-        fs,
+        fs: nodeFileSystem,
         registry,
         now,
-        stat: slowStat,
-        runCapture: (_jobId, input) =>
-          runCaptureJob(
-            {
-              registry,
-              spawn,
-              unlink: vi.fn(async () => undefined),
-              rename: vi.fn(async () => undefined),
-            },
-            input,
-          ),
+        probe,
+        register: gatedRegister,
+        runCapture: jobRunner(registry, writingSpawn()),
       },
-      { projectRoot: root, durationSeconds: 5 },
+      { projectRoot: project.root, durationSeconds: 5 },
     );
 
     const jobId = (response.body as { id: string }).id;
-    await vi.waitFor(() => expect(statStarted).toBe(true));
+    await vi.waitFor(() => expect(registrationStarted).toBe(true));
     expect(registry.get(jobId)?.status).toBe("running");
 
-    releaseStat();
+    releaseRegistration();
     await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"));
 
-    const project = JSON.parse(fs.files.get("/projects/demo/project.json") ?? "{}") as {
-      media?: { assetPath?: string };
-    };
-    expect(project.media?.assetPath).toMatch(/^assets\/capture-.*\.mp4$/);
+    const opened = await openProject(nodeFileSystem, project.root);
+    expect(opened.media?.assetPath).toMatch(/^assets\/sources\/[0-9a-f]{64}\.mp4$/);
   });
 
-  it("a cancel during the project save is rejected and the job ends done with the file kept", async () => {
-    const { fs, root, registry } = await setup();
-    const spawn: CaptureSpawner = vi.fn(async () => undefined);
-    const unlink = vi.fn(async () => undefined);
+  it("a cancel during the source registration is rejected and the job ends done", async () => {
+    const { project, registry } = await createSetup();
 
-    let releaseSave!: () => void;
-    let saveStarted = false;
+    let releaseRegistration!: () => void;
+    let registrationStarted = false;
     const gate = new Promise<void>((resolve) => {
-      releaseSave = resolve;
+      releaseRegistration = resolve;
     });
-    const slowStat = vi.fn(async () => {
-      saveStarted = true;
+    const gatedRegister = async (
+      root: string,
+      mediaPath: string,
+      options: RegisterProjectMediaOptions,
+    ) => {
+      registrationStarted = true;
       await gate;
-      return { size: 123, mtimeMs: 456 };
-    });
+      return registerProjectMedia(root, mediaPath, options);
+    };
 
     const response = await startCapture(
       {
-        fs,
+        fs: nodeFileSystem,
         registry,
         now,
-        stat: slowStat,
-        runCapture: (_jobId, input) =>
-          runCaptureJob(
-            {
-              registry,
-              spawn,
-              unlink,
-              rename: vi.fn(async () => undefined),
-            },
-            input,
-          ),
+        probe,
+        register: gatedRegister,
+        runCapture: jobRunner(registry, writingSpawn()),
       },
-      { projectRoot: root, durationSeconds: 5 },
+      { projectRoot: project.root, durationSeconds: 5 },
     );
 
     const jobId = (response.body as { id: string }).id;
-    await vi.waitFor(() => expect(saveStarted).toBe(true));
+    await vi.waitFor(() => expect(registrationStarted).toBe(true));
 
-    // The save runs inside the publication boundary, so a cancel is rejected.
     await expect(registry.cancel(jobId)).rejects.toMatchObject({ code: "publishing" });
     expect(registry.get(jobId)?.status).toBe("running");
 
-    releaseSave();
+    releaseRegistration();
     await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"));
-
-    expect(unlink).not.toHaveBeenCalled();
-    const project = JSON.parse(fs.files.get("/projects/demo/project.json") ?? "{}") as {
-      media?: { assetPath?: string };
-    };
-    expect(project.media?.assetPath).toMatch(/^assets\/capture-.*\.mp4$/);
   });
 
-  it("fails the job when the project save fails and removes the published file", async () => {
-    const { fs, root, registry } = await setup();
-    const spawn: CaptureSpawner = vi.fn(async () => undefined);
-    const unlink = vi.fn(async () => undefined);
-    const failingStat = vi.fn(async () => {
-      throw new Error("disk full");
-    });
+  it("fails the job when the source registration fails and removes the published file", async () => {
+    const { project, registry } = await createSetup();
 
     const response = await startCapture(
       {
-        fs,
+        fs: nodeFileSystem,
         registry,
         now,
-        stat: failingStat,
-        runCapture: (_jobId, input) =>
-          runCaptureJob(
-            {
-              registry,
-              spawn,
-              unlink,
-              rename: vi.fn(async () => undefined),
-            },
-            input,
-          ),
+        probe,
+        register: async () => {
+          throw new Error("disk full");
+        },
+        runCapture: jobRunner(registry, writingSpawn()),
       },
-      { projectRoot: root, durationSeconds: 5 },
+      { projectRoot: project.root, durationSeconds: 5 },
     );
 
     const jobId = (response.body as { id: string }).id;
     await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("failed"));
     expect(registry.get(jobId)?.error).toContain("disk full");
     expect(registry.get(jobId)?.error).toContain("removed");
-    expect(unlink).toHaveBeenCalledWith(expect.stringMatching(/assets\/capture-.*\.mp4$/));
-    expect(fs.files.has("/projects/demo/project.json")).toBe(true);
+    expect(draftFiles(project.root)).toEqual([]);
+
+    const opened = await openProject(nodeFileSystem, project.root);
+    expect(opened.media).toBeUndefined();
   });
 
   it("passes a plain-JSON capture request with no onOutput callback", async () => {
-    const { fs, root, registry } = await setup();
+    const { project, registry } = await createSetup();
     const requests: unknown[] = [];
     const runCapture = vi.fn(async (jobId: string, input: CaptureJobInput) => {
       requests.push(input.request);
@@ -222,8 +238,8 @@ describe("startCapture", () => {
     });
 
     await startCapture(
-      { fs, registry, now, stat, runCapture },
-      { projectRoot: root, durationSeconds: 5 },
+      { fs: nodeFileSystem, registry, now, probe, runCapture },
+      { projectRoot: project.root, durationSeconds: 5 },
     );
 
     expect(requests).toHaveLength(1);
@@ -234,24 +250,24 @@ describe("startCapture", () => {
   });
 
   it("rejects a missing duration", async () => {
-    const { fs, root, registry } = await setup();
+    const { project, registry } = await createSetup();
     const runCapture = vi.fn(async () => undefined);
 
     const response = await startCapture(
-      { fs, registry, now, runCapture, stat },
-      { projectRoot: root },
+      { fs: nodeFileSystem, registry, now, probe, runCapture },
+      { projectRoot: project.root },
     );
 
     expect(response.status).toBe(400);
   });
 
   it("rejects an unknown project", async () => {
-    const { fs, registry } = await setup();
+    const { registry } = await createSetup();
     const runCapture = vi.fn(async () => undefined);
 
     const response = await startCapture(
-      { fs, registry, now, runCapture, stat },
-      { projectRoot: "/projects/missing", durationSeconds: 5 },
+      { fs: nodeFileSystem, registry, now, probe, runCapture },
+      { projectRoot: emptyDirectory(), durationSeconds: 5 },
     );
 
     expect(response.status).toBe(404);

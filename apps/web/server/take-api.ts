@@ -7,17 +7,20 @@ import {
   nodeFileSystem,
   openProject,
   ProjectError,
-  replaceProjectMedia,
-  saveProject,
   type FileSystem,
   type JobRegistry,
-  type MediaRevisionStat,
 } from "@verbal/core";
 import { failure } from "./api-errors";
 import { PayloadTooLargeError } from "./http";
 import type { ApiResponse } from "./jobs-api";
 import type { NormalizeJobInput } from "./normalize-job";
 import { withProjectLock } from "./project-lock";
+import {
+  registerProjectMedia,
+  type MediaProbe,
+  type RegisterProjectMediaOptions,
+  type RegisterProjectMediaResult,
+} from "./project-sources";
 import { addTakeUnlocked, readTakes, TAKES_DIR } from "./take-store";
 import { asRecord, requireAbsolutePath } from "./validation";
 
@@ -79,32 +82,35 @@ export function normalizedTakePath(root: string, takeId: string): string {
   return path.join(root, TAKES_DIR, `${takeId}.mp4`);
 }
 
+/** Dependencies of the take endpoints. */
 export type TakeApiDeps = {
   registry: JobRegistry;
   runNormalize: (input: NormalizeJobInput) => Promise<void>;
   fs?: FileSystem;
   now?: () => Date;
   maxUploadBytes?: number;
-  stat?: (path: string) => Promise<MediaRevisionStat>;
+  /** Overrides the source registration; tests inject a stub. */
+  register?: (
+    root: string,
+    mediaPath: string,
+    options: RegisterProjectMediaOptions,
+  ) => Promise<RegisterProjectMediaResult>;
+  /** Overrides ffprobe for the source summary; tests inject a stub. */
+  probe?: MediaProbe;
 };
 
 /**
  * Lists a project's takes and accepts one browser recording.
  *
  * The upload is written to a temporary `.upload` file, normalized to MP4, and
- * only then added to `takes.json` and made the project media. A failed
+ * only then copied into a new source and added to `takes.json`. A failed
  * normalize leaves neither a partial MP4 nor a manifest entry.
  */
 export function createTakeApi(overrides: TakeApiDeps) {
   const fs = overrides.fs ?? nodeFileSystem;
   const now = overrides.now ?? (() => new Date());
   const maxUploadBytes = overrides.maxUploadBytes ?? MAX_UPLOAD_BYTES;
-  const stat =
-    overrides.stat ??
-    (async (mediaPath: string) => {
-      const info = await nodeFs.stat(mediaPath);
-      return { size: info.size, mtimeMs: info.mtimeMs };
-    });
+  const register = overrides.register ?? registerProjectMedia;
 
   return {
     async list(input: unknown): Promise<ApiResponse> {
@@ -153,7 +159,7 @@ export function createTakeApi(overrides: TakeApiDeps) {
         const job = await overrides.registry.create("capture");
 
         // Normalize to a unique temporary name, then rename it over the
-        // canonical path only after the project and manifest saves succeed.
+        // canonical path only after the source and manifest saves succeed.
         const fileName = `${takeId}.mp4`;
         const canonicalPath = normalizedTakePath(root, takeId);
         const outputPath = path.join(root, TAKES_DIR, `${takeId}.${job.id}.mp4`);
@@ -167,14 +173,11 @@ export function createTakeApi(overrides: TakeApiDeps) {
             onOutput: async () => {
               try {
                 await withProjectLock(root, async () => {
-                  // Re-read inside the lock: the normalize ran since the fail-fast read.
-                  const current = await openProject(fs, root);
-                  const updated = await replaceProjectMedia(
-                    current,
-                    { assetPath: `takes/${fileName}` },
-                    { mediaPath: canonicalPath, stat: async () => stat(outputPath) },
-                  );
-                  await saveProject(fs, root, updated);
+                  await register(root, outputPath, {
+                    mode: "copy",
+                    probe: overrides.probe,
+                    locked: true,
+                  });
                   await addTakeUnlocked(fs, root, {
                     id: takeId,
                     fileName,

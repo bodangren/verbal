@@ -1,62 +1,27 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import handler from "../pages/api/transcribe/batch";
 import { setJobRegistry } from "./registry";
-
-function projectDocument(name: string) {
-  return JSON.stringify({
-    schemaVersion: 1,
-    id: name,
-    name,
-    createdAt: "2026-11-21T00:00:00.000Z",
-  });
-}
+import { makeTestProject, sampleWords, type TestProject } from "./test-project";
 
 describe("POST /api/transcribe/batch", () => {
-  let root = "";
-  let mediaFree = "";
-  let withTranscript = "";
+  let mediaFree: TestProject;
+  let withTranscript: TestProject;
   let server: ReturnType<typeof createServer>;
   let base = "";
   let registry: JobRegistry;
 
   beforeAll(async () => {
-    root = await mkdtemp(path.join(tmpdir(), "verbal-batch-"));
-    mediaFree = path.join(root, "no-media");
-    withTranscript = path.join(root, "transcribed");
-
-    const { mkdir } = await import("node:fs/promises");
-    for (const directory of [mediaFree, withTranscript]) {
-      await mkdir(directory, { recursive: true });
-      await writeFile(path.join(directory, "project.json"), projectDocument(path.basename(directory)));
-    }
-
+    mediaFree = makeTestProject({ name: "no-media" });
     // The transcribed project also needs media, or "no-media" would win over
     // "transcribed" and hide the reason this test exists for.
-    await writeFile(
-      path.join(withTranscript, "project.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        id: "transcribed",
-        name: "transcribed",
-        createdAt: "2026-11-21T00:00:00.000Z",
-        media: { externalPath: "/media/take.mp4" },
-      }),
-    );
-    await writeFile(
-      path.join(withTranscript, "transcript.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        words: [{ id: "w0", text: "hi", start: 0, end: 1 }],
-        segments: [{ id: "s0", wordIds: ["w0"] }],
-        removedWordIds: [],
-      }),
-    );
+    withTranscript = makeTestProject({
+      name: "transcribed",
+      media: { fileName: "take.mp4" },
+      words: sampleWords(["hi"]),
+    });
 
     server = createServer((request, response) => {
       void handler(request, response);
@@ -67,7 +32,8 @@ describe("POST /api/transcribe/batch", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    mediaFree.cleanup();
+    withTranscript.cleanup();
     setJobRegistry(undefined);
   });
 
@@ -95,7 +61,7 @@ describe("POST /api/transcribe/batch", () => {
     const response = await fetch(`${base}/api/transcribe/batch`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ roots: [mediaFree, withTranscript] }),
+      body: JSON.stringify({ roots: [mediaFree.root, withTranscript.root] }),
     });
 
     expect(response.status).toBe(202);
@@ -105,8 +71,8 @@ describe("POST /api/transcribe/batch", () => {
     };
 
     expect(body.plan.items).toEqual([
-      { root: mediaFree, action: "skip", reason: "no-media" },
-      { root: withTranscript, action: "skip", reason: "transcribed" },
+      { root: mediaFree.root, action: "skip", reason: "no-media" },
+      { root: withTranscript.root, action: "skip", reason: "transcribed" },
     ]);
 
     const finished = await waitForJob(body.job.id);
@@ -117,7 +83,7 @@ describe("POST /api/transcribe/batch", () => {
     const response = await fetch(`${base}/api/transcribe/batch`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ roots: [withTranscript, withTranscript] }),
+      body: JSON.stringify({ roots: [withTranscript.root, withTranscript.root] }),
     });
 
     const body = (await response.json()) as { plan: { items: unknown[] } };

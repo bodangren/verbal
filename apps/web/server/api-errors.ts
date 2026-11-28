@@ -15,6 +15,8 @@ export function statusFor(error: unknown): number {
     switch (error.code) {
       case "not-found":
         return 404;
+      case "old-project":
+        return 410;
       case "already-exists":
       case "unsupported-version":
         return 409;
@@ -55,5 +57,8 @@ export function statusFor(error: unknown): number {
 }
 
 export function failure(error: unknown): ApiResponse {
+  if (error instanceof ProjectError && error.code === "old-project") {
+    return { status: 410, body: { code: error.code, error: error.message } };
+  }
   return { status: statusFor(error), body: { error: messageOf(error) } };
 }

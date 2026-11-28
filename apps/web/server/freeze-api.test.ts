@@ -1,99 +1,120 @@
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createTranscript, removeWord, serializeTranscript } from "@verbal/core";
+import { OLD_PROJECT_MESSAGE } from "@verbal/core/project-db";
 import handler from "../pages/api/cleanup/freeze";
 import { createFreezeApi } from "./freeze-api";
-import { createFakeFileSystem } from "./test-support";
+import { makeTestProject, sampleWords, type TestProject } from "./test-project";
 
-const SPOKEN = [
-  { text: "keep", start: 0, end: 0.5 },
-  { text: "drop", start: 0.6, end: 1 },
-  { text: "tail", start: 1.5, end: 2 },
-];
+const WORDS = sampleWords(["keep", "drop", "tail"]);
 
-function projectDocument(media: Record<string, string> | undefined) {
-  return JSON.stringify({
-    schemaVersion: 1,
-    id: "p1",
-    name: "Freeze",
-    createdAt: "2026-11-21T00:00:00.000Z",
-    ...(media === undefined ? {} : { media }),
+type CutResult = { revision: number; opId: string; sequenceId: string };
+
+/** Cuts the middle word out of the first clip, so the freeze reads one edit. */
+function cutMiddleWord(project: TestProject, expectedRevision = 0): CutResult {
+  const db = project.open();
+  try {
+    const view = db.view();
+    const sequenceId = view.sequenceId;
+    const clip = view.items[0];
+    if (sequenceId === null || clip === undefined || clip.kind !== "clip") {
+      throw new Error("the test project has no clip");
+    }
+    const opId = randomUUID();
+    const outcome = db.applyOperation(
+      {
+        opId,
+        sequenceId,
+        expectedRevision,
+        op: { kind: "cut", targets: [{ itemId: clip.id, inSeconds: 0.6, outSeconds: 1 }] },
+      },
+      'cut "drop"',
+    );
+    if (outcome.status !== 200) {
+      throw new Error(`the cut was refused with status ${outcome.status}`);
+    }
+    return { revision: outcome.view.revision, opId, sequenceId };
+  } finally {
+    db.close();
+  }
+}
+
+function projectWithWords(): TestProject {
+  return makeTestProject({
+    media: { fileName: "take.mp4", durationSeconds: 3 },
+    words: WORDS,
   });
 }
 
-const ROOT = path.join(path.sep, "tmp", "verbal-freeze");
-
 describe("freeze service", () => {
-  function makeApi(input: { media?: Record<string, string>; transcript?: string | null } = {}) {
-    const fs = createFakeFileSystem();
-    fs.files.set(path.join(ROOT, "project.json"), projectDocument(input.media));
-    if (input.transcript !== null) {
-      fs.files.set(
-        path.join(ROOT, "transcript.json"),
-        input.transcript ?? serializeTranscript(createTranscript(SPOKEN)),
-      );
+  it("stores the freeze in project.db and never writes edit.json", async () => {
+    const project = projectWithWords();
+    try {
+      const { revision, opId, sequenceId } = cutMiddleWord(project);
+      expect(revision).toBe(1);
+
+      const result = await createFreezeApi().freeze(project.root);
+
+      expect(result.revision).toBe(1);
+      expect(result.master.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+      expect(result.master.cutList.kept).toEqual([
+        { start: 0, end: 0.6 },
+        { start: 1, end: 3 },
+      ]);
+      expect(result.master.anchorWords).toEqual([
+        { id: `w0@${sequenceId}:c0`, start: 0, end: 0.4 },
+        { id: expect.stringMatching(new RegExp(`^w2@${opId}:\\d+$`)), start: 0.6, end: 1 },
+      ]);
+      expect(result.master.masterDurationSeconds).toBe(2.6);
+      expect(existsSync(path.join(project.root, "edit.json"))).toBe(false);
+
+      const db = project.open();
+      try {
+        const stored = db.latestFreeze(sequenceId);
+        expect(stored).not.toBeNull();
+        expect(stored?.revision).toBe(1);
+        expect(stored?.fingerprint).toBe(result.master.fingerprint);
+        expect(stored?.cutlist).toEqual(result.master);
+      } finally {
+        db.close();
+      }
+    } finally {
+      project.cleanup();
     }
-
-    const api = createFreezeApi({
-      fs,
-      probeSeconds: async () => 3,
-    });
-
-    return { api, fs };
-  }
-
-  it("freezes the saved removals into a cut list and anchors, and persists it", async () => {
-    const saved = removeWord(createTranscript(SPOKEN), "w1");
-    const { api, fs } = makeApi({
-      media: { assetPath: "assets/take.mp4" },
-      transcript: serializeTranscript(saved),
-    });
-
-    const { master } = await api.freeze(ROOT);
-
-    expect(master.removedWordIds).toEqual(["w1"]);
-    expect(master.cutList.kept).toEqual([
-      { start: 0, end: 0.6 },
-      { start: 1, end: 3 },
-    ]);
-    expect(master.anchorWords.map((anchor) => anchor.id)).toEqual(["w0", "w2"]);
-    expect(master.fingerprint).toMatch(/^[0-9a-f]{64}$/);
-
-    const stored = JSON.parse((await fs.readFile(path.join(ROOT, "edit.json"))) as string) as {
-      frozen: { fingerprint: string };
-    };
-    expect(stored.frozen.fingerprint).toBe(master.fingerprint);
   });
 
-  it("reports a missing transcript and missing media as not found", async () => {
-    await expect(
-      makeApi({ media: { assetPath: "assets/take.mp4" }, transcript: null }).api.freeze(ROOT),
-    ).rejects.toThrow(/no transcript/i);
+  it("reports a project without an active source as no media", async () => {
+    const project = makeTestProject();
+    try {
+      await expect(createFreezeApi().freeze(project.root)).rejects.toThrow(/no media/i);
+    } finally {
+      project.cleanup();
+    }
+  });
 
-    await expect(makeApi({}).api.freeze(ROOT)).rejects.toThrow(/no media/i);
+  it("reports a project without a transcript as no transcript", async () => {
+    const project = makeTestProject({ media: { fileName: "take.mp4" } });
+    try {
+      await expect(createFreezeApi().freeze(project.root)).rejects.toThrow(/no transcript/i);
+    } finally {
+      project.cleanup();
+    }
   });
 });
 
 describe("POST /api/cleanup/freeze", () => {
-  let root = "";
+  let project: TestProject;
   let server: ReturnType<typeof createServer>;
   let base = "";
 
   beforeAll(async () => {
-    root = await mkdtemp(path.join(tmpdir(), "verbal-freeze-route-"));
-    await writeFile(
-      path.join(root, "project.json"),
-      projectDocument({ externalPath: "/media/take.mp4" }),
-    );
-    await writeFile(
-      path.join(root, "transcript.json"),
-      serializeTranscript(removeWord(createTranscript(SPOKEN), "w1")),
-    );
-
+    project = projectWithWords();
+    cutMiddleWord(project);
     server = createServer((request, response) => {
       void handler(request, response);
     });
@@ -103,68 +124,81 @@ describe("POST /api/cleanup/freeze", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    project.cleanup();
   });
 
-  it("freezes the project and reports the cut list and anchors", async () => {
-    const { execFileSync } = await import("node:child_process");
-
-    // The route probes with the real ffprobe, so the source must be real media.
-    const source = path.join(root, "assets", "take.mp4");
-    await mkdir(path.dirname(source), { recursive: true });
-    execFileSync(
-      "ffmpeg",
-      ["-y", "-f", "lavfi", "-i", "testsrc=size=64x36:rate=10", "-t", "2", "-pix_fmt", "yuv420p", source],
-      { stdio: "ignore" },
-    );
-    await writeFile(
-      path.join(root, "project.json"),
-      projectDocument({ assetPath: "assets/take.mp4" }),
-    );
-
-    const response = await fetch(`${base}/api/cleanup/freeze`, {
+  async function post(root: string): Promise<Response> {
+    return fetch(`${base}/api/cleanup/freeze`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ root }),
     });
+  }
+
+  it("freezes the project and reports the cut list, anchors and revision", async () => {
+    const response = await post(project.root);
 
     expect(response.status).toBe(200);
     const body = (await response.json()) as {
+      revision: number;
       master: { cutList: { kept: unknown[] }; anchorWords: unknown[]; fingerprint: string };
     };
-    expect(body.master.cutList.kept.length).toBeGreaterThan(0);
-    expect(body.master.anchorWords.length).toBeGreaterThan(0);
+    expect(body.revision).toBe(1);
+    expect(body.master.cutList.kept).toHaveLength(2);
+    expect(body.master.anchorWords).toHaveLength(2);
     expect(body.master.fingerprint).toHaveLength(64);
+    expect(existsSync(path.join(project.root, "edit.json"))).toBe(false);
   });
 
   it("rejects a relative root and another method", async () => {
-    const relative = await fetch(`${base}/api/cleanup/freeze`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ root: "relative/path" }),
-    });
+    const relative = await post("relative/path");
     expect(relative.status).toBe(400);
 
-    const get = await fetch(`${base}/api/cleanup/freeze?root=${encodeURIComponent(root)}`);
+    const get = await fetch(`${base}/api/cleanup/freeze?root=${encodeURIComponent(project.root)}`);
     expect(get.status).toBe(405);
   });
 
   it("reports a project without a transcript as 404", async () => {
-    const empty = await mkdtemp(path.join(tmpdir(), "verbal-freeze-empty-"));
-    await writeFile(path.join(empty, "project.json"), projectDocument(undefined));
-
-    const response = await fetch(`${base}/api/cleanup/freeze`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ root: empty }),
-    });
-
-    expect(response.status).toBe(404);
-    await rm(empty, { recursive: true, force: true });
+    const silent = makeTestProject({ media: { fileName: "take.mp4" } });
+    try {
+      const response = await post(silent.root);
+      expect(response.status).toBe(404);
+    } finally {
+      silent.cleanup();
+    }
   });
 
-  it("keeps the frozen metadata readable as JSON", async () => {
-    const file = await readFile(path.join(root, "edit.json"), "utf8").catch(() => null);
-    expect(file === null || file.endsWith("\n")).toBe(true);
+  it("reports a folder with no project as 404", async () => {
+    const empty = await mkdtemp(path.join(process.env.TMPDIR ?? os.tmpdir(), "verbal-freeze-"));
+    try {
+      const response = await post(empty);
+      expect(response.status).toBe(404);
+    } finally {
+      await rm(empty, { recursive: true, force: true });
+    }
+  });
+
+  it("reports an old project.json folder as 410 with the old-version message", async () => {
+    const old = await mkdtemp(path.join(process.env.TMPDIR ?? os.tmpdir(), "verbal-freeze-old-"));
+    try {
+      await writeFile(
+        path.join(old, "project.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          id: "p1",
+          name: "Old",
+          createdAt: "2026-11-21T00:00:00.000Z",
+        }),
+      );
+
+      const response = await post(old);
+
+      expect(response.status).toBe(410);
+      const body = (await response.json()) as { code: string; error: string };
+      expect(body.code).toBe("old-project");
+      expect(body.error).toBe(OLD_PROJECT_MESSAGE);
+    } finally {
+      await rm(old, { recursive: true, force: true });
+    }
   });
 });

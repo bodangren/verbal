@@ -1,11 +1,5 @@
-import {
-  ProjectError,
-  nodeFileSystem,
-  parseTranscript,
-  projectPaths,
-  type FileSystem,
-  type TranscriptDocument,
-} from "@verbal/core";
+import { ProjectError, type TranscriptDocument } from "@verbal/core";
+import { ProjectDb } from "@verbal/core/project-db";
 import {
   detectProposals,
   type AudioFix,
@@ -19,46 +13,40 @@ export type CleanupResult = {
 };
 
 export type CleanupApiDeps = {
-  fs: FileSystem;
+  /** Reads the adapter view of the active source. Null when there is no transcript. */
+  readTranscriptView: (root: string) => TranscriptDocument | null;
   detect: (transcript: TranscriptDocument) => CleanupProposal[];
 };
 
-function isNotFound(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "ENOENT"
-  );
+/** Reads the adapter view from the project store. */
+export function readProjectTranscriptView(root: string): TranscriptDocument | null {
+  const db = ProjectDb.open(root);
+  try {
+    return db.readTranscriptView();
+  } finally {
+    db.close();
+  }
 }
 
 /**
  * Proposals for the stored transcript of a project.
  *
- * Detection runs on request against the transcript on disk, so proposals track
- * the document instead of drifting from it as edits are saved.
+ * Detection runs on request against the current transcript view, so proposals
+ * track the sequence instead of drifting from it as edits are saved.
  */
 export function createCleanupApi(overrides: Partial<CleanupApiDeps> = {}) {
   const deps: CleanupApiDeps = {
-    fs: nodeFileSystem,
+    readTranscriptView: readProjectTranscriptView,
     detect: (transcript) => detectProposals(transcript),
     ...overrides,
   };
 
   return {
     async proposals(root: string): Promise<CleanupResult> {
-      let raw: string;
-
-      try {
-        raw = await deps.fs.readFile(projectPaths(root).transcript);
-      } catch (error) {
-        if (isNotFound(error)) {
-          throw new ProjectError("not-found", `no transcript at ${root}`);
-        }
-        throw error;
+      const transcript = deps.readTranscriptView(root);
+      if (transcript === null) {
+        throw new ProjectError("not-found", `no transcript at ${root}`);
       }
-
-      const transcript = parseTranscript(raw);
 
       return {
         proposals: deps.detect(transcript),

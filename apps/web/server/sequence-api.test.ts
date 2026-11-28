@@ -1,0 +1,493 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { OLD_PROJECT_MESSAGE, type SequenceView } from "@verbal/core/project-db";
+import type { Operation, Removed } from "@verbal/sequence";
+import opsHandler from "../pages/api/sequence/ops";
+import { SEQUENCE_BODY_LIMIT_BYTES, createSequenceApi, describeOperation } from "./sequence-api";
+import { makeTestProject, sampleWords, type TestProject } from "./test-project";
+
+const api = createSequenceApi();
+const WORDS = ["alpha", "beta", "gamma", "delta", "epsilon"];
+
+let project: TestProject;
+const extraFolders: string[] = [];
+
+beforeEach(() => {
+  project = makeTestProject({
+    media: { fileName: "clip.mp4", durationSeconds: 10 },
+    words: sampleWords(WORDS),
+  });
+});
+
+afterEach(() => {
+  project.cleanup();
+  while (extraFolders.length > 0) {
+    rmSync(extraFolders.pop()!, { recursive: true, force: true });
+  }
+});
+
+/** A folder with `project.json` only; the test removes it afterwards. */
+function oldProjectFolder(): string {
+  const parent = mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "verbal-test-old-"));
+  extraFolders.push(parent);
+  const root = path.join(parent, "old");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(path.join(root, "project.json"), "{}");
+  return root;
+}
+
+async function currentView(): Promise<SequenceView> {
+  const result = await api.get({ root: project.root });
+  if (result.status !== 200) throw new Error(`GET failed with status ${result.status}`);
+  return result.body as SequenceView;
+}
+
+function clipIdOf(view: SequenceView): string {
+  const item = view.items[0];
+  if (item === undefined || item.kind !== "clip") throw new Error("no initial clip");
+  return item.id;
+}
+
+function opBody(
+  overrides: { op?: Operation; opId?: string; expectedRevision?: number; root?: string } = {},
+): Record<string, unknown> {
+  return {
+    root: overrides.root ?? project.root,
+    opId: overrides.opId ?? randomUUID(),
+    sequenceId: project.sequenceId,
+    expectedRevision: overrides.expectedRevision ?? 0,
+    op: overrides.op ?? { kind: "undo" },
+  };
+}
+
+describe("GET /api/sequence", () => {
+  it("returns the view of the active sequence", async () => {
+    const result = await api.get({ root: project.root });
+
+    expect(result.status).toBe(200);
+    const view = result.body as SequenceView;
+    expect(view.sequenceId).toBe(project.sequenceId);
+    expect(view.sourceId).toBe(project.sourceId);
+    expect(view.revision).toBe(0);
+    expect(view.items).toHaveLength(1);
+    expect(view.items[0]).toMatchObject({ kind: "clip", inSeconds: 0, outSeconds: 10 });
+    expect(view.projection.map((word) => word.text)).toEqual(WORDS);
+    expect(view.transcriptVersion).toBe(1);
+    expect(view.undo).toBeNull();
+    expect(view.redo).toBeNull();
+  });
+
+  it("returns the empty view for a project with no active source", async () => {
+    const empty = makeTestProject();
+    try {
+      const result = await api.get({ root: empty.root });
+
+      expect(result.status).toBe(200);
+      expect(result.body).toEqual({
+        sequenceId: null,
+        sourceId: null,
+        revision: 0,
+        items: [],
+        paragraphBreaks: [],
+        projection: [],
+        transcriptVersion: null,
+        undo: null,
+        redo: null,
+      });
+    } finally {
+      empty.cleanup();
+    }
+  });
+
+  it("answers 404 for a folder with no project", async () => {
+    const result = await api.get({ root: path.join(project.root, "missing") });
+
+    expect(result.status).toBe(404);
+    expect(result.body).toEqual({ error: "no project" });
+  });
+
+  it("answers 410 for a folder with project.json only", async () => {
+    const result = await api.get({ root: oldProjectFolder() });
+
+    expect(result.status).toBe(410);
+    expect(result.body).toEqual({ code: "old-project", error: OLD_PROJECT_MESSAGE });
+  });
+});
+
+describe("POST /api/sequence/ops", () => {
+  it("applies a cut and returns the new view", async () => {
+    const view = await currentView();
+    const result = await api.post(
+      opBody({
+        op: { kind: "cut", targets: [{ itemId: clipIdOf(view), inSeconds: 0, outSeconds: 0.95 }] },
+      }),
+    );
+
+    expect(result.status).toBe(200);
+    const next = result.body as SequenceView;
+    expect(next.revision).toBe(1);
+    expect("replayed" in next).toBe(false);
+    expect(
+      next.projection.filter((word) => word.state === "kept").map((word) => word.wordId),
+    ).toEqual(["w2", "w3", "w4"]);
+    expect(next.projection.find((word) => word.wordId === "w0")?.state).toBe("removed");
+    expect(next.projection.find((word) => word.wordId === "w1")?.state).toBe("removed");
+  });
+
+  it("answers 409 with the current revision when expectedRevision is stale", async () => {
+    const result = await api.post(opBody({ expectedRevision: 5 }));
+
+    expect(result.status).toBe(409);
+    expect(result.body).toEqual({ code: "stale-revision", revision: 0 });
+  });
+
+  it("refuses an invalid operation with 422", async () => {
+    const result = await api.post(opBody({ op: { kind: "cut", targets: [] } }));
+
+    expect(result.status).toBe(422);
+    expect(result.body).toMatchObject({ code: "invalid-operation" });
+    expect(typeof (result.body as { message?: unknown }).message).toBe("string");
+  });
+
+  it("refuses an undo with nothing to undo", async () => {
+    const result = await api.post(opBody({ op: { kind: "undo" } }));
+
+    expect(result.status).toBe(422);
+    expect(result.body).toMatchObject({ code: "nothing-to-undo" });
+  });
+
+  it("replays a known opId without appending a new revision", async () => {
+    const view = await currentView();
+    const opId = randomUUID();
+    const op: Operation = {
+      kind: "cut",
+      targets: [{ itemId: clipIdOf(view), inSeconds: 0, outSeconds: 0.45 }],
+    };
+
+    const first = await api.post(opBody({ opId, op }));
+    expect(first.status).toBe(200);
+    expect("replayed" in (first.body as SequenceView)).toBe(false);
+
+    const second = await api.post(opBody({ opId, op }));
+    expect(second.status).toBe(200);
+    const secondView = second.body as SequenceView & { replayed?: true };
+    expect(secondView.replayed).toBe(true);
+    expect(secondView.revision).toBe(1);
+  });
+
+  it("names the cut after undo and redo", async () => {
+    const view = await currentView();
+    const cut = await api.post(
+      opBody({
+        op: { kind: "cut", targets: [{ itemId: clipIdOf(view), inSeconds: 0, outSeconds: 0.95 }] },
+      }),
+    );
+    expect(cut.status).toBe(200);
+
+    const undo = await api.post(opBody({ expectedRevision: 1, op: { kind: "undo" } }));
+    expect(undo.status).toBe(200);
+    const undoView = undo.body as SequenceView;
+    expect(undoView.revision).toBe(2);
+    expect(undoView.undo).toBeNull();
+    expect(undoView.redo).toEqual({ label: 'cut "alpha beta"' });
+
+    const redo = await api.post(opBody({ expectedRevision: 2, op: { kind: "redo" } }));
+    expect(redo.status).toBe(200);
+    const redoView = redo.body as SequenceView;
+    expect(redoView.revision).toBe(3);
+    expect(redoView.undo).toEqual({ label: 'cut "alpha beta"' });
+    expect(redoView.redo).toBeNull();
+  });
+
+  it("refuses an operation on a project with no active source", async () => {
+    const empty = makeTestProject();
+    try {
+      const result = await api.post({
+        root: empty.root,
+        opId: randomUUID(),
+        sequenceId: "seq_none",
+        expectedRevision: 0,
+        op: { kind: "undo" },
+      });
+
+      expect(result.status).toBe(422);
+      expect(result.body).toMatchObject({ code: "no-source" });
+    } finally {
+      empty.cleanup();
+    }
+  });
+
+  it("answers 410 for an old project", async () => {
+    const result = await api.post({
+      root: oldProjectFolder(),
+      opId: randomUUID(),
+      sequenceId: "seq_old",
+      expectedRevision: 0,
+      op: { kind: "undo" },
+    });
+
+    expect(result.status).toBe(410);
+    expect(result.body).toEqual({ code: "old-project", error: OLD_PROJECT_MESSAGE });
+  });
+});
+
+describe("ops route", () => {
+  function fakeRequest(method: string): IncomingMessage {
+    const request = new EventEmitter() as IncomingMessage;
+    request.method = method;
+    request.url = "/api/sequence/ops";
+    request.headers = {};
+    return request;
+  }
+
+  function fakeResponse(): ServerResponse & { statusCode?: number; body?: unknown } {
+    const result: {
+      statusCode?: number;
+      body?: unknown;
+      setHeader(): unknown;
+      end(body?: string): void;
+    } = {
+      setHeader() {
+        return result;
+      },
+      end(body?: string) {
+        if (typeof body === "string") result.body = JSON.parse(body);
+      },
+    };
+    return result as unknown as ServerResponse & { statusCode?: number; body?: unknown };
+  }
+
+  it("allows POST only", async () => {
+    const res = fakeResponse();
+
+    await opsHandler(fakeRequest("GET"), res);
+
+    expect(res.statusCode).toBe(405);
+  });
+
+  it("answers 413 for a body above the limit", async () => {
+    const request = fakeRequest("POST");
+    request.headers = { "content-length": String(SEQUENCE_BODY_LIMIT_BYTES + 1) };
+    const res = fakeResponse();
+
+    await opsHandler(request, res);
+
+    expect(res.statusCode).toBe(413);
+  });
+
+  it("applies one operation through the page handler", async () => {
+    const view = await currentView();
+    const request = fakeRequest("POST");
+    (request as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
+      yield Buffer.from(
+        JSON.stringify({
+          root: project.root,
+          opId: randomUUID(),
+          sequenceId: project.sequenceId,
+          expectedRevision: 0,
+          op: { kind: "cut", targets: [{ itemId: clipIdOf(view), inSeconds: 0, outSeconds: 0.45 }] },
+        }),
+      );
+    };
+    const res = fakeResponse();
+
+    await opsHandler(request, res);
+
+    expect(res.statusCode).toBe(200);
+    expect((res.body as SequenceView).revision).toBe(1);
+  });
+});
+
+/** Runs `run` with the view of a project that holds the given words. */
+function withView(texts: readonly string[], run: (view: SequenceView, clipId: string) => void): void {
+  const made = makeTestProject({
+    media: { fileName: "clip.mp4", durationSeconds: 10 },
+    words: sampleWords(texts),
+  });
+  try {
+    const db = made.open();
+    try {
+      const view = db.view();
+      const item = view.items[0];
+      if (item === undefined || item.kind !== "clip") throw new Error("no initial clip");
+      run(view, item.id);
+    } finally {
+      db.close();
+    }
+  } finally {
+    made.cleanup();
+  }
+}
+
+describe("describeOperation", () => {
+  it("labels a cut with the words in the target range", () => {
+    withView(["alpha", "beta", "gamma"], (view, clipId) => {
+      const label = describeOperation(view, {
+        kind: "cut",
+        targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 0.95 }],
+      });
+      expect(label).toBe('cut "alpha beta"');
+    });
+  });
+
+  it("labels a Thai cut", () => {
+    withView(["สวัสดี", "ครับ"], (view, clipId) => {
+      const label = describeOperation(view, {
+        kind: "cut",
+        targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 0.95 }],
+      });
+      expect(label).toBe('cut "สวัสดี ครับ"');
+    });
+  });
+
+  it("shows three words and an ellipsis for a longer cut", () => {
+    withView(WORDS, (view, clipId) => {
+      const label = describeOperation(view, {
+        kind: "cut",
+        targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 2.45 }],
+      });
+      expect(label).toBe('cut "alpha beta gamma …"');
+    });
+  });
+
+  it("labels a move with the words in its targets", () => {
+    withView(["alpha", "beta", "gamma"], (view, clipId) => {
+      const label = describeOperation(view, {
+        kind: "move",
+        targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 0.95 }],
+        to: null,
+      });
+      expect(label).toBe('move "alpha beta"');
+    });
+  });
+
+  it("labels a whole-target restore from the removed words", () => {
+    const made = makeTestProject({
+      media: { fileName: "clip.mp4", durationSeconds: 10 },
+      words: sampleWords(WORDS),
+    });
+    try {
+      const db = made.open();
+      try {
+        const before = db.view();
+        const clip = clipIdOf(before);
+        const outcome = db.applyOperation(
+          {
+            opId: randomUUID(),
+            sequenceId: made.sequenceId!,
+            expectedRevision: 0,
+            op: { kind: "cut", targets: [{ itemId: clip, inSeconds: 0, outSeconds: 0.95 }] },
+          },
+          null,
+        );
+        expect(outcome.status).toBe(200);
+        const after = db.view();
+        const removed = after.items.find((item) => item.kind === "removed");
+        if (removed === undefined || removed.kind !== "removed") {
+          throw new Error("no removed range");
+        }
+
+        const whole = describeOperation(after, {
+          kind: "restore",
+          targets: [{ itemId: removed.id }],
+        });
+        expect(whole).toBe('restore "alpha beta"');
+
+        const part = describeOperation(after, {
+          kind: "restore",
+          targets: [{ itemId: removed.id, inSeconds: 0, outSeconds: 0.45 }],
+        });
+        expect(part).toBe('restore "alpha"');
+      } finally {
+        db.close();
+      }
+    } finally {
+      made.cleanup();
+    }
+  });
+
+  it("labels a multi-target restore from the removed words of every target", () => {
+    const made = makeTestProject({
+      media: { fileName: "clip.mp4", durationSeconds: 10 },
+      words: sampleWords(WORDS),
+    });
+    try {
+      const db = made.open();
+      try {
+        const before = db.view();
+        const clip = clipIdOf(before);
+        const outcome = db.applyOperation(
+          {
+            opId: randomUUID(),
+            sequenceId: made.sequenceId!,
+            expectedRevision: 0,
+            op: {
+              kind: "cut",
+              targets: [
+                { itemId: clip, inSeconds: 0, outSeconds: 0.95 },
+                { itemId: clip, inSeconds: 1.45, outSeconds: 2.45 },
+              ],
+            },
+          },
+          null,
+        );
+        expect(outcome.status).toBe(200);
+        const after = db.view();
+        const removed = after.items
+          .filter((item): item is Removed => item.kind === "removed")
+          .sort((a, b) => a.inSeconds - b.inSeconds);
+        expect(removed).toHaveLength(2);
+
+        const label = describeOperation(after, {
+          kind: "restore",
+          targets: removed.map((item) => ({ itemId: item.id })),
+        });
+        expect(label).toBe('restore "alpha beta delta …"');
+      } finally {
+        db.close();
+      }
+    } finally {
+      made.cleanup();
+    }
+  });
+
+  it("labels a gap insert with one decimal", () => {
+    withView(["alpha"], (view) => {
+      expect(describeOperation(view, { kind: "insertGap", at: null, seconds: 0.5 })).toBe(
+        "insert 0.5 s of silence",
+      );
+      expect(describeOperation(view, { kind: "insertGap", at: null, seconds: 1 })).toBe(
+        "insert 1.0 s of silence",
+      );
+    });
+  });
+
+  it("labels paragraph breaks", () => {
+    withView(["alpha"], (view) => {
+      expect(describeOperation(view, { kind: "setParagraphBreak", atSeconds: 0, on: true })).toBe(
+        "split paragraph",
+      );
+      expect(describeOperation(view, { kind: "setParagraphBreak", atSeconds: 0, on: false })).toBe(
+        "join paragraphs",
+      );
+    });
+  });
+
+  it("labels undo and redo with null", () => {
+    withView(["alpha"], (view) => {
+      expect(describeOperation(view, { kind: "undo" })).toBeNull();
+      expect(describeOperation(view, { kind: "redo" })).toBeNull();
+    });
+  });
+
+  it("labels a cut with no words in its targets as the verb alone", () => {
+    withView(["alpha"], (view) => {
+      expect(describeOperation(view, { kind: "cut", targets: [{ itemId: "gap_1" }] })).toBe("cut");
+    });
+  });
+});

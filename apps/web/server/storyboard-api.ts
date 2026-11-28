@@ -2,10 +2,8 @@ import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";
 import {
-  mediaRevisionMismatch,
   nodeFileSystem,
   openProject,
-  parseTranscript,
   projectPaths,
   resolveContainedFile,
   resolveInsideProject,
@@ -16,6 +14,7 @@ import {
   type RealpathFn,
   type TranscriptDocument,
 } from "@verbal/core";
+import { readProjectTranscriptView } from "./cleanup-api";
 import {
   RESERVED_SCENE_ID_PREFIX,
   STORYBOARD_SCHEMA_VERSION,
@@ -99,27 +98,16 @@ function parseGeometry(value: unknown): PreviewGeometry {
   return { fps, width, height };
 }
 
-async function readTranscriptDocument(
-  fs: FileSystem,
-  root: string,
-): Promise<TranscriptDocument> {
-  try {
-    return parseTranscript(await fs.readFile(projectPaths(root).transcript));
-  } catch (error) {
-    if (isNotFound(error)) {
-      throw new ProjectError("not-found", `no transcript at ${root}`);
-    }
-    throw error;
-  }
-}
-
 export type StoryboardApiDeps = {
   fs: FileSystem;
+  /** Reads the adapter view of the active source. Null when there is no transcript. */
+  readTranscriptView: (root: string) => TranscriptDocument | null;
 };
 
 /** Storyboard document and preview endpoints. */
 export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) {
   const fs = overrides.fs ?? nodeFileSystem;
+  const readTranscriptView = overrides.readTranscriptView ?? readProjectTranscriptView;
 
   return {
     async load(input: unknown): Promise<ApiResponse> {
@@ -157,7 +145,10 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
             ? body.version
             : 1;
 
-        const transcript = await readTranscriptDocument(fs, root);
+        const transcript = readTranscriptView(root);
+        if (transcript === null) {
+          throw new ProjectError("not-found", `no transcript at ${root}`);
+        }
         const storyboard = await readStoryboard(fs, root);
         const cache = createFileSlideCache(fs, path.join(root, "cache", "slides"));
 
@@ -203,6 +194,8 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
 
 export type StartStoryboardExportDeps = {
   fs: FileSystem;
+  /** Reads the adapter view of the active source. Null when there is no transcript. */
+  readTranscriptView?: (root: string) => TranscriptDocument | null;
   registry: JobRegistry;
   renderer: SlideRenderer;
   run: FfmpegRun;
@@ -335,12 +328,9 @@ export async function startStoryboardExport(
       return sourceConflict;
     }
 
-    const transcript = await readTranscriptDocument(deps.fs, root);
-    if (mediaRevisionMismatch(project.media?.mediaRevision, transcript.mediaRevision)) {
-      return {
-        status: 409,
-        body: { error: "The transcript belongs to different media. Transcribe again." },
-      };
+    const transcript = (deps.readTranscriptView ?? readProjectTranscriptView)(root);
+    if (transcript === null) {
+      throw new ProjectError("not-found", `no transcript at ${root}`);
     }
     const storyboard = await readStoryboard(deps.fs, root);
     for (const scene of storyboard.scenes) {

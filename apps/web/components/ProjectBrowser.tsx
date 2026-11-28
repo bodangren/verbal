@@ -89,6 +89,15 @@ function countWords(summary: FsEntry["summary"]): string {
   }`;
 }
 
+function oldVersionMeta(summary: FsEntry["summary"]): string {
+  const day = summary ? relativeDay(summary.createdAt) : "";
+  return day === "" ? "Made with an older version" : `Made with an older version · ${day}`;
+}
+
+/** Mirrors OLD_PROJECT_MESSAGE in `@verbal/core/project-db`, kept here so the client skips `node:sqlite`. */
+const OLD_VERSION_MESSAGE =
+  "This project was made with an older version of Verbal and cannot be opened.";
+
 function relativeDay(createdAt: string): string {
   const created = new Date(createdAt);
   if (Number.isNaN(created.getTime())) {
@@ -114,7 +123,8 @@ function relativeDay(createdAt: string): string {
  *
  * Project rows open; plain folder rows enter. Creating a project happens in the
  * folder being browsed, so a folder is never typed. This is the only way into
- * the app — there is no path field anywhere.
+ * the app — there is no path field anywhere. Rows from an older Verbal show a
+ * note and their message inline; they never open.
  */
 export function ProjectBrowser({
   path,
@@ -131,6 +141,8 @@ export function ProjectBrowser({
 }: ProjectBrowserProps) {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
+  // Path of the old-version row whose message is shown, if any.
+  const [oldVersionPath, setOldVersionPath] = useState<string | null>(null);
   // The server render is always expanded. The client reads storage and the
   // viewport through an external store, so hydration matches and no effect
   // has to set state.
@@ -242,43 +254,59 @@ export function ProjectBrowser({
         )}
 
         {projects.length > 0 && <p className="browser__section">Projects</p>}
-        {projects.map((entry) => (
-          <div
-            key={entry.path}
-            className={`entry entry--project${entry.path === currentRoot ? " entry--current" : ""}`}
-            role="listitem"
-            aria-current={entry.path === currentRoot ? "true" : undefined}
-          >
-            <button
-              type="button"
-              className="entry__main"
-              onClick={() => onOpen(entry.path)}
-              title={`Open ${entry.name}`}
+        {projects.map((entry) => {
+          const oldVersion = entry.summary?.oldVersion === true;
+          const showMessage = oldVersionPath === entry.path;
+          const openOld = () => setOldVersionPath(entry.path);
+          return (
+            <div
+              key={entry.path}
+              className={`entry entry--project${entry.path === currentRoot ? " entry--current" : ""}`}
+              role="listitem"
+              aria-current={entry.path === currentRoot ? "true" : undefined}
             >
-              <span className="entry__glyph" aria-hidden="true">
-                ●
-              </span>
-              <span className="entry__text">
-                <span className="entry__name">{entry.summary?.name ?? entry.name}</span>
-                <span className="entry__meta">
-                  {countWords(entry.summary)}
-                  {formatDuration(entry.summary?.durationSeconds) !== ""
-                    ? ` · ${formatDuration(entry.summary?.durationSeconds)}`
-                    : ""}
-                  {entry.summary?.hasMedia === true ? " · Media" : " · No media"}
-                  {entry.summary ? ` · ${relativeDay(entry.summary.createdAt)}` : ""}
+              <button
+                type="button"
+                className="entry__main"
+                onClick={oldVersion ? openOld : () => onOpen(entry.path)}
+                title={`Open ${entry.name}`}
+              >
+                <span className="entry__glyph" aria-hidden="true">
+                  ●
                 </span>
-              </span>
-            </button>
-            <button
-              type="button"
-              className="button button--primary entry__open"
-              onClick={() => onOpen(entry.path)}
-            >
-              Open
-            </button>
-          </div>
-        ))}
+                <span className="entry__text">
+                  <span className="entry__name">{entry.summary?.name ?? entry.name}</span>
+                  <span className="entry__meta">
+                    {oldVersion ? (
+                      oldVersionMeta(entry.summary)
+                    ) : (
+                      <>
+                        {countWords(entry.summary)}
+                        {formatDuration(entry.summary?.durationSeconds) !== ""
+                          ? ` · ${formatDuration(entry.summary?.durationSeconds)}`
+                          : ""}
+                        {entry.summary?.hasMedia === true ? " · Media" : " · No media"}
+                        {entry.summary ? ` · ${relativeDay(entry.summary.createdAt)}` : ""}
+                      </>
+                    )}
+                  </span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="button button--primary entry__open"
+                onClick={oldVersion ? openOld : () => onOpen(entry.path)}
+              >
+                Open
+              </button>
+              {showMessage && (
+                <p className="browser__hint" role="status">
+                  {OLD_VERSION_MESSAGE}
+                </p>
+              )}
+            </div>
+          );
+        })}
 
         {folders.length > 0 && <p className="browser__section">Folders</p>}
         {folders.map((entry) => (

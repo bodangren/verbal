@@ -1,51 +1,85 @@
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { serializeTranscript, createTranscript } from "@verbal/core";
+import type { TranscriptDocument } from "@verbal/core";
 import handler from "../pages/api/cleanup";
 import { createCleanupApi } from "./cleanup-api";
-import { createFakeFileSystem } from "./test-support";
+import { makeTestProject, sampleWords, type TestProject } from "./test-project";
 
-const transcript = createTranscript([
-  { text: "so", start: 0, end: 0.4 },
-  { text: "um", start: 0.5, end: 0.8 },
-  { text: "today", start: 0.9, end: 1.4 },
-]);
+const WORDS = sampleWords(["so", "um", "today"]);
+
+function transcriptProject(): TestProject {
+  return makeTestProject({ media: { fileName: "take.mp4" }, words: WORDS });
+}
 
 describe("cleanup API", () => {
   it("returns the detected proposals and no audio fixes", async () => {
-    const fs = createFakeFileSystem();
-    const root = path.join(path.sep, "tmp", "project");
-    fs.files.set(path.join(root, "transcript.json"), serializeTranscript(transcript));
+    const project = transcriptProject();
+    try {
+      const result = await createCleanupApi().proposals(project.root);
 
-    const result = await createCleanupApi({ fs }).proposals(root);
-
-    expect(result.audioFixes).toEqual([]);
-    expect(result.proposals).toHaveLength(1);
-    expect(result.proposals[0]).toMatchObject({ category: "filler", fromIndex: 1 });
+      expect(result.audioFixes).toEqual([]);
+      expect(result.proposals).toHaveLength(1);
+      expect(result.proposals[0]).toMatchObject({ category: "filler", fromIndex: 1 });
+    } finally {
+      project.cleanup();
+    }
   });
 
   it("reports a project without a transcript as not found", async () => {
-    const fs = createFakeFileSystem();
-    const root = path.join(path.sep, "tmp", "project");
+    const project = makeTestProject();
+    try {
+      await expect(createCleanupApi().proposals(project.root)).rejects.toThrow(/no transcript/i);
+    } finally {
+      project.cleanup();
+    }
+  });
 
-    await expect(createCleanupApi({ fs }).proposals(root)).rejects.toThrow(/no transcript/i);
+  it("reads the adapter view with Thai and English words", async () => {
+    const project = makeTestProject({
+      media: { fileName: "take.mp4" },
+      words: sampleWords(["สวัสดี", "um", "hello"]),
+    });
+    try {
+      const view = project.open();
+      const sequenceId = project.sequenceId!;
+      const state = view.view();
+      const clip = state.items[0];
+      if (clip === undefined || clip.kind !== "clip") throw new Error("no clip");
+      const outcome = view.applyOperation(
+        { opId: randomUUID(), sequenceId, expectedRevision: 0, op: { kind: "cut", targets: [{ itemId: clip.id, inSeconds: 0.5, outSeconds: 0.9 }] } },
+        "cut \"um\"",
+      );
+      expect(outcome.status).toBe(200);
+      view.close();
+
+      let seen: TranscriptDocument | null = null;
+      const result = await createCleanupApi({
+        detect: (document) => {
+          seen = document;
+          return [];
+        },
+      }).proposals(project.root);
+
+      expect(result.proposals).toEqual([]);
+      expect(seen).not.toBeNull();
+      const document = seen as unknown as TranscriptDocument;
+      expect(document.words.map((word) => word.text)).toEqual(["สวัสดี", "um", "hello"]);
+      expect(document.removedWordIds).toEqual(["w1"]);
+    } finally {
+      project.cleanup();
+    }
   });
 });
 
 describe("cleanup route", () => {
-  let root = "";
+  let project: TestProject;
   let server: ReturnType<typeof createServer>;
   let base = "";
 
   beforeAll(async () => {
-    root = await mkdtemp(path.join(tmpdir(), "verbal-cleanup-"));
-    await mkdir(path.join(root, "assets"), { recursive: true });
-    await writeFile(path.join(root, "transcript.json"), serializeTranscript(transcript));
-
+    project = transcriptProject();
     server = createServer((request, response) => {
       void handler(request, response);
     });
@@ -56,11 +90,11 @@ describe("cleanup route", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    project.cleanup();
   });
 
   it("serves the proposals for a project", async () => {
-    const response = await fetch(`${base}/api/cleanup?root=${encodeURIComponent(root)}`);
+    const response = await fetch(`${base}/api/cleanup?root=${encodeURIComponent(project.root)}`);
 
     expect(response.status).toBe(200);
     const body = (await response.json()) as {
@@ -78,7 +112,7 @@ describe("cleanup route", () => {
   });
 
   it("rejects another method", async () => {
-    const response = await fetch(`${base}/api/cleanup?root=${encodeURIComponent(root)}`, {
+    const response = await fetch(`${base}/api/cleanup?root=${encodeURIComponent(project.root)}`, {
       method: "POST",
     });
 
@@ -86,10 +120,13 @@ describe("cleanup route", () => {
   });
 
   it("reports a project without a transcript as 404", async () => {
-    const empty = await mkdtemp(path.join(tmpdir(), "verbal-cleanup-empty-"));
-    const response = await fetch(`${base}/api/cleanup?root=${encodeURIComponent(empty)}`);
+    const empty = makeTestProject();
+    try {
+      const response = await fetch(`${base}/api/cleanup?root=${encodeURIComponent(empty.root)}`);
 
-    expect(response.status).toBe(404);
-    await rm(empty, { recursive: true, force: true });
+      expect(response.status).toBe(404);
+    } finally {
+      empty.cleanup();
+    }
   });
 });

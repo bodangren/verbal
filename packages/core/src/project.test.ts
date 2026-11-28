@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import type { FileSystem } from "./atomic";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { nodeFileSystem } from "./atomic";
 import {
   PROJECT_SCHEMA_VERSION,
   ProjectError,
@@ -9,44 +12,54 @@ import {
   openProject,
   parseProjectDocument,
   replaceProjectMedia,
+  saveProject,
   serializeProjectDocument,
   type ProjectErrorCode,
 } from "./project";
+import { ProjectDb } from "./project-db";
 
-class FakeFileSystem implements FileSystem {
-  readonly files = new Map<string, string>();
-  readonly directories = new Set<string>();
+const SCRATCH = process.env.TMPDIR ?? tmpdir();
+const roots: string[] = [];
 
-  async mkdir(path: string): Promise<void> {
-    this.directories.add(path);
+function tempRoot(): string {
+  const root = mkdtempSync(path.join(SCRATCH, "verbal-project-"));
+  roots.push(root);
+  return root;
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
   }
+});
 
-  async readFile(path: string): Promise<string> {
-    const contents = this.files.get(path);
-    if (contents === undefined) {
-      const error = new Error(`ENOENT: ${path}`) as NodeJS.ErrnoException;
-      error.code = "ENOENT";
-      throw error;
-    }
-    return contents;
+function addCopySource(root: string, hash: string, durationSeconds = 10): void {
+  const db = ProjectDb.open(root);
+  try {
+    db.addSource({
+      contentHash: hash,
+      path: `assets/sources/${hash}.mp4`,
+      mode: "copy",
+      sizeBytes: 1024,
+      mtimeMs: 1_700_000_000_000,
+      durationSeconds,
+      hasVideo: true,
+      hasAudio: true,
+    });
+  } finally {
+    db.close();
   }
+}
 
-  async writeFileDurable(path: string, data: string): Promise<void> {
-    this.files.set(path, data);
-  }
-
-  async rename(from: string, to: string): Promise<void> {
-    const contents = this.files.get(from);
-    if (contents === undefined) {
-      throw new Error(`ENOENT: ${from}`);
-    }
-    this.files.delete(from);
-    this.files.set(to, contents);
-  }
-
-  async unlink(path: string): Promise<void> {
-    this.files.delete(path);
-  }
+function writeOldProject(root: string, name: string): string {
+  const raw = JSON.stringify({
+    schemaVersion: 1,
+    id: "old-1",
+    name,
+    createdAt: "2026-11-20T00:00:00.000Z",
+  });
+  writeFileSync(path.join(root, "project.json"), raw);
+  return raw;
 }
 
 function validDocument(): Record<string, unknown> {
@@ -140,10 +153,10 @@ describe("serializeProjectDocument", () => {
 });
 
 describe("createProject", () => {
-  it("creates the project directories and the project document", async () => {
-    const fs = new FakeFileSystem();
+  it("creates a project.db and no project.json", async () => {
+    const root = path.join(tempRoot(), "demo");
 
-    const document = await createProject(fs, "/projects/demo", {
+    const document = await createProject(nodeFileSystem, root, {
       name: "Demo",
       id: "p-1",
       now: () => new Date("2026-11-20T00:00:00.000Z"),
@@ -155,31 +168,38 @@ describe("createProject", () => {
       name: "Demo",
       createdAt: "2026-11-20T00:00:00.000Z",
     });
-    expect(fs.files.has("/projects/demo/project.json")).toBe(true);
-    expect([...fs.directories]).toEqual(
-      expect.arrayContaining([
-        "/projects/demo",
-        "/projects/demo/assets",
-        "/projects/demo/cache",
-        "/projects/demo/exports",
-      ]),
-    );
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.project()).toMatchObject({ id: "p-1", name: "Demo" });
+    } finally {
+      db.close();
+    }
   });
 
   it("refuses to overwrite an existing project", async () => {
-    const fs = new FakeFileSystem();
-    fs.files.set("/projects/demo/project.json", "{}");
+    const root = path.join(tempRoot(), "demo");
+    await createProject(nodeFileSystem, root, { name: "Demo" });
 
-    await expect(createProject(fs, "/projects/demo", { name: "Demo" })).rejects.toMatchObject({
+    await expect(createProject(nodeFileSystem, root, { name: "Other" })).rejects.toMatchObject({
       code: "already-exists",
     });
-    expect(fs.files.get("/projects/demo/project.json")).toBe("{}");
+    await expect(openProject(nodeFileSystem, root)).resolves.toMatchObject({ name: "Demo" });
+  });
+
+  it("refuses a folder that holds an old project.json", async () => {
+    const root = path.join(tempRoot(), "demo");
+    await nodeFileSystem.mkdir(root);
+    writeOldProject(root, "Old");
+
+    await expect(createProject(nodeFileSystem, root, { name: "New" })).rejects.toMatchObject({
+      code: "already-exists",
+    });
   });
 
   it("rejects a blank name", async () => {
-    const fs = new FakeFileSystem();
+    const root = path.join(tempRoot(), "demo");
 
-    await expect(createProject(fs, "/projects/demo", { name: "   " })).rejects.toMatchObject({
+    await expect(createProject(nodeFileSystem, root, { name: "   " })).rejects.toMatchObject({
       code: "invalid-document",
     });
   });
@@ -187,16 +207,135 @@ describe("createProject", () => {
 
 describe("openProject", () => {
   it("reads a project that createProject wrote", async () => {
-    const fs = new FakeFileSystem();
-    const created = await createProject(fs, "/projects/demo", { name: "Demo", id: "p-1" });
+    const root = path.join(tempRoot(), "demo");
+    const created = await createProject(nodeFileSystem, root, { name: "Demo", id: "p-1" });
 
-    await expect(openProject(fs, "/projects/demo")).resolves.toEqual(created);
+    await expect(openProject(nodeFileSystem, root)).resolves.toEqual(created);
+  });
+
+  it("reports the copy source as media", async () => {
+    const root = path.join(tempRoot(), "demo");
+    await createProject(nodeFileSystem, root, { name: "Demo", id: "p-1" });
+    addCopySource(root, "a".repeat(64));
+
+    await expect(openProject(nodeFileSystem, root)).resolves.toMatchObject({
+      media: { assetPath: `assets/sources/${"a".repeat(64)}.mp4` },
+    });
+  });
+
+  it("reports an external source as media", async () => {
+    const root = path.join(tempRoot(), "demo");
+    await createProject(nodeFileSystem, root, { name: "Demo", id: "p-1" });
+    const db = ProjectDb.open(root);
+    try {
+      db.addSource({
+        contentHash: "b".repeat(64),
+        path: "/media/take.mp4",
+        mode: "external",
+        sizeBytes: 512,
+        mtimeMs: 5,
+        durationSeconds: 8,
+        hasVideo: true,
+        hasAudio: false,
+      });
+    } finally {
+      db.close();
+    }
+
+    await expect(openProject(nodeFileSystem, root)).resolves.toMatchObject({
+      media: { externalPath: "/media/take.mp4" },
+    });
+  });
+
+  it("omits media when the project has no source", async () => {
+    const root = path.join(tempRoot(), "demo");
+    await createProject(nodeFileSystem, root, { name: "Demo", id: "p-1" });
+
+    const opened = await openProject(nodeFileSystem, root);
+    expect(opened.media).toBeUndefined();
   });
 
   it("reports a missing project as not-found", async () => {
-    const fs = new FakeFileSystem();
+    const root = path.join(tempRoot(), "missing");
 
-    await expect(openProject(fs, "/projects/missing")).rejects.toMatchObject({ code: "not-found" });
+    await expect(openProject(nodeFileSystem, root)).rejects.toMatchObject({ code: "not-found" });
+  });
+
+  it("refuses an old project and changes no file", async () => {
+    const root = path.join(tempRoot(), "demo");
+    await nodeFileSystem.mkdir(root);
+    const before = writeOldProject(root, "Old");
+    const listingBefore = readdirSync(root).sort();
+
+    const error = await openProject(nodeFileSystem, root).catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ProjectError);
+    expect(error instanceof ProjectError && error.code).toBe("old-project");
+    expect(readdirSync(root).sort()).toEqual(listingBefore);
+    expect(readFileSync(path.join(root, "project.json"), "utf8")).toBe(before);
+  });
+});
+
+describe("saveProject", () => {
+  it("renames the project when the name changed", async () => {
+    const root = path.join(tempRoot(), "demo");
+    const created = await createProject(nodeFileSystem, root, { name: "Demo", id: "p-1" });
+
+    await saveProject(nodeFileSystem, root, { ...created, name: "Renamed" });
+
+    await expect(openProject(nodeFileSystem, root)).resolves.toMatchObject({ name: "Renamed" });
+  });
+
+  it("keeps the project when nothing changed", async () => {
+    const root = path.join(tempRoot(), "demo");
+    const created = await createProject(nodeFileSystem, root, { name: "Demo", id: "p-1" });
+
+    await saveProject(nodeFileSystem, root, created);
+
+    await expect(openProject(nodeFileSystem, root)).resolves.toEqual(created);
+  });
+
+  it("refuses to change the media", async () => {
+    const root = path.join(tempRoot(), "demo");
+    const created = await createProject(nodeFileSystem, root, { name: "Demo", id: "p-1" });
+
+    await expect(
+      saveProject(nodeFileSystem, root, {
+        ...created,
+        media: { assetPath: "assets/other.mp4" },
+      }),
+    ).rejects.toMatchObject({
+      code: "invalid-document",
+      message: "saveProject cannot change the media. Register a new source instead.",
+    });
+  });
+
+  it("reports a missing project as not-found", async () => {
+    const root = path.join(tempRoot(), "missing");
+
+    await expect(
+      saveProject(nodeFileSystem, root, {
+        schemaVersion: PROJECT_SCHEMA_VERSION,
+        id: "p-1",
+        name: "Demo",
+        createdAt: "2026-11-20T00:00:00.000Z",
+      }),
+    ).rejects.toMatchObject({ code: "not-found" });
+  });
+
+  it("refuses an old project", async () => {
+    const root = path.join(tempRoot(), "demo");
+    await nodeFileSystem.mkdir(root);
+    writeOldProject(root, "Old");
+
+    await expect(
+      saveProject(nodeFileSystem, root, {
+        schemaVersion: PROJECT_SCHEMA_VERSION,
+        id: "old-1",
+        name: "Old",
+        createdAt: "2026-11-20T00:00:00.000Z",
+      }),
+    ).rejects.toMatchObject({ code: "old-project" });
   });
 });
 

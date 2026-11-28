@@ -4,7 +4,9 @@ import { mkdtemp, rm, stat as statFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { computeMediaRevision, createProject, nodeFileSystem, openProject } from "@verbal/core";
+import { nodeFileSystem, openProject } from "@verbal/core";
+import { ProjectDb } from "@verbal/core/project-db";
+import { makeTestProject } from "./test-project";
 
 const { runAssemblyJob, getJobRegistry, readTakeTranscript } = vi.hoisted(() => ({
   runAssemblyJob: vi.fn(),
@@ -19,8 +21,24 @@ vi.mock("./script-api", () => ({
   createScriptApi: () => ({ read: async () => "Hello world. This is a test." }),
 }));
 vi.mock("./capture-spawn", () => ({ spawnCapture: vi.fn() }));
+vi.mock("./project-sources", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./project-sources")>();
+  return {
+    ...actual,
+    registerProjectMedia: (
+      root: string,
+      mediaPath: string,
+      options: RegisterProjectMediaOptions,
+    ) =>
+      actual.registerProjectMedia(root, mediaPath, {
+        ...options,
+        probe: async () => ({ durationSeconds: 3.2, hasVideo: true, hasAudio: true }),
+      }),
+  };
+});
 
 import handler from "../pages/api/assembly";
+import type { RegisterProjectMediaOptions } from "./project-sources";
 
 const roots: string[] = [];
 
@@ -31,9 +49,9 @@ afterEach(async () => {
 });
 
 async function setup() {
-  const root = await mkdtemp(path.join(os.tmpdir(), "verbal-assembly-route-"));
-  roots.push(root);
-  await createProject(nodeFileSystem, root, { name: "Demo", id: "p1" });
+  const parent = await mkdtemp(path.join(process.env.TMPDIR ?? os.tmpdir(), "verbal-assembly-route-"));
+  roots.push(parent);
+  const project = makeTestProject({ parent });
   getJobRegistry.mockResolvedValue({ create: async () => ({ id: "job-1" }) });
   readTakeTranscript.mockResolvedValue({
     words: [
@@ -54,7 +72,7 @@ async function setup() {
       await input.onOutput?.(input.outputPath);
     },
   );
-  return { root };
+  return { root: project.root };
 }
 
 function request(body: unknown): IncomingMessage {
@@ -89,8 +107,8 @@ function response(): ServerResponse & { statusCode?: number; body?: unknown } {
   return result as unknown as ServerResponse & { statusCode?: number; body?: unknown };
 }
 
-describe("POST /api/assembly media replacement", () => {
-  it("writes a fresh revision when the assembled cut becomes the project media", async () => {
+describe("POST /api/assembly media registration", () => {
+  it("records the assembled cut as a new active source", async () => {
     const { root } = await setup();
     const res = response();
 
@@ -99,15 +117,21 @@ describe("POST /api/assembly media replacement", () => {
     expect(res.statusCode).toBe(202);
     await new Promise((resolve) => setTimeout(resolve, 20));
 
-    const project = await openProject(nodeFileSystem, root);
-    expect(project.media?.assetPath).toBe("assets/assembled-job-1.mp4");
+    const opened = await openProject(nodeFileSystem, root);
+    expect(opened.media?.assetPath).toMatch(/^assets\/sources\/[0-9a-f]{64}\.mp4$/);
 
-    const mediaPath = path.join(root, "assets", "assembled-job-1.mp4");
-    const info = await statFile(mediaPath);
-    const expected = await computeMediaRevision({
-      mediaPath,
-      stat: async () => ({ size: info.size, mtimeMs: info.mtimeMs }),
-    });
-    expect(project.media?.mediaRevision).toBe(expected);
+    const db = ProjectDb.open(root);
+    try {
+      const active = db.activeSource();
+      expect(active?.mode).toBe("copy");
+      expect(active?.durationSeconds).toBe(3.2);
+      expect(active?.hasVideo).toBe(true);
+      expect(db.view().items).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+
+    // The rendered file stays: it is a user file, not a temporary.
+    expect(await statFile(path.join(root, "assets", "assembled-job-1.mp4"))).toBeDefined();
   });
 });

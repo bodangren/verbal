@@ -1,7 +1,7 @@
 import { promises as nodeFs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import { nodeFileSystem, openProject, replaceProjectMedia, saveProject } from "@verbal/core";
+import { nodeFileSystem } from "@verbal/core";
 import { failure } from "../../server/api-errors";
 import { buildTakeEdl, edlDuration } from "../../server/assembly";
 import { runAssemblyJob } from "../../server/assembly-job";
@@ -9,6 +9,7 @@ import { spawnCapture } from "../../server/capture-spawn";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../server/http";
 import { getJobRegistry } from "../../server/registry";
 import { withProjectLock } from "../../server/project-lock";
+import { registerProjectMedia } from "../../server/project-sources";
 import { createScriptApi } from "../../server/script-api";
 import { normalizeTakeId } from "../../server/take-api";
 import { takeMediaPath } from "../../server/take-store";
@@ -19,7 +20,7 @@ import { asRecord, requireAbsolutePath } from "../../server/validation";
  * Builds the EDL for one take, and optionally renders it.
  *
  * `render: true` cuts every kept range and concatenates the segments. The
- * assembled MP4 becomes the project media, so the player and export see the
+ * assembled MP4 becomes a new project source, so the player and export see the
  * cut; without `render`, the response is just the range plan.
  */
 export default async function handler(
@@ -93,19 +94,7 @@ export default async function handler(
         fps: 30,
         onOutput: async () => {
           await withProjectLock(root, async () => {
-            const project = await openProject(nodeFileSystem, root);
-            const updated = await replaceProjectMedia(
-              project,
-              { assetPath: `assets/${fileName}` },
-              {
-                mediaPath: outputPath,
-                stat: async (mediaPath) => {
-                  const info = await nodeFs.stat(mediaPath);
-                  return { size: info.size, mtimeMs: info.mtimeMs };
-                },
-              },
-            );
-            await saveProject(nodeFileSystem, root, updated);
+            await registerProjectMedia(root, outputPath, { mode: "copy", locked: true });
           });
         },
       },

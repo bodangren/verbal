@@ -1,342 +1,246 @@
 import { describe, expect, it } from "vitest";
-import { createTranscript, insertSilence, moveRange, removeWord } from "@verbal/core";
-import { buildTimeline } from "@verbal/media";
-import { freezeMaster, legacyFingerprint, requiresReanchor } from "./freeze";
-import type { CleanupProposal } from "./types";
+import {
+  project,
+  type Clip,
+  type Gap,
+  type SequenceItem,
+  type SequenceState,
+  type SourceWord,
+} from "@verbal/sequence";
+import { freezeSequence, legacyFingerprint, requiresReanchor } from "./freeze";
 
-const transcript = createTranscript([
-  { text: "keep", start: 0, end: 0.5 },
-  { text: "drop", start: 0.6, end: 1 },
-  { text: "tail", start: 1.5, end: 2 },
-]);
+const SPOKEN: SourceWord[] = [
+  { id: "w0", text: "keep", start: 0, end: 0.5 },
+  { id: "w1", text: "drop", start: 0.6, end: 1 },
+  { id: "w2", text: "tail", start: 1.5, end: 2 },
+];
 
-function proposal(overrides: Partial<CleanupProposal> = {}): CleanupProposal {
+function clip(id: string, inSeconds: number, outSeconds: number): Clip {
+  return { kind: "clip", id, inSeconds, outSeconds };
+}
+
+function gap(id: string, seconds: number): Gap {
+  return { kind: "gap", id, seconds };
+}
+
+function stateWith(items: SequenceItem[], sourceDurationSeconds = 3): SequenceState {
   return {
-    id: "p1",
-    category: "filler",
-    fromIndex: 1,
-    toIndex: 1,
-    confidence: 0.9,
-    reason: "filler word",
-    cover: "punch-in",
-    ...overrides,
+    sequenceId: "seq1",
+    sourceId: "src1",
+    sourceDurationSeconds,
+    items,
+    paragraphBreaks: [],
   };
 }
 
-describe("freezeMaster", () => {
-  it("honours removals already saved in the document", () => {
-    const saved = removeWord(transcript, "w1");
+/** Freezes a hand-built state with the projection of its own words. */
+function freeze(state: SequenceState, words: readonly SourceWord[] = SPOKEN) {
+  return freezeSequence({ state, projection: project(state, words) });
+}
 
-    const frozen = freezeMaster({
-      transcript: saved,
-      accepted: [],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
+describe("freezeSequence", () => {
+  it("builds the cut list and anchors from a cut sequence", () => {
+    const frozen = freeze(stateWith([clip("c0", 0, 0.6), clip("c1", 1, 3)]));
+
+    expect(frozen.cutList).toEqual({
+      durationSeconds: 3,
+      kept: [
+        { start: 0, end: 0.6 },
+        { start: 1, end: 3 },
+      ],
+      removed: [{ start: 0.6, end: 1 }],
+      keptDurationSeconds: 2.6,
     });
-
     expect(frozen.removedWordIds).toEqual(["w1"]);
-    expect(frozen.cutList.kept).toEqual([
-      { start: 0, end: 0.6 },
-      { start: 1, end: 3 },
+    expect(frozen.anchorWords).toEqual([
+      { id: "w0@c0", start: 0, end: 0.5 },
+      { id: "w2@c1", start: 1.1, end: 1.6 },
     ]);
+    expect(frozen.masterDurationSeconds).toBe(2.6);
   });
 
-  it("adds inserted silence to the master duration and shifts later anchors", () => {
-    const input = {
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    };
-    const plain = freezeMaster({ transcript, ...input });
-    const withSilence = freezeMaster({
-      transcript: insertSilence(transcript, "w0", 1.5),
-      ...input,
-    });
+  it("keeps every word when nothing is cut", () => {
+    const frozen = freeze(stateWith([clip("c0", 0, 3)]));
 
-    expect(withSilence.cutList.kept).toEqual([
-      { start: 0, end: 0.5 },
-      { start: 1, end: 3 },
+    expect(frozen.removedWordIds).toEqual([]);
+    expect(frozen.anchorWords).toEqual([
+      { id: "w0@c0", start: 0, end: 0.5 },
+      { id: "w1@c0", start: 0.6, end: 1 },
+      { id: "w2@c0", start: 1.5, end: 2 },
     ]);
-    expect(withSilence.anchorWords).toEqual([
-      { id: "w0", start: 0, end: 0.5 },
-      { id: "w2", start: 2.5, end: 3 },
-    ]);
-    expect(withSilence.masterDurationSeconds).toBe(4);
-    expect(withSilence.fingerprint).not.toBe(plain.fingerprint);
+    expect(frozen.masterDurationSeconds).toBe(3);
+    expect(frozen.cutList.kept).toEqual([{ start: 0, end: 3 }]);
   });
 
-  it("derives the cut list, anchors and duration from the timeline after a reorder", () => {
-    const reordered = moveRange(transcript, 0, 0, 2);
+  it("maps a moved clip to its new sequence time", () => {
+    const frozen = freeze(stateWith([clip("c0", 0.6, 2), clip("c1", 0, 0.5)]));
 
-    const frozen = freezeMaster({
-      transcript: reordered,
-      accepted: [],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-
+    expect(frozen.anchorWords).toEqual([
+      { id: "w1@c0", start: 0, end: 0.4 },
+      { id: "w2@c0", start: 0.9, end: 1.4 },
+      { id: "w0@c1", start: 1.4, end: 1.9 },
+    ]);
     expect(frozen.cutList.kept).toEqual([
       { start: 0.6, end: 2 },
       { start: 0, end: 0.5 },
     ]);
-    expect(frozen.anchorWords).toEqual([
-      { id: "w1", start: 0, end: 0.4 },
-      { id: "w2", start: 0.9, end: 1.4 },
-      { id: "w0", start: 1.4, end: 1.9 },
-    ]);
     expect(frozen.masterDurationSeconds).toBe(1.9);
+    expect(frozen.legacyEligible).toBe(false);
   });
 
-  it("keeps the deletion-only cut list and anchors unchanged", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
+  it("counts a gap in the master duration and shifts later anchors", () => {
+    const frozen = freeze(stateWith([clip("c0", 0, 0.5), gap("g0", 1.5), clip("c1", 1, 3)]));
 
-    const videos = buildTimeline({
-      transcript: { ...transcript, removedWordIds: ["w1"] },
-      handleSeconds: 0,
-      durationSeconds: 3,
-    }).map((item) =>
-      item.kind === "video" ? { start: item.startSeconds, end: item.endSeconds } : item,
+    expect(frozen.anchorWords).toEqual([
+      { id: "w0@c0", start: 0, end: 0.5 },
+      { id: "w2@c1", start: 2.5, end: 3 },
+    ]);
+    expect(frozen.masterDurationSeconds).toBe(4);
+    expect(frozen.cutList.kept).toEqual([
+      { start: 0, end: 0.5 },
+      { start: 1, end: 3 },
+    ]);
+    expect(frozen.legacyEligible).toBe(false);
+  });
+
+  it("gives two anchors with different keys for a range kept twice", () => {
+    const words: SourceWord[] = [
+      { id: "w0", text: "one", start: 0, end: 0.4 },
+      { id: "w1", text: "two", start: 0.5, end: 0.9 },
+      { id: "w2", text: "three", start: 1, end: 1.4 },
+    ];
+    const frozen = freeze(stateWith([clip("c0", 0, 2), clip("c1", 0, 2)], 2), words);
+
+    expect(frozen.anchorWords).toEqual([
+      { id: "w0@c0", start: 0, end: 0.4 },
+      { id: "w1@c0", start: 0.5, end: 0.9 },
+      { id: "w2@c0", start: 1, end: 1.4 },
+      { id: "w0@c1", start: 2, end: 2.4 },
+      { id: "w1@c1", start: 2.5, end: 2.9 },
+      { id: "w2@c1", start: 3, end: 3.4 },
+    ]);
+    expect(frozen.cutList.kept).toEqual([
+      { start: 0, end: 2 },
+      { start: 0, end: 2 },
+    ]);
+    expect(frozen.cutList.removed).toEqual([]);
+    expect(frozen.masterDurationSeconds).toBe(4);
+  });
+
+  it("freezes Thai words at their sequence time", () => {
+    const thai: SourceWord[] = [
+      { id: "t0", text: "สวัสดี", start: 0, end: 0.4 },
+      { id: "t1", text: "ครับ", start: 0.6, end: 1 },
+      { id: "t2", text: "ผม", start: 1.2, end: 1.6 },
+    ];
+    const frozen = freeze(stateWith([clip("c0", 0, 0.5), clip("c1", 1, 2)], 2), thai);
+
+    expect(frozen.removedWordIds).toEqual(["t1"]);
+    expect(frozen.anchorWords).toEqual([
+      { id: "t0@c0", start: 0, end: 0.4 },
+      { id: "t2@c1", start: 0.7, end: 1.1 },
+    ]);
+    expect(frozen.masterDurationSeconds).toBe(1.5);
+  });
+
+  it("produces no anchors when no clip keeps a word", () => {
+    const frozen = freeze(stateWith([]));
+
+    expect(frozen.anchorWords).toEqual([]);
+    expect(frozen.removedWordIds).toEqual(["w0", "w1", "w2"]);
+    expect(frozen.masterDurationSeconds).toBe(0);
+    expect(frozen.cutList.removed).toEqual([{ start: 0, end: 3 }]);
+  });
+
+  it("gives a removed range no sequence time and no anchors", () => {
+    const frozen = freeze(
+      stateWith([
+        clip("c0", 0, 0.6),
+        { kind: "removed", id: "r0", inSeconds: 0.6, outSeconds: 1 },
+        clip("c1", 1, 3),
+      ]),
     );
 
     expect(frozen.cutList.kept).toEqual([
       { start: 0, end: 0.6 },
       { start: 1, end: 3 },
     ]);
-    expect(videos).toEqual([
-      { start: 0, end: 0.6 },
-      { start: 1, end: 3 },
-    ]);
     expect(frozen.anchorWords).toEqual([
-      { id: "w0", start: 0, end: 0.5 },
-      { id: "w2", start: 1.1, end: 1.6 },
+      { id: "w0@c0", start: 0, end: 0.5 },
+      { id: "w2@c1", start: 1.1, end: 1.6 },
     ]);
     expect(frozen.masterDurationSeconds).toBe(2.6);
-  });
-
-  it("changes its fingerprint when only the order changes", () => {
-    const input = {
-      accepted: [],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    };
-    const plain = freezeMaster({ transcript, ...input });
-    const reordered = freezeMaster({
-      transcript: moveRange(transcript, 1, 1, 2),
-      ...input,
-    });
-
-    expect(reordered.fingerprint).not.toBe(plain.fingerprint);
-  });
-
-  it("counts a word that is both saved and accepted once", () => {
-    const saved = removeWord(transcript, "w0");
-
-    const frozen = freezeMaster({
-      transcript: saved,
-      accepted: [proposal({ fromIndex: 0, toIndex: 1 })],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-
-    expect(frozen.removedWordIds).toEqual(["w0", "w1"]);
-  });
-
-  it("removes accepted words and builds a cut list", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-
     expect(frozen.removedWordIds).toEqual(["w1"]);
-    expect(frozen.cutList.kept).toEqual([
-      { start: 0, end: 0.6 },
-      { start: 1, end: 3 },
-    ]);
-    expect(frozen.masterDurationSeconds).toBe(2.6);
   });
 
-  it("maps surviving words into master time", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-
-    expect(frozen.anchorWords).toEqual([
-      { id: "w0", start: 0, end: 0.5 },
-      { id: "w2", start: 1.1, end: 1.6 },
-    ]);
-  });
-
-  it("keeps every word when nothing is accepted", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-
-    expect(frozen.removedWordIds).toEqual([]);
-    expect(frozen.anchorWords.map((word) => word.id)).toEqual(["w0", "w1", "w2"]);
-    expect(frozen.masterDurationSeconds).toBe(3);
-  });
-
-  it("produces an empty anchor index when everything is accepted", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [proposal({ fromIndex: 0, toIndex: 2 })],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-
-    expect(frozen.anchorWords).toEqual([]);
-    expect(frozen.masterDurationSeconds).toBe(0);
-  });
-
-  it("is deterministic", () => {
-    const first = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-    const second = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-
-    expect(first.fingerprint).toBe(second.fingerprint);
-  });
-
-  it("changes its fingerprint when the cut changes", () => {
-    const first = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-    const second = freezeMaster({
-      transcript,
-      accepted: [],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-
-    expect(first.fingerprint).not.toBe(second.fingerprint);
-  });
-
-  it("reproduces the legacy fingerprint for a fixed unedited cut", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-
-    expect(legacyFingerprint(frozen)).toBe(
-      "716863fec07fa194d0b49bc5b7d8cc8ddb51b43315a62a2fef553e4f026507b9",
+  it("refuses a non-positive source duration", () => {
+    expect(() => freeze(stateWith([clip("c0", 0, 1)], 0))).toThrow(
+      /duration must be a positive number/,
     );
   });
 });
 
+describe("freezeSequence fingerprint", () => {
+  it("is a stable 64-hex hash of the same freeze", () => {
+    const first = freeze(stateWith([clip("c0", 0, 0.6), clip("c1", 1, 3)]));
+    const second = freeze(stateWith([clip("c0", 0, 0.6), clip("c1", 1, 3)]));
+
+    expect(first.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(second.fingerprint).toBe(first.fingerprint);
+  });
+
+  it("changes when only the order changes", () => {
+    const plain = freeze(stateWith([clip("c0", 0, 3)]));
+    const moved = freeze(stateWith([clip("c0", 0.6, 2), clip("c1", 0, 0.5)]));
+
+    expect(moved.fingerprint).not.toBe(plain.fingerprint);
+  });
+
+  it("changes when a cut changes the compiled items", () => {
+    const whole = freeze(stateWith([clip("c0", 0, 3)]));
+    const cut = freeze(stateWith([clip("c0", 0, 0.6), clip("c1", 1, 3)]));
+
+    expect(cut.fingerprint).not.toBe(whole.fingerprint);
+  });
+
+  it("changes when a gap shifts the anchors", () => {
+    const plain = freeze(stateWith([clip("c0", 0, 0.5), clip("c1", 1, 3)]));
+    const gapped = freeze(stateWith([clip("c0", 0, 0.5), gap("g0", 1.5), clip("c1", 1, 3)]));
+
+    expect(gapped.fingerprint).not.toBe(plain.fingerprint);
+  });
+});
+
 describe("requiresReanchor", () => {
-  it("is false when the storyboard points at the current master", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
+  it("is false when the storyboard points at the current freeze", () => {
+    const frozen = freeze(stateWith([clip("c0", 0, 0.6), clip("c1", 1, 3)]));
 
     expect(requiresReanchor(frozen, frozen.fingerprint)).toBe(false);
   });
 
-  it("is true when the master has changed", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
+  it("is true when the freeze has changed", () => {
+    const frozen = freeze(stateWith([clip("c0", 0, 0.6), clip("c1", 1, 3)]));
 
     expect(requiresReanchor(frozen, "stale-fingerprint")).toBe(true);
   });
 
-  it("treats a stored legacy fingerprint as fresh", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
+  it("treats a stored legacy fingerprint as fresh on a plain cut", () => {
+    const frozen = freeze(stateWith([clip("c0", 0, 0.6), clip("c1", 1, 3)]));
 
     expect(requiresReanchor(frozen, legacyFingerprint(frozen))).toBe(false);
   });
 
-  it("treats a stored v2 fingerprint as fresh", () => {
-    const frozen = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
+  it("rejects a legacy match once a gap is inserted", () => {
+    const plain = freeze(stateWith([clip("c0", 0, 0.6), clip("c1", 1, 3)]));
+    const gapped = freeze(stateWith([clip("c0", 0, 0.6), gap("g0", 0.5), clip("c1", 1, 3)]));
 
-    expect(requiresReanchor(frozen, frozen.fingerprint)).toBe(false);
+    expect(legacyFingerprint(gapped)).toBe(legacyFingerprint(plain));
+    expect(requiresReanchor(gapped, legacyFingerprint(plain))).toBe(true);
   });
 
-  it("refuses a changed order under both the v2 and the legacy fingerprint", () => {
-    const plain = freezeMaster({
-      transcript,
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
-    const reordered = freezeMaster({
-      transcript: moveRange(transcript, 0, 0, 2),
-      accepted: [proposal()],
-      sourceDurationSeconds: 3,
-      handleSeconds: 0,
-    });
+  it("rejects a legacy match when the clips are reordered", () => {
+    const moved = freeze(stateWith([clip("c0", 0.6, 2), clip("c1", 0, 0.5)]));
 
-    expect(requiresReanchor(plain, reordered.fingerprint)).toBe(true);
-    expect(requiresReanchor(plain, legacyFingerprint(reordered))).toBe(true);
-  });
-
-  it("rejects a matching legacy fingerprint once silence is inserted", () => {
-    const spoken = createTranscript([
-      { text: "one", start: 0, end: 1 },
-      { text: "two", start: 1, end: 2 },
-    ]);
-    const input = { accepted: [], sourceDurationSeconds: 2, handleSeconds: 0 };
-    const plain = freezeMaster({ transcript: spoken, ...input });
-    const silenced = freezeMaster({
-      transcript: insertSilence(spoken, "w1", 1),
-      ...input,
-    });
-
-    expect(plain.masterDurationSeconds).toBe(2);
-    expect(silenced.masterDurationSeconds).toBe(3);
-    expect(legacyFingerprint(silenced)).toBe(legacyFingerprint(plain));
-    expect(requiresReanchor(silenced, legacyFingerprint(plain))).toBe(true);
-  });
-
-  it("rejects a matching legacy fingerprint for a reordered timeline", () => {
-    const input = { accepted: [proposal()], sourceDurationSeconds: 3, handleSeconds: 0 };
-    const reordered = freezeMaster({
-      transcript: moveRange(transcript, 0, 0, 2),
-      ...input,
-    });
-
-    expect(requiresReanchor(reordered, legacyFingerprint(reordered))).toBe(true);
+    expect(requiresReanchor(moved, legacyFingerprint(moved))).toBe(true);
   });
 });

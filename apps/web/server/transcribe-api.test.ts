@@ -1,12 +1,10 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { JobRegistry, createMemoryJobStore, parseTranscript, projectPaths } from "@verbal/core";
+import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import handler from "../pages/api/transcribe";
 import { setJobRegistry } from "./registry";
+import { makeTestProject, type TestProject } from "./test-project";
 
 const WORDS = [
   { word: "so", start: 0, end: 0.3 },
@@ -83,7 +81,7 @@ async function waitForJob(registry: JobRegistry, id: string): Promise<void> {
 }
 
 describe("POST /api/transcribe", () => {
-  let root = "";
+  let project: TestProject;
   let app: Server;
   let base = "";
   let fake: Awaited<ReturnType<typeof startFakeAsr>>;
@@ -96,20 +94,11 @@ describe("POST /api/transcribe", () => {
   beforeAll(async () => {
     fake = await startFakeAsr();
 
-    root = await mkdtemp(path.join(tmpdir(), "verbal-transcribe-"));
-    await mkdir(path.join(root, "assets"), { recursive: true });
     // The provider extracts audio with ffmpeg, so the media must be real audio.
-    await writeFile(path.join(root, "assets", "take.webm"), silentWav(0.2));
-    await writeFile(
-      path.join(root, "project.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        id: "p1",
-        name: "Transcribe",
-        createdAt: "2026-11-21T00:00:00.000Z",
-        media: { assetPath: "assets/take.webm" },
-      }),
-    );
+    project = makeTestProject({
+      name: "Transcribe",
+      media: { fileName: "take.wav", bytes: silentWav(0.2), durationSeconds: 2 },
+    });
 
     app = createServer((request, response) => {
       void handler(request, response);
@@ -122,7 +111,7 @@ describe("POST /api/transcribe", () => {
   afterAll(async () => {
     await new Promise<void>((resolve) => app.close(() => resolve()));
     await new Promise<void>((resolve) => fake.server.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    project.cleanup();
     process.env.OPENAI_API_KEY = savedKey;
     process.env.OPENAI_BASE_URL = savedBaseUrl;
     if (savedAsr === undefined) {
@@ -149,7 +138,7 @@ describe("POST /api/transcribe", () => {
     const response = await fetch(`${base}/api/transcribe`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ projectRoot: root }),
+      body: JSON.stringify({ projectRoot: project.root }),
     });
 
     expect(response.status).toBe(202);
@@ -159,9 +148,15 @@ describe("POST /api/transcribe", () => {
     expect(registry.get(job.id)?.status).toBe("done");
     expect(fake.calls).toContain("/v1/audio/transcriptions");
 
-    const stored = parseTranscript(await readFile(projectPaths(root).transcript, "utf8"));
-    expect(stored.words.map((word) => word.text)).toEqual(["so", "um", "today"]);
-    expect(stored.removedWordIds).toEqual([]);
+    const db = project.open();
+    try {
+      const version = db.latestTranscript(project.sourceId!);
+      expect(version?.words.map((word) => word.text)).toEqual(["so", "um", "today"]);
+      expect(version?.words.map((word) => word.id)).toEqual(["w0", "w1", "w2"]);
+      expect(db.readTranscriptView()?.removedWordIds).toEqual([]);
+    } finally {
+      db.close();
+    }
   });
 
   it("returns 503 and names the missing key when the server has none", async () => {
@@ -170,7 +165,7 @@ describe("POST /api/transcribe", () => {
     const response = await fetch(`${base}/api/transcribe`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ projectRoot: root }),
+      body: JSON.stringify({ projectRoot: project.root }),
     });
 
     expect(response.status).toBe(503);
@@ -179,27 +174,19 @@ describe("POST /api/transcribe", () => {
   });
 
   it("rejects a project without media and a non-POST method", async () => {
-    const empty = await mkdtemp(path.join(tmpdir(), "verbal-transcribe-empty-"));
-    await writeFile(
-      path.join(empty, "project.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        id: "p2",
-        name: "Empty",
-        createdAt: "2026-11-21T00:00:00.000Z",
-      }),
-    );
+    const empty = makeTestProject({ name: "Empty" });
+    try {
+      const noMedia = await fetch(`${base}/api/transcribe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectRoot: empty.root }),
+      });
+      expect(noMedia.status).toBe(400);
 
-    const noMedia = await fetch(`${base}/api/transcribe`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ projectRoot: empty }),
-    });
-    expect(noMedia.status).toBe(400);
-
-    const get = await fetch(`${base}/api/transcribe`);
-    expect(get.status).toBe(405);
-
-    await rm(empty, { recursive: true, force: true });
+      const get = await fetch(`${base}/api/transcribe`);
+      expect(get.status).toBe(405);
+    } finally {
+      empty.cleanup();
+    }
   });
 });

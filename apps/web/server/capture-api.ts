@@ -1,29 +1,34 @@
 import path from "node:path";
-import { stat as statFile } from "node:fs/promises";
-import {
-  openProject,
-  replaceProjectMedia,
-  saveProject,
-  type FileSystem,
-  type JobRegistry,
-  type MediaRevisionStat,
-} from "@verbal/core";
+import { openProject, type FileSystem, type JobRegistry } from "@verbal/core";
 import type { CaptureRequest } from "@verbal/media";
 import { failure } from "./api-errors";
 import type { CaptureJobInput } from "./capture-job";
 import type { ApiResponse } from "./jobs-api";
-import { withProjectLock } from "./project-lock";
+import {
+  registerProjectMedia,
+  type MediaProbe,
+  type RegisterProjectMediaOptions,
+  type RegisterProjectMediaResult,
+} from "./project-sources";
 import { asRecord, requireAbsolutePath } from "./validation";
 
+/** Dependencies of the capture endpoint. */
 export type CaptureApiDeps = {
   fs: FileSystem;
   registry: JobRegistry;
   now: () => Date;
   runCapture: (jobId: string, input: CaptureJobInput) => Promise<void>;
-  stat?: (path: string) => Promise<MediaRevisionStat>;
+  /** Overrides the source registration; tests inject a stub. */
+  register?: (
+    root: string,
+    mediaPath: string,
+    options: RegisterProjectMediaOptions,
+  ) => Promise<RegisterProjectMediaResult>;
+  /** Overrides ffprobe for the source summary; tests inject a stub. */
+  probe?: MediaProbe;
 };
 
-/** Starts a capture and records the result as the project's media. */
+/** Starts a capture and records the result as a new project source. */
 export async function startCapture(
   deps: CaptureApiDeps,
   input: unknown,
@@ -47,16 +52,11 @@ export async function startCapture(
 
     await openProject(deps.fs, root);
     const fileName = `capture-${deps.now().toISOString().replace(/[:.]/g, "-")}.mp4`;
+    const register = deps.register ?? registerProjectMedia;
 
     await deps.fs.mkdir(path.join(root, "assets"));
 
     const outputPath = path.join(root, "assets", fileName);
-    const stat =
-      deps.stat ??
-      (async (mediaPath: string) => {
-        const info = await statFile(mediaPath);
-        return { size: info.size, mtimeMs: info.mtimeMs };
-      });
 
     const request: CaptureRequest = {
       outputPath,
@@ -71,16 +71,7 @@ export async function startCapture(
       jobId: job.id,
       request,
       onOutput: async () => {
-        await withProjectLock(root, async () => {
-          // Re-read inside the lock: the recording ran since the fail-fast read.
-          const current = await openProject(deps.fs, root);
-          const updated = await replaceProjectMedia(
-            current,
-            { assetPath: `assets/${fileName}` },
-            { mediaPath: outputPath, stat },
-          );
-          await saveProject(deps.fs, root, updated);
-        });
+        await register(root, outputPath, { mode: "copy", probe: deps.probe });
       },
     };
 

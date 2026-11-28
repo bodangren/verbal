@@ -1,0 +1,161 @@
+import { ProjectError } from "@verbal/core";
+import {
+  OLD_PROJECT_MESSAGE,
+  ProjectDb,
+  type ApplyOutcome,
+  type SequenceView,
+} from "@verbal/core/project-db";
+import type { Operation, Target } from "@verbal/sequence";
+import { validateRequest } from "@verbal/sequence";
+import { failure } from "./api-errors";
+import type { ApiResponse } from "./jobs-api";
+import { withProjectLock } from "./project-lock";
+import { asRecord, requireAbsolutePath } from "./validation";
+
+/** The largest POST body for one operation request (spec "HTTP contract"). */
+export const SEQUENCE_BODY_LIMIT_BYTES = 256 * 1024;
+
+/** The number of word texts a label shows before it ends with an ellipsis. */
+const LABEL_WORD_LIMIT = 3;
+
+/** The midpoint of a word in source seconds, as the projection rule uses it. */
+function wordMidpoint(word: { start: number; end: number }): number {
+  return (word.start + word.end) / 2;
+}
+
+/** The texts of the kept words whose midpoint lies inside one target range. */
+function targetWords(view: SequenceView, target: Target): string[] {
+  if (!("inSeconds" in target)) return [];
+  return view.projection
+    .filter(
+      (word) =>
+        word.state === "kept" &&
+        word.itemId === target.itemId &&
+        wordMidpoint(word) >= target.inSeconds &&
+        wordMidpoint(word) < target.outSeconds,
+    )
+    .map((word) => word.text);
+}
+
+/** The texts of the removed words that the targets of a restore name. */
+function restoreWords(view: SequenceView, targets: readonly Target[]): string[] {
+  return targets.flatMap((target) =>
+    view.projection
+      .filter((word) => {
+        if (word.state !== "removed" || word.itemId !== target.itemId) return false;
+        if (!("inSeconds" in target)) return true;
+        const at = wordMidpoint(word);
+        return at >= target.inSeconds && at < target.outSeconds;
+      })
+      .map((word) => word.text),
+  );
+}
+
+/** `alpha beta …` when more words follow, `alpha beta` otherwise. */
+function quotedWords(texts: readonly string[]): string {
+  const shown = texts.slice(0, LABEL_WORD_LIMIT).join(" ");
+  return texts.length > LABEL_WORD_LIMIT ? `${shown} …` : shown;
+}
+
+/** `cut "alpha beta"`, or the verb alone when no word falls in the ranges. */
+function editLabel(kind: "cut" | "move" | "restore", texts: readonly string[]): string {
+  if (texts.length === 0) return kind;
+  return `${kind} "${quotedWords(texts)}"`;
+}
+
+/**
+ * Builds the short label stored with one operation for the Undo and Redo
+ * names (spec "Operation contracts"). A cut and a move name the words in
+ * their targets; a restore names the removed words its targets cover. Undo
+ * and redo entries carry no label.
+ */
+export function describeOperation(view: SequenceView, op: Operation): string | null {
+  switch (op.kind) {
+    case "cut":
+    case "move":
+      return editLabel(
+        op.kind,
+        op.targets.flatMap((target) => targetWords(view, target)),
+      );
+    case "restore":
+      return editLabel("restore", restoreWords(view, op.targets));
+    case "insertGap":
+      return `insert ${op.seconds.toFixed(1)} s of silence`;
+    case "setParagraphBreak":
+      return op.on ? "split paragraph" : "join paragraphs";
+    case "undo":
+    case "redo":
+      return null;
+  }
+}
+
+/** Maps a failed ProjectDb.open to its HTTP answer, or null for other errors. */
+function openFailure(error: unknown): ApiResponse | null {
+  if (!(error instanceof ProjectError)) return null;
+  if (error.code === "old-project") {
+    return { status: 410, body: { code: error.code, error: OLD_PROJECT_MESSAGE } };
+  }
+  if (error.code === "not-found") {
+    return { status: 404, body: { error: "no project" } };
+  }
+  return null;
+}
+
+/** Maps one ApplyOutcome to its HTTP answer (spec "HTTP contract"). */
+function applyResponse(outcome: ApplyOutcome): ApiResponse {
+  if (outcome.status === 200) {
+    const body = outcome.replayed === true ? { ...outcome.view, replayed: true } : outcome.view;
+    return { status: 200, body };
+  }
+  if (outcome.status === 409) {
+    return { status: 409, body: { code: outcome.code, revision: outcome.revision } };
+  }
+  return { status: 422, body: { code: outcome.code, message: outcome.message } };
+}
+
+/**
+ * The sequence endpoints of the HTTP contract (spec "HTTP contract").
+ * Route handlers stay a thin adapter around this, so the behaviour is tested
+ * without starting a server or fabricating HTTP objects.
+ */
+export function createSequenceApi() {
+  return {
+    /** Returns the Edit view of the project at `query.root`. */
+    async get(query: { root: unknown }): Promise<ApiResponse> {
+      try {
+        const root = requireAbsolutePath(query.root, "root");
+        const db = ProjectDb.open(root);
+        try {
+          return { status: 200, body: db.view() };
+        } finally {
+          db.close();
+        }
+      } catch (error) {
+        return openFailure(error) ?? failure(error);
+      }
+    },
+
+    /** Applies one operation to the project at `body.root`, one writer at a time. */
+    async post(body: unknown): Promise<ApiResponse> {
+      try {
+        const root = requireAbsolutePath(asRecord(body).root, "root");
+        const checked = validateRequest(body);
+        if (!checked.ok) {
+          return { status: 422, body: { code: checked.code, message: checked.message } };
+        }
+        const outcome = await withProjectLock(root, () => {
+          const db = ProjectDb.open(root);
+          try {
+            const label = describeOperation(db.view(), checked.request.op);
+            return db.applyOperation(checked.request, label);
+          } finally {
+            db.close();
+          }
+        });
+        return applyResponse(outcome);
+      } catch (error) {
+        return openFailure(error) ?? failure(error);
+      }
+    },
+  };
+}

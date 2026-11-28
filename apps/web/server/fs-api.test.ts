@@ -2,30 +2,52 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ProjectDb } from "@verbal/core/project-db";
+import type { SourceWord } from "@verbal/sequence";
 import { createFsApi } from "./fs-api";
 
 describe("fs listing", () => {
   let root = "";
 
+  const WORDS: SourceWord[] = [
+    { id: "w0", text: "hello", start: 0, end: 1.2 },
+    { id: "w1", text: "world", start: 1.2, end: 2.4 },
+  ];
+
   beforeAll(async () => {
-    root = await mkdtemp(path.join(tmpdir(), "verbal-fs-"));
+    root = await mkdtemp(path.join(process.env.TMPDIR ?? tmpdir(), "verbal-fs-"));
     await mkdir(path.join(root, "zeta"), { recursive: true });
     await mkdir(path.join(root, "alpha"), { recursive: true });
-    await mkdir(path.join(root, "take-one"), { recursive: true });
+
+    const db = ProjectDb.create(path.join(root, "take-one"), {
+      name: "Take one",
+      now: () => new Date("2026-11-21T00:00:00.000Z"),
+    });
+    try {
+      const hash = "c".repeat(64);
+      const added = db.addSource({
+        contentHash: hash,
+        path: `assets/sources/${hash}.mp4`,
+        mode: "copy",
+        sizeBytes: 1024,
+        mtimeMs: 1_700_000_000_000,
+        durationSeconds: 2.4,
+        hasVideo: true,
+        hasAudio: true,
+      });
+      db.addTranscriptVersion(added.source.id, { engine: "test", language: "en", words: WORDS });
+    } finally {
+      db.close();
+    }
+
+    await mkdir(path.join(root, "old-one"), { recursive: true });
     await writeFile(
-      path.join(root, "take-one", "project.json"),
-      JSON.stringify({ schemaVersion: 1, id: "p", name: "Take one", createdAt: "2026-11-21T00:00:00.000Z" }),
-    );
-    await writeFile(
-      path.join(root, "take-one", "transcript.json"),
+      path.join(root, "old-one", "project.json"),
       JSON.stringify({
         schemaVersion: 1,
-        words: [
-          { id: "w0", text: "hello", start: 0, end: 1.2 },
-          { id: "w1", text: "world", start: 1.2, end: 2.4 },
-        ],
-        segments: [{ id: "s0", wordIds: ["w0", "w1"] }],
-        removedWordIds: [],
+        id: "old-1",
+        name: "Old one",
+        createdAt: "2026-11-20T00:00:00.000Z",
       }),
     );
     await writeFile(path.join(root, "clip.mp4"), "x");
@@ -41,15 +63,24 @@ describe("fs listing", () => {
     const listing = await createFsApi().listing(root);
 
     expect(listing.path).toBe(path.resolve(root));
-    expect(listing.entries.map((entry) => entry.name).sort()).toEqual(["alpha", "take-one", "zeta"]);
+    expect(listing.entries.map((entry) => entry.name).sort()).toEqual([
+      "alpha",
+      "old-one",
+      "take-one",
+      "zeta",
+    ]);
     expect(listing.entries.every((entry) => entry.path.startsWith(root))).toBe(true);
   });
 
   it("flags directories that hold a project and sorts them first", async () => {
     const listing = await createFsApi().listing(root);
 
-    expect(listing.entries[0]).toMatchObject({ name: "take-one", isProject: true });
-    expect(listing.entries.slice(1).every((entry) => entry.isProject === false)).toBe(true);
+    expect(listing.entries.slice(0, 2).map((entry) => entry.name)).toEqual([
+      "old-one",
+      "take-one",
+    ]);
+    expect(listing.entries.slice(0, 2).every((entry) => entry.isProject)).toBe(true);
+    expect(listing.entries.slice(2).every((entry) => entry.isProject === false)).toBe(true);
   });
 
   it("lists media files only when asked, with folders first", async () => {
@@ -77,7 +108,7 @@ describe("fs listing", () => {
     });
   });
 
-  it("summarises words and duration for a project row", async () => {
+  it("summarises words and duration from the project database", async () => {
     const listing = await createFsApi().listing(root);
     const project = listing.entries.find((entry) => entry.name === "take-one");
 
@@ -85,6 +116,20 @@ describe("fs listing", () => {
       name: "Take one",
       transcriptWords: 2,
       durationSeconds: 2.4,
+      hasMedia: true,
+    });
+  });
+
+  it("marks a folder with only project.json as an old version", async () => {
+    const listing = await createFsApi().listing(root);
+    const project = listing.entries.find((entry) => entry.name === "old-one");
+
+    expect(project?.isProject).toBe(true);
+    expect(project?.summary).toMatchObject({
+      name: "Old one",
+      oldVersion: true,
+      transcriptWords: 0,
+      durationSeconds: 0,
       hasMedia: false,
     });
   });

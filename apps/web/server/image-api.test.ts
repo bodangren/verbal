@@ -1,16 +1,17 @@
-import { describe, expect, it, vi } from "vitest";
-import {
-  createProject,
-  projectPaths,
-  saveTranscript,
-  createTranscript,
-} from "@verbal/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { projectPaths } from "@verbal/core";
 import type { ImageProvider } from "@verbal/ai";
 import { createFileAssetStore, type AssetFileSystem } from "@verbal/compose";
 import { generateSceneImage } from "./image-api";
 import { createFakeFileSystem } from "./test-support";
+import { makeTestProject, type TestProject } from "./test-project";
 
 const now = () => new Date("2026-11-20T00:00:00.000Z");
+const projects: TestProject[] = [];
+
+afterEach(() => {
+  for (const project of projects.splice(0)) project.cleanup();
+});
 
 class FakeAssetFs implements AssetFileSystem {
   readonly bytes = new Map<string, Uint8Array>();
@@ -50,23 +51,16 @@ const STORYBOARD = {
 };
 
 async function setup() {
+  const project = makeTestProject();
+  projects.push(project);
+  const root = project.root;
   const fs = createFakeFileSystem();
-  const root = "/projects/demo";
-  await createProject(fs, root, { name: "Demo", id: "p1" });
-  await saveTranscript(
-    fs,
-    projectPaths(root).transcript,
-    createTranscript([
-      { text: "one", start: 0, end: 1 },
-      { text: "two", start: 1, end: 2 },
-    ]),
-  );
   await fs.writeFileDurable(
     projectPaths(root).storyboard,
     JSON.stringify(STORYBOARD),
   );
 
-  const assets = createFileAssetStore(new FakeAssetFs(), "/projects/demo/assets/generated");
+  const assets = createFileAssetStore(new FakeAssetFs(), `${root}/assets/generated`);
   const provider: ImageProvider = {
     id: "fake",
     estimateCost: () => 0.25,

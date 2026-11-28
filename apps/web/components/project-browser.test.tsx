@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { renderToString } from "react-dom/server";
 import { hydrateRoot } from "react-dom/client";
+import { OLD_PROJECT_MESSAGE } from "@verbal/core/project-db";
 import { ProjectBrowser } from "./ProjectBrowser";
 import type { FsEntry } from "../server/fs-api";
 
@@ -19,6 +20,20 @@ const entries: FsEntry[] = [
       hasMedia: true,
       createdAt: "2026-11-22T00:00:00.000Z",
       durationSeconds: 26.4,
+    },
+  },
+  {
+    name: "old",
+    path: "/home/me/old",
+    isProject: true,
+    kind: "directory",
+    summary: {
+      name: "Old",
+      transcriptWords: 0,
+      hasMedia: false,
+      createdAt: "2026-11-20T00:00:00.000Z",
+      durationSeconds: 0,
+      oldVersion: true,
     },
   },
 ];
@@ -184,5 +199,37 @@ describe("ProjectBrowser", () => {
     });
 
     expect(container.querySelector(".browser--collapsed")).not.toBeNull();
+  });
+
+  it("shows a muted note instead of a word count on an old-version row", () => {
+    setup({ currentRoot: "" });
+
+    const row = screen.getByTitle("Open old").closest(".entry");
+    expect(row?.textContent).toContain("Made with an older version");
+    expect(row?.textContent).not.toContain("word");
+  });
+
+  it("shows the old-version message inline instead of opening", () => {
+    const onOpen = vi.fn();
+    setup({ currentRoot: "", onOpen });
+
+    const row = screen.getByTitle("Open old").closest(".entry");
+    const openButton = [...(row?.querySelectorAll("button") ?? [])].find(
+      (button) => button.textContent === "Open",
+    );
+    expect(openButton).toBeTruthy();
+    fireEvent.click(openButton!);
+
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(screen.getByText(OLD_PROJECT_MESSAGE)).toBeTruthy();
+  });
+
+  it("opens a current project from its row button", () => {
+    const onOpen = vi.fn();
+    setup({ currentRoot: "", onOpen });
+
+    fireEvent.click(screen.getByTitle("Open alpha"));
+
+    expect(onOpen).toHaveBeenCalledWith("/home/me/alpha");
   });
 });

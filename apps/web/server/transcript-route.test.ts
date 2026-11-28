@@ -1,43 +1,41 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createTranscript, type ProjectDocument } from "@verbal/core";
-
-const { openProject, saveTranscript, readFile } = vi.hoisted(() => ({
-  openProject: vi.fn(),
-  saveTranscript: vi.fn(),
-  readFile: vi.fn(),
-}));
-
-vi.mock("@verbal/core", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@verbal/core")>();
-  return {
-    ...actual,
-    nodeFileSystem: { readFile },
-    openProject,
-    saveTranscript,
-    projectPaths: () => ({ transcript: "/transcript.json" }),
-  };
-});
-
+import { OLD_PROJECT_MESSAGE } from "@verbal/core/project-db";
 import handler from "../pages/api/transcript";
+import { makeTestProject, sampleWords, type TestProject } from "./test-project";
 
-function project(mediaRevision?: string): ProjectDocument {
-  return {
-    schemaVersion: 1,
-    id: "p1",
-    name: "Demo",
-    createdAt: "2026-11-21T00:00:00.000Z",
-    media:
-      mediaRevision === undefined
-        ? { assetPath: "assets/a.mp4" }
-        : { assetPath: "assets/a.mp4", mediaRevision },
-  };
+const cleanups: Array<() => void> = [];
+
+function track(project: TestProject): TestProject {
+  cleanups.push(project.cleanup);
+  return project;
 }
 
-function request(body: unknown): IncomingMessage {
+function trackFolder(parent: string): string {
+  cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+  return parent;
+}
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()!();
+});
+
+function getRequest(root: string): IncomingMessage {
+  const request = new EventEmitter() as IncomingMessage;
+  request.method = "GET";
+  request.url = `/api/transcript?root=${encodeURIComponent(root)}`;
+  request.headers = {};
+  return request;
+}
+
+function putRequest(body: unknown): IncomingMessage {
   const request = new EventEmitter() as IncomingMessage;
   request.method = "PUT";
+  request.url = "/api/transcript";
   request.headers = {};
   (request as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
     yield Buffer.from(JSON.stringify(body));
@@ -45,88 +43,96 @@ function request(body: unknown): IncomingMessage {
   return request;
 }
 
+function requestFor(method: string): IncomingMessage {
+  const request = new EventEmitter() as IncomingMessage;
+  request.method = method;
+  request.url = "/api/transcript";
+  request.headers = {};
+  return request;
+}
+
 function response(): ServerResponse & { statusCode?: number; body?: unknown } {
-  const result: {
-    statusCode?: number;
-    body?: unknown;
-    writeHead(status: number): unknown;
-    setHeader(): unknown;
-    end(body: string): void;
-  } = {
-    writeHead(status: number) {
-      result.statusCode = status;
-      return result;
-    },
+  const result: { statusCode?: number; body?: unknown; setHeader(): unknown; end(body?: string): void } = {
     setHeader() {
       return result;
     },
-    end(body: string) {
-      result.body = JSON.parse(body);
+    end(body?: string) {
+      if (typeof body === "string") result.body = JSON.parse(body);
     },
   };
   return result as unknown as ServerResponse & { statusCode?: number; body?: unknown };
 }
 
-describe("PUT /api/transcript media revision", () => {
-  afterEach(() => vi.clearAllMocks());
-
-  it("answers 409 when the document belongs to different media", async () => {
-    openProject.mockResolvedValueOnce(project("rev-media"));
+describe("GET /api/transcript", () => {
+  it("returns the adapter view of the active source", async () => {
+    const project = track(
+      makeTestProject({
+        media: { fileName: "clip.mp4", durationSeconds: 5 },
+        words: sampleWords(["hello", "world"]),
+      }),
+    );
     const res = response();
-    const document = {
-      ...createTranscript([{ text: "one", start: 0, end: 1 }]),
-      mediaRevision: "rev-transcript",
-    };
 
-    await handler(request({ root: "/project", document }), res);
+    await handler(getRequest(project.root), res);
 
-    expect(res.statusCode).toBe(409);
+    expect(res.statusCode).toBe(200);
+    const body = res.body as { words: { text: string }[]; removedWordIds: string[] };
+    expect(body.words.map((word) => word.text)).toEqual(["hello", "world"]);
+    expect(body.removedWordIds).toEqual([]);
+  });
+
+  it("answers 404 when the project has no transcript", async () => {
+    const project = track(makeTestProject({ media: { fileName: "clip.mp4" } }));
+    const res = response();
+
+    await handler(getRequest(project.root), res);
+
+    expect(res.statusCode).toBe(404);
+    expect(res.body).toEqual({ error: "no transcript" });
+  });
+
+  it("answers 410 for a folder with project.json only", async () => {
+    const parent = mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "verbal-transcript-old-"));
+    trackFolder(parent);
+    const root = path.join(parent, "old");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(path.join(root, "project.json"), "{}");
+    const res = response();
+
+    await handler(getRequest(root), res);
+
+    expect(res.statusCode).toBe(410);
+    expect(res.body).toEqual({ code: "old-project", error: OLD_PROJECT_MESSAGE });
+  });
+});
+
+describe("PUT /api/transcript", () => {
+  it("answers 410 and points at the operations route", async () => {
+    const project = track(
+      makeTestProject({
+        media: { fileName: "clip.mp4", durationSeconds: 5 },
+        words: sampleWords(["hello"]),
+      }),
+    );
+    const res = response();
+
+    await handler(putRequest({ root: project.root, document: {} }), res);
+
+    expect(res.statusCode).toBe(410);
     expect(res.body).toEqual({
-      error: "The transcript belongs to different media. Transcribe again.",
+      code: "edits-are-operations",
+      error: "Edits are saved as operations. Reload the page.",
     });
-    expect(saveTranscript).not.toHaveBeenCalled();
   });
+});
 
-  it("saves a document whose revision matches the project", async () => {
-    openProject.mockResolvedValueOnce(project("rev-same"));
-    saveTranscript.mockResolvedValue(undefined);
-    const document = {
-      ...createTranscript([{ text: "one", start: 0, end: 1 }]),
-      mediaRevision: "rev-same",
-    };
+describe("other methods", () => {
+  it("answers 405 for POST", async () => {
+    track(makeTestProject());
     const res = response();
 
-    await handler(request({ root: "/project", document }), res);
+    await handler(requestFor("POST"), res);
 
-    expect(res.statusCode).toBe(200);
-    expect(saveTranscript).toHaveBeenCalledWith(expect.anything(), "/transcript.json", document);
-  });
-
-  it("stamps a document without a revision with the project revision", async () => {
-    openProject.mockResolvedValueOnce(project("rev-current"));
-    saveTranscript.mockResolvedValue(undefined);
-    const document = createTranscript([{ text: "one", start: 0, end: 1 }]);
-    const res = response();
-
-    await handler(request({ root: "/project", document }), res);
-
-    expect(res.statusCode).toBe(200);
-    expect(saveTranscript).toHaveBeenCalledWith(expect.anything(), "/transcript.json", {
-      ...document,
-      mediaRevision: "rev-current",
-    });
-    expect(res.body).toEqual({ ...document, mediaRevision: "rev-current" });
-  });
-
-  it("accepts a document without a revision when the project has no revision either", async () => {
-    openProject.mockResolvedValueOnce(project());
-    saveTranscript.mockResolvedValue(undefined);
-    const document = createTranscript([{ text: "one", start: 0, end: 1 }]);
-    const res = response();
-
-    await handler(request({ root: "/project", document }), res);
-
-    expect(res.statusCode).toBe(200);
-    expect(saveTranscript).toHaveBeenCalledWith(expect.anything(), "/transcript.json", document);
+    expect(res.statusCode).toBe(405);
   });
 });
