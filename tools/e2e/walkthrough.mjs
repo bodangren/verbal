@@ -51,6 +51,20 @@ async function api(method, path, body) {
   return data;
 }
 
+async function waitForJob(id) {
+  for (let attempt = 0; attempt < 240; attempt += 1) {
+    const job = await api("GET", `/api/jobs/${id}`);
+    if (job.status === "done") {
+      return job;
+    }
+    if (job.status === "failed" || job.status === "cancelled") {
+      throw new Error(`job ${id} ${job.status}: ${job.error}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`job ${id} did not finish`);
+}
+
 if (process.env.E2E_SKIP_BUILD !== "1") {
   execFileSync("npm", ["run", "build"], { stdio: "inherit" });
 }
@@ -120,19 +134,6 @@ try {
   console.log("server: ready");
 
   await api("POST", "/api/projects", { root: projectRoot, name: "Walkthrough" });
-  await api("PUT", "/api/transcript", {
-    root: projectRoot,
-    document: {
-      schemaVersion: 1,
-      words: [
-        { id: "w0", text: "hello", start: 0, end: 0.6 },
-        { id: "w1", text: "um", start: 0.6, end: 0.9 },
-        { id: "w2", text: "world", start: 0.9, end: 2 },
-      ],
-      segments: [{ id: "s0", wordIds: ["w0", "w1", "w2"] }],
-      removedWordIds: [],
-    },
-  });
   await api("PUT", "/api/storyboard", {
     root: projectRoot,
     document: {
@@ -161,40 +162,42 @@ try {
       ],
     },
   });
-  console.log("fixture: project + transcript + storyboard");
+  console.log("fixture: project + storyboard");
 
   // A real clip, so playback is exercised against real bytes and real ranges.
+  // The transcript comes from transcribing this clip, so ffmpeg is required.
   const clips = await mkdtemp(path.join(os.tmpdir(), "verbal-clip-"));
   const clipPath = path.join(clips, "take.webm");
-  let mediaImported = false;
 
-  try {
-    execFileSync(
-      "ffmpeg",
-      [
-        "-y",
-        "-f", "lavfi",
-        "-i", "testsrc=size=320x180:rate=30",
-        "-f", "lavfi",
-        "-i", "sine=frequency=440",
-        "-t", "2",
-        "-c:v", "libvpx-vp9",
-        "-b:v", "200k",
-        "-c:a", "libopus",
-        clipPath,
-      ],
-      { stdio: "ignore" },
-    );
-    await api("POST", "/api/media/import", {
-      projectRoot,
-      sourcePath: clipPath,
-      mode: "copy",
-    });
-    mediaImported = true;
-    console.log("fixture: imported a 2s clip");
-  } catch {
-    console.log("fixture: ffmpeg unavailable, playback checks skipped");
-  }
+  execFileSync(
+    "ffmpeg",
+    [
+      "-y",
+      "-f", "lavfi",
+      "-i", "testsrc=size=320x180:rate=30",
+      "-f", "lavfi",
+      "-i", "sine=frequency=440",
+      "-t", "2",
+      "-c:v", "libvpx-vp9",
+      "-b:v", "200k",
+      "-c:a", "libopus",
+      clipPath,
+    ],
+    { stdio: "ignore" },
+  );
+  await api("POST", "/api/media/import", {
+    projectRoot,
+    sourcePath: clipPath,
+    mode: "copy",
+  });
+  const mediaImported = true;
+  console.log("fixture: imported a 2s clip");
+
+  // The fake ASR returns the three fixture words, so the transcript gets the
+  // word ids w0 to w2 that the storyboard anchors use.
+  const fixtureJob = await api("POST", "/api/transcribe", { projectRoot });
+  await waitForJob(fixtureJob.id);
+  console.log("fixture: transcribed the clip through the fake ASR");
 
   browser = await chromium.launch({
     executablePath: CHROME,
@@ -223,9 +226,9 @@ try {
       errors.push(`console: ${message.text()}`);
     }
   });
-  // A project without a transcript answers 404 for these probes; the page reads
-  // that as "nothing transcribed yet", so it is not a browser error.
-  const EXPECTED_MISSING = ["/api/transcript", "/api/cleanup"];
+  // A project without a transcript answers 404 for the cleanup probe; the page
+  // reads that as "nothing transcribed yet", so it is not a browser error.
+  const EXPECTED_MISSING = ["/api/cleanup"];
 
   page.on("response", (response) => {
     if (response.status() < 400 || response.url().includes("favicon")) {
@@ -254,12 +257,25 @@ try {
   console.log("shell: switched to Edit");
 
   const editorPanel = page.getByRole("region", { name: "Transcript editor", exact: true });
-  const waitForSavedState = (saved) =>
+  const waitForSaved = () =>
     page.waitForFunction(
-      (expected) => document.querySelector(".bar__save")?.textContent === expected,
-      saved ? "Saved" : "Unsaved",
+      () => document.querySelector(".bar__save")?.textContent === "Saved",
+      undefined,
       { timeout: 5000 },
     );
+  // An edit shows in the editor only after the server acknowledges it, so a
+  // state check polls until it holds.
+  const until = async (check, message) => {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (await check()) {
+        return;
+      }
+      await page.waitForTimeout(100);
+    }
+    throw new Error(message);
+  };
+  const wordDisabled = (word) =>
+    editorPanel.getByRole("option", { name: word }).isDisabled();
   await editorPanel.waitFor();
   await editorPanel.getByRole("option", { name: "hello" }).waitFor();
   console.log("transcript: rendered");
@@ -298,10 +314,10 @@ try {
   );
 
   await editorPanel.getByRole("button", { name: "Insert Silence" }).click();
-  await page.getByText("Unsaved").waitFor();
+  await waitForSaved();
 
-  await editorPanel.getByRole("button", { name: "Undo" }).click();
-  await editorPanel.getByRole("button", { name: "Undo" }).click();
+  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
+  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
   await page.waitForFunction(
     (expected) =>
       document.querySelectorAll('[aria-label="Transcript"] .transcript__segment').length ===
@@ -320,7 +336,7 @@ try {
         .map((word) => word.textContent)
         .join(" ") === "hello world um",
   );
-  await editorPanel.getByRole("button", { name: "Undo" }).click();
+  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
   await page.waitForFunction(
     () =>
       [...document.querySelectorAll('[aria-label="Transcript"] .transcript__word')]
@@ -411,13 +427,12 @@ try {
 
   await cleanup.getByRole("button", { name: "Remove Accepted" }).click();
   await page.getByText(/Removed 1 cleanup proposal/).waitFor();
-  assert(
-    await editorPanel.getByRole("option", { name: "um" }).isDisabled(),
+  await until(
+    () => wordDisabled("um"),
     "the accepted filler should be removed from the document",
   );
 
-  await waitForSavedState(true);
-  await page.getByText("Transcript saved").waitFor();
+  await waitForSaved();
   console.log("cleanup: reviewed, removed, and saved");
 
   await cleanup.getByRole("button", { name: "Freeze Master" }).click();
@@ -427,7 +442,6 @@ try {
   // Select a range, delete it with the keyboard, undo, redo, and save.
   // The playback panel renders its own transcript, so editor steps are scoped.
   const transcriptRegion = page.getByRole("region", { name: "Transcript editor", exact: true });
-  const dirtyStatus = page.locator(".bar__save");
 
   await editorPanel.getByRole("option", { name: "hello" }).click();
   await editorPanel.getByRole("option", { name: "world" }).click({ modifiers: ["Shift"] });
@@ -439,54 +453,55 @@ try {
   );
 
   await transcriptRegion.press("Delete");
-  assert(
-    await editorPanel.getByRole("option", { name: "world" }).isDisabled(),
+  await until(
+    () => wordDisabled("world"),
     "the deleted word should stay in the document, disabled",
   );
+  await editorPanel.getByRole("button", { name: /^Undo cut .*world/ }).waitFor();
   console.log("transcript: deleted the selection with the keyboard");
 
-  await editorPanel.getByRole("button", { name: "Undo" }).click();
-  assert(
-    !(await editorPanel.getByRole("option", { name: "world" }).isDisabled()),
+  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
+  await until(
+    async () => !(await wordDisabled("world")),
     "undo should restore the deleted word",
   );
 
-  await editorPanel.getByRole("button", { name: "Redo" }).click();
-  assert(
-    await editorPanel.getByRole("option", { name: "world" }).isDisabled(),
-    "redo should re-apply the deletion",
-  );
-  // Autosave may already be in flight (or settled) by the time we read the
-  // dot, so accept any state that proves the redo was not dropped.
-  const redoState = (await dirtyStatus.textContent()) ?? "";
-  assert(
-    ["Unsaved", "Saving…", "Saved"].includes(redoState),
-    `the redo should leave the document saved soon, got ${redoState}`,
-  );
+  await editorPanel.getByRole("button", { name: /^Redo/ }).click();
+  await until(() => wordDisabled("world"), "redo should re-apply the deletion");
 
   // No Save click: the settled edit must reach Saved on its own.
-  await waitForSavedState(true);
-  console.log("transcript: undo, redo, and autosaved the result");
+  await waitForSaved();
+  console.log("transcript: undo, redo, and saved the result");
 
-  // The unload guard fires while an edit is unsaved. Undo the saved redo so the
-  // document is dirty without needing an enabled word in this 3-word fixture.
-  await editorPanel.getByRole("button", { name: "Undo" }).click();
+  // The unload guard fires while an operation is queued or in flight. The next
+  // operation request is held, so the Undo below stays in flight during the check.
+  let releaseOperation;
+  const heldOperation = new Promise((resolve) => {
+    releaseOperation = resolve;
+  });
+  await page.route("**/api/sequence/ops", async (route) => {
+    await heldOperation;
+    await route.continue();
+  });
+  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
   await page.waitForFunction(
-    () => {
-      const text = document.querySelector(".bar__save")?.textContent ?? "";
-      return text === "Unsaved" || text === "Saving…";
-    },
+    () => document.querySelector(".bar__save")?.textContent === "Saving…",
     undefined,
     { timeout: 3000 },
   );
-  const warnsBeforeUnload = await page.evaluate(() => {
-    const event = new Event("beforeunload", { cancelable: true });
-    window.dispatchEvent(event);
-    return event.defaultPrevented;
-  });
-  assert(warnsBeforeUnload, "unsaved edits should warn before unload");
-  await editorPanel.getByRole("button", { name: "Redo" }).click();
-  await waitForSavedState(true);
+  await until(async () => {
+    return page.evaluate(() => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+  }, "unsaved edits should warn before unload");
+  releaseOperation();
+  await waitForSaved();
+  await page.unroute("**/api/sequence/ops");
+
+  await editorPanel.getByRole("button", { name: /^Redo/ }).click();
+  await waitForSaved();
   console.log("errors: an unsaved edit warns before unload");
 
   // Session memory reopens the project in Edit without a click.

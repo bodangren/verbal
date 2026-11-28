@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-25T11:03:51.370Z",
+  "generatedAt": "2026-11-28T06:53:53.902Z",
   "steps": {
     "editableTranscript": {
       "clicks": 5,
@@ -10,22 +10,38 @@
     "1440x900": {
       "pageScrollX": 0,
       "pageScrollY": 0,
-      "transcriptLines": 9
+      "transcriptLines": 6
     },
     "1280x800": {
       "pageScrollX": 0,
       "pageScrollY": 0,
-      "transcriptLines": 7
+      "transcriptLines": 11
     },
     "1024x700": {
       "pageScrollX": 0,
       "pageScrollY": 0,
-      "transcriptLines": 4
+      "transcriptLines": 8
+    },
+    "768x1024": {
+      "pageScrollX": 0,
+      "pageScrollY": 0,
+      "transcriptLines": 13
+    },
+    "360x740": {
+      "pageScrollX": 0,
+      "pageScrollY": 0,
+      "transcriptLines": 7
     }
   },
   "transcript": {
-    "tabStopsBeforeFirstWord": 15,
-    "tabStopsPerWord": 200
+    "tabStopsBeforeFirstWord": 6,
+    "tabStopsPerWord": 1
+  },
+  "targets": {
+    "checked": 50,
+    "under44": 49,
+    "under24": [],
+    "tabsOrSummariesUnder32": []
   },
   "liveRegions": 1,
   "studio": {
@@ -108,17 +124,17 @@
         "text": "Filler"
       },
       {
-        "mode": "Deliver",
+        "mode": "Export",
         "level": 1,
         "text": "UX gate"
       },
       {
-        "mode": "Deliver",
+        "mode": "Export",
         "level": 2,
-        "text": "Storyboard"
+        "text": "Export"
       },
       {
-        "mode": "Deliver",
+        "mode": "Export",
         "level": 3,
         "text": "Export"
       }
@@ -126,6 +142,335 @@
     "violations": []
   },
   "disabledPrimary": [],
+  "exportVisibility": [
+    {
+      "viewport": "768x1024",
+      "box": {
+        "left": 689.046875,
+        "top": 11,
+        "right": 752,
+        "bottom": 43,
+        "innerWidth": 768,
+        "innerHeight": 1024,
+        "bar": [
+          {
+            "cls": "bar__brand",
+            "left": 16,
+            "right": 99,
+            "top": 14
+          },
+          {
+            "cls": "bar__document",
+            "left": 115,
+            "right": 410,
+            "top": 9
+          },
+          {
+            "cls": "segmented",
+            "left": 426,
+            "right": 614,
+            "top": 8
+          },
+          {
+            "cls": "bar__actions",
+            "left": 630,
+            "right": 752,
+            "top": 11
+          },
+          {
+            "cls": "bar__save",
+            "left": 630,
+            "right": 677,
+            "top": 18
+          },
+          {
+            "cls": "button button--primary bar__export",
+            "left": 689,
+            "right": 752,
+            "top": 11
+          }
+        ]
+      }
+    },
+    {
+      "viewport": "360x740",
+      "box": {
+        "left": 281.046875,
+        "top": 8,
+        "right": 344,
+        "bottom": 40,
+        "innerWidth": 360,
+        "innerHeight": 740,
+        "bar": [
+          {
+            "cls": "bar__brand",
+            "left": 16,
+            "right": 99,
+            "top": 11
+          },
+          {
+            "cls": "bar__document",
+            "left": 16,
+            "right": 344,
+            "top": 48
+          },
+          {
+            "cls": "segmented",
+            "left": 16,
+            "right": 204,
+            "top": 92
+          },
+          {
+            "cls": "bar__actions",
+            "left": 222,
+            "right": 344,
+            "top": 8
+          },
+          {
+            "cls": "bar__save",
+            "left": 222,
+            "right": 269,
+            "top": 15
+          },
+          {
+            "cls": "button button--primary bar__export",
+            "left": 281,
+            "right": 344,
+            "top": 8
+          }
+        ]
+      }
+    }
+  ],
+  "narrowLayout": [
+    {
+      "viewport": "360x740",
+      "check": "browser strip",
+      "box": {
+        "left": 0,
+        "top": 139,
+        "right": 360,
+        "bottom": 187,
+        "height": 48,
+        "innerWidth": 360,
+        "innerHeight": 740
+      }
+    },
+    {
+      "viewport": "360x740",
+      "check": "media name",
+      "box": {
+        "text": "b8c21d4a28cbe62be4c292f288e83a4577dfee08",
+        "truncated": false,
+        "capacity": 68
+      }
+    },
+    {
+      "viewport": "360x740",
+      "check": "search controls",
+      "box": {
+        "counter": {
+          "left": 234,
+          "top": 461,
+          "right": 279,
+          "bottom": 482
+        },
+        "previous": {
+          "left": 287,
+          "top": 455,
+          "right": 319,
+          "bottom": 487
+        },
+        "next": {
+          "left": 41,
+          "top": 495,
+          "right": 73,
+          "bottom": 527
+        },
+        "innerWidth": 360,
+        "innerHeight": 740
+      }
+    }
+  ],
+  "editToolbar": [
+    {
+      "viewport": "1024x700",
+      "box": {
+        "delete": {
+          "left": 81,
+          "top": 601,
+          "right": 221,
+          "bottom": 629
+        },
+        "restore": {
+          "left": 229,
+          "top": 601,
+          "right": 368,
+          "bottom": 629
+        },
+        "undo": {
+          "left": 376,
+          "top": 601,
+          "right": 516,
+          "bottom": 629
+        },
+        "innerWidth": 1024,
+        "innerHeight": 700
+      }
+    },
+    {
+      "viewport": "768x1024",
+      "check": "caret above toolbar",
+      "box": {
+        "wordBottom": 790,
+        "toolbarTop": 810
+      }
+    },
+    {
+      "viewport": "360x740",
+      "box": {
+        "delete": {
+          "left": 184,
+          "top": 648,
+          "right": 319,
+          "bottom": 676
+        },
+        "restore": {
+          "left": 41,
+          "top": 680,
+          "right": 128,
+          "bottom": 708
+        },
+        "undo": {
+          "left": 136,
+          "top": 680,
+          "right": 224,
+          "bottom": 708
+        },
+        "innerWidth": 360,
+        "innerHeight": 740
+      }
+    },
+    {
+      "viewport": "360x740",
+      "check": "caret above toolbar",
+      "box": {
+        "wordBottom": 567,
+        "toolbarTop": 575
+      }
+    }
+  ],
+  "firstEditView": [
+    {
+      "viewport": "360x740",
+      "box": {
+        "lines": 2,
+        "footerTop": 575,
+        "stageTop": 188
+      }
+    },
+    {
+      "viewport": "720x450",
+      "box": {
+        "lines": 14,
+        "footerTop": 847,
+        "stageTop": 104
+      }
+    }
+  ],
+  "footerButtons": {
+    "footerWidth": 738,
+    "rows": [
+      {
+        "top": 586,
+        "widths": [
+          102,
+          87,
+          87,
+          107,
+          87,
+          87
+        ]
+      },
+      {
+        "top": 618,
+        "widths": [
+          365,
+          365
+        ]
+      }
+    ]
+  },
+  "freshBrowser": [
+    {
+      "viewport": "360x740",
+      "box": {
+        "height": 214,
+        "hit": true
+      }
+    },
+    {
+      "viewport": "768x1024",
+      "box": {
+        "height": 214,
+        "hit": true
+      }
+    }
+  ],
+  "narrowShell": [
+    {
+      "viewport": "768x1024",
+      "check": "projects strip",
+      "box": {
+        "hit": true
+      }
+    },
+    {
+      "viewport": "768x1024",
+      "check": "long project name",
+      "box": {
+        "left": 689,
+        "right": 752,
+        "innerWidth": 768
+      }
+    },
+    {
+      "viewport": "768x1024",
+      "check": "long status message",
+      "box": {
+        "scrollWidth": 768,
+        "innerWidth": 768,
+        "left": 689,
+        "right": 752
+      }
+    },
+    {
+      "viewport": "360x740",
+      "check": "projects strip",
+      "box": {
+        "hit": true
+      }
+    },
+    {
+      "viewport": "360x740",
+      "check": "long project name",
+      "box": {
+        "left": 281,
+        "right": 344,
+        "innerWidth": 360
+      }
+    },
+    {
+      "viewport": "360x740",
+      "check": "long status message",
+      "box": {
+        "scrollWidth": 360,
+        "innerWidth": 360,
+        "left": 281,
+        "right": 344
+      }
+    }
+  ],
   "pageErrors": [],
   "contrast": [
     {
@@ -137,6 +482,20 @@
     },
     {
       "name": "active word",
+      "foreground": "#ffffff",
+      "background": "#4f46e5",
+      "ratio": 6.29,
+      "pass": true
+    },
+    {
+      "name": "filled primary",
+      "foreground": "#ffffff",
+      "background": "#4f46e5",
+      "ratio": 6.29,
+      "pass": true
+    },
+    {
+      "name": "filled primary hover",
       "foreground": "#ffffff",
       "background": "#4f46e5",
       "ratio": 6.29,

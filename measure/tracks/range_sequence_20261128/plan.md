@@ -178,19 +178,23 @@ _Story ref: spec.md#story-s4-transcribe-again-and-change-media-without-losing-th
 ## Phase S5: Edit the transcript through operations
 _Story ref: spec.md#story-s5-edit-the-transcript-through-operations_
 
-- [~] Task: Client hook (muse spark contributor, with the editor task: `useSequence` keeps the old controller's index-based shape, so EditWorkspace and TranscriptEditor change little)
-    - [ ] Files: `apps/web/hooks/use-sequence.ts`, `apps/web/hooks/use-sequence.test.tsx`, `apps/web/lib/api-client.ts`.
-    - [ ] `useSequence(root)`: projection, revision, save state, `send(intent)`; a queue of intents (kind and view keys); each intent resolves against the newest acknowledged state just before its send; a dropped intent is named; reload and a named message on 409 and 422.
-- [ ] Task: Editor and workspace on the hook
-    - [ ] Files: `apps/web/components/TranscriptEditor.tsx`, `apps/web/components/EditWorkspace.tsx`, `apps/web/pages/index.tsx`, `apps/web/components/transcript-editor.test.tsx`, `apps/web/components/edit-workspace.test.tsx`.
-    - [ ] Cut, restore, move, gap and Split send operations; cleanup "accept" sends one `cut`; the keyboard and the one tab stop behave as before.
-- [ ] Task: Save state and named Undo and Redo
-    - [ ] Files: `apps/web/components/TopBar.tsx`, `apps/web/components/top-bar.test.tsx`, `apps/web/components/EditWorkspace.tsx`.
-    - [ ] "Saved" on acknowledgement; Undo and Redo show the label from the server; disabled with no history.
-- [ ] Task: Request time test
-    - [ ] Files: `apps/web/server/sequence-api.perf.test.ts`, `packages/sequence/src/fixtures/long-transcript.ts`.
-    - [ ] A 30-minute fixture (about 4,500 words, 200 cuts); 50 operations on a real `project.db`; median 100 ms or less, 95th percentile 150 ms or less.
-- [ ] Task: Walkthrough and gate
+- [x] Task: Client hook (muse spark contributor, with the editor task: `useSequence` keeps the old controller's index-based shape, so EditWorkspace and TranscriptEditor change little) cd876e6
+    - [x] Files: `apps/web/hooks/use-sequence.ts`, `apps/web/hooks/use-sequence.test.tsx`, `apps/web/lib/api-client.ts`.
+    - [x] `useSequence(root)`: projection, revision, save state, `send(intent)`; a queue of intents (kind and view keys); each intent resolves against the newest acknowledged state just before its send; a dropped intent is named; reload and a named message on 409 and 422.
+      Evidence: muse spark contributor; `useSequence` keeps the old index-based controller shape; FIFO intents resolved against the newest view, one retry after 409, named drops; saveTranscript and PUT /api/transcript deleted (S3-09). `npm run check` exit 0 at cd876e6 (196 test files, 1,907 tests). `npm run e2e` fails only because the walkthrough still PUTs /api/transcript (next task).
+- [x] Task: Editor and workspace on the hook cd876e6
+    - [x] Files: `apps/web/components/TranscriptEditor.tsx`, `apps/web/components/EditWorkspace.tsx`, `apps/web/pages/index.tsx`, `apps/web/components/transcript-editor.test.tsx`, `apps/web/components/edit-workspace.test.tsx`.
+    - [x] Cut, restore, move, gap and Split send operations; cleanup "accept" sends one `cut`; the keyboard and the one tab stop behave as before.
+      Evidence: same commit; Undo/Redo names and titles from server labels; page and component tests run against an in-memory sequence server with the real apply/project.
+- [x] Task: Save state and named Undo and Redo cd876e6
+    - [x] Files: `apps/web/components/TopBar.tsx`, `apps/web/components/top-bar.test.tsx`, `apps/web/components/EditWorkspace.tsx`.
+    - [x] "Saved" on acknowledgement; Undo and Redo show the label from the server; disabled with no history.
+      Evidence: TopBar `SaveState` adds `error` and drops `unsaved`; state test added.
+- [x] Task: Request time test (hy4 flash free) fad6493
+    - [x] Files: `apps/web/server/sequence-api.perf.test.ts`, `packages/sequence/src/fixtures/long-transcript.ts`.
+    - [x] A 30-minute fixture (about 4,500 words, 200 cuts); 50 operations on a real `project.db`; median 100 ms or less, 95th percentile 150 ms or less.
+      Evidence: median 35.2/38.6 ms, p95 44.7/48.5 ms over two runs (limits 100/150 ms); 4,500-word fixture, 14% Thai, 200 prior cuts.
+- [~] Task: Walkthrough and gate (claude haiku)
     - [ ] Files: `tools/e2e/walkthrough.mjs`, `tools/e2e/ux-gates.mjs`, `tools/e2e/ux-budgets.json`.
     - [ ] The walkthrough edits through operations and checks the save state and the Undo name.
 - [ ] Task: Measure - User Manual Verification 'Phase S5: Edit the transcript through operations' (Protocol in workflow.md)
@@ -200,13 +204,13 @@ _Story ref: spec.md#story-s6-export-the-sequence_
 
 The migration window closes at the end of this phase.
 
-- [ ] Task: Export job on a revision
+- [~] Task: Export job on a revision (deepseek flash, with the next two S6 tasks)
     - [ ] Files: `apps/web/server/export-job.ts`, `apps/web/server/export-job.test.ts`, `apps/web/pages/api/export.ts`, `apps/web/server/export-route.test.ts`.
     - [ ] The job input names a sequence id and revision (spec D9a); it compiles `stateAt(revision)` and rounds with `frameBoundaries`; the result names the revision; `unknown-revision` gives 422; the D3 check runs first.
-- [ ] Task: The Export button on a revision
+- [~] Task: The Export button on a revision
     - [ ] Files: `apps/web/server/talk-ranges.ts`, `apps/web/server/talk-ranges.test.ts`, `apps/web/server/storyboard-api.ts`, `apps/web/server/storyboard-api.test.ts`, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`, `apps/web/components/DeliverWorkspace.tsx`, `apps/web/components/export-controls.test.tsx`.
     - [ ] `computeTalkItems` uses `compileSequence`; `exportStoryboard` sends `sequenceId` and the shown `revision`; a test proves that the storyboard talk ranges equal the plain export ranges of the same revision.
-- [ ] Task: Real media check
+- [~] Task: Real media check
     - [ ] Files: `apps/web/server/export-sequence.integration.test.ts`.
     - [ ] A frame-number and tone source made with FFmpeg `lavfi`; a cut, a move and a gap; check the order and the duration within one frame; an edit during the export leaves the export on its revision.
 - [ ] Task: Close the migration window
