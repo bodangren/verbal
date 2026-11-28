@@ -44,13 +44,15 @@
 ## Phase S1: Align Thai and English scripts correctly
 _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
 
-- [~] Task: Thai-aware tokens (D3)
+- [x] Task: Thai-aware tokens (D3) `1bf34e3`
+    Evidence: claude haiku; `packages/takes/src/tokens.ts`; English changes accepted with tests (`5,000` one token, `café` keeps `é`, punctuation-only words take no slot); Red: `ๆ` rule off → 5 failed; green: 78 tests in 10 files, `tsc --noEmit` and eslint exit 0.
     - [ ] Files: `packages/takes/src/tokens.ts` (new), `packages/takes/src/tokens.test.ts` (new), `packages/takes/src/align.ts`, `packages/takes/src/align.test.ts`, `packages/takes/src/index.ts`.
     - [ ] `tokenize(text, language)` with `Intl.Segmenter`; each token keeps original and normalized text; the `ๆ` repeat rule; concatenation matching of consecutive tokens in both directions. English results unchanged.
-- [ ] Task: Thai fixtures from the S1 run (baseline and final)
+- [x] Task: Thai fixtures from the S1 run (baseline and final) `1bf34e3`
+    Evidence: `packages/takes/src/fixtures/thai-s1.json` (baseline only; the D6 task adds `final`), `align-thai.test.ts`: 18/18; Take B beat 3 coverage 1.0 (was 0.86).
     - [ ] Files: `packages/takes/src/fixtures/thai-s1.json` (new: script, the three takes' Typhoon words, the 18 baseline statuses, the final statuses), `packages/takes/src/align-thai.test.ts` (new).
     - [ ] Baseline: 18 of 18 without D6. Take B beat 3 coverage at least 0.95.
-- [ ] Task: Number and name check (D6)
+- [~] Task: Number and name check (D6)
     - [ ] Files: `packages/takes/src/numbers.ts` (new), `packages/takes/src/numbers.test.ts` (new), `packages/takes/src/align.ts`, `packages/takes/src/align-thai.test.ts`, `packages/takes/src/index.ts`.
     - [ ] The supported number forms; every row of the D6 contract table; final fixture: Take A beat 5 `bungled` with `number`, the other 17 unchanged.
 - [ ] Task: Thai word counts and the prompter jump
