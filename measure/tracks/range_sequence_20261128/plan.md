@@ -194,27 +194,33 @@ _Story ref: spec.md#story-s5-edit-the-transcript-through-operations_
     - [x] Files: `apps/web/server/sequence-api.perf.test.ts`, `packages/sequence/src/fixtures/long-transcript.ts`.
     - [x] A 30-minute fixture (about 4,500 words, 200 cuts); 50 operations on a real `project.db`; median 100 ms or less, 95th percentile 150 ms or less.
       Evidence: median 35.2/38.6 ms, p95 44.7/48.5 ms over two runs (limits 100/150 ms); 4,500-word fixture, 14% Thai, 200 prior cuts.
-- [~] Task: Walkthrough and gate (claude haiku)
-    - [ ] Files: `tools/e2e/walkthrough.mjs`, `tools/e2e/ux-gates.mjs`, `tools/e2e/ux-budgets.json`.
-    - [ ] The walkthrough edits through operations and checks the save state and the Undo name.
-- [ ] Task: Measure - User Manual Verification 'Phase S5: Edit the transcript through operations' (Protocol in workflow.md)
+- [x] Task: Walkthrough and gate (claude haiku) 822ccf8
+    - [x] Files: `tools/e2e/walkthrough.mjs`, `tools/e2e/ux-gates.mjs`, `tools/e2e/ux-budgets.json`.
+    - [x] The walkthrough edits through operations and checks the save state and the Undo name.
+      Evidence: `npm run e2e` → `browser: no console or page errors`, `walkthrough: PASS`; `node tools/e2e/ux-gates.mjs` → clicks 5, tab stops 6, per word 1, live regions 1, PASS (no budget changed); `vitest run tools/e2e` 16/16.
+- [~] Task: Measure - User Manual Verification 'Phase S5: Edit the transcript through operations' (Protocol in workflow.md)
+    - [x] Opus UI acceptance review of S5 (report-only): REJECT, 1 Blocker (S5-01: Move moves the selection before the server answers, so the next edit hits the wrong word), 7 Majors (S5-02 a failed request is resent silently; S5-03 a new opId per send applies a lost-answer edit twice; S5-04 Undo retried after 409 undoes a different edit; S5-05 failure messages cleared too early; S5-06 save errors not announced, success announced before the answer; S5-07 cleanup proposals dropped before the answer; S5-08 reload during a request leaves a stale view), 10 Minors (S5-09 to S5-18) and an S6 risk note (S5-19). Scripts and screenshots in `/home/daniebo/.cache/verbal-review-s5/`.
+    - [x] Fix S5-01 to S5-19 (caa2dd9, d53e813, dcb5e5a): client queue, selection, messages, announcements, cleanup, reload, shortcuts, sourceWarning display, GET /api/transcript removal (claude haiku); error-state CSS, sourceWarning in the POST answer, Thai label join (hy4 flash free).
 
 ## Phase S6: Export the sequence
 _Story ref: spec.md#story-s6-export-the-sequence_
 
 The migration window closes at the end of this phase.
 
-- [~] Task: Export job on a revision (deepseek flash, with the next two S6 tasks)
-    - [ ] Files: `apps/web/server/export-job.ts`, `apps/web/server/export-job.test.ts`, `apps/web/pages/api/export.ts`, `apps/web/server/export-route.test.ts`.
-    - [ ] The job input names a sequence id and revision (spec D9a); it compiles `stateAt(revision)` and rounds with `frameBoundaries`; the result names the revision; `unknown-revision` gives 422; the D3 check runs first.
-- [~] Task: The Export button on a revision
-    - [ ] Files: `apps/web/server/talk-ranges.ts`, `apps/web/server/talk-ranges.test.ts`, `apps/web/server/storyboard-api.ts`, `apps/web/server/storyboard-api.test.ts`, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`, `apps/web/components/DeliverWorkspace.tsx`, `apps/web/components/export-controls.test.tsx`.
-    - [ ] `computeTalkItems` uses `compileSequence`; `exportStoryboard` sends `sequenceId` and the shown `revision`; a test proves that the storyboard talk ranges equal the plain export ranges of the same revision.
-- [~] Task: Real media check
-    - [ ] Files: `apps/web/server/export-sequence.integration.test.ts`.
-    - [ ] A frame-number and tone source made with FFmpeg `lavfi`; a cut, a move and a gap; check the order and the duration within one frame; an edit during the export leaves the export on its revision.
-- [ ] Task: Close the migration window
-    - [ ] Orchestrator: `npm run check`, the UX gate and `npm run e2e` pass through the heavy lock.
+- [x] Task: Export job on a revision (deepseek flash, with the next two S6 tasks) 0af0329
+    - [x] Files: `apps/web/server/export-job.ts`, `apps/web/server/export-job.test.ts`, `apps/web/pages/api/export.ts`, `apps/web/server/export-route.test.ts`.
+    - [x] The job input names a sequence id and revision (spec D9a); it compiles `stateAt(revision)` and rounds with `frameBoundaries`; the result names the revision; `unknown-revision` gives 422; the D3 check runs first.
+- [x] Task: The Export button on a revision 0af0329
+    - [x] Files: `apps/web/server/talk-ranges.ts`, `apps/web/server/talk-ranges.test.ts`, `apps/web/server/storyboard-api.ts`, `apps/web/server/storyboard-api.test.ts`, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`, `apps/web/components/DeliverWorkspace.tsx`, `apps/web/components/export-controls.test.tsx`.
+    - [x] `computeTalkItems` uses `compileSequence`; `exportStoryboard` sends `sequenceId` and the shown `revision`; a test proves that the storyboard talk ranges equal the plain export ranges of the same revision.
+- [x] Task: Real media check 0af0329
+    - [x] Files: `apps/web/server/export-sequence.integration.test.ts`.
+    - [x] A frame-number and tone source made with FFmpeg `lavfi`; a cut, a move and a gap; check the order and the duration within one frame; an edit during the export leaves the export on its revision.
+      Evidence: deepseek flash; full suite 1,913/1,913; real-FFmpeg integration 3/3 (colour order after cut, move and gap; duration within one frame; an edit during an export keeps the start revision; 500-item frame error < 1 frame). Gap: the storyboard job result does not name the revision (hy4 fixing). Sol S6 acceptance running.
+- [x] Task: S6 acceptance fixes 7209940 (Sol review: REJECT, S6-01/S6-02 Blockers — storyboard scenes duplicate or drop material; S6-03/04/06–10 Majors; S6-11 Minor; S6-05 fixed d53e813). Spec "Adapter limits" storyboard row decided: one compiled timeline split into scenes, each path rounds once at its own output fps (deepseek flash).
+- [x] Task: Close the migration window 7209940
+    - [x] Orchestrator: `npm run check`, the UX gate and `npm run e2e` pass through the heavy lock.
+      Evidence: at 7209940, `npm run check` exit 0 (198 test files, 1,942 tests), `npm run e2e` walkthrough PASS with no console or page errors, `node tools/e2e/ux-gates.mjs` PASS (logs in `/home/daniebo/.cache/verbal-gate-out/s6-*.log`). Opus S5 round 2 and Sol S6 round 2 running.
 - [ ] Task: Measure - User Manual Verification 'Phase S6: Export the sequence' (Protocol in workflow.md)
 
 ## Phase S7: Retire the old edit model and correct the product definition
