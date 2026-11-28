@@ -49,6 +49,13 @@ const editing: SequenceController = {
   undoLabel: null,
   redoLabel: null,
   sourceWarning: null,
+  keysAt: () => [],
+  indexRangeOf: () => null,
+  removeKeys: () => undefined,
+  restoreKeys: () => undefined,
+  moveKeys: () => undefined,
+  insertSilenceAt: () => undefined,
+  splitAt: () => undefined,
   removeRange: () => undefined,
   removeRanges: () => undefined,
   restore: () => undefined,
@@ -57,6 +64,7 @@ const editing: SequenceController = {
   moveRange: () => undefined,
   undo: () => undefined,
   redo: () => undefined,
+  dismissSaveMessage: () => undefined,
   reload: () => Promise.resolve(),
 };
 

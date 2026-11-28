@@ -57,6 +57,8 @@ export type DeliverWorkspaceProps = {
   /** The sequence and revision that the Edit view shows (spec D9a). */
   sequenceId: string | null;
   revision: number | null;
+  /** The linked-source warning of the Edit view, or null when the source is fine. */
+  sourceWarning: string | null;
   paneError: { pane: PaneId; copy: ErrorCopy } | null;
   onDismissPaneError: () => void;
   guard: (run: () => Promise<void>, pane?: PaneId) => Promise<void>;
@@ -78,6 +80,7 @@ export function DeliverWorkspace({
   transcript,
   sequenceId,
   revision,
+  sourceWarning,
   paneError,
   onDismissPaneError,
   guard,
@@ -88,6 +91,7 @@ export function DeliverWorkspace({
 }: DeliverWorkspaceProps) {
   const { job } = useJob();
   const { setJob, pollJob } = useJobActions();
+  const [dismissedWarning, setDismissedWarning] = useState<string | null>(null);
   const [storyboardText, setStoryboardText] = useState("");
   const [tier, setTier] = useState<PreviewTier>("fast");
   const [plan, setPlan] = useState<PreviewPlan | null>(null);
@@ -387,6 +391,13 @@ export function DeliverWorkspace({
               message={paneError.copy.message}
               detail={paneError.copy.detail}
               onDismiss={onDismissPaneError}
+            />
+          )}
+
+          {sourceWarning !== null && sourceWarning !== dismissedWarning && (
+            <PaneAlert
+              message={sourceWarning}
+              onDismiss={() => setDismissedWarning(sourceWarning)}
             />
           )}
 

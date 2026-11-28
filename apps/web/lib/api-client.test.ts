@@ -32,9 +32,6 @@ describe("GET endpoints", () => {
     await api.getProject("/p/x");
     expect(lastCall()).toMatchObject({ url: "/api/projects?root=%2Fp%2Fx", method: "GET" });
 
-    await api.getTranscript("/p/x");
-    expect(lastCall().url).toBe("/api/transcript?root=%2Fp%2Fx");
-
     await api.getCleanup("/p/x");
     expect(lastCall().url).toBe("/api/cleanup?root=%2Fp%2Fx");
 
@@ -304,8 +301,21 @@ describe("sequence endpoints", () => {
     });
   });
 
-  it("throws on other failures", async () => {
-    fetchMock.mockResolvedValue(reply({ error: "no project" }, 404));
-    await expect(api.postSequenceOperation(operationBody)).rejects.toThrow("no project");
+  it("returns other server answers as a value with the server text", async () => {
+    fetchMock.mockResolvedValue(reply({ error: "disk full" }, 500));
+    const result = await api.postSequenceOperation(operationBody);
+    expect(result).toEqual({ ok: false, status: 500, message: "disk full" });
+  });
+
+  it("returns the old-project answer with its server text", async () => {
+    const message = "This project was made with an older version of Verbal and cannot be opened.";
+    fetchMock.mockResolvedValue(reply({ code: "old-project", error: message }, 410));
+    const result = await api.postSequenceOperation(operationBody);
+    expect(result).toEqual({ ok: false, status: 410, message });
+  });
+
+  it("throws when no answer reaches the client", async () => {
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
+    await expect(api.postSequenceOperation(operationBody)).rejects.toThrow("Failed to fetch");
   });
 });

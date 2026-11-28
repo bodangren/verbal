@@ -12,7 +12,11 @@ import {
   type Target,
 } from "@verbal/sequence";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getSequence, postSequenceOperation } from "../lib/api-client";
+import {
+  getSequence,
+  postSequenceOperation,
+  type SequenceOperationResult,
+} from "../lib/api-client";
 import { useSequence } from "./use-sequence";
 
 vi.mock("../lib/api-client", () => ({
@@ -190,11 +194,13 @@ describe("useSequence", () => {
     act(() => result.current.removeRange(1, 1));
 
     await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2));
-    expect(getMock).toHaveBeenCalledTimes(2);
     // Both sends carried the same intent, re-resolved against the new view.
     expect(postMock.mock.calls[0]?.[0].expectedRevision).toBe(0);
     expect(postMock.mock.calls[1]?.[0].expectedRevision).toBe(1);
+    // The retry gets a new opId, because the first request was refused.
+    expect(postMock.mock.calls[1]?.[0].opId).not.toBe(postMock.mock.calls[0]?.[0].opId);
     await waitFor(() => expect(result.current.saveState).toBe("error"));
+    expect(getMock).toHaveBeenCalledTimes(3);
     expect(result.current.saveMessage).toContain("Could not cut");
     expect(result.current.saveMessage).toContain("bravo");
     expect(result.current.dirty).toBe(false);
@@ -208,6 +214,8 @@ describe("useSequence", () => {
     await waitFor(() => expect(result.current.document).not.toBeNull());
 
     const afterSecond = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["b"]).next;
+    // The refusal reloads the current revision before the queue moves on.
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
     postMock
       .mockResolvedValueOnce({ ok: false, status: 422, code: "invalid-operation", message: "Gone." })
       .mockResolvedValueOnce({ ok: true, view: afterSecond });
@@ -219,8 +227,11 @@ describe("useSequence", () => {
 
     await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(result.current.dirty).toBe(false));
-    expect(result.current.saveState).toBe("saved");
-    expect(result.current.saveMessage).toBeNull();
+    // S5-05: the failure message stays after a later success, until a user action.
+    expect(result.current.saveState).toBe("error");
+    expect(result.current.saveMessage).toContain("Could not cut");
+    expect(result.current.saveMessage).toContain("Gone.");
+    expect(getMock).toHaveBeenCalledTimes(2);
     // The refused cut is dropped; the queued cut still applies.
     expect(result.current.document?.removedWordIds).toEqual(["b"]);
   });
@@ -354,6 +365,283 @@ describe("useSequence", () => {
     if (op?.kind !== "move") throw new Error("expected a move");
     expect(op.to).toEqual({ itemId: "c0" });
     await waitFor(() => expect(orderOf(result)).toEqual(["b", "a", "c"]));
+  });
+
+  it("S5-01: two Move Back clicks under delay move the same block both times", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    // A server that answers 50 ms later and keeps its own state.
+    let server = viewFor(initial, ENGLISH, 0);
+    postMock.mockImplementation(async (body) => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (body.op.kind !== "move") throw new Error("expected a move");
+      server = applyMove(server, body.op);
+      return { ok: true, view: server };
+    });
+
+    // The selection names [charlie] by key; both clicks reuse those keys.
+    const keys = result.current.keysAt(2, 2);
+    act(() => {
+      result.current.moveKeys(keys, -1);
+    });
+    act(() => {
+      result.current.moveKeys(keys, -1);
+    });
+
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(orderOf(result)).toEqual(["c", "a", "b"]);
+    // The second move resolved against the first acknowledged view.
+    expect(postMock.mock.calls[1]?.[0].expectedRevision).toBe(1);
+  });
+
+  it("S5-02: a transport failure shows a retry state and resends the same request", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    const applied = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["b"]).next;
+    postMock
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce({ ok: true, view: applied });
+
+    act(() => result.current.removeRange(1, 1));
+
+    await waitFor(() => expect(result.current.saveState).toBe("retrying"));
+    expect(result.current.dirty).toBe(true);
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+    expect(postMock.mock.calls[1]?.[0]).toMatchObject({ expectedRevision: 0 });
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.saveMessage).toBeNull();
+    expect(result.current.document?.removedWordIds).toEqual(["b"]);
+  }, 10_000);
+
+  it("S5-02: after three failed retries the edit is dropped, named, and the view reloads", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    postMock.mockRejectedValue(new TypeError("Failed to fetch"));
+
+    act(() => result.current.removeRange(1, 1));
+
+    await waitFor(() => expect(result.current.saveState).toBe("error"), { timeout: 4000 });
+    expect(postMock).toHaveBeenCalledTimes(4);
+    expect(result.current.saveMessage).toContain('Could not cut "bravo"');
+    expect(result.current.saveMessage).toContain("The server did not answer");
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.document?.removedWordIds).toEqual([]);
+  }, 10_000);
+
+  it("S5-03: a lost answer applies the edit once, because the retry reuses the opId", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    // The server applies the first request, then the answer is lost.
+    const applied = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["b"]).next;
+    let server = viewFor(initial, ENGLISH, 0);
+    postMock
+      .mockImplementationOnce(async () => {
+        server = applied;
+        throw new TypeError("Failed to fetch");
+      })
+      .mockImplementationOnce(async () => ({ ok: true, view: server }));
+
+    act(() => result.current.removeRange(1, 1));
+
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+    expect(postMock.mock.calls[1]?.[0].opId).toBe(postMock.mock.calls[0]?.[0].opId);
+    expect(postMock.mock.calls[1]?.[0].expectedRevision).toBe(0);
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.revision).toBe(1);
+    expect(result.current.document?.removedWordIds).toEqual(["b"]);
+  }, 10_000);
+
+  it("S5-04: a conflict on Undo is not retried and names the edit", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(
+      viewFor(initial, ENGLISH, 2, { label: 'cut "bravo"' }, null),
+    );
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 3, { label: 'cut "alpha"' }, null));
+    postMock.mockResolvedValueOnce({ ok: false, status: 409, revision: 3 });
+
+    act(() => result.current.undo());
+
+    await waitFor(() => expect(result.current.saveState).toBe("error"));
+    expect(postMock).toHaveBeenCalledTimes(1);
+    expect(result.current.saveMessage).toBe(
+      'Could not undo cut "bravo". The project changed in another window. Check the transcript and try again.',
+    );
+  });
+
+  it("S5-06: the acknowledgement callback runs only after the server answers", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    let release: (answer: SequenceOperationResult) => void = () => undefined;
+    postMock.mockImplementationOnce(
+      () =>
+        new Promise<SequenceOperationResult>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const onAck = vi.fn();
+
+    act(() => result.current.removeKeys(result.current.keysAt(0, 0), { onAck }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(1));
+    expect(onAck).not.toHaveBeenCalled();
+
+    const applied = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["a"]).next;
+    await act(async () => {
+      release({ ok: true, view: applied });
+    });
+    expect(onAck).toHaveBeenCalledTimes(1);
+  });
+
+  it("S5-07: a refused edit runs its failure callback and does not run the ack callback", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    postMock.mockResolvedValueOnce({ ok: false, status: 422, code: "invalid-operation", message: "Targets overlap." });
+    const onAck = vi.fn();
+    const onFail = vi.fn();
+
+    act(() => result.current.removeKeys(result.current.keysAt(0, 0), { onAck, onFail }));
+    await waitFor(() => expect(onFail).toHaveBeenCalledTimes(1));
+    expect(onAck).not.toHaveBeenCalled();
+    expect(result.current.saveMessage).toContain("Targets overlap.");
+  });
+
+  it("S5-09: Undo without history sends nothing", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    act(() => result.current.undo());
+    act(() => result.current.redo());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(postMock).not.toHaveBeenCalled();
+    expect(result.current.saveMessage).toBeNull();
+  });
+
+  it("S5-08: reload waits for the request in flight and shows its commit", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    const afterA = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["a"]).next;
+    const afterAB = applyCut(afterA, ENGLISH, ["b"]).next;
+    let release: (answer: SequenceOperationResult) => void = () => undefined;
+    postMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<SequenceOperationResult>((resolve) => {
+            release = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ ok: true, view: afterAB });
+
+    act(() => result.current.removeRange(0, 0));
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(1));
+
+    // The reload fetches after the commit lands; a new edit made meanwhile waits for it.
+    getMock.mockResolvedValueOnce(afterA);
+    let reloaded: Promise<void> = Promise.resolve();
+    act(() => {
+      reloaded = result.current.reload();
+    });
+    act(() => result.current.removeRange(1, 1));
+
+    await act(async () => {
+      release({ ok: true, view: afterA });
+      await reloaded;
+    });
+
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2));
+    expect(postMock.mock.calls[1]?.[0].expectedRevision).toBe(1);
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.document?.removedWordIds).toEqual(["a", "b"]);
+  });
+
+  it("S5-11: a server error shows the server text and is not retried", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    postMock.mockResolvedValueOnce({ ok: false, status: 500, message: "The disk is full." });
+    act(() => result.current.removeRange(1, 1));
+
+    await waitFor(() => expect(result.current.saveState).toBe("error"));
+    expect(postMock).toHaveBeenCalledTimes(1);
+    expect(result.current.saveMessage).toBe('Could not cut "bravo". The disk is full.');
+  });
+
+  it("S5-15: the last source warning stays when an answer does not carry it", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce({
+      ...viewFor(initial, ENGLISH, 0),
+      sourceWarning: "The source file moved.",
+    });
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+    expect(result.current.sourceWarning).toBe("The source file moved.");
+
+    const answer = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["a"]).next;
+    delete (answer as { sourceWarning?: unknown }).sourceWarning;
+    postMock.mockResolvedValueOnce({ ok: true, view: answer });
+
+    act(() => result.current.removeRange(0, 0));
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.sourceWarning).toBe("The source file moved.");
+  });
+
+  it("S5-17: a quoted Thai pair has no space between its words", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, THAI, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    postMock.mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      code: "invalid-operation",
+      message: "Gone.",
+    });
+    act(() => result.current.removeRange(0, 1));
+
+    await waitFor(() => expect(result.current.saveState).toBe("error"));
+    expect(result.current.saveMessage).toContain('Could not cut "สวัสดีครับ"');
   });
 });
 

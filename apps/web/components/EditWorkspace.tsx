@@ -10,10 +10,10 @@ import {
 import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
 import { searchTranscript } from "@verbal/core/browser";
 import { resolveAccepted, type Acceptance, type CleanupProposal } from "@verbal/cleanup";
-import type { SequenceController } from "../hooks/use-sequence";
+import type { SequenceController, WordKey } from "../hooks/use-sequence";
 import type { PaneId } from "../hooks/use-studio";
 import type { ErrorCopy } from "../lib/error-copy";
-import { freezeMaster as freezeMasterApi } from "../lib/api-client";
+import { freezeMaster as freezeMasterApi, getCleanup } from "../lib/api-client";
 import { useJob } from "../hooks/use-job";
 import { PlaybackScreen } from "./PlaybackScreen";
 import { TranscriptEditor, type WordSelection } from "./TranscriptEditor";
@@ -166,6 +166,13 @@ export function EditWorkspace({
   );
   const playerCollapsed = playerCollapsedOverride ?? defaultPlayerCollapsed;
   const [activeWordId, setActiveWordId] = useState<string | null>(null);
+  const [dismissedWarning, setDismissedWarning] = useState<string | null>(null);
+  /**
+   * The keys of the selected words, taken from the view on screen when the
+   * selection was made. Edits act on these keys, so a queued edit does not
+   * shift them. The screen shows them as indices of the newest view.
+   */
+  const selectedKeysRef = useRef<WordKey[] | null>(null);
   const playerRef = useRef<HTMLVideoElement | null>(null);
   const transcriptCardRef = useRef<HTMLDivElement | null>(null);
   useToolbarHeightVariable(active, transcript !== null);
@@ -197,55 +204,81 @@ export function EditWorkspace({
     job.kind === "transcribe" &&
     (job.status === "queued" || job.status === "running");
 
-  /** The word the structural edits act on: the start of the selection. */
-  function selectedWordId(): string | undefined {
-    if (selection === null || transcript === null) {
-      return undefined;
-    }
-    return transcript.words[selection.fromIndex]?.id;
+  /**
+   * Sets the selection and records its word keys from the view on screen.
+   * Every selection change goes through here.
+   */
+  function chooseSelection(next: WordSelection | null) {
+    selectedKeysRef.current =
+      next === null ? null : editing.keysAt(next.fromIndex, next.toIndex);
+    setSelection(next);
   }
+
+  /** The keys of the selection, or null when no word is selected. */
+  function selectedKeys(): WordKey[] | null {
+    if (selection === null || selectedKeysRef.current === null) {
+      return null;
+    }
+    return selectedKeysRef.current.length > 0 ? selectedKeysRef.current : null;
+  }
+
+  /**
+   * After each acknowledged change, the selection shows where its keys are.
+   * The keys do not change, so queued edits act on the same words.
+   */
+  useEffect(() => {
+    const keys = selectedKeysRef.current;
+    if (keys === null || keys.length === 0 || selection === null) {
+      return;
+    }
+    const range = editing.indexRangeOf(keys);
+    if (range === null) {
+      selectedKeysRef.current = null;
+      setSelection(null);
+      return;
+    }
+    if (range.fromIndex !== selection.fromIndex || range.toIndex !== selection.toIndex) {
+      setSelection(range);
+    }
+    // Runs when the displayed transcript changes; the keys carry the selection.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transcript]);
 
   function insertSilenceAtSelection() {
     return guard(async () => {
-      const wordId = selectedWordId();
-      if (wordId === undefined) {
+      const keys = selectedKeys();
+      if (keys === null) {
         return;
       }
 
-      editing.insertSilence(wordId, silenceSeconds);
-      setMessage(`Inserted ${silenceSeconds}s of silence`);
+      editing.insertSilenceAt(keys[0] as WordKey, silenceSeconds, {
+        onAck: () => setMessage(`Inserted ${silenceSeconds}s of silence`),
+      });
     });
   }
 
   function splitAtSelection() {
     return guard(async () => {
-      const wordId = selectedWordId();
-      if (wordId === undefined) {
+      const keys = selectedKeys();
+      if (keys === null) {
         return;
       }
 
-      editing.splitSegment(wordId);
-      setMessage("Started a new segment");
+      editing.splitAt(keys[0] as WordKey, {
+        onAck: () => setMessage("Started a new segment"),
+      });
     });
   }
 
-  /** Moves the selected block by one word, keeping the selection on it. */
+  /** Moves the selected block by one block length. The selection follows the block. */
   function moveSelection(direction: 1 | -1) {
     return guard(async () => {
-      if (selection === null || transcript === null) {
+      const keys = selectedKeys();
+      if (keys === null) {
         return;
       }
 
-      const blockLength = selection.toIndex - selection.fromIndex + 1;
-      const target = selection.fromIndex + direction * blockLength;
-      const maxTarget = transcript.words.length - blockLength;
-
-      if (target < 0 || target > maxTarget) {
-        return;
-      }
-
-      editing.moveRange(selection.fromIndex, selection.toIndex, target);
-      setSelection({ fromIndex: target, toIndex: target + blockLength - 1 });
+      editing.moveKeys(keys, direction);
     });
   }
 
@@ -333,7 +366,8 @@ export function EditWorkspace({
   }
 
   function deleteSelection() {
-    if (selection === null || transcript === null) {
+    const keys = selectedKeys();
+    if (selection === null || transcript === null || keys === null) {
       return;
     }
 
@@ -343,9 +377,11 @@ export function EditWorkspace({
       .filter((word) => !removedSet.has(word.id)).length;
 
     const focusIndex = nextKeptIndexAfter(selection.fromIndex, selection.toIndex);
-    editing.removeRange(selection.fromIndex, selection.toIndex);
-    setSelection(null);
-    setMessage(`Removed ${removedCount} ${removedCount === 1 ? "word" : "words"}`);
+    editing.removeKeys(keys, {
+      onAck: () =>
+        setMessage(`Removed ${removedCount} ${removedCount === 1 ? "word" : "words"}`),
+    });
+    chooseSelection(null);
     focusTranscript();
     requestCaretAt(focusIndex);
   }
@@ -360,11 +396,20 @@ export function EditWorkspace({
       .slice(fromIndex, toIndex + 1)
       .filter((word) => removedSet.has(word.id)).length;
 
-    editing.restore(fromIndex, toIndex);
+    const isSelection =
+      selection !== null && selection.fromIndex === fromIndex && selection.toIndex === toIndex;
+    const keys =
+      isSelection && selectedKeysRef.current !== null
+        ? selectedKeysRef.current
+        : editing.keysAt(fromIndex, toIndex);
+    editing.restoreKeys(keys, {
+      onAck: () => {
+        if (restoredCount > 0) {
+          setMessage(`Restored ${restoredCount} ${restoredCount === 1 ? "word" : "words"}`);
+        }
+      },
+    });
     focusTranscript();
-    if (restoredCount > 0) {
-      setMessage(`Restored ${restoredCount} ${restoredCount === 1 ? "word" : "words"}`);
-    }
   }
 
   function restoreSelection() {
@@ -384,19 +429,27 @@ export function EditWorkspace({
       return;
     }
 
-    // One edit, so a single undo puts every accepted word back.
-    editing.removeRanges(
-      acceptedProposals.map(({ fromIndex, toIndex }) => ({ fromIndex, toIndex })),
+    // One edit, so a single undo puts every accepted word back. The proposals
+    // leave the list only when the server acknowledges the edit.
+    const keys = acceptedProposals.flatMap(({ fromIndex, toIndex }) =>
+      editing.keysAt(fromIndex, toIndex),
     );
-
     const removed = new Set(acceptedProposals.map((proposal) => proposal.id));
-    setProposals((current) => current.filter((proposal) => !removed.has(proposal.id)));
-    setSelection(null);
-    setMessage(
-      `Removed ${acceptedProposals.length} cleanup ${
-        acceptedProposals.length === 1 ? "proposal" : "proposals"
-      }.`,
-    );
+    editing.removeKeys(keys, {
+      onAck: () => {
+        setProposals((current) => current.filter((proposal) => !removed.has(proposal.id)));
+        setMessage(
+          `Removed ${acceptedProposals.length} cleanup ${
+            acceptedProposals.length === 1 ? "proposal" : "proposals"
+          }.`,
+        );
+      },
+      onFail: () => {
+        void getCleanup(root)
+          .then((cleanup) => setProposals(cleanup.proposals))
+          .catch(() => undefined);
+      },
+    });
   }
 
   function freezeMaster() {
@@ -425,7 +478,7 @@ export function EditWorkspace({
 
     const match = matches[next];
     if (match !== undefined) {
-      setSelection({ fromIndex: match.fromIndex, toIndex: match.toIndex });
+      chooseSelection({ fromIndex: match.fromIndex, toIndex: match.toIndex });
     }
   }
 
@@ -456,6 +509,13 @@ export function EditWorkspace({
               message={paneError.copy.message}
               detail={paneError.copy.detail}
               onDismiss={onDismissPaneError}
+            />
+          )}
+
+          {editing.sourceWarning !== null && editing.sourceWarning !== dismissedWarning && (
+            <PaneAlert
+              message={editing.sourceWarning}
+              onDismiss={() => setDismissedWarning(editing.sourceWarning)}
             />
           )}
 
@@ -523,7 +583,7 @@ export function EditWorkspace({
                             const nextMatches =
                               transcript === null ? [] : searchTranscript(transcript, value);
                             const first = nextMatches[0];
-                            setSelection(
+                            chooseSelection(
                               first === undefined
                                 ? null
                                 : { fromIndex: first.fromIndex, toIndex: first.toIndex },
@@ -578,7 +638,7 @@ export function EditWorkspace({
                     matchedRanges={matches}
                     activeWordId={activeWordId}
                     onWordClick={(_wordId, index) => {
-                      setSelection({ fromIndex: index, toIndex: index });
+                      chooseSelection({ fromIndex: index, toIndex: index });
 
                       // The single transcript is also the transport: clicking a
                       // word seeks the player, exactly as the read-only copy did.
@@ -587,8 +647,8 @@ export function EditWorkspace({
                         playerRef.current.currentTime = word.start;
                       }
                     }}
-                    onSelectionChange={setSelection}
-                    onSelectionClear={() => setSelection(null)}
+                    onSelectionChange={chooseSelection}
+                    onSelectionClear={() => chooseSelection(null)}
                     onDeleteSelection={deleteSelection}
                     onRestore={restoreRange}
                     focusRequest={focusRequest}
@@ -658,7 +718,10 @@ export function EditWorkspace({
                      <button
                       type="button"
                       className="button button--ghost"
-                      onClick={editing.undo}
+                      onClick={() => {
+                        editing.undo();
+                        focusTranscript();
+                      }}
                       disabled={!editing.canUndo}
                       aria-label={editing.undoLabel ? `Undo ${editing.undoLabel}` : "Undo"}
                       title={editing.undoLabel ? `Undo ${editing.undoLabel}` : "Undo"}
@@ -668,7 +731,10 @@ export function EditWorkspace({
                     <button
                       type="button"
                       className="button button--ghost"
-                      onClick={editing.redo}
+                      onClick={() => {
+                        editing.redo();
+                        focusTranscript();
+                      }}
                       disabled={!editing.canRedo}
                       aria-label={editing.redoLabel ? `Redo ${editing.redoLabel}` : "Redo"}
                       title={editing.redoLabel ? `Redo ${editing.redoLabel}` : "Redo"}

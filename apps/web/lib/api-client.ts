@@ -1,4 +1,4 @@
-import type { JobRecord, ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
+import type { JobRecord, ProjectDocument } from "@verbal/core/browser";
 import type { SequenceView } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
 import type { CleanupProposal } from "@verbal/cleanup";
@@ -68,10 +68,6 @@ export function probeMedia(path: string): Promise<MediaInfo> {
   return postJson<MediaInfo>("/api/media/probe", { path });
 }
 
-export function getTranscript(root: string): Promise<TranscriptDocument> {
-  return request<TranscriptDocument>(`/api/transcript?root=${encodeURIComponent(root)}`);
-}
-
 /** The body of one operation request for POST /api/sequence/ops. */
 export type SequenceOperationRequest = {
   root: string;
@@ -88,11 +84,16 @@ type OperationRefusalCode =
   | "nothing-to-redo"
   | "no-source";
 
-/** The result of one operation request; a 409 or a 422 comes back as a value. */
+/**
+ * The result of one operation request. A 409, a 422 and any other server
+ * answer come back as values. Only a request that never reached the server
+ * throws.
+ */
 export type SequenceOperationResult =
   | { ok: true; view: SequenceView }
   | { ok: false; status: 409; revision: number }
-  | { ok: false; status: 422; code: OperationRefusalCode; message: string };
+  | { ok: false; status: 422; code: OperationRefusalCode; message: string }
+  | { ok: false; status: number; message: string };
 
 /** Reads the Edit view of the project at `root`, with the linked-source warning. */
 export function getSequence(root: string): Promise<SequenceView & { sourceWarning: string | null }> {
@@ -104,9 +105,9 @@ function bodyRecord(data: unknown): Record<string, unknown> {
 }
 
 /**
- * Applies one operation. A stale revision (409) or a refused operation (422)
- * comes back as a result value, because the editor reacts to both. Any other
- * failure throws, as the other helpers do.
+ * Applies one operation. A stale revision (409), a refused operation (422)
+ * and any other server answer come back as result values. Only a failed
+ * request (no answer) throws.
  */
 export async function postSequenceOperation(
   body: SequenceOperationRequest,
@@ -138,7 +139,7 @@ export async function postSequenceOperation(
     };
   }
   const message = typeof record.error === "string" ? record.error : `HTTP ${response.status}`;
-  throw new Error(message);
+  return { ok: false, status: response.status, message };
 }
 
 export function getCleanup(root: string): Promise<{ proposals: CleanupProposal[] }> {

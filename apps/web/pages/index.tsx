@@ -18,7 +18,7 @@ import type { WordSelection } from "../components/TranscriptEditor";
 import { JobProvider, useJob, useJobActions } from "../hooks/use-job";
 import { clearFinishedJob, jobStatusText } from "../components/job-status";
 import { clearSession, loadSession, saveSession } from "../lib/session";
-import { useSequence } from "../hooks/use-sequence";
+import { NOT_SAVED_RETRY_MESSAGE, useSequence } from "../hooks/use-sequence";
 import type { PaneId } from "../hooks/use-studio";
 import {
   createProject as createProjectApi,
@@ -328,16 +328,16 @@ function HomePage() {
     }
   }, [project, root, mode]);
 
-  // Every acknowledged edit changes the browser counts, so refresh the
-  // listing; opening already refreshes revision 0 and fresh projects.
+  // Acknowledged edits change the browser counts. The listing refreshes when
+  // the queue empties, not after each edit; opening already refreshes revision 0.
   useEffect(() => {
-    if (revision === null || revision <= 0) {
+    if (revision === null || revision <= 0 || editing.dirty) {
       return;
     }
     void refreshBrowser();
-    // The listing only reads the browser path; the revision is the trigger.
+    // The listing only reads the browser path; the revision and the queue are the trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revision]);
+  }, [revision, editing.dirty]);
 
   /** A mode switch ends the previous workspace's status text. */
   function changeMode(next: WorkspaceMode) {
@@ -571,12 +571,24 @@ function HomePage() {
     requestAnimationFrame(() => document.getElementById("export-panel")?.focus());
   }
 
+  // A retry and a failure both show as an error until the user acts again.
+  // The same words reach the live status line, which announces them.
+  const saveNotice =
+    editing.saveState === "retrying"
+      ? { message: NOT_SAVED_RETRY_MESSAGE, detail: "" }
+      : editing.saveMessage !== null
+        ? { message: editing.saveMessage, detail: "" }
+        : null;
   const saveState: SaveState =
     transcript === null
       ? "none"
-      : editing.saveState === "idle"
-        ? "saved"
-        : editing.saveState;
+      : saveNotice !== null
+        ? "error"
+        : editing.saveState === "idle"
+          ? "saved"
+          : editing.saveState === "retrying"
+            ? "error"
+            : editing.saveState;
 
   const hasMedia = project?.media !== undefined;
   const scriptWords = countWords(script);
@@ -607,7 +619,7 @@ function HomePage() {
           projectRoot={root}
           mode={mode}
           saveState={saveState}
-          saveMessage={editing.saveMessage}
+          saveMessage={saveNotice?.message ?? null}
           onMode={changeMode}
           onExport={openExport}
         />
@@ -668,6 +680,7 @@ function HomePage() {
             transcript={transcript}
             sequenceId={editing.sequenceId}
             revision={revision}
+            sourceWarning={editing.sourceWarning}
             paneError={paneError}
             onDismissPaneError={() => setPaneError(null)}
             guard={guard}
@@ -774,7 +787,7 @@ function HomePage() {
         <JobStatusBar
           mediaLabel={hasMedia ? "Media loaded" : "No media"}
           message={message}
-          error={error}
+          error={error ?? saveNotice}
         />
       </main>
     </>
