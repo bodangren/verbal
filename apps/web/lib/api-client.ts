@@ -72,13 +72,6 @@ export function getTranscript(root: string): Promise<TranscriptDocument> {
   return request<TranscriptDocument>(`/api/transcript?root=${encodeURIComponent(root)}`);
 }
 
-export function saveTranscript(
-  root: string,
-  document: TranscriptDocument,
-): Promise<TranscriptDocument> {
-  return putJson<TranscriptDocument>("/api/transcript", { root, document });
-}
-
 /** The body of one operation request for POST /api/sequence/ops. */
 export type SequenceOperationRequest = {
   root: string;
@@ -101,9 +94,9 @@ export type SequenceOperationResult =
   | { ok: false; status: 409; revision: number }
   | { ok: false; status: 422; code: OperationRefusalCode; message: string };
 
-/** Reads the Edit view of the project at `root`. */
-export function getSequence(root: string): Promise<SequenceView> {
-  return request<SequenceView>(`/api/sequence?root=${encodeURIComponent(root)}`);
+/** Reads the Edit view of the project at `root`, with the linked-source warning. */
+export function getSequence(root: string): Promise<SequenceView & { sourceWarning: string | null }> {
+  return request<SequenceView & { sourceWarning: string | null }>(`/api/sequence?root=${encodeURIComponent(root)}`);
 }
 
 function bodyRecord(data: unknown): Record<string, unknown> {

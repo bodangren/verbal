@@ -23,6 +23,7 @@ function setup(overrides: Partial<Parameters<typeof TopBar>[0]> = {}) {
     projectRoot: "/home/me/alpha",
     mode: "edit" as const,
     saveState: "saved" as const,
+    saveMessage: null as string | null,
     onMode: vi.fn(),
     onExport: vi.fn(),
     ...overrides,
@@ -49,6 +50,35 @@ describe("TopBar", () => {
     expect(barExport()).toBeTruthy();
   });
 
+  it("shows each save state and the error message", () => {
+    const { unmount } = render(
+      <TopBar
+        projectName="Alpha"
+        projectRoot="/home/me/alpha"
+        mode="edit"
+        saveState="saving"
+        saveMessage={null}
+        onMode={vi.fn()}
+        onExport={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Saving…")).toBeTruthy();
+    unmount();
+
+    render(
+      <TopBar
+        projectName="Alpha"
+        projectRoot="/home/me/alpha"
+        mode="edit"
+        saveState="error"
+        saveMessage="Could not cut “bravo”: gone."
+        onMode={vi.fn()}
+        onExport={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Could not cut “bravo”: gone.")).toBeTruthy();
+  });
+
   it("marks the current mode and switches on click", () => {
     const props = setup();
 
@@ -70,6 +100,7 @@ describe("TopBar", () => {
           projectRoot="/home/me/alpha"
           mode={mode}
           saveState="saved"
+          saveMessage={null}
           onMode={(next) => {
             onMode(next);
             setMode(next);

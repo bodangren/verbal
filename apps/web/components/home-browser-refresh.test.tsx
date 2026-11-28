@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createTranscript } from "@verbal/core/browser";
+import { apply, project as projectSequence, type SequenceState } from "@verbal/sequence";
 import Home from "../pages/index";
 
 const ROOT = "/projects/demo";
@@ -10,18 +10,81 @@ function reply(body: unknown, status = 200) {
   return { ok: status < 400, status, json: async () => body } as Response;
 }
 
-function project() {
-  return { schemaVersion: 1, id: "p1", name: "Demo", media: { assetPath: "take.mp4" } };
+/** An in-memory stand-in for the sequence routes, built on the real pipeline. */
+let wordCount = 0;
+let items: SequenceState["items"] = [];
+let revision = 0;
+const undoStack: SequenceState["items"][] = [];
+const redoStack: SequenceState["items"][] = [];
+
+function sequenceView() {
+  const words = Array.from({ length: wordCount }, (_, index) => ({
+    id: `w${index}`,
+    text: `word-${index}`,
+    start: index,
+    end: index + 0.9,
+  }));
+  const state = {
+    sequenceId: "seq-1",
+    sourceId: "src-1",
+    sourceDurationSeconds: 60,
+    items: items.map((item) => ({ ...item })),
+    paragraphBreaks: [] as number[],
+  };
+  return {
+    sequenceId: state.sequenceId,
+    sourceId: state.sourceId,
+    revision,
+    items: state.items,
+    paragraphBreaks: [],
+    projection: projectSequence(state, words),
+    transcriptVersion: wordCount === 0 ? null : 1,
+    undo: undoStack.length === 0 ? null : { label: "edit" },
+    redo: redoStack.length === 0 ? null : { label: "edit" },
+    sourceWarning: null,
+  };
 }
 
-function transcript(words: number) {
-  return createTranscript(
-    Array.from({ length: words }, (_, index) => ({
-      text: `word-${index}`,
-      start: index,
-      end: index + 0.9,
-    })),
+function postSequence(body: { op: { kind: string }; expectedRevision: number }) {
+  if (body.expectedRevision !== revision) {
+    return { status: 409 as const, body: { code: "stale-revision", revision } };
+  }
+  if (body.op.kind === "undo" || body.op.kind === "redo") {
+    const from = body.op.kind === "undo" ? undoStack : redoStack;
+    const to = body.op.kind === "undo" ? redoStack : undoStack;
+    const previous = from.pop();
+    if (previous === undefined) {
+      const code = body.op.kind === "undo" ? "nothing-to-undo" : "nothing-to-redo";
+      return { status: 422 as const, body: { code, message: "Nothing to change." } };
+    }
+    to.push(items);
+    items = previous;
+    revision += 1;
+    return { status: 200 as const, body: sequenceView() };
+  }
+  const out = apply(
+    {
+      sequenceId: "seq-1",
+      sourceId: "src-1",
+      sourceDurationSeconds: 60,
+      items: items.map((item) => ({ ...item })),
+      paragraphBreaks: [],
+    },
+    body.op as Parameters<typeof apply>[1],
+    `page-test-${revision}`,
   );
+  if (!out.ok) {
+    return { status: 422 as const, body: { code: out.code, message: out.message } };
+  }
+  undoStack.push(items);
+  redoStack.length = 0;
+  items = out.state.items;
+  revision += 1;
+  return { status: 200 as const, body: sequenceView() };
+}
+
+function project() {
+  return { schemaVersion: 1, id: "p1", name: "Demo", media: { assetPath: "take.mp4" } };
 }
 
 describe("Home browser summaries", () => {
@@ -34,7 +97,12 @@ describe("Home browser summaries", () => {
     window.localStorage.clear();
     lists = 0;
     words = 0;
+    wordCount = 0;
     hasMedia = false;
+    items = [{ kind: "clip", id: "c0", inSeconds: 0, outSeconds: 60 }];
+    revision = 0;
+    undoStack.length = 0;
+    redoStack.length = 0;
 
     vi.stubGlobal(
       "fetch",
@@ -86,13 +154,12 @@ describe("Home browser summaries", () => {
         if (url.startsWith("/api/projects")) {
           return reply(project());
         }
-        if (url.startsWith("/api/transcript") && method === "PUT") {
-          const body = JSON.parse(String(init?.body)) as { document: { words: unknown[] } };
-          words = body.document.words.length;
-          return reply(body.document);
+        if (url.startsWith("/api/sequence/ops") && method === "POST") {
+          const result = postSequence(JSON.parse(String(init?.body)) as Parameters<typeof postSequence>[0]);
+          return reply(result.body, result.status);
         }
-        if (url.startsWith("/api/transcript")) {
-          return reply(transcript(words));
+        if (url.startsWith("/api/sequence")) {
+          return reply(sequenceView());
         }
         if (url.startsWith("/api/storyboard")) {
           return reply({ schemaVersion: 1, scenes: [] });
@@ -125,6 +192,7 @@ describe("Home browser summaries", () => {
         }
         if (url.startsWith("/api/jobs/")) {
           words = 1;
+          wordCount = 1;
           return reply({
             id: "job-1",
             kind: "transcribe",
@@ -195,7 +263,7 @@ describe("Home browser summaries", () => {
     const beforeEdit = lists;
     fireEvent.click(document.querySelector('[role="option"][data-word-id]') as HTMLElement);
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    // Auto-save writes the edit after a pause, then refreshes the browser.
+    // The acknowledged edit bumps the revision, which refreshes the browser.
     await waitFor(() => expect(lists).toBeGreaterThan(beforeEdit), { timeout: 4000 });
     expect(lists).toBeGreaterThan(afterTranscribe);
   });

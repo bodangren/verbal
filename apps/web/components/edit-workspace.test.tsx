@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Acceptance } from "@verbal/cleanup";
-import type { ProjectDocument } from "@verbal/core/browser";
+import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
 import { EditWorkspace, useToolbarHeightVariable } from "./EditWorkspace";
 import { JobProvider } from "../hooks/use-job";
-import type { TranscriptDocumentController } from "../hooks/use-transcript-document";
+import type { SequenceController } from "../hooks/use-sequence";
 
 const css = readFileSync(join(__dirname, "..", "styles", "globals.css"), "utf8");
 
@@ -37,11 +37,17 @@ afterEach(() => {
   window.matchMedia = savedMatchMedia;
 });
 
-const editing: TranscriptDocumentController = {
+const editing: SequenceController = {
   document: null,
+  revision: null,
   dirty: false,
+  saveState: "saved",
+  saveMessage: null,
   canUndo: false,
   canRedo: false,
+  undoLabel: null,
+  redoLabel: null,
+  sourceWarning: null,
   removeRange: () => undefined,
   removeRanges: () => undefined,
   restore: () => undefined,
@@ -50,8 +56,17 @@ const editing: TranscriptDocumentController = {
   moveRange: () => undefined,
   undo: () => undefined,
   redo: () => undefined,
-  markSaved: () => undefined,
-  reset: () => undefined,
+  reload: () => Promise.resolve(),
+};
+
+const transcript: TranscriptDocument = {
+  schemaVersion: 1,
+  words: [
+    { id: "w0", text: "alpha", start: 0, end: 0.4 },
+    { id: "w1", text: "bravo", start: 0.5, end: 0.9 },
+  ],
+  segments: [{ id: "s0", wordIds: ["w0", "w1"] }],
+  removedWordIds: [],
 };
 
 const project: ProjectDocument = {
@@ -179,6 +194,55 @@ describe("EditWorkspace player collapse persistence", () => {
 
     getItem.mockRestore();
     setItem.mockRestore();
+  });
+});
+
+describe("EditWorkspace Undo and Redo names", () => {
+  function renderWithTranscript(overrides: Partial<SequenceController>) {
+    mockMatchMedia(false);
+    return render(
+      <JobProvider>
+        <EditWorkspace
+          active
+          root="/projects/demo"
+          project={project}
+          transcript={transcript}
+          selection={null}
+          setSelection={() => undefined}
+          editing={{ ...editing, ...overrides }}
+          proposals={[]}
+          acceptance={acceptance}
+          setProposals={() => undefined}
+          setAcceptance={() => undefined}
+          setMessage={() => undefined}
+          guard={async (run) => run()}
+          paneError={null}
+          onDismissPaneError={() => undefined}
+          onTranscribe={() => undefined}
+          onGoToIngest={() => undefined}
+        />
+      </JobProvider>,
+    );
+  }
+
+  it("names the Undo and Redo buttons from the server labels", () => {
+    renderWithTranscript({ canUndo: true, undoLabel: 'cut "bravo"', canRedo: true, redoLabel: 'cut "alpha"' });
+
+    const undo = screen.getByRole("button", { name: 'Undo cut "bravo"' });
+    expect(undo.getAttribute("title")).toBe('Undo cut "bravo"');
+    expect(undo.hasAttribute("disabled")).toBe(false);
+    const redo = screen.getByRole("button", { name: 'Redo cut "alpha"' });
+    expect(redo.getAttribute("title")).toBe('Redo cut "alpha"');
+    expect(redo.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("disables plain Undo and Redo when no history labels exist", () => {
+    renderWithTranscript({});
+
+    const undo = screen.getByRole("button", { name: "Undo" });
+    expect(undo.hasAttribute("disabled")).toBe(true);
+    const redo = screen.getByRole("button", { name: "Redo" });
+    expect(redo.hasAttribute("disabled")).toBe(true);
   });
 });
 

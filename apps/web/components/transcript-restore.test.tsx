@@ -2,11 +2,93 @@
 // The Restore action revives removed words. The toolbar button appears beside
 // Delete and is enabled only when the selection contains a removed word.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { createTranscript } from "@verbal/core/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { apply, project as projectSequence, type SequenceState } from "@verbal/sequence";
 import Home from "../pages/index";
 
 const ROOT = "/projects/demo";
+
+/** An in-memory stand-in for the sequence routes, built on the real pipeline. */
+const fakeServer = (() => {
+  let items: SequenceState["items"] = [];
+  let revision = 0;
+  const undoStack: SequenceState["items"][] = [];
+  const redoStack: SequenceState["items"][] = [];
+
+  function view() {
+    const state = {
+      sequenceId: "seq-1",
+      sourceId: "src-1",
+      sourceDurationSeconds: 60,
+      items: items.map((item) => ({ ...item })),
+      paragraphBreaks: [] as number[],
+    };
+    return {
+      sequenceId: state.sequenceId,
+      sourceId: state.sourceId,
+      revision,
+      items: state.items,
+      paragraphBreaks: [],
+      projection: projectSequence(
+        state,
+        currentTexts.map((text, index) => ({ id: `w${index}`, text, start: index, end: index + 0.4 })),
+      ),
+      transcriptVersion: 1,
+      undo: undoStack.length === 0 ? null : { label: "edit" },
+      redo: redoStack.length === 0 ? null : { label: "edit" },
+      sourceWarning: null,
+    };
+  }
+
+  return {
+    reset() {
+      items = [{ kind: "clip", id: "c0", inSeconds: 0, outSeconds: 60 }];
+      revision = 0;
+      undoStack.length = 0;
+      redoStack.length = 0;
+    },
+    get: () => view(),
+    post: (body: { op: { kind: string }; expectedRevision: number }) => {
+      if (body.expectedRevision !== revision) {
+        return { status: 409 as const, body: { code: "stale-revision", revision } };
+      }
+      if (body.op.kind === "undo" || body.op.kind === "redo") {
+        const from = body.op.kind === "undo" ? undoStack : redoStack;
+        const to = body.op.kind === "undo" ? redoStack : undoStack;
+        const previous = from.pop();
+        if (previous === undefined) {
+          const code = body.op.kind === "undo" ? "nothing-to-undo" : "nothing-to-redo";
+          return { status: 422 as const, body: { code, message: "Nothing to change." } };
+        }
+        to.push(items);
+        items = previous;
+        revision += 1;
+        return { status: 200 as const, body: view() };
+      }
+      const out = apply(
+        {
+          sequenceId: "seq-1",
+          sourceId: "src-1",
+          sourceDurationSeconds: 60,
+          items: items.map((item) => ({ ...item })),
+          paragraphBreaks: [],
+        },
+        body.op as Parameters<typeof apply>[1],
+        `page-test-${revision}`,
+      );
+      if (!out.ok) {
+        return { status: 422 as const, body: { code: out.code, message: out.message } };
+      }
+      undoStack.push(items);
+      redoStack.length = 0;
+      items = out.state.items;
+      revision += 1;
+      return { status: 200 as const, body: view() };
+    },
+  };
+})();
+
+let currentTexts: string[];
 
 function reply(body: unknown, status = 200) {
   return { ok: status < 400, status, json: async () => body } as Response;
@@ -17,16 +99,13 @@ function project() {
 }
 
 describe("Restore action", () => {
-  let texts: string[];
-
-  function transcript() {
-    return createTranscript(texts.map((text, index) => ({ text, start: index, end: index + 0.4 })));
-  }
+  const texts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
 
   beforeEach(() => {
     cleanup();
     window.localStorage.clear();
-    texts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+    currentTexts = [...texts];
+    fakeServer.reset();
 
     vi.stubGlobal(
       "fetch",
@@ -61,12 +140,12 @@ describe("Restore action", () => {
         if (url.startsWith("/api/projects")) {
           return reply(project());
         }
-        if (url.startsWith("/api/transcript") && method === "PUT") {
-          const body = JSON.parse(String(init?.body)) as { document: unknown };
-          return reply(body.document);
+        if (url.startsWith("/api/sequence/ops") && method === "POST") {
+          const result = fakeServer.post(JSON.parse(String(init?.body)) as Parameters<typeof fakeServer.post>[0]);
+          return reply(result.body, result.status);
         }
-        if (url.startsWith("/api/transcript")) {
-          return reply(transcript());
+        if (url.startsWith("/api/sequence")) {
+          return reply(fakeServer.get());
         }
         if (url.startsWith("/api/storyboard")) {
           return reply({ schemaVersion: 1, scenes: [] });
@@ -153,8 +232,8 @@ describe("Restore action", () => {
     ).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    expect(isRemoved("w1")).toBe(true);
-    expect(isRemoved("w2")).toBe(true);
+    await waitFor(() => expect(isRemoved("w1")).toBe(true));
+    await waitFor(() => expect(isRemoved("w2")).toBe(true));
 
     selectRange("w1", "w2");
     expect(word("w1").getAttribute("aria-disabled")).toBe("true");
@@ -164,22 +243,23 @@ describe("Restore action", () => {
     expect(restore.getAttribute("title")).toContain("Space");
 
     fireEvent.click(restore);
-    expect(isRemoved("w1")).toBe(false);
-    expect(isRemoved("w2")).toBe(false);
+    await waitFor(() => expect(isRemoved("w1")).toBe(false));
+    await waitFor(() => expect(isRemoved("w2")).toBe(false));
   });
 
   it("restores a deleted range, and one undo removes it again", async () => {
     await openEdit();
     selectRange("w1", "w2");
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(isRemoved("w1")).toBe(true));
     selectRange("w1", "w2");
 
     fireEvent.click(screen.getByRole("button", { name: "Restore" }));
-    expect(isRemoved("w1")).toBe(false);
-    expect(isRemoved("w2")).toBe(false);
+    await waitFor(() => expect(isRemoved("w1")).toBe(false));
+    await waitFor(() => expect(isRemoved("w2")).toBe(false));
 
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
-    expect(isRemoved("w1")).toBe(true);
-    expect(isRemoved("w2")).toBe(true);
+    await waitFor(() => expect(isRemoved("w1")).toBe(true));
+    await waitFor(() => expect(isRemoved("w2")).toBe(true));
   });
 });

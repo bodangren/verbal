@@ -4,10 +4,93 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createTranscript } from "@verbal/core/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { apply, project as projectSequence, type SequenceState } from "@verbal/sequence";
 import { TranscriptEditor } from "./TranscriptEditor";
 import Home from "../pages/index";
 
 const ROOT = "/projects/demo";
+
+/** An in-memory stand-in for the sequence routes, built on the real pipeline. */
+let currentTexts: string[] = [];
+
+const fakeServer = (() => {
+  let items: SequenceState["items"] = [];
+  let revision = 0;
+  const undoStack: SequenceState["items"][] = [];
+  const redoStack: SequenceState["items"][] = [];
+
+  function view() {
+    const state = {
+      sequenceId: "seq-1",
+      sourceId: "src-1",
+      sourceDurationSeconds: 60,
+      items: items.map((item) => ({ ...item })),
+      paragraphBreaks: [] as number[],
+    };
+    return {
+      sequenceId: state.sequenceId,
+      sourceId: state.sourceId,
+      revision,
+      items: state.items,
+      paragraphBreaks: [],
+      projection: projectSequence(
+        state,
+        currentTexts.map((text, index) => ({ id: `w${index}`, text, start: index, end: index + 0.4 })),
+      ),
+      transcriptVersion: 1,
+      undo: undoStack.length === 0 ? null : { label: "edit" },
+      redo: redoStack.length === 0 ? null : { label: "edit" },
+      sourceWarning: null,
+    };
+  }
+
+  return {
+    reset() {
+      items = [{ kind: "clip", id: "c0", inSeconds: 0, outSeconds: 60 }];
+      revision = 0;
+      undoStack.length = 0;
+      redoStack.length = 0;
+    },
+    get: () => view(),
+    post: (body: { op: { kind: string }; expectedRevision: number }) => {
+      if (body.expectedRevision !== revision) {
+        return { status: 409 as const, body: { code: "stale-revision", revision } };
+      }
+      if (body.op.kind === "undo" || body.op.kind === "redo") {
+        const from = body.op.kind === "undo" ? undoStack : redoStack;
+        const to = body.op.kind === "undo" ? redoStack : undoStack;
+        const previous = from.pop();
+        if (previous === undefined) {
+          const code = body.op.kind === "undo" ? "nothing-to-undo" : "nothing-to-redo";
+          return { status: 422 as const, body: { code, message: "Nothing to change." } };
+        }
+        to.push(items);
+        items = previous;
+        revision += 1;
+        return { status: 200 as const, body: view() };
+      }
+      const out = apply(
+        {
+          sequenceId: "seq-1",
+          sourceId: "src-1",
+          sourceDurationSeconds: 60,
+          items: items.map((item) => ({ ...item })),
+          paragraphBreaks: [],
+        },
+        body.op as Parameters<typeof apply>[1],
+        `page-test-${revision}`,
+      );
+      if (!out.ok) {
+        return { status: 422 as const, body: { code: out.code, message: out.message } };
+      }
+      undoStack.push(items);
+      redoStack.length = 0;
+      items = out.state.items;
+      revision += 1;
+      return { status: 200 as const, body: view() };
+    },
+  };
+})();
 
 function reply(body: unknown, status = 200) {
   return { ok: status < 400, status, json: async () => body } as Response;
@@ -71,16 +154,13 @@ describe("TranscriptEditor feedback", () => {
 });
 
 describe("Home edit feedback", () => {
-  let texts: string[];
-
-  function transcript() {
-    return createTranscript(texts.map((text, index) => ({ text, start: index, end: index + 0.4 })));
-  }
+  const texts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
 
   beforeEach(() => {
     cleanup();
     window.localStorage.clear();
-    texts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+    currentTexts = [...texts];
+    fakeServer.reset();
 
     vi.stubGlobal(
       "fetch",
@@ -115,12 +195,12 @@ describe("Home edit feedback", () => {
         if (url.startsWith("/api/projects")) {
           return reply(project());
         }
-        if (url.startsWith("/api/transcript") && method === "PUT") {
-          const body = JSON.parse(String(init?.body)) as { document: unknown };
-          return reply(body.document);
+        if (url.startsWith("/api/sequence/ops") && method === "POST") {
+          const result = fakeServer.post(JSON.parse(String(init?.body)) as Parameters<typeof fakeServer.post>[0]);
+          return reply(result.body, result.status);
         }
-        if (url.startsWith("/api/transcript")) {
-          return reply(transcript());
+        if (url.startsWith("/api/sequence")) {
+          return reply(fakeServer.get());
         }
         if (url.startsWith("/api/storyboard")) {
           return reply({ schemaVersion: 1, scenes: [] });
@@ -205,8 +285,8 @@ describe("Home edit feedback", () => {
     listbox.focus();
     fireEvent.keyDown(listbox, { key: "Delete" });
 
-    expect(isRemoved("w1")).toBe(true);
-    expect(isRemoved("w2")).toBe(true);
+    await waitFor(() => expect(isRemoved("w1")).toBe(true));
+    await waitFor(() => expect(isRemoved("w2")).toBe(true));
     expect(listbox.getAttribute("aria-activedescendant")).toBe("transcript-word-w3");
     expect(screen.getByRole("status").textContent).toContain("Removed 2 words");
   });
@@ -218,7 +298,7 @@ describe("Home edit feedback", () => {
     listbox.focus();
     fireEvent.keyDown(listbox, { key: "Delete" });
 
-    expect(isRemoved("w1")).toBe(true);
+    await waitFor(() => expect(isRemoved("w1")).toBe(true));
     expect(screen.getByRole("status").textContent).toContain("Removed 1 word");
   });
 
@@ -229,11 +309,13 @@ describe("Home edit feedback", () => {
     listbox.focus();
     fireEvent.keyDown(listbox, { key: "Delete" });
 
-    expect(listbox.getAttribute("aria-activedescendant")).toBe("transcript-word-w3");
+    await waitFor(() =>
+      expect(listbox.getAttribute("aria-activedescendant")).toBe("transcript-word-w3"),
+    );
   });
 
   it("selects match 1 on input and moves with Enter, Shift+Enter, and Next", async () => {
-    texts = ["alpha", "echo", "bravo", "echo", "charlie", "echo"];
+    currentTexts = ["alpha", "echo", "bravo", "echo", "charlie", "echo"];
     await openEdit();
     const find = screen.getByPlaceholderText("Find in Transcript…");
 

@@ -18,19 +18,16 @@ import type { WordSelection } from "../components/TranscriptEditor";
 import { JobProvider, useJob, useJobActions } from "../hooks/use-job";
 import { clearFinishedJob, jobStatusText } from "../components/job-status";
 import { clearSession, loadSession, saveSession } from "../lib/session";
-import { useAutoSave } from "../hooks/use-auto-save";
-import { useTranscriptDocument } from "../hooks/use-transcript-document";
+import { useSequence } from "../hooks/use-sequence";
 import type { PaneId } from "../hooks/use-studio";
 import {
   createProject as createProjectApi,
   getCleanup,
   getProject,
   getScript,
-  getTranscript,
   importMedia as importMediaApi,
   listFolder,
   saveScript,
-  saveTranscript,
   transcribe,
   transcribeBatch,
 } from "../lib/api-client";
@@ -139,9 +136,10 @@ function HomePage() {
 
   const [root, setRoot] = useState("");
   const [project, setProject] = useState<ProjectDocument | null>(null);
-  const editing = useTranscriptDocument(null);
+  const editing = useSequence(root === "" ? null : root);
   const { undo: undoEdit, redo: redoEdit } = editing;
   const transcript = editing.document;
+  const revision = editing.revision;
   const [selection, setSelection] = useState<WordSelection | null>(null);
   const [proposals, setProposals] = useState<CleanupProposal[]>([]);
   const [batchOpen, setBatchOpen] = useState(false);
@@ -203,17 +201,13 @@ function HomePage() {
     }
   }
 
-  /** Reloads the stored transcript and the proposals that describe it. */
-  async function loadTranscriptState(projectRoot: string = root) {
-    try {
-      editing.reset(await getTranscript(projectRoot));
-    } catch {
-      editing.reset(null);
-    }
+  /** Reloads the saved sequence and the proposals that describe it. */
+  async function loadTranscriptState(cleanupRoot: string) {
+    await editing.reload(cleanupRoot);
     setSelection(null);
 
     try {
-      const cleanup = await getCleanup(projectRoot);
+      const cleanup = await getCleanup(cleanupRoot);
       setProposals(cleanup.proposals);
     } catch {
       setProposals([]);
@@ -334,6 +328,17 @@ function HomePage() {
     }
   }, [project, root, mode]);
 
+  // Every acknowledged edit changes the browser counts, so refresh the
+  // listing; opening already refreshes revision 0 and fresh projects.
+  useEffect(() => {
+    if (revision === null || revision <= 0) {
+      return;
+    }
+    void refreshBrowser();
+    // The listing only reads the browser path; the revision is the trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revision]);
+
   /** A mode switch ends the previous workspace's status text. */
   function changeMode(next: WorkspaceMode) {
     setJob(clearFinishedJob);
@@ -434,28 +439,6 @@ function HomePage() {
     }, "browser");
   }
 
-  const autoSave = useAutoSave({
-    dirty: editing.dirty,
-    revision: editing.document,
-    save: async () => {
-      await saveTranscriptDocument();
-    },
-    onError: (message) => setError(errorCopyFor(new Error(message))),
-  });
-
-  function saveTranscriptDocument() {
-    if (transcript === null) {
-      return Promise.resolve();
-    }
-
-    return guard(async () => {
-      await saveTranscript(root, transcript);
-      editing.markSaved();
-      setMessage("Transcript saved");
-      void refreshBrowser();
-    }, "edit");
-  }
-
   function transcribeMedia() {
     return guard(async () => {
       setTranscribeFailure(null);
@@ -470,7 +453,7 @@ function HomePage() {
         throw new Error(detail);
       }
 
-      await loadTranscriptState();
+      await loadTranscriptState(root);
       void refreshBrowser();
 
       const result = finished.result as { words?: number } | null;
@@ -507,7 +490,7 @@ function HomePage() {
         setBatchOutcomes(outcomes);
 
         // The open project may be one of the batch, so refresh what the page shows.
-        await loadTranscriptState();
+        await loadTranscriptState(root);
 
         setMessage(
           `Batch ${finished.status}: ${
@@ -591,11 +574,9 @@ function HomePage() {
   const saveState: SaveState =
     transcript === null
       ? "none"
-      : autoSave.saving
-        ? "saving"
-        : editing.dirty
-          ? "unsaved"
-          : "saved";
+      : editing.saveState === "idle"
+        ? "saved"
+        : editing.saveState;
 
   const hasMedia = project?.media !== undefined;
   const scriptWords = countWords(script);
@@ -626,6 +607,7 @@ function HomePage() {
           projectRoot={root}
           mode={mode}
           saveState={saveState}
+          saveMessage={editing.saveMessage}
           onMode={changeMode}
           onExport={openExport}
         />

@@ -2,8 +2,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createTranscript } from "@verbal/core/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { project as projectSequence } from "@verbal/sequence";
 import Home from "../pages/index";
 
 const ROOT = "/projects/demo";
@@ -13,12 +13,32 @@ function reply(body: unknown, status = 200) {
   return { ok: status < 400, status, json: async () => body } as Response;
 }
 
-function project() {
-  return { schemaVersion: 1, id: "p1", name: "Demo", media: { assetPath: "take.mp4" } };
+/** The Edit view the page loads: one clip over the listed words. */
+function sequenceView() {
+  const words = texts.map((text, index) => ({ id: `w${index}`, text, start: index, end: index + 0.4 }));
+  const state = {
+    sequenceId: "seq-1",
+    sourceId: "src-1",
+    sourceDurationSeconds: 60,
+    items: [{ kind: "clip" as const, id: "c0", inSeconds: 0, outSeconds: 60 }],
+    paragraphBreaks: [] as number[],
+  };
+  return {
+    sequenceId: state.sequenceId,
+    sourceId: state.sourceId,
+    revision: 0,
+    items: state.items.map((item) => ({ ...item })),
+    paragraphBreaks: [],
+    projection: projectSequence(state, words),
+    transcriptVersion: 1,
+    undo: null,
+    redo: null,
+    sourceWarning: null,
+  };
 }
 
-function transcript() {
-  return createTranscript(texts.map((text, index) => ({ text, start: index, end: index + 0.4 })));
+function project() {
+  return { schemaVersion: 1, id: "p1", name: "Demo", media: { assetPath: "take.mp4" } };
 }
 
 function tabbables(): HTMLElement[] {
@@ -35,9 +55,8 @@ describe("skip link to the project browser", () => {
     window.localStorage.clear();
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: unknown, init?: RequestInit) => {
+      vi.fn(async (input: unknown) => {
         const url = String(input);
-        const method = init?.method ?? "GET";
         if (url.startsWith("/api/fs/list")) {
           return reply({
             path: "/projects",
@@ -65,11 +84,8 @@ describe("skip link to the project browser", () => {
         if (url.startsWith("/api/projects")) {
           return reply(project());
         }
-        if (url.startsWith("/api/transcript") && method === "PUT") {
-          return reply({});
-        }
-        if (url.startsWith("/api/transcript")) {
-          return reply(transcript());
+        if (url.startsWith("/api/sequence")) {
+          return reply(sequenceView());
         }
         if (url.startsWith("/api/storyboard")) {
           return reply({ schemaVersion: 1, scenes: [] });

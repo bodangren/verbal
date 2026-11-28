@@ -1,6 +1,6 @@
 export type WorkspaceMode = "ingest" | "edit" | "deliver";
 
-export type SaveState = "none" | "saving" | "unsaved" | "saved";
+export type SaveState = "none" | "saving" | "saved" | "error";
 
 const MODES: readonly { id: WorkspaceMode; label: string }[] = [
   { id: "ingest", label: "Ingest" },
@@ -8,10 +8,9 @@ const MODES: readonly { id: WorkspaceMode; label: string }[] = [
   { id: "deliver", label: "Export" },
 ];
 
-const SAVE_LABEL: Record<SaveState, string> = {
+const SAVE_LABEL: Record<Exclude<SaveState, "error">, string> = {
   none: "No transcript",
   saving: "Saving…",
-  unsaved: "Unsaved",
   saved: "Saved",
 };
 
@@ -20,6 +19,7 @@ export type TopBarProps = {
   projectRoot: string;
   mode: WorkspaceMode;
   saveState: SaveState;
+  saveMessage: string | null;
   onMode: (mode: WorkspaceMode) => void;
   onExport: () => void;
 };
@@ -35,6 +35,7 @@ export function TopBar({
   projectRoot,
   mode,
   saveState,
+  saveMessage,
   onMode,
   onExport,
 }: TopBarProps) {
@@ -93,7 +94,7 @@ export function TopBar({
       <div className="bar__actions">
         <span className="bar__save" data-state={saveState}>
           <span className="bar__save-dot" aria-hidden="true" />
-          {SAVE_LABEL[saveState]}
+          {saveState === "error" ? (saveMessage ?? "Save error") : SAVE_LABEL[saveState]}
         </span>
         <button
           type="button"

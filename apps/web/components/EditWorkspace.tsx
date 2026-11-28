@@ -10,7 +10,7 @@ import {
 import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
 import { searchTranscript } from "@verbal/core/browser";
 import { resolveAccepted, type Acceptance, type CleanupProposal } from "@verbal/cleanup";
-import type { TranscriptDocumentController } from "../hooks/use-transcript-document";
+import type { SequenceController } from "../hooks/use-sequence";
 import type { PaneId } from "../hooks/use-studio";
 import type { ErrorCopy } from "../lib/error-copy";
 import { freezeMaster as freezeMasterApi } from "../lib/api-client";
@@ -86,14 +86,13 @@ export type EditWorkspaceProps = {
   /** The word selection, owned by the page so a transcript reload clears it. */
   selection: WordSelection | null;
   setSelection: Dispatch<SetStateAction<WordSelection | null>>;
-  editing: TranscriptDocumentController;
+  editing: SequenceController;
   proposals: readonly CleanupProposal[];
   acceptance: Acceptance;
   setProposals: Dispatch<SetStateAction<CleanupProposal[]>>;
   setAcceptance: (acceptance: Acceptance) => void;
   setMessage: (message: string | null) => void;
-  guard: (run: () => Promise<void>, pane?: PaneId) => Promise<void>;
-  paneError: { pane: PaneId; copy: ErrorCopy } | null;
+  guard: (run: () => Promise<void>, pane?: PaneId) => Promise<void>;  paneError: { pane: PaneId; copy: ErrorCopy } | null;
   onDismissPaneError: () => void;
   onTranscribe: () => void;
   onGoToIngest: () => void;
@@ -314,6 +313,25 @@ export function EditWorkspace({
     return -1;
   }
 
+  /**
+   * The first kept word in a range, or -1. The cut may not have acknowledged
+   * yet when Restore runs, so its words still read as kept; removal never
+   * reorders, so this is the same position the removed word will hold.
+   */
+  function firstKeptIndex(fromIndex: number, toIndex: number): number {
+    if (transcript === null) {
+      return -1;
+    }
+    const removed = new Set(transcript.removedWordIds);
+    for (let index = fromIndex; index <= toIndex; index += 1) {
+      const word = transcript.words[index];
+      if (word !== undefined && !removed.has(word.id)) {
+        return index;
+      }
+    }
+    return -1;
+  }
+
   function deleteSelection() {
     if (selection === null || transcript === null) {
       return;
@@ -354,7 +372,9 @@ export function EditWorkspace({
       return;
     }
 
-    const focusIndex = firstRemovedIndex(selection.fromIndex, selection.toIndex);
+    const removedFirst = firstRemovedIndex(selection.fromIndex, selection.toIndex);
+    const focusIndex =
+      removedFirst >= 0 ? removedFirst : firstKeptIndex(selection.fromIndex, selection.toIndex);
     restoreRange(selection.fromIndex, selection.toIndex);
     requestCaretAt(focusIndex);
   }
@@ -635,11 +655,13 @@ export function EditWorkspace({
                     >
                       Restore
                     </button>
-                    <button
+                     <button
                       type="button"
                       className="button button--ghost"
                       onClick={editing.undo}
                       disabled={!editing.canUndo}
+                      aria-label={editing.undoLabel ? `Undo ${editing.undoLabel}` : "Undo"}
+                      title={editing.undoLabel ? `Undo ${editing.undoLabel}` : "Undo"}
                     >
                       Undo
                     </button>
@@ -648,6 +670,8 @@ export function EditWorkspace({
                       className="button button--ghost"
                       onClick={editing.redo}
                       disabled={!editing.canRedo}
+                      aria-label={editing.redoLabel ? `Redo ${editing.redoLabel}` : "Redo"}
+                      title={editing.redoLabel ? `Redo ${editing.redoLabel}` : "Redo"}
                     >
                       Redo
                     </button>

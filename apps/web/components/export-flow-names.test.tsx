@@ -2,10 +2,35 @@
 import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { project as projectSequence } from "@verbal/sequence";
 import Home from "../pages/index";
 
 const ROOT = "/projects/demo";
 const MISSING_BUNDLER = "Cannot find package '@remotion/bundler' in tools/remotion";
+
+/** The Edit view the page loads: one clip over a single word. */
+function sequenceView() {
+  const words = [{ id: "w0", text: "hello", start: 0, end: 0.9 }];
+  const state = {
+    sequenceId: "seq-1",
+    sourceId: "src-1",
+    sourceDurationSeconds: 60,
+    items: [{ kind: "clip" as const, id: "c0", inSeconds: 0, outSeconds: 60 }],
+    paragraphBreaks: [] as number[],
+  };
+  return {
+    sequenceId: state.sequenceId,
+    sourceId: state.sourceId,
+    revision: 0,
+    items: state.items.map((item) => ({ ...item })),
+    paragraphBreaks: [],
+    projection: projectSequence(state, words),
+    transcriptVersion: 1,
+    undo: null,
+    redo: null,
+    sourceWarning: null,
+  };
+}
 
 function reply(body: unknown, status = 200) {
   return { ok: status < 400, status, json: async () => body } as Response;
@@ -13,15 +38,6 @@ function reply(body: unknown, status = 200) {
 
 function project() {
   return { schemaVersion: 1, id: "p1", name: "Demo", media: { assetPath: "take.mp4" } };
-}
-
-function transcript() {
-  return {
-    schemaVersion: 1,
-    words: [{ id: "w0", text: "hello", start: 0, end: 0.9 }],
-    segments: [],
-    removedWordIds: [],
-  };
 }
 
 function storyboard() {
@@ -104,8 +120,8 @@ describe("Export flow names and busy state", () => {
         if (url.startsWith("/api/projects")) {
           return reply(project());
         }
-        if (url.startsWith("/api/transcript")) {
-          return reply(transcript());
+        if (url.startsWith("/api/sequence")) {
+          return reply(sequenceView());
         }
         if (url.startsWith("/api/storyboard/export")) {
           return exportReply ?? reply(job({ status: "queued", progress: 0, message: null }));

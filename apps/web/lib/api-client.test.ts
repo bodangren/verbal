@@ -98,15 +98,7 @@ describe("POST and PUT endpoints", () => {
     expect(JSON.parse(String(lastCall().body))).toEqual({ path: "/p/a.mp4" });
   });
 
-  it("saves the transcript, script and storyboard", async () => {
-    await api.saveTranscript("/p", {
-      schemaVersion: 1,
-      words: [],
-      segments: [],
-      removedWordIds: [],
-    });
-    expect(lastCall()).toMatchObject({ url: "/api/transcript", method: "PUT" });
-
+  it("saves the script and storyboard", async () => {
     await api.saveScript("/p", "hello");
     expect(lastCall()).toMatchObject({ url: "/api/script", method: "PUT" });
     expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p", script: "hello" });

@@ -28,18 +28,7 @@ export default async function handler(
       }
     }
 
-    if (method === "PUT") {
-      sendJson(response, {
-        status: 410,
-        body: {
-          code: "edits-are-operations",
-          error: "Edits are saved as operations. Reload the page.",
-        },
-      });
-      return;
-    }
-
-    methodNotAllowed(response, "GET, PUT");
+    methodNotAllowed(response, "GET");
   } catch (error) {
     sendJson(response, failure(error));
   }

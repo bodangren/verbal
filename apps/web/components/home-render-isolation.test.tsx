@@ -3,14 +3,43 @@
 // This mounts the real page, opens the Studio, starts the prompter, and counts
 // Home renders while the clock advances.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { createTranscript } from "@verbal/core/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Home, { __homeRenderCounter } from "../pages/index";
+
+import { project as projectSequence } from "@verbal/sequence";
 
 const ROOT = "/projects/demo";
 
 function reply(body: unknown, status = 200) {
   return { ok: status < 400, status, json: async () => body } as Response;
+}
+
+const DEMO_WORDS = [
+  { id: "w0", text: "hello", start: 0, end: 0.4 },
+  { id: "w1", text: "world", start: 0.5, end: 0.9 },
+];
+
+/** The Edit view the page loads: one clip over the demo words. */
+function sequenceView() {
+  const state = {
+    sequenceId: "seq-1",
+    sourceId: "src-1",
+    sourceDurationSeconds: 60,
+    items: [{ kind: "clip" as const, id: "c0", inSeconds: 0, outSeconds: 60 }],
+    paragraphBreaks: [] as number[],
+  };
+  return {
+    sequenceId: state.sequenceId,
+    sourceId: state.sourceId,
+    revision: 0,
+    items: state.items.map((item) => ({ ...item })),
+    paragraphBreaks: [] as number[],
+    projection: projectSequence(state, DEMO_WORDS),
+    transcriptVersion: 1,
+    undo: null,
+    redo: null,
+    sourceWarning: null,
+  };
 }
 
 describe("Home render isolation", () => {
@@ -47,16 +76,15 @@ describe("Home render isolation", () => {
             createdAt: "2026-11-27T00:00:00.000Z",
           });
         }
-        if (url.startsWith("/api/transcript") && method === "PUT") {
-          return reply(JSON.parse(String(init?.body)));
+        if (url.startsWith("/api/sequence") && method === "POST") {
+          const body = JSON.parse(String(init?.body)) as { op: { kind: string } };
+          if (body.op.kind === "undo" || body.op.kind === "redo") {
+            return reply({ code: "nothing-to-undo", message: "Nothing to change." }, 422);
+          }
+          return reply({ code: "invalid-operation", message: "No edits in this test." }, 422);
         }
-        if (url.startsWith("/api/transcript")) {
-          return reply(
-            createTranscript([
-              { text: "hello", start: 0, end: 0.4 },
-              { text: "world", start: 0.5, end: 0.9 },
-            ]),
-          );
+        if (url.startsWith("/api/sequence")) {
+          return reply(sequenceView());
         }
         if (url.startsWith("/api/storyboard")) {
           return reply({ schemaVersion: 1, scenes: [] });

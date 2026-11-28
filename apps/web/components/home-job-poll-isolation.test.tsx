@@ -3,7 +3,6 @@
 // job, never Home. This mounts the real page, starts a transcription that keeps
 // polling a running job, and counts Home renders while the poll advances.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { createTranscript } from "@verbal/core/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Home, { __homeRenderCounter } from "../pages/index";
 
@@ -35,9 +34,8 @@ describe("Home job-poll render isolation", () => {
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: unknown, init?: RequestInit) => {
+      vi.fn(async (input: unknown) => {
         const url = String(input);
-        const method = init?.method ?? "GET";
 
         if (url.startsWith("/api/fs/list")) {
           return reply({
@@ -57,11 +55,19 @@ describe("Home job-poll render isolation", () => {
             media: { assetPath: "take.mp4" },
           });
         }
-        if (url.startsWith("/api/transcript") && method === "PUT") {
-          return reply(JSON.parse(String(init?.body)));
-        }
-        if (url.startsWith("/api/transcript")) {
-          return reply(createTranscript([]));
+        if (url.startsWith("/api/sequence")) {
+          return reply({
+            sequenceId: "seq-1",
+            sourceId: "src-1",
+            revision: 0,
+            items: [{ kind: "clip", id: "c0", inSeconds: 0, outSeconds: 60 }],
+            paragraphBreaks: [],
+            projection: [],
+            transcriptVersion: null,
+            undo: null,
+            redo: null,
+            sourceWarning: null,
+          });
         }
         if (url.startsWith("/api/storyboard")) {
           return reply({ schemaVersion: 1, scenes: [] });

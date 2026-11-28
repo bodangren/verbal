@@ -5,13 +5,90 @@
 // - Delete and Backspace delete the selection on the transcript region (TranscriptEditor).
 // Escape and teleprompter keys live in child components outside these edit paths.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { createTranscript } from "@verbal/core/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SequenceView } from "@verbal/core/project-db";
+import { apply, project as projectSequence, type Operation, type SequenceState } from "@verbal/sequence";
 import Home from "../pages/index";
 
 const ROOT = "/projects/demo";
 
-type SavedDocument = { silences?: { afterWordId: string; seconds: number }[] };
+/** An in-memory stand-in for the sequence routes, built on the real pipeline. */
+let currentTexts: string[] = [];
+
+const fakeServer = (() => {
+  let items: SequenceState["items"] = [];
+  let revision = 0;
+  const undoStack: SequenceState["items"][] = [];
+  const redoStack: SequenceState["items"][] = [];
+
+  function words() {
+    return currentTexts.map((text, index) => ({ id: `w${index}`, text, start: index, end: index + 0.4 }));
+  }
+
+  function state(): SequenceState {
+    return {
+      sequenceId: "seq-1",
+      sourceId: "src-1",
+      sourceDurationSeconds: 60,
+      items: items.map((item) => ({ ...item })),
+      paragraphBreaks: [],
+    };
+  }
+
+  function view(): SequenceView & { sourceWarning: null } {
+    const current = state();
+    return {
+      sequenceId: current.sequenceId,
+      sourceId: current.sourceId,
+      revision,
+      items: current.items,
+      paragraphBreaks: [],
+      projection: projectSequence(current, words()),
+      transcriptVersion: 1,
+      undo: undoStack.length === 0 ? null : { label: "edit" },
+      redo: redoStack.length === 0 ? null : { label: "edit" },
+      sourceWarning: null,
+    };
+  }
+
+  return {
+    reset() {
+      items = [{ kind: "clip", id: "c0", inSeconds: 0, outSeconds: 60 }];
+      revision = 0;
+      undoStack.length = 0;
+      redoStack.length = 0;
+    },
+    get: () => view(),
+    post(body: { op: Operation; expectedRevision: number }) {
+      if (body.expectedRevision !== revision) {
+        return { status: 409 as const, body: { code: "stale-revision", revision } };
+      }
+      if (body.op.kind === "undo" || body.op.kind === "redo") {
+        const from = body.op.kind === "undo" ? undoStack : redoStack;
+        const to = body.op.kind === "undo" ? redoStack : undoStack;
+        const previous = from.pop();
+        if (previous === undefined) {
+          const code = body.op.kind === "undo" ? "nothing-to-undo" : "nothing-to-redo";
+          return { status: 422 as const, body: { code, message: "Nothing to change." } };
+        }
+        to.push(items);
+        items = previous;
+        revision += 1;
+        return { status: 200 as const, body: view() };
+      }
+      undoStack.push(items);
+      redoStack.length = 0;
+      const out = apply(state(), body.op, `page-test-${revision}`);
+      if (!out.ok) {
+        undoStack.pop();
+        return { status: 422 as const, body: { code: out.code, message: out.message } };
+      }
+      items = out.state.items;
+      revision += 1;
+      return { status: 200 as const, body: view() };
+    },
+  };
+})();
 
 function reply(body: unknown, status = 200) {
   return { ok: status < 400, status, json: async () => body } as Response;
@@ -23,17 +100,13 @@ function project() {
 
 describe("Home edit paths", () => {
   let texts: string[];
-  let savedDocuments: SavedDocument[];
-
-  function transcript() {
-    return createTranscript(texts.map((text, index) => ({ text, start: index, end: index + 0.4 })));
-  }
 
   beforeEach(() => {
     cleanup();
     window.localStorage.clear();
     texts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
-    savedDocuments = [];
+    currentTexts = texts;
+    fakeServer.reset();
 
     vi.stubGlobal(
       "fetch",
@@ -68,13 +141,12 @@ describe("Home edit paths", () => {
         if (url.startsWith("/api/projects")) {
           return reply(project());
         }
-        if (url.startsWith("/api/transcript") && method === "PUT") {
-          const body = JSON.parse(String(init?.body)) as { document: SavedDocument };
-          savedDocuments.push(body.document);
-          return reply(body.document);
+        if (url.startsWith("/api/sequence/ops") && method === "POST") {
+          const result = fakeServer.post(JSON.parse(String(init?.body)) as Parameters<typeof fakeServer.post>[0]);
+          return reply(result.body, result.status);
         }
-        if (url.startsWith("/api/transcript")) {
-          return reply(transcript());
+        if (url.startsWith("/api/sequence")) {
+          return reply(fakeServer.get());
         }
         if (url.startsWith("/api/storyboard")) {
           return reply({ schemaVersion: 1, scenes: [] });
@@ -190,13 +262,13 @@ describe("Home edit paths", () => {
     fireEvent.keyDown(listbox, { key: "Delete" });
 
     for (const id of ["w0", "w1", "w2", "w3", "w4", "w5"]) {
-      expect(isRemoved(id)).toBe(true);
+      await waitFor(() => expect(isRemoved(id)).toBe(true));
     }
     expect(screen.getByRole("status").textContent).toContain("Removed 6 words");
 
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
     for (const id of ["w0", "w1", "w2", "w3", "w4", "w5"]) {
-      expect(isRemoved(id)).toBe(false);
+      await waitFor(() => expect(isRemoved(id)).toBe(false));
     }
   });
 
@@ -210,7 +282,7 @@ describe("Home edit paths", () => {
     listbox.focus();
     fireEvent.keyDown(listbox, { key: "Delete" });
 
-    expect(isRemoved("w1")).toBe(true);
+    await waitFor(() => expect(isRemoved("w1")).toBe(true));
     expect(isRemoved("w2")).toBe(true);
     expect(isRemoved("w0")).toBe(false);
     // The caret moves to the next kept word after the removed range.
@@ -218,7 +290,7 @@ describe("Home edit paths", () => {
     expect(screen.getByRole("status").textContent).toContain("Removed 2 words");
 
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
-    expect(isRemoved("w1")).toBe(false);
+    await waitFor(() => expect(isRemoved("w1")).toBe(false));
     expect(isRemoved("w2")).toBe(false);
   });
 
@@ -227,15 +299,15 @@ describe("Home edit paths", () => {
     selectRange("w1", "w2");
 
     fireEvent.click(screen.getByRole("button", { name: "Move Forward" }));
-    expect(wordIds()).toEqual(["w0", "w3", "w4", "w1", "w2", "w5"]);
+    await waitFor(() => expect(wordIds()).toEqual(["w0", "w3", "w4", "w1", "w2", "w5"]));
     expect(word("w1").dataset.selected).toBe("true");
     expect(word("w2").dataset.selected).toBe("true");
 
     fireEvent.click(screen.getByRole("button", { name: "Move Back" }));
-    expect(wordIds()).toEqual(["w0", "w1", "w2", "w3", "w4", "w5"]);
+    await waitFor(() => expect(wordIds()).toEqual(["w0", "w1", "w2", "w3", "w4", "w5"]));
   });
 
-  it("inserts silence, reports it, and saves it in the document", async () => {
+  it("inserts silence, reports it, and shows it in the transcript", async () => {
     await openEdit();
     fireEvent.click(word("w1"));
     fireEvent.change(screen.getByLabelText("Silence (s)"), { target: { value: "2" } });
@@ -245,15 +317,15 @@ describe("Home edit paths", () => {
       expect(screen.getByRole("status").textContent).toBe("Inserted 2s of silence"),
     );
 
-    // Auto-save writes the edit after a pause; no Save button remains.
-    await waitFor(
-      () => expect(savedDocuments.at(-1)?.silences).toEqual([{ afterWordId: "w1", seconds: 2 }]),
-      { timeout: 4000 },
+    // The saved view carries the silence after w1; no Save button remains.
+    await waitFor(() =>
+      expect(screen.getByLabelText("2 seconds of silence").textContent).toContain("2 s silence"),
     );
   });
 
   it("counts search matches and selects a match with Next", async () => {
     texts = ["alpha", "echo", "bravo", "echo", "charlie", "echo"];
+    currentTexts = texts;
     await openEdit();
     const find = screen.getByPlaceholderText("Find in Transcript…");
 
@@ -285,21 +357,22 @@ describe("Home edit paths", () => {
 
     fireEvent.click(word("w1"));
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    expect(isRemoved("w1")).toBe(true);
+    await waitFor(() => expect(isRemoved("w1")).toBe(true));
 
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
-    expect(isRemoved("w1")).toBe(false);
+    await waitFor(() => expect(isRemoved("w1")).toBe(false));
     fireEvent.keyDown(window, { key: "y", ctrlKey: true });
-    expect(isRemoved("w1")).toBe(true);
+    await waitFor(() => expect(isRemoved("w1")).toBe(true));
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
-    expect(isRemoved("w1")).toBe(false);
+    await waitFor(() => expect(isRemoved("w1")).toBe(false));
     fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
-    expect(isRemoved("w1")).toBe(true);
+    await waitFor(() => expect(isRemoved("w1")).toBe(true));
     fireEvent.keyDown(window, { key: "z", metaKey: true });
-    expect(isRemoved("w1")).toBe(false);
+    await waitFor(() => expect(isRemoved("w1")).toBe(false));
 
     fireEvent.click(word("w2"));
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(isRemoved("w2")).toBe(true));
     const find = screen.getByPlaceholderText("Find in Transcript…");
     fireEvent.keyDown(find, { key: "z", ctrlKey: true });
     expect(isRemoved("w2")).toBe(true);
@@ -308,12 +381,13 @@ describe("Home edit paths", () => {
     const region = screen.getByRole("listbox", { name: "Transcript" });
     region.focus();
     fireEvent.keyDown(region, { key: "Delete" });
-    expect(isRemoved("w3")).toBe(true);
+    await waitFor(() => expect(isRemoved("w3")).toBe(true));
 
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    await waitFor(() => expect(isRemoved("w3")).toBe(false));
     fireEvent.click(word("w4"));
     region.focus();
     fireEvent.keyDown(region, { key: "Backspace" });
-    expect(isRemoved("w4")).toBe(true);
+    await waitFor(() => expect(isRemoved("w4")).toBe(true));
   });
 });

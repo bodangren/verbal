@@ -32,17 +32,6 @@ function getRequest(root: string): IncomingMessage {
   return request;
 }
 
-function putRequest(body: unknown): IncomingMessage {
-  const request = new EventEmitter() as IncomingMessage;
-  request.method = "PUT";
-  request.url = "/api/transcript";
-  request.headers = {};
-  (request as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
-    yield Buffer.from(JSON.stringify(body));
-  };
-  return request;
-}
-
 function requestFor(method: string): IncomingMessage {
   const request = new EventEmitter() as IncomingMessage;
   request.method = method;
@@ -106,33 +95,15 @@ describe("GET /api/transcript", () => {
   });
 });
 
-describe("PUT /api/transcript", () => {
-  it("answers 410 and points at the operations route", async () => {
-    const project = track(
-      makeTestProject({
-        media: { fileName: "clip.mp4", durationSeconds: 5 },
-        words: sampleWords(["hello"]),
-      }),
-    );
-    const res = response();
-
-    await handler(putRequest({ root: project.root, document: {} }), res);
-
-    expect(res.statusCode).toBe(410);
-    expect(res.body).toEqual({
-      code: "edits-are-operations",
-      error: "Edits are saved as operations. Reload the page.",
-    });
-  });
-});
-
 describe("other methods", () => {
-  it("answers 405 for POST", async () => {
+  it("answers 405 for POST and PUT", async () => {
     track(makeTestProject());
-    const res = response();
+    const post = response();
+    await handler(requestFor("POST"), post);
+    expect(post.statusCode).toBe(405);
 
-    await handler(requestFor("POST"), res);
-
-    expect(res.statusCode).toBe(405);
+    const put = response();
+    await handler(requestFor("PUT"), put);
+    expect(put.statusCode).toBe(405);
   });
 });
