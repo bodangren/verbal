@@ -19,6 +19,7 @@
     "noEmit": true,
     "paths": {
       "@verbal/core": ["./packages/core/src/index.ts"],
+      "@verbal/core/project-db": ["./packages/core/src/project-db.ts"],
       "@verbal/media": ["./packages/media/src/index.ts"],
       "@verbal/media/key-quality": ["./packages/media/src/key-quality.ts"],
       "@verbal/storyboard": ["./packages/storyboard/src/index.ts"],

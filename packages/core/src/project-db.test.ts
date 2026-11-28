@@ -1,0 +1,695 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import type { OperationRequest, SourceWord } from "@verbal/sequence";
+import { ProjectError, type ProjectErrorCode } from "./errors";
+import {
+  OLD_PROJECT_MESSAGE,
+  PROJECT_DB_FILE,
+  PROJECT_DB_VERSION,
+  ProjectDb,
+  type NewSource,
+  type SourceRow,
+} from "./project-db";
+import { validateTranscript } from "./transcript";
+
+const SCRATCH = process.env.TMPDIR ?? tmpdir();
+const roots: string[] = [];
+
+function tempRoot(): string {
+  const root = mkdtempSync(path.join(SCRATCH, "verbal-project-db-"));
+  roots.push(root);
+  return root;
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const HASH_A = "a".repeat(64);
+const HASH_B = "b".repeat(64);
+
+function sourceOf(overrides: Partial<NewSource> = {}): NewSource {
+  const contentHash = overrides.contentHash ?? HASH_A;
+  return {
+    contentHash,
+    path: `assets/sources/${contentHash}.mp4`,
+    mode: "copy",
+    sizeBytes: 1024,
+    mtimeMs: 1_700_000_000_000,
+    durationSeconds: 10,
+    hasVideo: true,
+    hasAudio: true,
+    ...overrides,
+  };
+}
+
+const WORDS: SourceWord[] = [
+  { id: "w0", text: "one", start: 0.5, end: 1 },
+  { id: "w1", text: "two", start: 1.5, end: 2 },
+  { id: "w2", text: "three", start: 2.5, end: 3 },
+  { id: "w3", text: "four", start: 3.5, end: 4 },
+];
+
+const NOW = () => new Date("2026-11-28T09:00:00.000Z");
+
+function raw(root: string): DatabaseSync {
+  return new DatabaseSync(path.join(root, PROJECT_DB_FILE));
+}
+
+function scalar(root: string, sql: string): string | number | null {
+  const db = raw(root);
+  try {
+    const row = db.prepare(sql).get();
+    const value = row ? Object.values(row)[0] : null;
+    if (typeof value === "string" || typeof value === "number") return value;
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+function operationCount(root: string): number {
+  return Number(scalar(root, "SELECT COUNT(*) AS total FROM operations") ?? 0);
+}
+
+function journalMode(root: string): string {
+  return String(scalar(root, "PRAGMA journal_mode"));
+}
+
+function userVersion(root: string): number {
+  return Number(scalar(root, "PRAGMA user_version"));
+}
+
+function errorCode(run: () => unknown): ProjectErrorCode | undefined {
+  try {
+    run();
+  } catch (error) {
+    return error instanceof ProjectError ? error.code : undefined;
+  }
+  return undefined;
+}
+
+function cutRequest(
+  sequenceId: string,
+  expectedRevision: number,
+  opId: string,
+  inSeconds = 2,
+  outSeconds = 3,
+): OperationRequest {
+  const clipId = `${sequenceId}:c0`;
+  return {
+    opId,
+    sequenceId,
+    expectedRevision,
+    op: { kind: "cut", targets: [{ itemId: clipId, inSeconds, outSeconds }] },
+  };
+}
+
+function pairedProject(root: string): { db: ProjectDb; source: SourceRow; sequenceId: string } {
+  const db = ProjectDb.create(root, { name: "Demo", id: "p-1", now: NOW });
+  const added = db.addSource(sourceOf(), NOW);
+  return { db, source: added.source, sequenceId: added.sequenceId };
+}
+
+describe("ProjectDb.create", () => {
+  it("creates the database and the project folders", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "  Demo  ", id: "p-1", now: NOW });
+    try {
+      expect(existsSync(path.join(root, PROJECT_DB_FILE))).toBe(true);
+      expect(existsSync(path.join(root, "project.json"))).toBe(false);
+      expect(existsSync(path.join(root, "assets", "sources"))).toBe(true);
+      expect(existsSync(path.join(root, "cache"))).toBe(true);
+      expect(existsSync(path.join(root, "exports"))).toBe(true);
+      expect(db.project()).toEqual({
+        id: "p-1",
+        name: "Demo",
+        createdAt: "2026-11-28T09:00:00.000Z",
+        activeSourceId: null,
+      });
+      expect(db.activeSource()).toBeNull();
+      expect(db.view()).toEqual({
+        sequenceId: null,
+        sourceId: null,
+        revision: 0,
+        items: [],
+        paragraphBreaks: [],
+        projection: [],
+        transcriptVersion: null,
+        undo: null,
+        redo: null,
+      });
+    } finally {
+      db.close();
+    }
+    expect(userVersion(root)).toBe(PROJECT_DB_VERSION);
+    expect(journalMode(root)).toBe("wal");
+  });
+
+  it("refuses an empty name", () => {
+    const root = tempRoot();
+    expect(errorCode(() => ProjectDb.create(root, { name: "   " }))).toBe("invalid-document");
+  });
+
+  it("refuses a folder that already holds project.json", () => {
+    const root = tempRoot();
+    writeFileSync(path.join(root, "project.json"), "{}");
+    expect(errorCode(() => ProjectDb.create(root, { name: "Demo" }))).toBe("already-exists");
+  });
+
+  it("refuses a folder that already holds project.db", () => {
+    const root = tempRoot();
+    ProjectDb.create(root, { name: "Demo" }).close();
+    expect(errorCode(() => ProjectDb.create(root, { name: "Demo" }))).toBe("already-exists");
+  });
+});
+
+describe("ProjectDb.open", () => {
+  it("reports not-found for a folder with no project", () => {
+    const root = tempRoot();
+    mkdirSync(root, { recursive: true });
+    expect(errorCode(() => ProjectDb.open(root))).toBe("not-found");
+  });
+
+  it("reports old-project for a folder with project.json only", () => {
+    const root = tempRoot();
+    writeFileSync(path.join(root, "project.json"), "{}\n");
+    expect(ProjectDb.isOldProject(root)).toBe(true);
+    expect(errorCode(() => ProjectDb.open(root))).toBe("old-project");
+    try {
+      ProjectDb.open(root);
+    } catch (error) {
+      expect(error instanceof ProjectError ? error.message : "").toBe(OLD_PROJECT_MESSAGE);
+    }
+    expect(existsSync(path.join(root, "project.db"))).toBe(false);
+  });
+
+  it("isOldProject is false when project.db exists", () => {
+    const root = tempRoot();
+    ProjectDb.create(root, { name: "Demo" }).close();
+    writeFileSync(path.join(root, "project.json"), "{}\n");
+    expect(ProjectDb.isOldProject(root)).toBe(false);
+  });
+
+  it("refuses a newer database version", () => {
+    const root = tempRoot();
+    ProjectDb.create(root, { name: "Demo" }).close();
+    const handle = raw(root);
+    handle.exec(`PRAGMA user_version = ${PROJECT_DB_VERSION + 1}`);
+    handle.close();
+    expect(errorCode(() => ProjectDb.open(root))).toBe("invalid-document");
+  });
+
+  it("reopens a closed database", () => {
+    const root = tempRoot();
+    const created = ProjectDb.create(root, { name: "Demo", now: NOW });
+    created.close();
+    const opened = ProjectDb.open(root);
+    try {
+      expect(opened.project()).toMatchObject({ name: "Demo" });
+    } finally {
+      opened.close();
+    }
+  });
+});
+
+describe("ProjectDb.rename", () => {
+  it("trims the name and stores it", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      expect(db.rename("  Take two  ")).toMatchObject({ name: "Take two" });
+      expect(errorCode(() => db.rename("   "))).toBe("invalid-document");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb.addSource", () => {
+  it("adds a source and its one-clip sequence", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const added = db.addSource(sourceOf(), NOW);
+      expect(added.reused).toBe(false);
+      expect(added.source.id).toBe("src_aaaaaaaaaaaa");
+      expect(added.sequenceId).toBe("seq_aaaaaaaaaaaa");
+      expect(added.source.createdAt).toBe("2026-11-28T09:00:00.000Z");
+      expect(db.source(added.source.id)).toEqual(added.source);
+      expect(db.activeSource()).toEqual(added.source);
+      expect(db.project().activeSourceId).toBe(added.source.id);
+      expect(db.view()).toEqual({
+        sequenceId: "seq_aaaaaaaaaaaa",
+        sourceId: "src_aaaaaaaaaaaa",
+        revision: 0,
+        items: [
+          {
+            kind: "clip",
+            id: "seq_aaaaaaaaaaaa:c0",
+            inSeconds: 0,
+            outSeconds: 10,
+          },
+        ],
+        paragraphBreaks: [],
+        projection: [],
+        transcriptVersion: null,
+        undo: null,
+        redo: null,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reuses a source with the same content hash", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const first = db.addSource(sourceOf(), NOW);
+      const again = db.addSource(sourceOf({ path: "elsewhere.mp4", sizeBytes: 4096 }), NOW);
+      expect(again.reused).toBe(true);
+      expect(again.source).toEqual(first.source);
+      expect(again.sequenceId).toBe(first.sequenceId);
+      expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM sources"))).toBe(1);
+      expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM sequences"))).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps the old source and sequence when the active source changes", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const first = db.addSource(sourceOf(), NOW);
+      const second = db.addSource(sourceOf({ contentHash: HASH_B, durationSeconds: 20 }), NOW);
+      expect(second.reused).toBe(false);
+      expect(db.activeSource()?.id).toBe(second.source.id);
+      expect(db.source(first.source.id)).toEqual(first.source);
+      expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM sequences"))).toBe(2);
+      expect(db.view().sequenceId).toBe(second.sequenceId);
+      expect(db.view().items).toEqual([
+        { kind: "clip", id: `${second.sequenceId}:c0`, inSeconds: 0, outSeconds: 20 },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("makes a reused source active again", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const first = db.addSource(sourceOf(), NOW);
+      db.addSource(sourceOf({ contentHash: HASH_B, durationSeconds: 20 }), NOW);
+      expect(db.view().sequenceId).not.toBe(first.sequenceId);
+      const again = db.addSource(sourceOf(), NOW);
+      expect(again.reused).toBe(true);
+      expect(db.activeSource()?.id).toBe(first.source.id);
+      expect(db.view().sequenceId).toBe(first.sequenceId);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb transcripts", () => {
+  it("increments the version and keeps the sequence revision", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = pairedProject(root);
+    try {
+      const first = db.addTranscriptVersion(
+        source.id,
+        { engine: "typhoon", language: "th", words: WORDS },
+        NOW,
+      );
+      expect(first).toEqual({
+        id: `${source.id}:t1`,
+        sourceId: source.id,
+        version: 1,
+        engine: "typhoon",
+        language: "th",
+        words: WORDS,
+        createdAt: "2026-11-28T09:00:00.000Z",
+      });
+      const second = db.addTranscriptVersion(source.id, {
+        engine: "typhoon",
+        language: "th",
+        words: WORDS.slice(0, 2),
+      });
+      expect(second.version).toBe(2);
+      expect(db.latestTranscript(source.id)).toEqual(second);
+      expect(db.view().transcriptVersion).toBe(2);
+      expect(db.view().projection).toHaveLength(2);
+      expect(db.stateAt(sequenceId, 0)?.items).toHaveLength(1);
+      expect(db.view().revision).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a transcript for an unknown source", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      expect(
+        errorCode(() =>
+          db.addTranscriptVersion("src_missing", {
+            engine: "typhoon",
+            language: "th",
+            words: WORDS,
+          }),
+        ),
+      ).toBe("not-found");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("gives no transcript view without a transcript", () => {
+    const root = tempRoot();
+    const { db } = pairedProject(root);
+    try {
+      expect(db.readTranscriptView()).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reads a validated transcript view after a cut", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = pairedProject(root);
+    try {
+      db.addTranscriptVersion(source.id, { engine: "typhoon", language: "th", words: WORDS });
+      const outcome = db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), 'cut "three"');
+      expect(outcome.status).toBe(200);
+      const document = db.readTranscriptView();
+      expect(document).not.toBeNull();
+      const parsed = validateTranscript(document);
+      expect(parsed.removedWordIds).toEqual(["w2"]);
+      expect(parsed.words).toHaveLength(4);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb.applyOperation", () => {
+  it("applies a cut in one revision", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      const outcome = db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), 'cut "three"');
+      expect(outcome.status).toBe(200);
+      if (outcome.status !== 200) throw new Error("the cut must succeed");
+      expect(outcome.view.revision).toBe(1);
+      expect(outcome.view.items).toEqual([
+        { kind: "clip", id: `${sequenceId}:c0`, inSeconds: 0, outSeconds: 2 },
+        { kind: "clip", id: "op-cut:1", inSeconds: 3, outSeconds: 10 },
+      ]);
+      expect(outcome.view.undo).toEqual({ label: 'cut "three"' });
+      expect(outcome.view.redo).toBeNull();
+      expect(operationCount(root)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("answers 409 and changes no log entry for a stale revision", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), "cut");
+      const stale = db.applyOperation(cutRequest(sequenceId, 0, "op-stale"), "cut");
+      expect(stale).toEqual({ status: 409, code: "stale-revision", revision: 1 });
+      expect(operationCount(root)).toBe(1);
+      expect(db.view().revision).toBe(1);
+      expect(db.view().items).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("answers 422 and changes no log entry for a refused operation", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      const refused = db.applyOperation(
+        cutRequest(sequenceId, 0, "op-outside", 20, 21),
+        "cut",
+      );
+      expect(refused).toMatchObject({ status: 422, code: "invalid-operation" });
+      expect(operationCount(root)).toBe(0);
+      expect(db.view().revision).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("answers 422 for a request on another sequence", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      const outcome = db.applyOperation(cutRequest("seq_other", 0, "op-other"), "cut");
+      expect(outcome).toMatchObject({ status: 422, code: "invalid-operation" });
+      expect(operationCount(root)).toBe(0);
+      expect(db.stateAt(sequenceId, 0)?.items).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("answers 422 no-source for a project with no active source", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const outcome = db.applyOperation(cutRequest("seq_none", 0, "op-none"), "cut");
+      expect(outcome).toEqual({
+        status: 422,
+        code: "no-source",
+        message: expect.any(String),
+      });
+      expect(operationCount(root)).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("replays a known opId and appends nothing", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      const request = cutRequest(sequenceId, 0, "op-cut");
+      const first = db.applyOperation(request, "cut");
+      expect(first.status).toBe(200);
+      const replay = db.applyOperation(request, "cut");
+      expect(replay.status).toBe(200);
+      if (replay.status !== 200) throw new Error("the replay must succeed");
+      expect(replay.replayed).toBe(true);
+      expect(replay.view.revision).toBe(1);
+      expect(operationCount(root)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps undo and redo through close and open", () => {
+    const root = tempRoot();
+    let db: ProjectDb = ProjectDb.create(root, { name: "Demo", now: NOW });
+    const added = db.addSource(sourceOf(), NOW);
+    const { sequenceId } = added;
+    try {
+      const cut = db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), 'cut "three"');
+      expect(cut.status).toBe(200);
+      if (cut.status !== 200) throw new Error("the cut must succeed");
+      const cutItems = cut.view.items;
+      const undone = db.applyOperation(
+        { opId: "op-undo", sequenceId, expectedRevision: 1, op: { kind: "undo" } },
+        null,
+      );
+      expect(undone.status).toBe(200);
+      if (undone.status !== 200) throw new Error("the undo must succeed");
+      expect(undone.view.revision).toBe(2);
+      expect(undone.view.undo).toBeNull();
+      expect(undone.view.redo).toEqual({ label: 'cut "three"' });
+      expect(undone.view.items).toEqual([
+        { kind: "clip", id: `${sequenceId}:c0`, inSeconds: 0, outSeconds: 10 },
+      ]);
+      db.close();
+
+      db = ProjectDb.open(root);
+      const reopened = db.view();
+      expect(reopened.revision).toBe(2);
+      expect(reopened.redo).toEqual({ label: 'cut "three"' });
+      const redone = db.applyOperation(
+        { opId: "op-redo", sequenceId, expectedRevision: 2, op: { kind: "redo" } },
+        null,
+      );
+      expect(redone.status).toBe(200);
+      if (redone.status !== 200) throw new Error("the redo must succeed");
+      expect(redone.view.revision).toBe(3);
+      expect(redone.view.items).toEqual(cutItems);
+      expect(redone.view.redo).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("clears redo after a new edit", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), "cut");
+      db.applyOperation(
+        { opId: "op-undo", sequenceId, expectedRevision: 1, op: { kind: "undo" } },
+        null,
+      );
+      expect(db.view().redo).toEqual({ label: "cut" });
+      const fresh = db.applyOperation(cutRequest(sequenceId, 2, "op-cut-2", 5, 6), "cut again");
+      expect(fresh.status).toBe(200);
+      if (fresh.status !== 200) throw new Error("the cut must succeed");
+      expect(fresh.view.redo).toBeNull();
+      expect(fresh.view.undo).toEqual({ label: "cut again" });
+      expect(fresh.view.revision).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses undo with nothing to undo and redo with nothing to redo", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      const undo = db.applyOperation(
+        { opId: "op-undo", sequenceId, expectedRevision: 0, op: { kind: "undo" } },
+        null,
+      );
+      expect(undo).toMatchObject({ status: 422, code: "nothing-to-undo" });
+      db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), "cut");
+      const redo = db.applyOperation(
+        { opId: "op-redo", sequenceId, expectedRevision: 1, op: { kind: "redo" } },
+        null,
+      );
+      expect(redo).toMatchObject({ status: 422, code: "nothing-to-redo" });
+      expect(operationCount(root)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb.stateAt", () => {
+  it("folds each revision and refuses an unknown one", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      const initial = db.stateAt(sequenceId, 0);
+      expect(initial?.items).toEqual([
+        { kind: "clip", id: `${sequenceId}:c0`, inSeconds: 0, outSeconds: 10 },
+      ]);
+      db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), "cut");
+      expect(db.stateAt(sequenceId, 1)?.items).toEqual([
+        { kind: "clip", id: `${sequenceId}:c0`, inSeconds: 0, outSeconds: 2 },
+        { kind: "clip", id: "op-cut:1", inSeconds: 3, outSeconds: 10 },
+      ]);
+      db.applyOperation(
+        { opId: "op-undo", sequenceId, expectedRevision: 1, op: { kind: "undo" } },
+        null,
+      );
+      expect(db.stateAt(sequenceId, 2)?.items).toEqual(initial?.items);
+      expect(db.stateAt(sequenceId, 3)).toBeNull();
+      expect(db.stateAt("seq_unknown", 0)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb.view performance", () => {
+  it("reads the view of a 2,000-operation log in under 50 ms", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const added = db.addSource(sourceOf({ durationSeconds: 500 }), NOW);
+      const sequenceId = added.sequenceId;
+
+      for (let index = 0; index < 2000; index += 1) {
+        const view = db.view();
+        const clip = view.items[0];
+        if (view.sequenceId === null || clip === undefined || clip.kind !== "clip") {
+          throw new Error(`the sequence is not editable at operation ${index}`);
+        }
+        const outcome = db.applyOperation(
+          {
+            opId: `perf-${index}`,
+            sequenceId: view.sequenceId,
+            expectedRevision: view.revision,
+            op: {
+              kind: "cut",
+              targets: [
+                {
+                  itemId: clip.id,
+                  inSeconds: clip.inSeconds,
+                  outSeconds: clip.inSeconds + 0.1,
+                },
+              ],
+            },
+          },
+          "cut",
+        );
+        if (outcome.status !== 200) {
+          throw new Error(`the cut at ${index} was refused: ${JSON.stringify(outcome)}`);
+        }
+      }
+
+      const samples: number[] = [];
+      for (let index = 0; index < 5; index += 1) {
+        const start = performance.now();
+        const view = db.view();
+        samples.push(performance.now() - start);
+        expect(view.revision).toBe(2000);
+        expect(view.sequenceId).toBe(sequenceId);
+        expect(view.undo).toEqual({ label: "cut" });
+      }
+
+      samples.sort((a, b) => a - b);
+      const median = samples[Math.floor(samples.length / 2)] ?? Number.POSITIVE_INFINITY;
+      expect(median).toBeLessThan(50);
+    } finally {
+      db.close();
+    }
+  }, 120_000);
+});
+
+describe("ProjectDb freezes", () => {
+  it("records the latest freeze", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      db.recordFreeze(
+        { sequenceId, revision: 0, fingerprint: "fp-0", cutlist: { cuts: [] } },
+        NOW,
+      );
+      expect(db.latestFreeze(sequenceId)).toEqual({
+        revision: 0,
+        fingerprint: "fp-0",
+        cutlist: { cuts: [] },
+        createdAt: "2026-11-28T09:00:00.000Z",
+      });
+      db.recordFreeze(
+        { sequenceId, revision: 1, fingerprint: "fp-1", cutlist: { cuts: [1] } },
+        NOW,
+      );
+      expect(db.latestFreeze(sequenceId)).toMatchObject({ revision: 1, fingerprint: "fp-1" });
+      expect(db.latestFreeze("seq_unknown")).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+});

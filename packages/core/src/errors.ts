@@ -5,7 +5,9 @@ export type ProjectErrorCode =
   | "invalid-document"
   | "invalid-path"
   | "not-found"
-  | "already-exists";
+  | "already-exists"
+  | "old-project"
+  | "conflict";
 
 /** Error raised when a project document or path fails validation. */
 export class ProjectError extends Error {
