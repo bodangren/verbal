@@ -24,9 +24,9 @@
 
 ## Model rules (Daniel, 2026-11-28)
 
-- Workers use only the approved models: claude haiku, codex luna, opencode-go hy4 flash free, opencode-go muse spark contributor, opencode-go mimo 2.6 flash, and DeepSeek flash models. No other DeepSeek model.
+- Workers use only the approved models: claude haiku, codex luna, opencode-go hy4 flash free, opencode-go muse spark contributor, opencode-go mimo 2.6 flash, DeepSeek flash models, and `volcengine-agent-plan/glm-5.3-flash` (added by Daniel, 2026-11-28). No other DeepSeek model.
 - No model takes more than about 25% of worker tokens. The orchestrator records each model's share at the end of each phase.
-- Acceptance: Sol (`openai/gpt-6.2-sol`) for the store, the server and export; Opus (`claude-agent/opus`) for the UI.
+- Acceptance: Sol (`openai/gpt-6.2-sol`) for the store, the server and export; Opus (`claude-agent/opus`) for the UI; `volcengine-agent-plan/glm-5.4` is also an approved reviewer (added by Daniel, 2026-11-28).
 
 ## Migration window (Daniel, 2026-11-28: switch in S3)
 
@@ -102,35 +102,50 @@ Pure code only. The app does not change in this phase.
     - [x] Files: `packages/sequence/src/adapter.ts`, `packages/sequence/src/adapter.test.ts`, `packages/core/src/search.ts`, `packages/core/src/search.test.ts`.
     - [x] `toTranscriptDocument` with the spec limits; `normalise` keeps Thai letters; a Thai query matches across word boundaries.
       Evidence: 21 tests pass. Orchestrator change: the joined-word match runs only for a Thai query, so a Latin query with no spaces ("helloworld") keeps word boundaries; one test added.
-- [x] Task: Docs
+- [x] Task: Docs 8926d0b
     - [x] JSDoc on each export. Orchestrator: add `packages/sequence` to `measure/tech-stack.md`.
       Evidence: `measure/tech-stack.md` "Package Layout". S2 gate: `vitest run packages/sequence packages/core/src/search` 210/210, `tsc --noEmit` clean, `eslint` clean.
-- [ ] Task: Measure - User Manual Verification 'Phase S2: Edit a sequence of source ranges' (Protocol in workflow.md)
+- [~] Task: Measure - User Manual Verification 'Phase S2: Edit a sequence of source ranges' (Protocol in workflow.md)
+    - [x] Sol acceptance review of S2, round 1 (report-only): REJECT, 3 Blockers, 10 Majors, 3 Minors (S2-01 to S2-16); probes in `/home/daniebo/.cache/verbal-review-s2/probe.test.ts`.
+    - [x] Fix S2-01 to S2-16, round 1. Code fixes f74814c (S2-03 to S2-11, S2-13, S2-14, S2-16); restore with ranges 50c6ae0 (found by codex luna's round-trip tests, S2-12, S2-15).
+    - [x] Sol acceptance review of S2, round 2: REJECT. Fixed: S2-04 to S2-14, S2-16. Open: S2-02, S2-03, S2-15; new S2-17 (restore order after a move), S2-18 (one occurrence of a repeated range).
+    - [x] Redesign 18e3550 (decision 2026-11-28; `packages/sequence` 265/265, 315 with store and search): a cut leaves a removed-range marker in place and restore turns it back into a clip (spec D4, D4a, `cut`/`restore` rows). This makes restore the exact inverse of a cut and closes S2-02, S2-17, S2-18; S2-03 gets integer-microsecond bounds; S2-15 gets a redo test (muse spark contributor; deepseek flash is at 26% of worker tokens and gets no new task for now). Spec decisions: round trip is word-level plus compiled-timeline equality (S2-01, S2-02); EPSILON is half a microsecond (S2-05, S2-09); paragraph marks in source order (S2-08); overlapping-word boundaries (S2-03); `opId` is a UUID (S2-14). Fixes: apply and validate (claude haiku), projection and selection (mimo 2.6 flash), compile (muse spark), adapter (hy4 flash free), round-trip and history integration tests S2-12 and S2-15 (codex luna, after the others).
 
 ## Phase S3: Keep every edit in one project database
 _Story ref: spec.md#story-s3-keep-every-edit-in-one-project-database_
 
 The migration window opens in this phase. The first two tasks only add code. Tasks 3 to 6 are the storage switch and land as one commit (see "Migration window").
 
-- [ ] Task: Store
-    - [ ] Files: `packages/core/src/project-db.ts`, `packages/core/src/project-db.test.ts`, `packages/core/package.json` (subpath `./project-db`), `aliases.ts` (the `@verbal/core/project-db` alias).
-    - [ ] Schema from the spec; `user_version`, WAL, foreign keys; `createProjectDb`, `openProjectDb`, `addSource` (hash first, reuse or copy to `assets/sources/<hash>.<ext>`), `addTranscriptVersion(sourceId, …)`, `applyOperation` (one transaction; 409 and 422 results; `opId` retry with `replayed: true`), `stateAt(revision)`, `readTranscriptView`, and the empty state for a project with no active source.
-- [ ] Task: Crash safety
-    - [ ] Files: `packages/core/src/project-db.crash.test.ts`, `packages/core/src/fixtures/project-db-writer.mjs`.
-    - [ ] A child process applies operations and is killed; the parent checks that every acknowledged operation is in the log and that the stored state equals the fold.
-- [ ] Task: Switch group A: project lifecycle on the store
-    - [ ] Files: `packages/core/src/project.ts`, `packages/core/src/project.test.ts`, `packages/core/src/library.ts`, `packages/core/src/library.test.ts`, `apps/web/server/fs-api.ts`, `apps/web/server/fs-api.test.ts`, `apps/web/server/project-api.ts`, `apps/web/server/project-api.test.ts`, `apps/web/server/project-lock.test.ts`, `apps/web/server/project-race.test.ts`.
-    - [ ] `createProject`, `openProject`, `saveProject` and `replaceProjectMedia` keep their signatures and use `project.db`. An old folder gives the exact old-version message and no file changes. The lock and race tests use `project.db`.
-- [ ] Task: Switch group B: sequence routes and the transcript route
-    - [ ] Files: `apps/web/server/sequence-api.ts`, `apps/web/server/sequence-api.test.ts`, `apps/web/pages/api/sequence/index.ts`, `apps/web/pages/api/sequence/ops.ts`, `apps/web/pages/api/transcript.ts`, `apps/web/server/transcript-route.test.ts`, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
-    - [ ] The HTTP contract from the spec. Delete `PUT /api/transcript`, `saveTranscript` in the client and their tests. `GET /api/transcript` returns the adapter view until S5.
-- [ ] Task: Switch group C: readers on the adapter
-    - [ ] Files: `apps/web/server/cleanup-api.ts`, `apps/web/server/cleanup-api.test.ts`, `apps/web/server/storyboard-api.ts`, `apps/web/server/storyboard-api.test.ts`, `apps/web/pages/api/transcribe/batch.ts`, `apps/web/server/batch-api.test.ts`, `apps/web/pages/api/export.ts`, `apps/web/server/export-route.test.ts`, `apps/web/server/transcribe-service.ts`, `apps/web/server/transcribe-service.test.ts`, `apps/web/server/transcribe-api.test.ts`.
-    - [ ] Each reads `readTranscriptView(root)` instead of `transcript.json`. Transcription writes `addTranscriptVersion` for the active source (S4 adds the job's own source id).
-- [ ] Task: Switch group D: freeze on the compiled sequence
-    - [ ] Files: `packages/cleanup/src/freeze.ts`, `packages/cleanup/src/freeze.test.ts`, `apps/web/server/freeze-api.ts`, `apps/web/server/freeze-api.test.ts`.
-    - [ ] Freeze reads `compileSequence`; `mapTimelineAnchors` maps by view key to sequence time; the result goes to the `freezes` table; delete its `isReordered` copy.
-- [ ] Task: Measure - User Manual Verification 'Phase S3: Keep every edit in one project database' (Protocol in workflow.md)
+- [x] Task: Store (deepseek flash, with Crash safety) 6ea7225
+    - [x] Files: `packages/core/src/project-db.ts`, `packages/core/src/project-db.test.ts`, `packages/core/package.json` (subpath `./project-db`), `aliases.ts` and `tsconfig.json` (the `@verbal/core/project-db` alias), `packages/core/src/errors.ts` (codes `old-project`, `conflict`).
+    - [x] Schema from the spec; `user_version`, WAL, foreign keys, `busy_timeout`; class `ProjectDb` (`create`, `open`, `isOldProject`, `addSource` with reuse by content hash, `addTranscriptVersion(sourceId, …)`, `applyOperation` in one `BEGIN IMMEDIATE` transaction with 409 and 422 results and `opId` retry `replayed: true`, `stateAt(revision)`, `readTranscriptView`, `recordFreeze`), and the empty view for a project with no active source. The hash-and-copy step for a file is S4 ("Media changes create sources").
+      Evidence: 30 unit tests pass; `view()` reads Undo and Redo labels without a replay: 2.4 ms median on a 2,000-operation log (limit 50 ms); `vitest run packages/core` 230/230; `tsc` and `eslint` clean.
+- [x] Task: Crash safety (deepseek flash, with Store; the child bundles the fixture with rolldown) 6ea7225
+    - [x] Files: `packages/core/src/project-db.crash.test.ts`, `packages/core/src/fixtures/project-db-writer.ts` (bundled to a temporary `.mjs` with rolldown at test time).
+    - [x] A child process applies operations and is killed; the parent checks that every acknowledged operation is in the log and that the stored state equals the fold.
+      Evidence: 5 SIGKILL trials (after 20, 25, 30, 40, 50 ACKs): every ACK is stored, log revisions have no gap, state equals the fold, `integrity_check` is `ok`.
+- [x] Task: Switch group A: project lifecycle on the store (muse spark contributor; runs first, groups B to E build on it) 3b26955
+    - [x] Files: `packages/core/src/project.ts`, `packages/core/src/project.test.ts`, `packages/core/src/library.ts`, `packages/core/src/library.test.ts`, `apps/web/server/fs-api.ts`, `apps/web/server/fs-api.test.ts`, `apps/web/server/project-api.ts`, `apps/web/server/project-api.test.ts`, `apps/web/server/project-lock.test.ts`, `apps/web/server/project-race.test.ts`, `apps/web/server/api-errors.ts` and its test (410 `old-project`), `apps/web/components/ProjectBrowser.tsx` and `project-browser.test.tsx` (an old-version row). Orchestrator: `apps/web/server/test-project.ts` (shared test helper `makeTestProject`).
+    - [x] `createProject`, `openProject`, `saveProject` and `replaceProjectMedia` keep their signatures and use `project.db`. An old folder gives the exact old-version message and no file changes. The lock and race tests use `project.db`.
+      Evidence: muse spark contributor, 277 tests in its files; old folders list with `oldVersion` and open with 410. `npm run check` exit 0 at 3b26955 (190 test files, 1,814 tests, typecheck, lint, build).
+- [x] Task: Switch group B: sequence routes and the transcript route 3b26955
+    - [x] Files: `apps/web/server/sequence-api.ts`, `apps/web/server/sequence-api.test.ts`, `apps/web/pages/api/sequence/index.ts`, `apps/web/pages/api/sequence/ops.ts`, `apps/web/pages/api/transcript.ts`, `apps/web/server/transcript-route.test.ts`, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
+    - [x] The HTTP contract from the spec. `PUT /api/transcript` answers 410 `edits-are-operations` (changed from "delete": the old client hook calls it until S5; S5 deletes the route and `saveTranscript`). `GET /api/transcript` returns the adapter view until S5.
+      Evidence: GLM 5.3 Flash, 52 tests; `PUT /api/transcript` answers 410 and the client keeps `saveTranscript` until S5 (deleting it would break the old hooks' typecheck). `npm run check` exit 0 at 3b26955 (190 test files, 1,814 tests, typecheck, lint, build).
+- [x] Task: Switch group C: readers on the adapter 3b26955
+    - [x] Files: `apps/web/server/cleanup-api.ts`, `apps/web/server/cleanup-api.test.ts`, `apps/web/server/storyboard-api.ts`, `apps/web/server/storyboard-api.test.ts`, `apps/web/pages/api/transcribe/batch.ts`, `apps/web/server/batch-api.test.ts`, `apps/web/pages/api/export.ts`, `apps/web/server/export-route.test.ts`, `apps/web/server/transcribe-service.ts`, `apps/web/server/transcribe-service.test.ts`, `apps/web/server/transcribe-api.test.ts`.
+    - [x] Each reads `readTranscriptView(root)` instead of `transcript.json`. Transcription writes `addTranscriptVersion` for the active source (S4 adds the job's own source id).
+      Evidence: hy4 flash free, 102 tests; a transcription job writes to the source it started with. `npm run check` exit 0 at 3b26955 (190 test files, 1,814 tests, typecheck, lint, build).
+- [x] Task: Switch group D: freeze on the compiled sequence 3b26955
+    - [x] Files: `packages/cleanup/src/freeze.ts`, `packages/cleanup/src/freeze.test.ts`, `apps/web/server/freeze-api.ts`, `apps/web/server/freeze-api.test.ts`.
+    - [x] Freeze reads `compileSequence`; `mapTimelineAnchors` maps by view key to sequence time; the result goes to the `freezes` table; delete its `isReordered` copy.
+      Evidence: mimo 2.6 flash, 51 tests; freeze fingerprint version 3; anchors by view key. `npm run check` exit 0 at 3b26955 (190 test files, 1,814 tests, typecheck, lint, build).
+- [x] Task: Switch group E: media changes create sources (moved from S4, 2026-11-28) 3b26955
+    - [x] Reason: `replaceProjectMedia` plus `saveProject` cannot create a source (no hash, no duration in `packages/core`), so without this group the app cannot import media between S3 and S4.
+    - [x] Files: `apps/web/server/project-sources.ts` and its test (`registerProjectMedia`: hash first, reuse or link/copy to `assets/sources/<hash>.<ext>`, probe with `@verbal/media`, `ProjectDb.addSource`), `apps/web/server/media-api.ts`, `apps/web/server/capture-api.ts`, `apps/web/server/take-api.ts`, `apps/web/pages/api/assembly.ts`, `packages/media/src/import.ts`, and their tests.
+      Evidence: deepseek flash, 74 tests; orchestrator change: `importMedia` compares sizes, then streamed SHA-256, instead of reading both files into memory; orchestrator rewrote `apps/web/server/e2e.test.ts` for the store (real FFmpeg export of a compiled sequence). `npm run check` exit 0 at 3b26955 (190 test files, 1,814 tests, typecheck, lint, build).
+- [~] Task: Measure - User Manual Verification 'Phase S3: Keep every edit in one project database' (Protocol in workflow.md)
+    - [~] GLM 5.4 acceptance review of S3 (report-only), first use of the new review model.
 
 ## Phase S4: Transcribe again and change media without losing the cut
 _Story ref: spec.md#story-s4-transcribe-again-and-change-media-without-losing-the-cut_
@@ -139,7 +154,7 @@ _Story ref: spec.md#story-s4-transcribe-again-and-change-media-without-losing-th
     - [ ] Files: `apps/web/server/transcribe-service.ts`, `apps/web/server/transcribe-service.test.ts`.
     - [ ] A job records its source id at start and writes `addTranscriptVersion` for that source only; the sequence and its revision do not change.
     - [ ] A test changes the active source during a job: the version goes to the job's source, the active view does not change, and the result has the spec message.
-- [ ] Task: Media changes create sources
+- [ ] Task: Media changes create sources (moved into S3 as Switch group E; this task keeps only the S4 tests below)
     - [ ] Files: `apps/web/server/media-api.ts`, `apps/web/server/media-api.test.ts`, `apps/web/server/capture-api.ts`, `apps/web/server/capture-api.test.ts`, `apps/web/server/take-api.ts`, `apps/web/server/take-api.test.ts`, `apps/web/server/take-store.ts`, `apps/web/server/take-store.test.ts`, `apps/web/pages/api/assembly.ts`, `apps/web/server/assembly-route.test.ts`, `packages/media/src/import.ts`, `packages/media/src/import.test.ts`.
     - [ ] Each media change calls `addSource` (spec D2a: hash first, reuse or copy, never replace); `activeSourceId` moves. A repeated import reuses its source. Take files stay in the take store.
 - [ ] Task: Linked-source check and media revision removal
