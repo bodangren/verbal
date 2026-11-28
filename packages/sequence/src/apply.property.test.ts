@@ -79,7 +79,7 @@ function randomOperation(state: SequenceState, random: () => number): EditOperat
     return { kind: "setParagraphBreak", atSeconds: between(random, 0, SOURCE), on: random() < 0.6 };
   }
   const from = between(random, 0, SOURCE);
-  return { kind: "restore", inSeconds: from, outSeconds: between(random, from + 0.01, SOURCE) };
+  return { kind: "restore", ranges: [{ inSeconds: from, outSeconds: between(random, from + 0.01, SOURCE) }] };
 }
 
 /** Fails when a state breaks the clip, duration, id or paragraph rules. */
@@ -188,7 +188,7 @@ describe("sequence operation properties", () => {
         working = move.state;
       }
 
-      const restored = apply(deepFreeze(working), { kind: "restore", inSeconds: from, outSeconds: to }, "rs");
+      const restored = apply(deepFreeze(working), { kind: "restore", ranges: [{ inSeconds: from, outSeconds: to }] }, "rs");
       if (!restored.ok) throw new Error(restored.message);
       expectValid(restored.state);
       expect(coverage(restored.state)).toEqual(coverage(state));

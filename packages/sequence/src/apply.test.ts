@@ -13,7 +13,8 @@ const sequence = (items: SequenceItem[], paragraphBreaks: number[] = []): Sequen
 });
 const base = () => createSequence("s", "src", 10);
 const cutOf = (targets: Target[]): EditOperation => ({ kind: "cut", targets });
-const restoreOf = (inSeconds: number, outSeconds: number): EditOperation => ({ kind: "restore", inSeconds, outSeconds });
+const restoreOf = (inSeconds: number, outSeconds: number): EditOperation => ({ kind: "restore", ranges: [{ inSeconds, outSeconds }] });
+const restoreRanges = (ranges: { inSeconds: number; outSeconds: number }[]): EditOperation => ({ kind: "restore", ranges });
 const moveOf = (targets: Target[], to: Point): EditOperation => ({ kind: "move", targets, to });
 const insertOf = (at: Point, seconds: number): EditOperation => ({ kind: "insertGap", at, seconds });
 
@@ -424,5 +425,49 @@ describe("review S2 findings", () => {
       { itemId: "s:c0", inSeconds: 3, outSeconds: 4 },
     ];
     expect(apply(base(), moveOf(targets, null), "mv")).toMatchObject({ ok: false, code: "invalid-operation" });
+  });
+});
+
+describe("restore with several ranges", () => {
+  it("places each range in order and numbers the new clips once, from left to right", () => {
+    const state = sequence([clip("a", 0, 1), clip("b", 5, 6)]);
+    expect(accepted(apply(state, restoreRanges([{ inSeconds: 2, outSeconds: 3 }, { inSeconds: 7, outSeconds: 8 }]), "rs")).items).toEqual([
+      clip("a", 0, 1),
+      clip("rs:1", 2, 3),
+      clip("b", 5, 6),
+      clip("rs:2", 7, 8),
+    ]);
+  });
+
+  it("joins touching ranges into one clip that keeps the earlier id", () => {
+    const state = sequence([clip("a", 0, 1), clip("b", 3, 4)]);
+    expect(accepted(apply(state, restoreRanges([{ inSeconds: 1, outSeconds: 2 }, { inSeconds: 2, outSeconds: 3 }]), "rs")).items).toEqual([
+      clip("a", 0, 4),
+    ]);
+  });
+
+  it("adds the new range and skips the range that is already held", () => {
+    const state = sequence([clip("a", 0, 5)]);
+    expect(accepted(apply(state, restoreRanges([{ inSeconds: 1, outSeconds: 2 }, { inSeconds: 6, outSeconds: 7 }]), "rs")).items).toEqual([
+      clip("a", 0, 5),
+      clip("rs:1", 6, 7),
+    ]);
+  });
+
+  it.each<[string, { inSeconds: number; outSeconds: number }[]]>([
+    ["an empty range list", []],
+    [
+      "overlapping ranges",
+      [
+        { inSeconds: 1, outSeconds: 3 },
+        { inSeconds: 2, outSeconds: 4 },
+      ],
+    ],
+    ["an empty range", [{ inSeconds: 4, outSeconds: 4 }]],
+    ["a range before the source", [{ inSeconds: -1, outSeconds: 2 }]],
+    ["a range after the source", [{ inSeconds: 5, outSeconds: 11 }]],
+    ["ranges that the sequence already holds", [{ inSeconds: 2, outSeconds: 3 }, { inSeconds: 5, outSeconds: 6 }]],
+  ])("refuses a restore of %s", (_name, ranges) => {
+    expect(apply(base(), restoreRanges(ranges), "rs")).toMatchObject({ ok: false, code: "invalid-operation" });
   });
 });

@@ -5,6 +5,7 @@ import {
   type ProjectedWord,
   type Refusal,
   type SequenceState,
+  type SourceRange,
   type SourceWord,
   type Target,
 } from "./types";
@@ -292,47 +293,55 @@ export function resolveMove(
 }
 
 /**
- * The source range of a restore of `wordIds` (spec "Selection"): from the
- * boundary before the first selected word to the boundary after the last, in
- * source order, with the same rule a cut uses.
+ * The source ranges of a restore of `wordIds` (spec "Selection"). The selected
+ * words form runs that are next to each other in source order among all
+ * transcript words, so no unselected word lies between two words of a run.
+ * Each run gives one range from the boundary before its first word to the
+ * boundary after its last, with the same rule a cut uses. Ranges come in
+ * source order.
  */
 export function resolveRestore(
   words: readonly SourceWord[],
   wordIds: readonly string[],
   durationSeconds: number,
-): { inSeconds: number; outSeconds: number } | Refusal {
+): { ranges: SourceRange[] } | Refusal {
   if (wordIds.length === 0) return refusal("Select at least one word.");
   const sorted = sortedWords(words);
   const indexOfWord = sourceIndexById(sorted);
-  const indices: number[] = [];
+  const indices = new Set<number>();
   for (const wordId of wordIds) {
     const index = indexOfWord.get(wordId);
     if (index === undefined) return refusal("That word is not in the transcript.");
-    indices.push(index);
+    indices.add(index);
   }
-  indices.sort((a, b) => a - b);
-  const first = indices[0];
-  const last = indices[indices.length - 1];
-  if (first === undefined || last === undefined) return refusal("Select at least one word.");
-  const inSeconds = boundaryBefore(sorted, first, durationSeconds);
-  const outSeconds = boundaryAfter(sorted, last, durationSeconds);
-  if (inSeconds >= outSeconds) return refusal("The selection gives an empty range.");
-  return { inSeconds, outSeconds };
+  const ordered = [...indices].sort((a, b) => a - b);
+  const ranges: SourceRange[] = [];
+  let runStart = 0;
+  while (runStart < ordered.length) {
+    let runEnd = runStart;
+    while (runEnd + 1 < ordered.length && ordered[runEnd + 1] === (ordered[runEnd] ?? 0) + 1) runEnd += 1;
+    const first = ordered[runStart] ?? 0;
+    const last = ordered[runEnd] ?? 0;
+    const inSeconds = boundaryBefore(sorted, first, durationSeconds);
+    const outSeconds = boundaryAfter(sorted, last, durationSeconds);
+    if (inSeconds >= outSeconds) return refusal("The selection gives an empty range.");
+    ranges.push({ inSeconds, outSeconds });
+    runStart = runEnd + 1;
+  }
+  return { ranges };
 }
 
 /**
- * The source range of a restore of view keys (spec "Selection"). Every key
+ * The source ranges of a restore of view keys (spec "Selection"). Every key
  * must exist in the current projection and name a removed word, so a stale
- * key and a kept key are refused by name. The range then runs from the
- * boundary before the first selected word to the boundary after the last,
- * in source order, with the same rule a cut uses.
+ * key and a kept key are refused by name. The ranges follow `resolveRestore`.
  */
 export function resolveRestoreKeys(
   projection: readonly ProjectedWord[],
   words: readonly SourceWord[],
   keys: readonly string[],
   durationSeconds: number,
-): { inSeconds: number; outSeconds: number } | Refusal {
+): { ranges: SourceRange[] } | Refusal {
   if (keys.length === 0) return refusal("Select at least one word.");
   const byKey = new Map(projection.map((entry) => [entry.key, entry]));
   const wordIds: string[] = [];

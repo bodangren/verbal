@@ -49,7 +49,11 @@ export type Point = { itemId: ItemId; atSeconds: number } | { itemId: ItemId } |
 export type Target = { itemId: ItemId; inSeconds: number; outSeconds: number } | { itemId: ItemId };
 
 export type CutOperation = { kind: "cut"; targets: Target[] };
-export type RestoreOperation = { kind: "restore"; inSeconds: number; outSeconds: number };
+/** A source range in source seconds, `inSeconds < outSeconds`. */
+export type SourceRange = { inSeconds: number; outSeconds: number };
+
+/** One operation that adds back several source ranges, as one undo step. Ranges do not overlap. */
+export type RestoreOperation = { kind: "restore"; ranges: SourceRange[] };
 export type MoveOperation = { kind: "move"; targets: Target[]; to: Point };
 export type InsertGapOperation = { kind: "insertGap"; at: Point; seconds: number };
 export type SetParagraphBreakOperation = { kind: "setParagraphBreak"; atSeconds: number; on: boolean };

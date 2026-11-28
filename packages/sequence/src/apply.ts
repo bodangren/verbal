@@ -185,16 +185,38 @@ function insertPart(nodes: Node[], from: number, to: number): void {
   nodes.splice(before + 1, 0, { item: { kind: "clip", id: "", inSeconds: toSeconds(from), outSeconds: toSeconds(to) }, fresh: true });
 }
 
+/** Checks every restore range and returns it in microseconds, or a refusal. */
+function restoreSpans(state: SequenceState, op: RestoreOperation): Span[] | string {
+  if (op.ranges.length === 0) return "The restore needs one or more ranges.";
+  const spans: Span[] = [];
+  for (const range of op.ranges) {
+    if (!Number.isFinite(range.inSeconds) || !Number.isFinite(range.outSeconds)) return "The restore range is not a number.";
+    const from = toMicro(range.inSeconds);
+    const to = toMicro(range.outSeconds);
+    if (from >= to) return "The restore range is empty.";
+    if (from < 0 || to > toMicro(state.sourceDurationSeconds)) return "The restore range is outside the source.";
+    spans.push([from, to]);
+  }
+  if (spans.some(([from, to], index) => spans.some(([otherFrom, otherTo], other) => other !== index && from < otherTo && otherFrom < to))) {
+    return "The restore ranges must not overlap.";
+  }
+  return spans;
+}
+
+/** Restores each range in order. One operation gives one new id per new clip, numbered at the end. */
 function restoreOp(state: SequenceState, op: RestoreOperation, opId: string): ApplyResult {
-  if (!Number.isFinite(op.inSeconds) || !Number.isFinite(op.outSeconds)) return refuse("The restore range is not a number.");
-  const from = toMicro(op.inSeconds);
-  const to = toMicro(op.outSeconds);
-  if (from >= to) return refuse("The restore range is empty.");
-  if (from < 0 || to > toMicro(state.sourceDurationSeconds)) return refuse("The restore range is outside the source.");
-  const parts = missingParts(state.items, from, to);
-  if (parts.length === 0) return refuse("The restore range is already in the sequence.");
+  const spans = restoreSpans(state, op);
+  if (typeof spans === "string") return refuse(spans);
   const nodes = toNodes(state.items);
-  for (const [start, end] of parts) insertPart(nodes, start, end);
+  let added = false;
+  for (const [from, to] of spans) {
+    const parts = missingParts(nodes.map(node => node.item), from, to);
+    for (const [start, end] of parts) {
+      insertPart(nodes, start, end);
+      added = true;
+    }
+  }
+  if (!added) return refuse("The restore ranges are already in the sequence.");
   return result(state, assignIds(nodes, opId));
 }
 

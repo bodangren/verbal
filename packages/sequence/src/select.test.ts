@@ -59,9 +59,11 @@ function asTargets(result: Target[] | Refusal): Target[] {
 
 type Range = { inSeconds: number; outSeconds: number };
 
-function asRange(result: Range | Refusal): Range {
-  if (!("ok" in result)) return result;
-  throw new Error(`expected a range, got ${result.code}: ${result.message}`);
+/** The one range of a restore that resolved to a single run. */
+function asRange(result: { ranges: Range[] } | Refusal): Range {
+  if ("ok" in result) throw new Error(`expected a range, got ${result.code}: ${result.message}`);
+  expect(result.ranges).toHaveLength(1);
+  return result.ranges[0]!;
 }
 
 const NEIGHBOURS: SourceWord[] = [
@@ -411,6 +413,23 @@ describe("resolveRestore uses the same source range as a cut", () => {
 
   it("refuses an unknown word id", () => {
     expectRefusal(resolveRestore(ENGLISH_WORDS, ["w7", "zz"], ENGLISH_DURATION_SECONDS));
+  });
+
+  it("gives one range per run, so an unselected word between two words stays removed", () => {
+    const result = resolveRestore(ENGLISH_WORDS, ["w7", "w9"], ENGLISH_DURATION_SECONDS);
+    expect(result).toEqual({
+      ranges: [
+        asRange(resolveRestore(ENGLISH_WORDS, ["w7"], ENGLISH_DURATION_SECONDS)),
+        asRange(resolveRestore(ENGLISH_WORDS, ["w9"], ENGLISH_DURATION_SECONDS)),
+      ],
+    });
+  });
+
+  it("gives one range for a run of neighbours in source order", () => {
+    const result = resolveRestore(ENGLISH_WORDS, ["w7", "w8", "w9"], ENGLISH_DURATION_SECONDS);
+    const first = asRange(resolveRestore(ENGLISH_WORDS, ["w7"], ENGLISH_DURATION_SECONDS));
+    const last = asRange(resolveRestore(ENGLISH_WORDS, ["w9"], ENGLISH_DURATION_SECONDS));
+    expect(result).toEqual({ ranges: [{ inSeconds: first.inSeconds, outSeconds: last.outSeconds }] });
   });
 });
 

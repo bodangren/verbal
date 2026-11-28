@@ -133,5 +133,5 @@ function randomEdit(state: SequenceState, rand: () => number): EditOperation | u
   if (to <= from || from >= OPS_SOURCE_SECONDS) {
     return undefined;
   }
-  return { kind: "restore", inSeconds: from, outSeconds: to };
+  return { kind: "restore", ranges: [{ inSeconds: from, outSeconds: to }] };
 }
