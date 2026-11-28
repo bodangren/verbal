@@ -1,0 +1,14 @@
+{
+  "track_id": "true_crime_demo_20261128",
+  "id": "true_crime_demo_20261128",
+  "title": "True Crime Demo and Story Templates",
+  "type": "feature",
+  "status": "in_progress",
+  "priority": "high",
+  "created": "2026-11-28",
+  "created_at": "2026-11-28T20:00:00Z",
+  "updated_at": "2026-11-28T20:00:00Z",
+  "source": "Daniel, 2026-11-28: rewrite the demo as a true-crime video in his TTS voice, with far more engaging graphics",
+  "description": "Eight story motion templates and a fictional true-crime demo narrated in Daniel's cloned voice.",
+  "estimated_tasks": 7
+}
