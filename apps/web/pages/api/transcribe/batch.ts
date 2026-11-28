@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { planBatch, type BatchProject } from "@verbal/core";
+import { planBatch, ProjectError, type BatchProject } from "@verbal/core";
 import { ProjectDb } from "@verbal/core/project-db";
 import { failure } from "../../../server/api-errors";
 import { createBatchProgressWriter } from "../../../server/batch-progress";
@@ -8,6 +8,12 @@ import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
 import { getJobRegistry } from "../../../server/registry";
 import { createTranscribeService } from "../../../server/transcribe-service";
 import { asRecord, requireAbsolutePath } from "../../../server/validation";
+
+function unreadableReason(error: unknown): "old-project" | "not-a-project" {
+  return error instanceof ProjectError && error.code === "old-project"
+    ? "old-project"
+    : "not-a-project";
+}
 
 async function hasTranscript(root: string): Promise<boolean> {
   try {
@@ -48,11 +54,20 @@ export default async function handler(
 
     const projects: BatchProject[] = [];
     for (const root of roots) {
-      projects.push({
-        root,
-        hasMedia: (await service.mediaPathFor(root)) !== null,
-        hasTranscript: await hasTranscript(root),
-      });
+      try {
+        projects.push({
+          root,
+          hasMedia: (await service.mediaPathFor(root)) !== null,
+          hasTranscript: await hasTranscript(root),
+        });
+      } catch (error) {
+        projects.push({
+          root,
+          hasMedia: false,
+          hasTranscript: false,
+          unreadable: unreadableReason(error),
+        });
+      }
     }
 
     const plan = planBatch({ projects, force: body.force === true });

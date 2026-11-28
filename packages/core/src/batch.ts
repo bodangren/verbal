@@ -3,9 +3,11 @@ export type BatchProject = {
   root: string;
   hasMedia: boolean;
   hasTranscript: boolean;
+  /** Set when the root could not be opened as a project. */
+  unreadable?: "old-project" | "not-a-project";
 };
 
-export type BatchSkipReason = "transcribed" | "no-media";
+export type BatchSkipReason = "transcribed" | "no-media" | "old-project" | "not-a-project";
 
 export type BatchItem = {
   root: string;
@@ -39,6 +41,12 @@ export function planBatch(input: {
       continue;
     }
     seen.add(project.root);
+
+    if (project.unreadable !== undefined) {
+      plan.items.push({ root: project.root, action: "skip", reason: project.unreadable });
+      plan.skipped.push({ root: project.root, reason: project.unreadable });
+      continue;
+    }
 
     if (!project.hasMedia) {
       plan.items.push({ root: project.root, action: "skip", reason: "no-media" });

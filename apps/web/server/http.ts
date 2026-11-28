@@ -21,11 +21,19 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
+/** The bytes a pre-parsed body occupied, measured as raw bytes or as JSON. */
+function parsedBodyBytes(body: unknown): number {
+  if (typeof body === "string") return Buffer.byteLength(body, "utf8");
+  if (body instanceof Uint8Array) return body.byteLength;
+  return Buffer.byteLength(JSON.stringify(body) ?? "", "utf8");
+}
+
 /**
  * Reads a JSON body; malformed or empty bodies become undefined.
  *
  * A declared length above `limit` is refused before any byte is read. A
- * streamed body is cut off as soon as it passes `limit`.
+ * streamed body is cut off as soon as it passes `limit`. A body that vinext
+ * already parsed is measured against `limit` too.
  */
 export async function readJsonBody(
   request: IncomingMessage,
@@ -35,6 +43,9 @@ export async function readJsonBody(
   // in that case yields nothing, so prefer an already-parsed body.
   const parsedBody = (request as { body?: unknown }).body;
   if (parsedBody !== undefined) {
+    if (parsedBodyBytes(parsedBody) > limit) {
+      throw new PayloadTooLargeError(limit);
+    }
     return parsedBody;
   }
 

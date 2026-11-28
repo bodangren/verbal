@@ -57,6 +57,40 @@ describe("readJsonBody", () => {
     expect(read).toBe(false);
   });
 
+  it("returns a pre-parsed object body within the limit", async () => {
+    const request = bodyRequest([]);
+    Object.assign(request, { body: { a: 1 } });
+
+    expect(await readJsonBody(request, 1024)).toEqual({ a: 1 });
+  });
+
+  it("rejects a pre-parsed object body above the limit", async () => {
+    const request = bodyRequest([]);
+    Object.assign(request, { body: { text: "x".repeat(2048) } });
+
+    await expect(readJsonBody(request, 1024)).rejects.toBeInstanceOf(PayloadTooLargeError);
+  });
+
+  it("measures a pre-parsed string body in bytes", async () => {
+    const within = bodyRequest([]);
+    Object.assign(within, { body: "é".repeat(100) });
+    const above = bodyRequest([]);
+    Object.assign(above, { body: "é".repeat(600) });
+
+    expect(await readJsonBody(within, 256)).toBe("é".repeat(100));
+    await expect(readJsonBody(above, 1024)).rejects.toMatchObject({ status: 413 });
+  });
+
+  it("measures a pre-parsed Buffer body in bytes", async () => {
+    const within = bodyRequest([]);
+    Object.assign(within, { body: Buffer.alloc(100, 0x61) });
+    const above = bodyRequest([]);
+    Object.assign(above, { body: Buffer.alloc(2048, 0x61) });
+
+    expect(Buffer.isBuffer(await readJsonBody(within, 256))).toBe(true);
+    await expect(readJsonBody(above, 1024)).rejects.toMatchObject({ status: 413 });
+  });
+
   it("answers 413 to a real request above the limit", async () => {
     const server = createServer(async (request, response) => {
       try {

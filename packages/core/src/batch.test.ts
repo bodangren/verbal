@@ -42,6 +42,22 @@ describe("planBatch", () => {
     expect(skipped).toEqual([{ root: "/a", reason: "no-media" }]);
   });
 
+  it("skips a root it could not read with its reason, even when forced", () => {
+    const { items, skipped } = planBatch({
+      projects: [project("/a", { unreadable: "old-project" }), project("/b", { unreadable: "not-a-project" })],
+      force: true,
+    });
+
+    expect(items).toEqual([
+      { root: "/a", action: "skip", reason: "old-project" },
+      { root: "/b", action: "skip", reason: "not-a-project" },
+    ]);
+    expect(skipped).toEqual([
+      { root: "/a", reason: "old-project" },
+      { root: "/b", reason: "not-a-project" },
+    ]);
+  });
+
   it("collapses a duplicated root to its first position", () => {
     const { items } = planBatch({
       projects: [project("/a"), project("/b"), project("/a")],
