@@ -36,7 +36,7 @@ describe("buildCompositeArgs", () => {
     const args = buildCompositeArgs(request({ mute: true, layout: "full-frame" }));
     const graph = graphOf(args);
 
-    expect(graph).toContain("anullsrc=r=48000:cl=mono");
+    expect(graph).toContain("anullsrc=r=48000:cl=stereo");
     expect(graph).not.toContain("loudnorm");
     expect(args).toContain("48000");
   });
@@ -176,7 +176,7 @@ describe("buildCompositeArgs", () => {
     );
     const graph = graphOf(args);
 
-    expect(graph).toContain("anullsrc=r=48000:cl=mono");
+    expect(graph).toContain("anullsrc=r=48000:cl=stereo");
     expect(graph).not.toContain("[1:a]");
     expect(graph).toContain("[aout]");
   });
@@ -190,7 +190,7 @@ describe("buildCompositeArgs", () => {
     );
     const graph = graphOf(args);
 
-    expect(graph).toContain("anullsrc=r=48000:cl=mono");
+    expect(graph).toContain("anullsrc=r=48000:cl=stereo");
     expect(graph).toContain("[2:a]volume=0.25");
     expect(graph).toContain("sidechaincompress");
     expect(graph).not.toContain("[1:a]");

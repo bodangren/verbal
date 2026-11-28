@@ -97,6 +97,8 @@ describe("buildVideoRangeArgs audio", () => {
       "aac",
       "-b:a",
       "192k",
+      "-ac",
+      "2",
       "-ar",
       "48000",
       "-progress",
@@ -112,7 +114,7 @@ describe("buildVideoRangeArgs audio", () => {
   it("adds a silent stereo input and maps it when the source has no audio", () => {
     const args = buildVideoRangeArgs({ ...base, hasAudio: false });
 
-    const silentIndex = args.indexOf("anullsrc=r=48000:cl=mono");
+    const silentIndex = args.indexOf("anullsrc=r=48000:cl=stereo");
     expect(silentIndex).toBeGreaterThan(args.indexOf("/media/take.mp4"));
     expect(args[silentIndex - 1]).toBe("-i");
     expect(args[silentIndex - 2]).toBe("lavfi");
@@ -139,7 +141,7 @@ describe("buildSilenceArgs", () => {
 
     const joined = args.join(" ");
     expect(joined).toContain("color=c=black:s=320x180");
-    expect(joined).toContain("anullsrc=r=48000:cl=mono");
+    expect(joined).toContain("anullsrc=r=48000:cl=stereo");
     expect(args[args.indexOf("-t") + 1]).toBe("1.500000");
     expect(args[args.indexOf("-frames:v") + 1]).toBe("15");
     expect(args).toContain("libx264");

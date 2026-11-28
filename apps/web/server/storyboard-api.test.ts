@@ -411,11 +411,20 @@ describe("storyboard preview API", () => {
   });
 });
 
+/** A rendered step in the step audio format; fake step files have no streams to probe. */
+const STEREO_STEP: MediaInfo = {
+  durationSeconds: 1,
+  formatName: "mov,mp4,m4a,3gp,3g2,mj2",
+  sizeBytes: 1,
+  streams: [{ index: 1, kind: "audio", codec: "aac", sampleRate: 48_000, channels: 2 }],
+};
+
 /** Fills the revision that the current view shows unless the test names one. */
 async function startExport(
-  deps: Parameters<typeof startStoryboardExport>[0],
+  givenDeps: Parameters<typeof startStoryboardExport>[0],
   body: Record<string, unknown>,
 ): Promise<Awaited<ReturnType<typeof startStoryboardExport>>> {
+  const deps = { probeStep: async () => STEREO_STEP, ...givenDeps };
   if (body.sequenceId !== undefined || body.revision !== undefined) {
     return startStoryboardExport(deps, body);
   }
@@ -550,6 +559,38 @@ describe("storyboard export API", () => {
       return Array.isArray(args) && args.includes("-ss");
     });
     expect(rangeCall).toBeDefined();
+  });
+
+  it("stops before the join when a step has another audio format", async () => {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+    let probed = 0;
+    const probeStep = async (): Promise<MediaInfo> => {
+      probed += 1;
+      return probed === 2
+        ? { ...STEREO_STEP, streams: [{ index: 1, kind: "audio", codec: "aac", sampleRate: 48_000, channels: 1 }] }
+        : STEREO_STEP;
+    };
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, probeStep },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
+    );
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const status = registry.get(jobId)?.status;
+      if (status === "done" || status === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(registry.get(jobId)?.status).toBe("failed");
+    expect(JSON.stringify(registry.get(jobId))).toContain("Step 2 has audio as aac, 48000 Hz, 1 channels");
+    const joined = run.mock.calls.some((call) => {
+      const args = (call as unknown[])[1];
+      return Array.isArray(args) && args.includes("concat");
+    });
+    expect(joined).toBe(false);
   });
 
   it("applies transcript deletions to talk ranges", async () => {

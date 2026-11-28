@@ -173,7 +173,7 @@ describe("createStepRenderer", () => {
     await render({ kind: "scene", sceneId: "talk", durationSeconds: 3 }, 0);
 
     const args = argsOf(run);
-    expect(args).toContain("anullsrc=r=48000:cl=mono");
+    expect(args).toContain("anullsrc=r=48000:cl=stereo");
     expect(args).toContain("1:a:0");
   });
 
@@ -193,7 +193,7 @@ describe("createStepRenderer", () => {
 
     await render({ kind: "scene", sceneId: "talk", durationSeconds: 3 }, 0);
 
-    expect(argsOf(run)).not.toContain("anullsrc=r=48000:cl=mono");
+    expect(argsOf(run)).not.toContain("anullsrc=r=48000:cl=stereo");
   });
 
   it("composites a video asset without looping it", async () => {

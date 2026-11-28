@@ -182,16 +182,16 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
   const speakerHasAudio = request.speaker.hasAudio !== false;
 
   if (request.mute === true) {
-    filters.push("anullsrc=r=48000:cl=mono[aout]");
+    filters.push("anullsrc=r=48000:cl=stereo[aout]");
   } else if (request.audio.musicInput === undefined) {
-    filters.push(speakerHasAudio ? `[1:a]${loudnorm}[aout]` : "anullsrc=r=48000:cl=mono[aout]");
+    filters.push(speakerHasAudio ? `[1:a]${loudnorm}[aout]` : "anullsrc=r=48000:cl=stereo[aout]");
   } else {
     const volume = request.audio.musicVolume ?? 0.25;
 
     if (speakerHasAudio) {
       filters.push(`[1:a]asplit=2[voice][sidechain]`);
     } else {
-      filters.push("anullsrc=r=48000:cl=mono[silent]");
+      filters.push("anullsrc=r=48000:cl=stereo[silent]");
       filters.push(`[silent]asplit=2[voice][sidechain]`);
     }
 
@@ -233,6 +233,10 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
     "-c:a",
     codecs.audioCodec ?? "aac",
     ...(codecs.audioArgs ?? ["-b:a", "192k"]),
+    // One audio format for every step: the stream-copy join breaks the sound
+    // when channel counts change between steps.
+    "-ac",
+    "2",
     "-ar",
     "48000",
     "-progress",

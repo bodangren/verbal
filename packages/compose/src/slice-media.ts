@@ -147,6 +147,10 @@ export function buildSliceMediaArgs(request: SliceMediaRequest): string[] {
     "-c:a",
     request.audioCodec ?? "aac",
     ...(request.audioArgs ?? ["-b:a", "192k"]),
+    // One audio format for every step: the stream-copy join breaks the sound
+    // when channel counts change between steps.
+    "-ac",
+    "2",
     "-ar",
     "48000",
     "-progress",

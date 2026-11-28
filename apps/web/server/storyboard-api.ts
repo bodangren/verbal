@@ -31,6 +31,7 @@ import {
   audioFromBrand,
   buildConcatArgs,
   buildConcatListContent,
+  describeStepAudioMismatch,
   buildProvenanceManifest,
   createFileSlideCache,
   createStepRenderer,
@@ -326,6 +327,8 @@ export type StartStoryboardExportDeps = {
   realpath?: RealpathFn;
   /** Reads a source's streams. Defaults to ffprobe. */
   probe?: (file: string) => Promise<MediaInfo>;
+  /** Reads a rendered step's streams before the join. Defaults to ffprobe. */
+  probeStep?: (file: string) => Promise<MediaInfo>;
 };
 
 /** The source properties an export needs: audio presence, frame rate and video length. */
@@ -688,6 +691,24 @@ export async function startStoryboardExport(
             concat: async (files, out) => {
               if (signal.aborted) {
                 throw new ExportError("cancelled", "export cancelled");
+              }
+
+              // The join copies the streams, so every step must carry the same
+              // audio format; a mismatch would play noise to the end.
+              const probeStep = deps.probeStep ?? ((file: string) => probeMedia(runCommand, file));
+              const formats = await Promise.all(
+                files.map(async (file) => {
+                  const audio = (await probeStep(file)).streams.find((stream) => stream.kind === "audio");
+                  return {
+                    codec: audio?.codec ?? null,
+                    sampleRate: audio?.sampleRate ?? null,
+                    channels: audio?.channels ?? null,
+                  };
+                }),
+              );
+              const mismatch = describeStepAudioMismatch(formats);
+              if (mismatch !== null) {
+                throw new ExportError("output-failed", mismatch);
               }
 
               report(steps.length / total, "Concatenating segments");

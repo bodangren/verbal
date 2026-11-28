@@ -72,7 +72,7 @@ export function buildVideoRangeArgs(request: VideoRangeRequest): string[] {
     floorSeconds(request.startSeconds),
     "-i",
     request.input,
-    ...(silentAudio ? ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono"] : []),
+    ...(silentAudio ? ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"] : []),
     "-t",
     preciseSeconds(duration),
     ...(silentAudio ? ["-map", "0:v:0", "-map", "1:a:0"] : []),
@@ -90,6 +90,10 @@ export function buildVideoRangeArgs(request: VideoRangeRequest): string[] {
     "-c:a",
     request.audioCodec ?? "aac",
     ...(request.audioArgs ?? ["-b:a", "192k"]),
+    // One audio format for every step: the stream-copy join breaks the sound
+    // when channel counts change between steps.
+    "-ac",
+    "2",
     "-ar",
     "48000",
     "-progress",
@@ -147,7 +151,7 @@ export function buildSilenceArgs(request: SilenceRequest): string[] {
     "-f",
     "lavfi",
     "-i",
-    "anullsrc=r=48000:cl=mono",
+    "anullsrc=r=48000:cl=stereo",
     "-t",
     duration,
     "-vf",
@@ -162,6 +166,10 @@ export function buildSilenceArgs(request: SilenceRequest): string[] {
     "-c:a",
     request.audioCodec ?? "aac",
     ...(request.audioArgs ?? ["-b:a", "192k"]),
+    // One audio format for every step: the stream-copy join breaks the sound
+    // when channel counts change between steps.
+    "-ac",
+    "2",
     "-ar",
     "48000",
     "-shortest",

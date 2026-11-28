@@ -117,6 +117,35 @@ export function buildConcatListContent(files: readonly string[]): string {
   return `${files.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join("\n")}\n`;
 }
 
+/** The audio format every rendered step writes: AAC, 48 kHz, stereo. */
+export const STEP_AUDIO_FORMAT = { codec: "aac", sampleRate: 48_000, channels: 2 } as const;
+
+export type StepAudioFormat = {
+  codec: string | null;
+  sampleRate: number | null;
+  channels: number | null;
+};
+
+/**
+ * Returns a sentence that names the first step whose audio is not the step
+ * format, or null when every step matches. The stream-copy join plays noise
+ * after a step with another channel count, so the export must stop instead.
+ */
+export function describeStepAudioMismatch(formats: readonly StepAudioFormat[]): string | null {
+  for (const [index, format] of formats.entries()) {
+    const expected = STEP_AUDIO_FORMAT;
+    if (
+      format.codec !== expected.codec ||
+      format.sampleRate !== expected.sampleRate ||
+      format.channels !== expected.channels
+    ) {
+      const found = `${format.codec ?? "no audio"}, ${format.sampleRate ?? "?"} Hz, ${format.channels ?? "?"} channels`;
+      return `Step ${index + 1} has audio as ${found}, not AAC, 48000 Hz, 2 channels. Export again; if it fails again, report this step.`;
+    }
+  }
+  return null;
+}
+
 /** Concatenates identical-codec segment files without re-encoding. */
 export function buildConcatArgs(listPath: string, outputPath: string): string[] {
   return [

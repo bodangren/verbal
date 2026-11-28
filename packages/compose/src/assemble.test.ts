@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  describeStepAudioMismatch,
   AssemblyError,
   assembleStoryboard,
   buildConcatArgs,
@@ -120,6 +121,27 @@ describe("buildConcatListContent", () => {
 
   it("escapes single quotes in paths", () => {
     expect(buildConcatListContent(["/tmp/it's.mp4"])).toContain("it'\\''s");
+  });
+});
+
+describe("describeStepAudioMismatch", () => {
+  const stereo = { codec: "aac", sampleRate: 48_000, channels: 2 };
+
+  it("accepts steps that all carry the step audio format", () => {
+    expect(describeStepAudioMismatch([stereo, stereo, stereo])).toBeNull();
+  });
+
+  it("names the first step with another channel count", () => {
+    expect(describeStepAudioMismatch([stereo, { ...stereo, channels: 1 }, stereo])).toBe(
+      "Step 2 has audio as aac, 48000 Hz, 1 channels, not AAC, 48000 Hz, 2 channels. Export again; if it fails again, report this step.",
+    );
+  });
+
+  it("names a step without audio or with another rate", () => {
+    expect(describeStepAudioMismatch([{ codec: null, sampleRate: null, channels: null }])).toContain(
+      "Step 1 has audio as no audio",
+    );
+    expect(describeStepAudioMismatch([stereo, { ...stereo, sampleRate: 44_100 }])).toContain("Step 2");
   });
 });
 
