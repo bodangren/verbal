@@ -33,7 +33,13 @@ export function StatusBar({ jobText, mediaLabel, message, error, onDismissError 
           type="button"
           className="button button--ghost statusbar__dismiss"
           aria-label="Dismiss message"
-          onClick={onDismissError}
+          onClick={() => {
+            onDismissError();
+            // The button leaves the page with the message, so focus goes to the transcript.
+            document
+              .querySelector<HTMLElement>('[role="listbox"][aria-label="Transcript"]')
+              ?.focus();
+          }}
         >
           ×
         </button>

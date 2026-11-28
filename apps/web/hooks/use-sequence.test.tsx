@@ -602,9 +602,129 @@ describe("useSequence", () => {
 
     await waitFor(() => expect(result.current.saveState).toBe("error"));
     expect(postMock).toHaveBeenCalledTimes(1);
-    expect(result.current.saveMessage).toBe('Could not cut "bravo". The disk is full.');
+    expect(result.current.saveMessage).toBe(
+      'Could not cut "bravo". The disk is full. Check the transcript and try again.',
+    );
   });
 
+  it("S5-23: a refused edit names what to do next, and the 410 text stays as it is", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    postMock.mockResolvedValueOnce({ ok: false, status: 422, code: "invalid-operation", message: "Targets overlap." });
+    act(() => result.current.removeRange(1, 1));
+    await waitFor(() => expect(result.current.saveState).toBe("error"));
+    expect(result.current.saveMessage).toBe(
+      'Could not cut "bravo". Targets overlap. Check the transcript and try again.',
+    );
+
+    const oldProject = "This project was made with an older version of Verbal and cannot be opened.";
+    postMock.mockResolvedValueOnce({ ok: false, status: 410, message: oldProject });
+    act(() => result.current.removeRange(2, 2));
+    await waitFor(() => expect(result.current.saveMessage).toBe(`Could not cut "charlie". ${oldProject}`));
+  });
+
+  it("S5-20: when the retries of one edit fail, every queued edit is named and dropped", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    postMock.mockRejectedValue(new TypeError("Failed to fetch"));
+    const onFailA = vi.fn();
+    const onFailB = vi.fn();
+    const onFailC = vi.fn();
+
+    act(() => {
+      result.current.removeKeys(result.current.keysAt(0, 0), { onFail: onFailA });
+      result.current.removeKeys(result.current.keysAt(1, 1), { onFail: onFailB });
+      result.current.removeKeys(result.current.keysAt(2, 2), { onFail: onFailC });
+    });
+
+    await waitFor(() => expect(result.current.dirty).toBe(false), { timeout: 4000 });
+    expect(postMock).toHaveBeenCalledTimes(4);
+    expect(result.current.saveMessage).toBe(
+      'Could not cut "alpha" and 2 more edits. Check the transcript and try again.',
+    );
+    expect(onFailA).toHaveBeenCalledTimes(1);
+    expect(onFailB).toHaveBeenCalledTimes(1);
+    expect(onFailC).toHaveBeenCalledTimes(1);
+    expect(result.current.document?.removedWordIds).toEqual([]);
+  }, 10_000);
+
+  it("S5-21: a failed reload keeps the last view, names the failure, and fetches again", async () => {
+    vi.useFakeTimers();
+    try {
+      const initial = stateFor();
+      getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+      const { result } = renderHook(() => useSequence("/p"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(result.current.document).not.toBeNull();
+
+      getMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      await act(async () => {
+        await result.current.reload();
+      });
+      expect(result.current.document).not.toBeNull();
+      expect(result.current.saveState).toBe("error");
+      expect(result.current.saveMessage).toContain("Could not load the transcript");
+
+      // The next fetch succeeds after the first delay.
+      getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(getMock).toHaveBeenCalledTimes(3);
+      expect(result.current.saveMessage).toBeNull();
+      expect(result.current.saveState).toBe("saved");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("S5-21: a user action fetches again after a failed reload", async () => {
+    vi.useFakeTimers();
+    try {
+      const initial = stateFor();
+      getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+      const { result } = renderHook(() => useSequence("/p"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      getMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      await act(async () => {
+        await result.current.reload();
+      });
+      expect(result.current.saveMessage).toContain("Could not load the transcript");
+
+      // A user action fetches the view before the first timer fires.
+      getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+      postMock.mockResolvedValueOnce({ ok: true, view: applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["a"]).next });
+      await act(async () => {
+        result.current.removeRange(0, 0);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(getMock).toHaveBeenCalledTimes(3);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(result.current.document?.removedWordIds).toEqual(["a"]);
+      expect(result.current.saveMessage).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("S5-15: the last source warning stays when an answer does not carry it", async () => {
     const initial = stateFor();
     getMock.mockResolvedValueOnce({

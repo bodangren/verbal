@@ -115,9 +115,14 @@ export const NOT_SAVED_RETRY_MESSAGE = "Not saved — retrying";
 /** Backoff before each retry of the same request. */
 const RETRY_DELAYS_MS = [200, 400, 800];
 
-const CHANGED_REASON =
-  "The project changed in another window. Check the transcript and try again.";
-const UNREACHABLE_REASON = "The server did not answer. Check the transcript and try again.";
+const RETRY_HINT = "Check the transcript and try again.";
+const CHANGED_REASON = `The project changed in another window. ${RETRY_HINT}`;
+const UNREACHABLE_REASON = `The server did not answer. ${RETRY_HINT}`;
+/** The message when a reload fails and the last acknowledged view stays. */
+const LOAD_FAILED_MESSAGE =
+  "Could not load the transcript. The server did not answer. Check the connection and try again.";
+/** Delays before the view is fetched again after a failed reload. */
+const LOAD_RETRY_DELAYS_MS = [2000, 5000];
 
 /** One queued edit: the operation kind and the words it names, by key. */
 type IntentBody =
@@ -305,6 +310,11 @@ function sortedByStart(words: readonly SourceWord[]): SourceWord[] {
 
 function sentence(text: string): string {
   return /[.!?…]$/u.test(text) ? text : `${text}.`;
+}
+
+/** A server text followed by what the creator does next. */
+function withHint(text: string): string {
+  return `${sentence(text)} ${RETRY_HINT}`;
 }
 
 /** The named start, then what happened and what to do. */
@@ -526,6 +536,10 @@ export function useSequence(root: string | null): SequenceController {
   const failureRef = useRef<string | null>(null);
   const drainRef = useRef<() => Promise<void>>(async () => undefined);
   const reloadRef = useRef<(nextRoot?: string) => Promise<void>>(async () => undefined);
+  const loadFailedRef = useRef(false);
+  const viewVersionRef = useRef(0);
+  const retryLoadRef = useRef<() => Promise<boolean>>(async () => false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const setFailureText = useCallback((text: string | null) => {
     failureRef.current = text;
@@ -546,6 +560,7 @@ export function useSequence(root: string | null): SequenceController {
         : next.sourceWarning;
     const merged: SequenceViewWithWarning = { ...next, sourceWarning: warning };
     viewRef.current = merged;
+    viewVersionRef.current += 1;
     setView(merged);
   }, []);
 
@@ -610,6 +625,39 @@ export function useSequence(root: string | null): SequenceController {
     [setFailureText],
   );
 
+  /**
+   * Fetches the view again after a failed reload. It runs only when no edit is
+   * queued or in flight, so a late read cannot overwrite a newer acknowledgement.
+   */
+  const retryLoad = useCallback(async (): Promise<boolean> => {
+    if (!rootRef.current || busyRef.current || loadingRef.current) return false;
+    if (queueRef.current.length > 0) return false;
+    const epoch = epochRef.current;
+    const version = viewVersionRef.current;
+    const fresh = await fetchView(rootRef.current);
+    // A newer view arrived meanwhile (an acknowledgement): this read is older.
+    if (epoch !== epochRef.current || fresh === null || viewVersionRef.current !== version) {
+      return false;
+    }
+    loadFailedRef.current = false;
+    adopt(fresh, epoch);
+    if (failureRef.current === LOAD_FAILED_MESSAGE) setFailureText(null);
+    settle();
+    return true;
+  }, [adopt, setFailureText, settle]);
+
+  /** Fetches again after each delay in turn, until one fetch succeeds. */
+  const armLoadRetry = useCallback(function arm(step: number): void {
+    if (step >= LOAD_RETRY_DELAYS_MS.length) return;
+    if (retryTimerRef.current !== null) clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = setTimeout(() => {
+      retryTimerRef.current = null;
+      void retryLoadRef.current().then((ok) => {
+        if (!ok) arm(step + 1);
+      });
+    }, LOAD_RETRY_DELAYS_MS[step] ?? 0);
+  }, []);
+
   /** Sends the queued intents one at a time, in order. */
   const drain = useCallback(async function drainQueue(): Promise<void> {
     if (busyRef.current || loadingRef.current) return;
@@ -669,8 +717,17 @@ export function useSequence(root: string | null): SequenceController {
             await sleep(RETRY_DELAYS_MS[intent.attempts - 1] ?? 0);
             continue;
           }
-          takeHead();
-          failWith(messageFor(prepared.subject, UNREACHABLE_REASON), intent.options);
+          // The reload drops every queued edit, so each one is named and told.
+          const dropped = queueRef.current.splice(0);
+          setPending(0);
+          const extra = dropped.length - 1;
+          setFailureText(
+            extra === 0
+              ? messageFor(prepared.subject, UNREACHABLE_REASON)
+              : `${prepared.subject} and ${extra} more ${extra === 1 ? "edit" : "edits"}. ${RETRY_HINT}`,
+          );
+          setSaveState("error");
+          for (const item of dropped) item.options.onFail?.();
           void reloadRef.current();
           return;
         }
@@ -680,6 +737,9 @@ export function useSequence(root: string | null): SequenceController {
         if (outcome.ok) {
           takeHead();
           adopt(outcome.view, epoch);
+          // An acknowledgement is a fresh view, so an older failed load is over.
+          loadFailedRef.current = false;
+          if (failureRef.current === LOAD_FAILED_MESSAGE) setFailureText(null);
           intent.options.onAck?.();
           continue;
         }
@@ -688,7 +748,7 @@ export function useSequence(root: string | null): SequenceController {
           takeHead();
           const code = "code" in outcome ? outcome.code : "";
           if (code !== "nothing-to-undo" && code !== "nothing-to-redo") {
-            failWith(messageFor(prepared.subject, outcome.message), intent.options);
+            failWith(messageFor(prepared.subject, withHint(outcome.message)), intent.options);
           }
           const fresh = await fetchView(rootRef.current);
           if (fresh !== null) adopt(fresh, epoch);
@@ -728,7 +788,13 @@ export function useSequence(root: string | null): SequenceController {
         }
 
         takeHead();
-        const reason = "message" in outcome ? outcome.message : UNREACHABLE_REASON;
+        // The 410 old-project text is complete as it is; other server texts get the hint.
+        const reason =
+          "message" in outcome
+            ? outcome.status === 410
+              ? outcome.message
+              : withHint(outcome.message)
+            : UNREACHABLE_REASON;
         failWith(messageFor(prepared.subject, reason), intent.options);
       }
     } finally {
@@ -736,7 +802,7 @@ export function useSequence(root: string | null): SequenceController {
       // A reload owns the state of a newer epoch, and finishes the queue itself.
       if (epoch === epochRef.current && !loadingRef.current) settle();
     }
-  }, [adopt, failWith, settle, takeHead]);
+  }, [adopt, failWith, setFailureText, settle, takeHead]);
 
   useEffect(() => {
     drainRef.current = drain;
@@ -744,6 +810,8 @@ export function useSequence(root: string | null): SequenceController {
 
   const enqueue = useCallback(
     (body: IntentBody, options: IntentOptions = {}) => {
+      // A user action after a failed reload fetches the view again.
+      if (loadFailedRef.current) void retryLoadRef.current();
       queueRef.current.push({
         opId: crypto.randomUUID(),
         body,
@@ -962,20 +1030,39 @@ export function useSequence(root: string | null): SequenceController {
       if (epoch !== epochRef.current) return;
       loadingRef.current = false;
       if (fresh !== null) {
+        loadFailedRef.current = false;
         adopt(fresh, epoch);
-      } else {
+        if (failureRef.current === LOAD_FAILED_MESSAGE) setFailureText(null);
+      } else if (nextRoot !== undefined || viewRef.current === null) {
+        // Another project, or nothing to keep: the transcript goes.
         viewRef.current = null;
         setView(null);
+      } else {
+        // Keep the last acknowledged view, name the failure, and fetch again later.
+        loadFailedRef.current = true;
+        if (failureRef.current === null) setFailureText(LOAD_FAILED_MESSAGE);
+        armLoadRetry(0);
       }
       settle();
       void drainRef.current();
     },
-    [adopt, setFailureText, settle],
+    [adopt, armLoadRetry, setFailureText, settle],
   );
 
   useEffect(() => {
     reloadRef.current = reload;
   }, [reload]);
+
+  useEffect(() => {
+    retryLoadRef.current = retryLoad;
+  }, [retryLoad]);
+
+  useEffect(
+    () => () => {
+      if (retryTimerRef.current !== null) clearTimeout(retryTimerRef.current);
+    },
+    [],
+  );
 
   return {
     document,
