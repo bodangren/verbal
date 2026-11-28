@@ -18,7 +18,7 @@
 
 - **D1. One continuous recording per session.** A retry happens inside the same recording. The recording is one source (`range_sequence` D2), so the draft is a list of operations on the sequence of that source. The draft needs no new render before it plays.
 - **D2. Beat markers and attempt intervals.**
-  - At Record, the Studio fixes the script snapshot, its script revision (a hash of the snapshot) and the language for the take. Beat IDs are stable only within one script revision.
+  - At Record, the Studio fixes the script snapshot, its script revision (a hash of the snapshot) and the language for the take. The take stores the resolved language (`th`, `en` or `auto`), also when the project language is NULL. Beat IDs are stable only within one script revision.
   - The first marker starts beat zero, attempt one, at recording time zero. While recording, **Next** starts the next beat and **Retry** starts the current beat again. Each accepted press records `{kind, beatId, attempt, recordedSeconds}`.
   - Each marker starts a half-open attempt interval `[start, next start)`. Stop ends the final interval. Next on the final beat creates no interval.
   - Before mapping, the server validates the original marker times against `recordedDuration`: finite, strictly increasing, inside `[0, recordedDuration)`, with a valid beat ID and a valid beat transition (Next: next beat, attempt one; Retry: same beat, attempt plus one).
@@ -70,6 +70,7 @@
   - A new review choice supersedes every earlier choice for that card. Swap and Cut delete the Keep row of the card in the same transaction as their operation. The card state follows the latest applicable review choice. Undo of a Swap or Cut reopens the card, and Redo closes it again.
   - A manual edit that changes the kept ranges of a beat makes its Keep fingerprint stale, and the card opens again. An Undo that restores the fingerprinted ranges closes it again.
   - **Swap** is one new sequence operation, `swap {restore: Target[], cut: Target[]}`. Its restore targets are the kept extent of the selected alternative attempt, without its D7 pause ranges (those stay removed). Its cut targets are the material of the beat that is kept now. Both lists refer to the input state. The operation validates both lists before it changes anything, changes the removed and kept ranges in one step, and normalizes the result once. It keeps the sequence order and the source coverage invariant. Undo and Redo use the existing saved-state history; nobody builds an inverse by exchanging the lists.
+  - When a manual edit already restored the whole alternative, its restore list is empty; when a manual edit already removed the beat's kept material, its cut list is empty. Swap then applies the other list alone. When both lists are empty, the card offers Keep instead of Swap.
   - Cards come from the draft input transcript version, the saved script snapshot, the markers, the sequence history and the decision rows. A later transcription does not change them. Nothing lives only in browser state.
 
 ## Data: `project.db` schema version 3
@@ -120,6 +121,10 @@ CREATE TABLE review_decisions (
 ```
 
 **Step commits.** Each completed step commits its artifact (normalized path, source ID, transcript version) and its `draft_step` value in one transaction. A retry verifies the stored artifact (the file exists, the source and transcript rows exist) before it continues from the next step; an artifact that fails the check sends the job back to the step that makes it.
+
+**Zero-operation drafts.** A draft without operations sets `draft_first_revision` and `draft_last_revision` to the revision at draft time, and `draft_step` to `drafted`.
+
+**Failures that a retry cannot fix.** Invalid stored markers and an unsupported detected language fail again on every retry. For these, the take list shows the reason and "Edit manually" instead of Retry. For a detection failure, the take list also offers to set the project language; a Retry after that uses the new language.
 
 **Deduplicated sources.** Source registration reuses a source when the content hash matches (`project-sources.ts`). When the reused source already belongs to another take, the new take stores that source, its draft step becomes `skipped`, and the job reports the reused source. The existing draft stays the authority for that sequence, and the job makes no sequence change.
 
@@ -244,7 +249,7 @@ Legacy take entries in `takes.json` without a verified source association stay l
 
 - **NFR1. Draft time.** Measure wall time from completed upload storage until the final draft revision is available, including normalization, transcription, alignment and database writes. Use one fixed 120-second Thai fixture and one fixed 120-second English fixture. Run three cold jobs for each fixture under the heavy lock; each of the six jobs finishes within 30 s. Record the hardware, the fixture encoding (resolution, frame rate, codecs), the engine, the model and each step time. Prerequisite: local whisper (`ggml-small.bin`) for English and Typhoon for Thai are installed; a skipped benchmark is not a pass.
 - **NFR2.** All attempt, token, number, pause and card logic is pure and lives in `packages/takes`; it imports no Node module.
-- **NFR3.** Thai and English fixtures in every test of S1, S3, S4 and S5. Fixtures come from the `range_sequence` S1 Thai takes and FFmpeg splices of them, plus a local English clip. No new paid speech generation.
+- **NFR3.** Thai and English fixtures in every test of S1, S3, S4 and S5. Fixtures come from the `range_sequence` S1 Thai takes and FFmpeg splices of them, plus a local English clip. A test whose logic does not depend on language (for example, Swap target validation) needs no second fixture. No new paid speech generation.
 - **NFR4.** No paid cloud call in this track's paths. The automatic draft uses local engines only (D4).
 
 ## Acceptance Criteria (track level)

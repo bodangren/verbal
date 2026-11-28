@@ -49,6 +49,15 @@ The orchestrator applied every finding on 2026-11-29. The table gives the place 
 | SF2-12 S6 direct callers (SF-18) | Major | Plan S6 adds `use-studio.ts`, its test, `StudioOverlay.tsx`, `StudioHost.tsx`. |
 | SF2-13 S6 priority | Minor | S6 is Must; track acceptance requires all six stories. |
 
-## Round 3
+## Round 3 — Sol, 2026-11-29
 
-Pending: Sol confirms the round 2 fixes (report-only).
+**Verdict:** ACCEPT. SF2-01 to SF2-13 and the 10 partial round 1 items are resolved. No new Major finding.
+
+The orchestrator fixed the five Minor points by default:
+- Swap with an empty restore or cut list applies the other list; both empty → the card offers Keep (D9).
+- Failures that a retry cannot fix (invalid markers, unsupported detected language) show "Edit manually"; a detection failure also offers to set the project language (Data).
+- The take stores the resolved language, also for a NULL project language (D2).
+- A zero-operation draft sets both draft revisions to the revision at draft time (Data).
+- NFR3: a language-independent test needs no second fixture.
+
+The spec review is closed.
