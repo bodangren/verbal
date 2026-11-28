@@ -168,3 +168,7 @@
 - **Daniel's own voice is available for narration.** MiniMax `speech-2.8-hd` (`POST https://api.minimaxi.com/v1/t2a_v2`, provider `minimax-cn-coding-plan`), voice `moss_audio_30c60331-eb22-11f1-a529-aac3beb84f85` for English and Thai scripts, `language_boost` per script. Working call: `~/.cache/voice-clone/mm_tts.py tts`. Thai scripts go to Daniel's Thai check before a render leaves the machine. Use it when a video needs a narrator.
 - **Normalize a narration before import.** The TTS output measured -38 LUFS; slide composites normalize to -16, so the level jumped at every cut until the source was normalized.
 - **A render runs on a server inside heavy-run (PM, 2026-11-28 20:05).** Remotion's Chrome is a child of the app server, so an export from a server outside heavy-run renders outside the lock even when the driver holds a slot. For a render or export, start a short-lived server inside heavy-run for that step and stop it after.
+
+## Video Recipe
+
+- **Use the `verbal-video` skill for every video made with Verbal** (`~/.agents/skills/verbal-video/`). Add each new lesson to it after the video; it holds the narration, score, storyboard-cue, export, verification and handoff recipe.
