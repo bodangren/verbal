@@ -261,3 +261,22 @@ describe("Thai search on the adapter", () => {
     expect(searchTranscript(document, "สวัสดีครับ")).toEqual([{ fromIndex: 0, toIndex: 1 }]);
   });
 });
+
+describe("toTranscriptDocument sums gaps exactly", () => {
+  it("adds 0.1 s and 0.2 s of silence to exactly 0.3 s (S2-28)", () => {
+    const words: SourceWord[] = [{ id: "w0", text: "one", start: 0.2, end: 0.6 }];
+    const state: SequenceState = {
+      sequenceId: "seq",
+      sourceId: "src",
+      sourceDurationSeconds: 1,
+      items: [
+        { kind: "clip", id: "c", inSeconds: 0, outSeconds: 1 },
+        { kind: "gap", id: "g1", seconds: 0.1 },
+        { kind: "gap", id: "g2", seconds: 0.2 },
+      ],
+      paragraphBreaks: [],
+    };
+    const { document } = toTranscriptDocument(state, project(state, words));
+    expect(document.silences).toEqual([{ afterWordId: "w0", seconds: 0.3 }]);
+  });
+});

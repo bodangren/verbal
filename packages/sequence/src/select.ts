@@ -68,7 +68,8 @@ function boundaryAfterSorted(
       Math.min(durationSeconds, (toMicro(word.end) + HANDLE_US) / MICROSECONDS),
     );
   }
-  const gapMid = Math.round((toMicro(word.end) + toMicro(next.start)) / 2);
+  // A half-microsecond gap midpoint rounds down: the earlier position wins.
+  const gapMid = Math.floor((toMicro(word.end) + toMicro(next.start)) / 2);
   const candidate = Math.min(gapMid, toMicro(word.end) + HANDLE_US, toMicro(next.start));
   const lower = Math.floor(midSum(word) / 2) + 1;
   const upper = Math.floor(midSum(next) / 2);

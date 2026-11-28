@@ -694,3 +694,13 @@ describe("gapPointAfterWord finds the point after a kept word", () => {
     expectRefusal(gapPointAfterWord(marked, view, removedKey));
   });
 });
+
+describe("boundaryAfter breaks a half-microsecond tie toward the earlier position", () => {
+  it("rounds a half-microsecond gap midpoint down (S2-27)", () => {
+    const words: SourceWord[] = [
+      { id: "a", text: "first", start: 0.5, end: 1 },
+      { id: "b", text: "second", start: 1.000001, end: 1.5 },
+    ];
+    expect(boundaryAfter(words, 0, 2)).toBe(1);
+  });
+});
