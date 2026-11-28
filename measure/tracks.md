@@ -15,9 +15,9 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
   *Status: In progress.*
   *Link: [./tracks/true_crime_demo_20261128](./tracks/true_crime_demo_20261128/)*
 
-- [~] **Track: Export Audio Format** [created: 2026-11-28]
+- [x] **Track: Export Audio Format** [created: 2026-11-28] [completed: 2026-11-28]
   *Focus: Every storyboard export step writes one audio format (AAC, 48 kHz, stereo), so the stream-copy join never breaks the sound (Daniel, 2026-11-28: the YouTube recut is noise after 0:22).*
-  *Status: In progress.*
+  *Status: Complete. Every export step writes 48 kHz stereo in one codec; the export checks each step before the join. Sol accepted (round 2). The fixed recut went to the PM.*
   *Link: [./tracks/export_audio_format_20261128](./tracks/export_audio_format_20261128/)*
 
 - [ ] **Track: Script-First Recording** [created: 2026-11-28]

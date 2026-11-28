@@ -1,6 +1,6 @@
 # Plan: Export Audio Format
 
-**Status:** IN PROGRESS
+**Status:** COMPLETE (2026-11-28)
 **Created:** 2026-11-28
 **Spec:** [spec.md](./spec.md)
 
@@ -15,4 +15,6 @@
     Evidence: check exit 0 (1,899 tests), e2e PASS, UX gate PASS; logs `~/.cache/verbal-gate-out/audio-*.log`.
 - [x] Task: Sol acceptance 9a54a33
     Evidence: round 1 REJECT (AUD-01 Major: the check demanded AAC, so WebM/Opus exports failed), fixed in 9a54a33; round 2 ACCEPT WITH FIXES. Real-media probes PASS: mono and 5.1 AAC at 44.1 kHz, WebM Opus; 242 tests. AUD-02 (Minor: Opus timestamp warnings at WebM segment joins, audio intact) is tech debt.
-- [ ] Task: Export the YouTube recut again and hand it to the PM
+- [x] Task: Export the YouTube recut again and hand it to the PM
+    Evidence: `~/.cache/verbal-e2e-media/verbal-youtube-recut-redesign-2026-11-28-v2.mp4` (AAC 48 kHz stereo, 3,745 frames = plan, -16.6 LUFS). Stuck-pattern repeats in the first minute: 1,585 in v1, 8 in v2 (the gap silence). Sent to the PM to replace the Drive file (2026-11-28).
+    - [b] Drive file replaced and Daniel's Task noted. deferred:pm
