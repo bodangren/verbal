@@ -52,6 +52,10 @@ npm run e2e      # browser walkthrough (playwright-core + system Chrome; builds 
 
 `npm run check` replaces the old `make check` and is the required pre-commit validation.
 
+Tests (Vitest 5.1, PM 2026-11-29):
+- Red and Green inner loops: run `npx vitest run --changed HEAD~1` (or `npx vitest run --since-last-run`) while iterating.
+- Gates (phase checks, review, acceptance, the pre-push check): still run the full suite (`npm run check`).
+
 The repository also carries `pnpm-workspace.yaml`, so pnpm works if it is available; the npm workspace definition in `package.json` is the source of truth.
 
 ## Automation Supervisor
