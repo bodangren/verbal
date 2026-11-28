@@ -1,6 +1,11 @@
 import { roundSeconds } from "./time";
 import type { ProjectedWord, SequenceState, SourceWord } from "./types";
 
+/** Seconds as whole microseconds. */
+function micro(seconds: number): number {
+  return Math.round(seconds * 1_000_000);
+}
+
 /**
  * Projects the transcript view of a sequence state (spec D7).
  *
@@ -24,9 +29,13 @@ export function project(
 
   for (const item of state.items) {
     if (item.kind !== "clip" && item.kind !== "removed") continue;
+    // Membership in whole microseconds, doubled so a half-microsecond midpoint
+    // stays exact: a word belongs to [in, out) when 2·in <= start + end < 2·out.
+    const inDoubled = 2 * micro(item.inSeconds);
+    const outDoubled = 2 * micro(item.outSeconds);
     for (const word of sorted) {
-      const midpoint = (word.start + word.end) / 2;
-      if (midpoint < item.inSeconds || midpoint >= item.outSeconds) continue;
+      const midpointDoubled = micro(word.start) + micro(word.end);
+      if (midpointDoubled < inDoubled || midpointDoubled >= outDoubled) continue;
       view.push({
         key: `${word.id}@${item.id}`,
         wordId: word.id,

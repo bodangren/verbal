@@ -222,3 +222,20 @@ describe("project follows the same rules for Thai words", () => {
     expect(result[17]?.key).toBe("w17@b");
   });
 });
+
+describe("project decides membership in whole microseconds", () => {
+  it("keeps a word whose exact midpoint equals the clip start (S2-26)", () => {
+    // (1.11208 + 2.081778) / 2 is exactly 1.596929, but the float sum lands
+    // just below it, so a float comparison put the word in the removed range.
+    const word: SourceWord = { id: "b", text: "two", start: 1.11208, end: 2.081778 };
+    const state: SequenceState = {
+      sequenceId: "seq",
+      sourceId: "src",
+      sourceDurationSeconds: 3,
+      items: [removed("r", 0, 1.596929), clip("c", 1.596929, 3)],
+      paragraphBreaks: [],
+    };
+    const view = project(state, [word]);
+    expect(view.map((entry) => [entry.key, entry.state])).toEqual([["b@c", "kept"]]);
+  });
+});
