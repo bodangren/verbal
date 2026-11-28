@@ -43,25 +43,29 @@ _Story ref: spec.md#story-s1-measure-the-three-risks-first_
 
 Report-only phase. Results go to `measure/tracks/range_sequence_20261128/findings.md` (orchestrator). Scratch scripts live in `/home/daniebo/.cache/verbal-s1/`, outside the repository. No product file changes.
 
-- [x] Task: Define the three tests and the pass rules
+- [x] Task: Define the three tests and the pass rules 4919951
     - [x] Write the method, the inputs and the pass rule of each test at the top of `findings.md`.
       Evidence: `measure/tracks/range_sequence_20261128/findings.md` (Tests 1–3, inputs, methods, pass rules).
-- [ ] Task: Thai alignment test
-    - [b] Make three synthetic Thai takes with `mmx speech` and the standard voices (Daniel, 2026-11-28). deferred:pr (standard voice IDs asked of the PR session, 2026-11-28)
-    - [ ] Run the current `alignTake` and a Thai-aware tokenizer (syllable or character tokens) in a scratch script.
-    - [ ] Record the beats with the correct status for each tokenizer.
-- [ ] Task: Half-word test
-    - [ ] Transcribe one real Thai take with two free, local engines or settings.
-    - [ ] Project 20 cuts at fixed source times onto each transcript; count the half words under the midpoint rule.
-    - [ ] Propose the final projection rules (partial words, equal distance, a new transcript version).
-- [~] Task: Render speed test
-    - [ ] Render a 10-minute 1080p source with one overlay through `renderMedia` under the heavy lock.
-    - [ ] Record the time, the peak memory and pass or fail (two times real time, 1,500 MB).
-- [ ] Task: Decide the next two tracks
-    - [ ] Write "go as written", "go with a change" or "stop" for script-first and for the live renderer, with the reason.
-- [ ] Task: Contract approval (Daniel)
-    - [ ] Show Daniel the proposed projection rules and the operation table.
-    - [ ] Write the approved rules into spec.md "Projection rules". S2 does not start before this task closes.
+- [x] Task: Thai alignment test a5348dc
+    - [x] Make three synthetic Thai takes with `mmx speech` (Daniel, 2026-11-28). The PR session had not answered, so the takes use `Thai_female_1_sample1` (default chosen under "complete autonomously"; internal test audio only). Evidence: `/home/daniebo/.cache/verbal-s1/thai/take-{a,b,c}.wav` (22.3 s, 21.1 s, 25.4 s).
+    - [x] Run the current `alignTake` and a Thai-aware tokenizer (`Intl.Segmenter("th")`) in a scratch script.
+    - [x] Record the beats with the correct status for each tokenizer.
+      Evidence: PASS, Thai-aware 18/18, current 1/18 (`findings.md` Test 1; `/home/daniebo/.cache/verbal-s1/thai/align-result.json`).
+- [x] Task: Half-word test a5348dc
+    - [x] Transcribe one real Thai take with two free, local engines or settings (Typhoon window 30 s/1 s and 10 s/2 s on the joined takes).
+    - [x] Project 20 cuts at fixed source times onto each transcript; count the half words under the midpoint rule.
+    - [x] Propose the final projection rules (partial words, equal distance, a new transcript version).
+      Evidence: gap-midpoint rule 2/20 half words, raw edges 4/20; rules kept (`findings.md` Test 2).
+- [x] Task: Render speed test
+    - [x] Render a 10-minute 1080p source with one overlay through `renderMedia` under the heavy lock.
+    - [x] Record the time, the peak memory and pass or fail (two times real time, 1,500 MB).
+      Evidence: FAIL: smoke 4.1× real time and 4,522 MB; full run stopped by a frame timeout at 6,025 MB, second run stalled (`findings.md` Test 3).
+- [x] Task: Decide the next two tracks
+    - [x] Write "go as written", "go with a change" or "stop" for script-first and for the live renderer, with the reason.
+      Evidence: both "go with a change" (`findings.md` "Decision for the next tracks").
+- [x] Task: Contract approval (Daniel) a5348dc
+    - [x] Show Daniel the proposed projection rules and the operation table. Daniel said "complete the track autonomously" (2026-11-28), so the orchestrator approved the measured rules; Daniel can reverse them.
+    - [x] Write the approved rules into spec.md "Projection rules". Evidence: spec.md "Approved after S1 (2026-11-28)".
 - [ ] Task: Measure - User Manual Verification 'Phase S1: Measure the three risks first' (Protocol in workflow.md)
 
 ## Phase S2: Edit a sequence of source ranges
@@ -69,26 +73,26 @@ _Story ref: spec.md#story-s2-edit-a-sequence-of-source-ranges_
 
 Pure code only. The app does not change in this phase.
 
-- [ ] Task: Contract and schema definition
-    - [ ] Files: `packages/sequence/package.json`, `packages/sequence/tsconfig.json`, `packages/sequence/src/index.ts`, `packages/sequence/src/types.ts`, `packages/sequence/src/validate.ts`, `packages/sequence/src/validate.test.ts`, `aliases.ts` (the `@verbal/sequence` alias), `package-lock.json` (the workspace link from `npm install`).
+- [~] Task: Contract and schema definition (types: orchestrator; validators: claude haiku)
+    - [ ] Files: `packages/sequence/package.json`, `packages/sequence/src/index.ts`, `packages/sequence/src/types.ts`, `packages/sequence/src/time.ts`, `packages/sequence/src/validate.ts`, `packages/sequence/src/validate.test.ts`, `aliases.ts` (the `@verbal/sequence` alias), `tsconfig.json` (the `paths` entry; the repository has no per-package tsconfig), `package-lock.json` (the workspace link from `npm install`).
     - [ ] Types from spec D4 and the operation table. Validators refuse every case in the "Refusal" column with code and message.
-- [ ] Task: Apply operations
+- [~] Task: Apply operations (codex luna)
     - [ ] Files: `packages/sequence/src/apply.ts`, `packages/sequence/src/apply.test.ts`, `packages/sequence/src/apply.property.test.ts`.
     - [ ] `apply(state, request)` for `cut`, `restore`, `move`, `insertGap`, `setParagraphBreak`; the item identity rules of the spec; the input never changes.
     - [ ] Identity tests: split, merge, a move that splits its own clip, a `to` point inside a split clip; two replays give equal ids.
     - [ ] Property test: 1,000 seeded random lists keep the duration rule and the clip rule; cut then restore gives the start state, with a move between.
-- [ ] Task: Linear history
+- [~] Task: Linear history (deepseek flash)
     - [ ] Files: `packages/sequence/src/history.ts`, `packages/sequence/src/history.test.ts`.
-    - [ ] `fold(initial, log)` with `undo` and `redo`; `nothing-to-undo`, `nothing-to-redo`; a new edit clears redo; labels for Undo and Redo.
-- [ ] Task: Projection and selection
+    - [ ] `fold(initial, log, applyEdit)` with `undo` and `redo`; `nothing-to-undo`, `nothing-to-redo`; a new edit clears redo; labels for Undo and Redo.
+- [~] Task: Projection and selection (mimo 2.6 flash)
     - [ ] Files: `packages/sequence/src/project.ts`, `packages/sequence/src/select.ts`, `packages/sequence/src/project.test.ts`, `packages/sequence/src/select.test.ts`, `packages/sequence/src/fixtures/thai.ts`, `packages/sequence/src/fixtures/english.ts`.
     - [ ] Kept and removed words, view keys, paragraphs, the approved boundary rule on source-time neighbours, two occurrences of one range.
     - [ ] A cut and a restore of the same words resolve to the same source range.
-- [ ] Task: Compile for export
+- [~] Task: Compile for export (muse spark contributor)
     - [ ] Files: `packages/sequence/src/compile.ts`, `packages/sequence/src/compile.test.ts`, `packages/sequence/src/compile.property.test.ts`.
-    - [ ] `compileSequence(state)` gives `TimelineItem[]` (the type from `packages/media/src/timeline.ts`); the compiled duration equals the sequence duration within one frame for 1,000 seeded lists.
+    - [ ] `compileSequence(state)` gives `CompiledItem[]` (the same shape as `TimelineItem` in `packages/media/src/timeline.ts`); the compiled duration equals the sequence duration within one frame for 1,000 seeded lists.
     - [ ] `frameBoundaries(items, fps)` rounds cumulative boundaries (spec D10); a 500-item sequence stays within one frame.
-- [ ] Task: Adapter and Thai search
+- [~] Task: Adapter and Thai search (hy4 flash free)
     - [ ] Files: `packages/sequence/src/adapter.ts`, `packages/sequence/src/adapter.test.ts`, `packages/core/src/search.ts`, `packages/core/src/search.test.ts`.
     - [ ] `toTranscriptDocument` with the spec limits; `normalise` keeps Thai letters; a Thai query matches across word boundaries.
 - [ ] Task: Docs

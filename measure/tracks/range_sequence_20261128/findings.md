@@ -78,7 +78,17 @@
 
 **Pass rule:** the wall time is 20 minutes or less (two times real time), and the peak memory is under 1,500 MB.
 
-**Result:** pending.
+**Result (2026-11-28): FAIL on both limits.** Remotion 4.0.545, system Chrome, 12 CPU cores, 31 GB RAM.
+
+| Run | Frames | Result | Wall time | Peak memory (PSS, whole tree) |
+|---|---|---|---|---|
+| Smoke, 10 s of the same composition | 300 | Finished | 41.1 s render (7.3 frames/s, 4.1× real time) | 4,522 MB (17 processes) |
+| Full, 600 s, default settings (6 tabs, 30 s timeout) | 18,000 | Stopped: a frame fetch from the source passed the delayRender timeout at 19.4 s of video | 143 s | 6,025 MB |
+| Full, 600 s, 4 tabs, 120 s timeout | 18,000 | Stalled at 0% for 15 minutes at about 5% CPU; stopped by the orchestrator | — | — |
+
+- At the smoke rate, a 10-minute take needs about 41 minutes (4.1× real time). The limit is 20 minutes.
+- The memory is three to four times the 1,500 MB limit for a 10-second render.
+- Evidence: `/home/daniebo/.cache/verbal-s1/render/result-smoke.json`, `result-full.json`, `full-run.log`, `full-run2.log`.
 
 ---
 
@@ -86,5 +96,5 @@
 
 | Track | Result | Reason |
 |---|---|---|
-| Script-first recording | pending | Depends on Test 1. |
-| One live renderer | pending | Depends on Test 3. |
+| Script-first recording | **Go with a change** | Test 1 passes with `Intl.Segmenter("th")` (18/18). Changes: replace `normalizeToken` in `packages/takes/src/align.ts` with the Thai-aware tokenizer; normalise the repeat mark `ๆ` and join split tokens before matching (Take B b3 near miss); add a rule for a wrong number or name, which the coverage rule calls `good` (Take A b5). |
+| One live renderer | **Go with a change** | Test 3 fails: Remotion cannot be the export path for a full-length take on this machine (4.1× real time, 4.5–6 GB, timeouts). Change: use `@remotion/player` for the live preview only. Export stays on FFmpeg from `compileSequence`. Remotion renders only short overlay items (slides, title cards, captions) as separate clips that FFmpeg composites, which matches the current "Remotion emits frames; FFmpeg composites" rule in `AGENTS.md`. |
