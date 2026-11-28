@@ -91,7 +91,7 @@ History is linear. The state is the fold of the log with these undo and redo rul
 
 ## Database schema (`project.db`)
 
-`PRAGMA user_version = 1`, `journal_mode = WAL`, `foreign_keys = ON`. One writer per project (the existing per-project queue).
+`PRAGMA user_version = 2`, `journal_mode = WAL`, `foreign_keys = ON`. One writer per project (the existing per-project queue). Version 2 adds `operations.state_json` (2026-11-28, S3-12); `open` refuses a database whose version is not 2 with a clear message, because no real project of version 1 exists. A database that holds tables but has `user_version = 0` belongs to another program: `create` refuses it and never deletes it (S3-15).
 
 | Table | Columns and constraints |
 |---|---|
@@ -99,14 +99,14 @@ History is linear. The state is the fold of the log with these undo and redo rul
 | `sources` | `id` TEXT PK (`src_` + 12 hex of the hash), `content_hash` TEXT UNIQUE NOT NULL, `path` TEXT NOT NULL (project-relative for copies, absolute for links), `mode` TEXT CHECK IN ('copy','external'), `size_bytes` INTEGER, `mtime_ms` INTEGER, `duration_seconds` REAL CHECK > 0, `has_video` INTEGER, `has_audio` INTEGER, `created_at` TEXT. |
 | `transcripts` | `id` TEXT PK, `source_id` FK NOT NULL, `version` INTEGER ≥ 1, `engine` TEXT, `language` TEXT, `words_json` TEXT NOT NULL, `created_at` TEXT; UNIQUE(`source_id`, `version`). |
 | `sequences` | `id` TEXT PK, `source_id` FK UNIQUE NOT NULL, `revision` INTEGER ≥ 0, `state_json` TEXT NOT NULL, `updated_at` TEXT. |
-| `operations` | `seq` INTEGER PK AUTOINCREMENT, `sequence_id` FK NOT NULL, `revision` INTEGER NOT NULL (the revision after the operation), `op_id` TEXT UNIQUE NOT NULL, `kind` TEXT NOT NULL, `payload_json` TEXT NOT NULL, `target_seq` INTEGER NULL (for undo and redo), `label` TEXT, `created_at` TEXT; UNIQUE(`sequence_id`, `revision`). |
+| `operations` | `seq` INTEGER PK AUTOINCREMENT, `sequence_id` FK NOT NULL, `revision` INTEGER NOT NULL (the revision after the operation), `op_id` TEXT UNIQUE NOT NULL, `kind` TEXT NOT NULL, `payload_json` TEXT NOT NULL, `target_seq` INTEGER NULL (for undo and redo), `label` TEXT, `state_json` TEXT NOT NULL (the sequence state after the operation, so undo, redo and `stateAt` read one row), `created_at` TEXT; UNIQUE(`sequence_id`, `revision`). |
 | `freezes` | `id` TEXT PK, `sequence_id` FK, `revision` INTEGER, `fingerprint` TEXT, `cutlist_json` TEXT, `created_at` TEXT. |
 
 ## HTTP contract
 
 Both routes select the project with the `root` parameter, as the current routes do (`requireAbsolutePath`). The request body limit is 256 KB.
 
-- `GET /api/sequence?root=<abs>` → 200 `{sequenceId, sourceId, revision, items, paragraphBreaks, projection, transcriptVersion | null, undo: {label} | null, redo: {label} | null}`. A project with no active source gives 200 with `sequenceId: null`, `sourceId: null`, `revision: 0`, empty `items`, `paragraphBreaks` and `projection`, and null `undo` and `redo`. 404 when the folder has no project. 410 with code `old-project` and the old-version message for a folder with `project.json` only.
+- `GET /api/sequence?root=<abs>` → 200 `{sequenceId, sourceId, revision, items, paragraphBreaks, projection, transcriptVersion | null, undo: {label} | null, redo: {label} | null, sourceWarning: string | null}`. `sourceWarning` holds the D3 message for the view's own source (`view.sourceId`) when a linked file is missing or changed; `openProject` does not run the check. A project with no active source gives 200 with `sequenceId: null`, `sourceId: null`, `revision: 0`, empty `items`, `paragraphBreaks` and `projection`, and null `undo` and `redo`. 404 when the folder has no project. 410 with code `old-project` and the old-version message for a folder with `project.json` only.
 - `POST /api/sequence/ops` with body `{root, opId, sequenceId, expectedRevision, op}` → 200 with the GET shape, plus `replayed: true` for a known `opId`. 409 `{code: "stale-revision", revision}`. 422 `{code, message}` with the codes in the operation table, or `no-source` when the project has no active source. 410 as above.
 - `PUT /api/transcript` is deleted in S3. `GET /api/transcript` is deleted when its last caller moves to `GET /api/sequence` (S5).
 

@@ -69,7 +69,7 @@ Report-only phase. Results go to `measure/tracks/range_sequence_20261128/finding
 - [x] Task: Measure - User Manual Verification 'Phase S1: Measure the three risks first' (Protocol in workflow.md) 2af444b
       Evidence: checkpoint 2af444b with a git note; manual check by the orchestrator under "complete autonomously".
 
-## Phase S2: Edit a sequence of source ranges
+## Phase S2: Edit a sequence of source ranges [checkpoint: 41c7e94]
 _Story ref: spec.md#story-s2-edit-a-sequence-of-source-ranges_
 
 Pure code only. The app does not change in this phase.
@@ -105,10 +105,13 @@ Pure code only. The app does not change in this phase.
 - [x] Task: Docs 8926d0b
     - [x] JSDoc on each export. Orchestrator: add `packages/sequence` to `measure/tech-stack.md`.
       Evidence: `measure/tech-stack.md` "Package Layout". S2 gate: `vitest run packages/sequence packages/core/src/search` 210/210, `tsc --noEmit` clean, `eslint` clean.
-- [~] Task: Measure - User Manual Verification 'Phase S2: Edit a sequence of source ranges' (Protocol in workflow.md)
+- [x] Task: Measure - User Manual Verification 'Phase S2: Edit a sequence of source ranges' (Protocol in workflow.md) 41c7e94
+    - [x] Sol rounds 6 and 7: normalisation accepted (S2-21 to S2-25); S2-26 float membership fixed 4fd593a; round 7 ACCEPT WITH FIXES; Minors S2-27 (half-microsecond tie) and S2-28 (gap sum) fixed ec6cda1. Checkpoint 41c7e94 with a git note.
     - [x] Sol acceptance review of S2, round 1 (report-only): REJECT, 3 Blockers, 10 Majors, 3 Minors (S2-01 to S2-16); probes in `/home/daniebo/.cache/verbal-review-s2/probe.test.ts`.
     - [x] Fix S2-01 to S2-16, round 1. Code fixes f74814c (S2-03 to S2-11, S2-13, S2-14, S2-16); restore with ranges 50c6ae0 (found by codex luna's round-trip tests, S2-12, S2-15).
     - [x] Sol acceptance review of S2, round 2: REJECT. Fixed: S2-04 to S2-14, S2-16. Open: S2-02, S2-03, S2-15; new S2-17 (restore order after a move), S2-18 (one occurrence of a repeated range).
+    - [x] Sol round 5: S2-21, S2-22 fixed (fd782d1); new S2-23 to S2-25 in the group code. Decision: normalise words when a transcript version is stored and delete the group code (spec "Word boundaries for overlapping words"); codex luna started `words.ts` and self-reported FAIL (second incomplete task; luna gets only small tasks now); deepseek flash (15% share) completes it and simplifies select.ts; the orchestrator adds the store call. Muse spark contributor is at 30% of worker tokens after the redesign: it finishes S5 and then gets no new task until its share drops.
+    - [x] Sol rounds 3 and 4: round 3 left S2-02, S2-03 open and found S2-19, S2-20 (fixed ea91c8e); round 4 confirms those fixed and finds S2-21 (a group across items gives empty targets) and S2-22 (group expansion takes other occurrences); muse spark contributor fixing.
     - [x] Redesign 18e3550 (decision 2026-11-28; `packages/sequence` 265/265, 315 with store and search): a cut leaves a removed-range marker in place and restore turns it back into a clip (spec D4, D4a, `cut`/`restore` rows). This makes restore the exact inverse of a cut and closes S2-02, S2-17, S2-18; S2-03 gets integer-microsecond bounds; S2-15 gets a redo test (muse spark contributor; deepseek flash is at 26% of worker tokens and gets no new task for now). Spec decisions: round trip is word-level plus compiled-timeline equality (S2-01, S2-02); EPSILON is half a microsecond (S2-05, S2-09); paragraph marks in source order (S2-08); overlapping-word boundaries (S2-03); `opId` is a UUID (S2-14). Fixes: apply and validate (claude haiku), projection and selection (mimo 2.6 flash), compile (muse spark), adapter (hy4 flash free), round-trip and history integration tests S2-12 and S2-15 (codex luna, after the others).
 
 ## Phase S3: Keep every edit in one project database
@@ -145,7 +148,11 @@ The migration window opens in this phase. The first two tasks only add code. Tas
     - [x] Files: `apps/web/server/project-sources.ts` and its test (`registerProjectMedia`: hash first, reuse or link/copy to `assets/sources/<hash>.<ext>`, probe with `@verbal/media`, `ProjectDb.addSource`), `apps/web/server/media-api.ts`, `apps/web/server/capture-api.ts`, `apps/web/server/take-api.ts`, `apps/web/pages/api/assembly.ts`, `packages/media/src/import.ts`, and their tests.
       Evidence: deepseek flash, 74 tests; orchestrator change: `importMedia` compares sizes, then streamed SHA-256, instead of reading both files into memory; orchestrator rewrote `apps/web/server/e2e.test.ts` for the store (real FFmpeg export of a compiled sequence). `npm run check` exit 0 at 3b26955 (190 test files, 1,814 tests, typecheck, lint, build).
 - [~] Task: Measure - User Manual Verification 'Phase S3: Keep every edit in one project database' (Protocol in workflow.md)
-    - [~] GLM 5.4 acceptance review of S3 (report-only), first use of the new review model.
+    - [x] GLM 5.4 acceptance review of S3 (report-only): ACCEPT WITH FIXES, 3 Majors (S3-01 body limit bypassed by vinext's pre-parsed body, S3-02 import still copies to `assets/<name>` and hard-links, S3-03 one bad project.db fails the folder listing), 11 Minors; probes in `/home/daniebo/.cache/verbal-review-s3/`.
+    - [x] Fixes committed: 80d307f (S3-01, S3-10, caption), f7d0324 (S3-02, S3-08; orchestrator change: the result is the stored source row), 55d6612 (S3-03 to S3-07, S3-11 to S3-14; orchestrator: `addTranscriptVersion` normalises words). Store, server and browser suites 942/942.
+    - [x] GLM 5.4 S3 review, round 2: ACCEPT WITH FIXES. S3-01 to S3-08, S3-10 to S3-14 fixed; S3-09 deferred to S5; new S3-15 (create erased a foreign database with user_version 0), S3-16 to S3-19 (raw error on a non-database file; schema version for `state_json`; copy before the hash lookup; a truncated copy at the final path is trusted). Spec updated (schema version 2, `state_json`, `sourceWarning`).
+    - [~] Fix S3-15 to S3-17 and `sourceWarning` by `view.sourceId` (GLM 5.3 Flash); S3-18, S3-19 (mimo 2.6 flash). Note for S7 tech debt: capture and assembly outputs stay in `assets/` after registration, so each is a second full copy on disk.
+    - [x] Fix S3-01 to S3-14 (assignment): import and sources S3-02, S3-08 (mimo 2.6 flash); body limit, batch skip, walkthrough caption S3-01, S3-10 (claude haiku); store, lifecycle and listing S3-03 to S3-07, S3-11 to S3-14 (GLM 5.3 Flash, after its S4 task, which edits the same files). S3-09 (delete `saveTranscript` and `PUT /api/transcript`) moves to S5: it needs the editor on operations; the migration window accepts the 410 until then.
 
 ## Phase S4: Transcribe again and change media without losing the cut
 _Story ref: spec.md#story-s4-transcribe-again-and-change-media-without-losing-the-cut_
@@ -157,7 +164,8 @@ _Story ref: spec.md#story-s4-transcribe-again-and-change-media-without-losing-th
 - [ ] Task: Media changes create sources (moved into S3 as Switch group E; this task keeps only the S4 tests below)
     - [ ] Files: `apps/web/server/media-api.ts`, `apps/web/server/media-api.test.ts`, `apps/web/server/capture-api.ts`, `apps/web/server/capture-api.test.ts`, `apps/web/server/take-api.ts`, `apps/web/server/take-api.test.ts`, `apps/web/server/take-store.ts`, `apps/web/server/take-store.test.ts`, `apps/web/pages/api/assembly.ts`, `apps/web/server/assembly-route.test.ts`, `packages/media/src/import.ts`, `packages/media/src/import.test.ts`.
     - [ ] Each media change calls `addSource` (spec D2a: hash first, reuse or copy, never replace); `activeSourceId` moves. A repeated import reuses its source. Take files stay in the take store.
-- [ ] Task: Linked-source check and media revision removal
+- [x] Task: Linked-source check and media revision removal (GLM 5.3 Flash) 0fe730a
+      Evidence: `checkLinkedSource` (size and rounded mtime; missing file has its own message); plain and storyboard export refuse 409 `source-changed` before a job; `GET /api/sequence` carries `sourceWarning`; seven media-revision symbols deleted with no caller left; 328 targeted tests, `tsc` and `eslint` clean.
     - [ ] Files: `packages/core/src/project-db.ts`, `packages/core/src/project-db.test.ts`, `packages/core/src/project.ts`, `packages/core/src/transcript.ts`, `apps/web/pages/api/export.ts`, `apps/web/pages/api/transcript.ts`, `apps/web/server/storyboard-api.ts`, `apps/web/server/transcribe-service.ts`.
     - [ ] The D3 check with its message. Delete `computeMediaRevision`, `mediaRevisionMismatch` and the `mediaRevision` field; the content hash replaces them.
 - [ ] Task: Measure - User Manual Verification 'Phase S4: Transcribe again and change media without losing the cut' (Protocol in workflow.md)
@@ -165,7 +173,7 @@ _Story ref: spec.md#story-s4-transcribe-again-and-change-media-without-losing-th
 ## Phase S5: Edit the transcript through operations
 _Story ref: spec.md#story-s5-edit-the-transcript-through-operations_
 
-- [ ] Task: Client hook
+- [~] Task: Client hook (muse spark contributor, with the editor task: `useSequence` keeps the old controller's index-based shape, so EditWorkspace and TranscriptEditor change little)
     - [ ] Files: `apps/web/hooks/use-sequence.ts`, `apps/web/hooks/use-sequence.test.tsx`, `apps/web/lib/api-client.ts`.
     - [ ] `useSequence(root)`: projection, revision, save state, `send(intent)`; a queue of intents (kind and view keys); each intent resolves against the newest acknowledged state just before its send; a dropped intent is named; reload and a named message on 409 and 422.
 - [ ] Task: Editor and workspace on the hook
