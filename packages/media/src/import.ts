@@ -26,6 +26,14 @@ export interface ImportFileSystem {
   copyFile(from: string, to: string, exclusive?: boolean): Promise<void>;
   /** SHA-256 of a file, read as a stream so a large video never sits in memory. */
   sha256(path: string): Promise<string>;
+  /** Size of a file in bytes, or null when the file does not exist. */
+  size(path: string): Promise<number | null>;
+  /** Removes a file. A missing file is fine. */
+  remove(path: string): Promise<void>;
+  /** Renames a file over an existing destination. */
+  rename(from: string, to: string): Promise<void>;
+  /** Flushes a file's bytes to disk before it is renamed into place. */
+  sync(path: string): Promise<void>;
 }
 
 export type ImportMode = "copy" | "reference";
@@ -49,6 +57,31 @@ export const nodeImportFileSystem: ImportFileSystem = {
         .on("end", () => resolve(hash.digest("hex")));
     });
   },
+
+  async size(path: string): Promise<number | null> {
+    try {
+      return (await nodeFs.stat(path)).size;
+    } catch {
+      return null;
+    }
+  },
+
+  async remove(path: string): Promise<void> {
+    await nodeFs.rm(path, { force: true });
+  },
+
+  async rename(from: string, to: string): Promise<void> {
+    await nodeFs.rename(from, to);
+  },
+
+  async sync(path: string): Promise<void> {
+    const handle = await nodeFs.open(path, "r+");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  },
 };
 
 export type ImportRequest = {
@@ -57,6 +90,8 @@ export type ImportRequest = {
   projectRoot: string;
   /** Overrides the destination file name; must not contain a path. */
   fileName?: string;
+  /** A SHA-256 the caller already computed, so the import does not hash the file again. */
+  contentHash?: string;
 };
 
 export type ImportResult =
@@ -85,13 +120,21 @@ function isErrno(error: unknown, code: string): boolean {
   );
 }
 
+function errno(code: string, message: string): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
+}
+
 /**
  * Brings a media file into a project (spec D2a).
  *
- * `copy` hashes the original file first, then places it once at
- * `assets/sources/<hash><ext>` with an exclusive copy. The name is the hash,
- * so an existing destination already holds these bytes and is reused: a
- * repeated import copies nothing, and two different files with the same name
+ * `copy` hashes the original file first, then writes it to a `.part` name
+ * beside its content-addressed path, flushes it, and renames it into place.
+ * An interrupted copy therefore never sits at the final name: a destination
+ * that exists must match the original's size, and a short one is replaced.
+ * A stale `.part` is removed before the copy. The name is the hash, so a
+ * complete destination is reused and two different files with the same name
  * become two sources. No hard link is made, so the stored bytes never share
  * an inode with the user's file. `reference` leaves the file where it is and
  * returns an absolute external path, so large footage does not get duplicated.
@@ -112,20 +155,34 @@ export async function importMedia(
 
   const fileName = safeFileName(request.fileName ?? path.basename(request.sourcePath));
   const source = path.resolve(request.sourcePath);
-  const hash = await fs.sha256(source);
+  const hash = request.contentHash ?? (await fs.sha256(source));
+  const sourceSize = await fs.size(source);
+  if (sourceSize === null) {
+    throw errno("ENOENT", `no such file: ${source}`);
+  }
+
   const stored = `${hash}${path.extname(fileName)}`;
   const paths = projectPaths(request.projectRoot);
   const destination = path.join(paths.assets, "sources", stored);
   const assetPath = path.posix.join("assets", "sources", stored);
+  const part = `${destination}.part`;
 
   await fs.mkdir(path.join(paths.assets, "sources"));
 
-  try {
-    await fs.copyFile(source, destination, true);
-  } catch (error) {
-    if (!isErrno(error, "EEXIST")) {
-      throw error;
+  // A destination of the same size already holds these bytes; a short one is
+  // the remains of an interrupted copy and must be replaced.
+  const currentSize = await fs.size(destination);
+  if (currentSize !== sourceSize) {
+    await fs.remove(part);
+    try {
+      await fs.copyFile(source, part, true);
+    } catch (error) {
+      // Another writer is placing these same bytes; its rename completes them.
+      if (!isErrno(error, "EEXIST")) throw error;
+      return { mode: "copy", assetPath, absolutePath: destination, hash };
     }
+    await fs.sync(part);
+    await fs.rename(part, destination);
   }
 
   return { mode: "copy", assetPath, absolutePath: destination, hash };

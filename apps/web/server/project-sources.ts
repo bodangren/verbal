@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
 import { createReadStream } from "node:fs";
-import { copyFile, mkdir, rm, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { ProjectError } from "@verbal/core";
 import { ProjectDb, type SourceRow } from "@verbal/core/project-db";
-import { probeMedia, runCommand, type MediaInfo } from "@verbal/media";
+import { importMedia, nodeImportFileSystem, probeMedia, runCommand, type MediaInfo } from "@verbal/media";
 import { withProjectLock } from "./project-lock";
 
 /** The summary of one media file that a source stores. */
@@ -50,15 +49,6 @@ function hashFile(filePath: string): Promise<string> {
   });
 }
 
-function isErrno(error: unknown, code: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === code
-  );
-}
-
 async function fileExists(filePath: string): Promise<boolean> {
   try {
     await stat(filePath);
@@ -69,19 +59,20 @@ async function fileExists(filePath: string): Promise<boolean> {
 }
 
 /**
- * Copies the bytes to their content-addressed path once (spec D2a).
+ * Reads the stored source for a content hash, or null when the store does
+ * not hold those bytes (spec D2a).
  *
- * An exclusive copy never overwrites: the destination name is the hash, so an
- * existing file already holds these bytes. No hard link is made, so the stored
- * source never shares an inode with the user's file.
+ * The store names a source `src_` plus the first 12 hex digits of its hash,
+ * so the id is derived and the full hash is verified. A hash stored under
+ * another id shape reads as unknown and the caller follows the normal import
+ * path, which reuses the same content-addressed file.
  */
-async function placeCopy(sourcePath: string, destination: string): Promise<void> {
-  await mkdir(path.dirname(destination), { recursive: true });
-
+export function findSourceByHash(root: string, contentHash: string): SourceRow | null {
+  const db = ProjectDb.open(root);
   try {
-    await copyFile(sourcePath, destination, constants.COPYFILE_EXCL);
-  } catch (error) {
-    if (!isErrno(error, "EEXIST")) throw error;
+    return db.sourceByHash(contentHash);
+  } finally {
+    db.close();
   }
 }
 
@@ -103,11 +94,12 @@ async function probeWithFfprobe(filePath: string): Promise<MediaProbeResult> {
  *
  * The store's hash lookup runs first: a hash it already knows reuses its
  * source and sequence and places no copy. Only a new hash gains a copy at
- * `assets/sources/<hash><ext>`. When the bytes already sit at that path (the
- * import placed them) but the store keeps an external source, the file names
- * nobody and is removed. The result is the stored row, so a reused source
- * reports the mode and path it was created with. The caller passes
- * `locked: true` when it already holds `withProjectLock` for the root.
+ * `assets/sources/<hash><ext>`, written by `importMedia` through its
+ * `.part` name and rename. When the bytes already sit at that path, the
+ * import placed them and nothing more is written. The result is the stored
+ * row, so a reused source reports the mode and path it was created with.
+ * The caller passes `locked: true` when it already holds `withProjectLock`
+ * for the root.
  */
 export async function registerProjectMedia(
   root: string,
@@ -156,21 +148,20 @@ export async function registerProjectMedia(
       );
 
       if (options.mode === "copy") {
-        if (path.resolve(media) === destination) {
-          if (outcome.source.mode === "external") {
-            await rm(destination, { force: true });
-          }
-        } else if (
+        const alreadyPlaced = path.resolve(media) === destination;
+        const needsCopy =
           !outcome.reused ||
-          (outcome.source.mode === "copy" && !(await fileExists(destination)))
-        ) {
-          await placeCopy(media, destination);
+          (outcome.source.mode === "copy" && !(await fileExists(destination)));
+        if (!alreadyPlaced && needsCopy) {
+          await importMedia(nodeImportFileSystem, {
+            mode: "copy",
+            sourcePath: media,
+            projectRoot: root,
+            contentHash,
+          });
         }
       }
 
-      // Report the stored row: a reused source keeps the mode and path it was
-      // created with, so the caller never sees a "copy" pointing outside the
-      // project.
       return outcome;
     } finally {
       db.close();

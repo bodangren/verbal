@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -220,5 +221,43 @@ describe("registerProjectMedia", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("replaces a truncated stored file with the full original", async () => {
+    const project = setup();
+    const bytes = "The quick brown fox jumps over the lazy dog 0123456789abc";
+    const source = writeMedia(project.root, "in.mp4", bytes);
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    const stored = path.join(sourcesDirectory(project.root), `${hash}.mp4`);
+    mkdirSync(path.dirname(stored), { recursive: true });
+    writeFileSync(stored, bytes.slice(0, 8));
+
+    const result = await registerProjectMedia(project.root, source, {
+      mode: "copy",
+      probe: async () => probeResult(),
+    });
+
+    expect(result.source.path).toBe(`assets/sources/${hash}.mp4`);
+    expect(statSync(stored).size).toBe(Buffer.byteLength(bytes));
+    expect(readFileSync(stored, "utf8")).toBe(bytes);
+  });
+
+  it("removes a leftover .part so it does not block a registration", async () => {
+    const project = setup();
+    const bytes = "complete bytes for the part test";
+    const source = writeMedia(project.root, "in.mp4", bytes);
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    const stored = path.join(sourcesDirectory(project.root), `${hash}.mp4`);
+    mkdirSync(path.dirname(stored), { recursive: true });
+    const part = `${stored}.part`;
+    writeFileSync(part, "stale partial");
+
+    await registerProjectMedia(project.root, source, {
+      mode: "copy",
+      probe: async () => probeResult(),
+    });
+
+    expect(readFileSync(stored, "utf8")).toBe(bytes);
+    expect(existsSync(part)).toBe(false);
   });
 });

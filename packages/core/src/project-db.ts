@@ -538,6 +538,12 @@ export class ProjectDb {
     return row ? mapSourceRow(row) : null;
   }
 
+  /** Reads the source with this content hash (the UNIQUE column), or null. */
+  sourceByHash(contentHash: string): SourceRow | null {
+    const row = this.statement("SELECT * FROM sources WHERE content_hash = ?").get(contentHash);
+    return row ? mapSourceRow(row) : null;
+  }
+
   /** Reads the active source, or null. */
   activeSource(): SourceRow | null {
     const activeId = this.project().activeSourceId;

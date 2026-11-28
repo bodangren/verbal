@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   nodeFileSystem,
   openProject,
@@ -15,7 +16,12 @@ import {
 } from "@verbal/media";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
-import { registerProjectMedia, summariseMediaInfo } from "./project-sources";
+import {
+  findSourceByHash,
+  registerProjectMedia,
+  summariseMediaInfo,
+  type MediaProbeResult,
+} from "./project-sources";
 import { asRecord, requireAbsolutePath } from "./validation";
 
 /** Dependencies of the probing and import endpoints. */
@@ -25,7 +31,7 @@ export type MediaApiDeps = {
   probe: (path: string) => Promise<MediaInfo>;
   importMedia: (
     fs: ImportFileSystem,
-    request: { mode: ImportMode; sourcePath: string; projectRoot: string },
+    request: { mode: ImportMode; sourcePath: string; projectRoot: string; contentHash?: string },
   ) => Promise<ImportResult>;
 };
 
@@ -38,6 +44,9 @@ export function createMediaApi(overrides: Partial<MediaApiDeps> = {}) {
     importMedia: (fs, request) => importMediaIntoProject(fs, request),
     ...overrides,
   };
+
+  const probeSummary = async (file: string): Promise<MediaProbeResult> =>
+    summariseMediaInfo(await deps.probe(file));
 
   return {
     async probe(input: unknown): Promise<ApiResponse> {
@@ -56,17 +65,48 @@ export function createMediaApi(overrides: Partial<MediaApiDeps> = {}) {
         const sourcePath = requireAbsolutePath(body.sourcePath, "sourcePath");
         const mode: ImportMode = body.mode === "reference" ? "reference" : "copy";
 
-        // Fail fast before the copy touches the disk of a folder with no project.
+        // Fail fast before any copy touches the disk of a folder with no project.
         await openProject(deps.fs, projectRoot);
-        const result = await deps.importMedia(deps.importFs, { mode, sourcePath, projectRoot });
 
-        const mediaPath = result.mode === "copy" ? result.absolutePath : result.externalPath;
-        await registerProjectMedia(projectRoot, mediaPath, {
-          mode: result.mode === "copy" ? "copy" : "external",
-          probe: async (file) => summariseMediaInfo(await deps.probe(file)),
-          // The import hashed the original; the store must not hash it again.
-          contentHash: result.mode === "copy" ? result.hash : undefined,
-        });
+        let result: ImportResult;
+        if (mode === "copy") {
+          // Hash the original first and ask the store (S3-18): bytes the
+          // store already holds are never copied.
+          const hash = await deps.importFs.sha256(sourcePath);
+          const known = findSourceByHash(projectRoot, hash);
+          if (known !== null) {
+            await registerProjectMedia(projectRoot, sourcePath, {
+              mode: "copy",
+              probe: probeSummary,
+              contentHash: hash,
+            });
+            result = {
+              mode: "copy",
+              assetPath: known.path,
+              absolutePath: known.mode === "copy" ? path.join(projectRoot, known.path) : known.path,
+              hash,
+            };
+          } else {
+            result = await deps.importMedia(deps.importFs, {
+              mode,
+              sourcePath,
+              projectRoot,
+              contentHash: hash,
+            });
+            await registerProjectMedia(
+              projectRoot,
+              result.mode === "copy" ? result.absolutePath : result.externalPath,
+              { mode: "copy", probe: probeSummary, contentHash: hash },
+            );
+          }
+        } else {
+          result = await deps.importMedia(deps.importFs, { mode, sourcePath, projectRoot });
+          await registerProjectMedia(
+            projectRoot,
+            result.mode === "reference" ? result.externalPath : result.absolutePath,
+            { mode: "external", probe: probeSummary },
+          );
+        }
 
         const project = await openProject(deps.fs, projectRoot);
         return { status: 200, body: { project, import: result } };

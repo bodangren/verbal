@@ -290,6 +290,8 @@ describe("ProjectDb.addSource", () => {
       expect(again.sequenceId).toBe(first.sequenceId);
       expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM sources"))).toBe(1);
       expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM sequences"))).toBe(1);
+      expect(db.sourceByHash(first.source.contentHash)).toEqual(first.source);
+      expect(db.sourceByHash("0".repeat(64))).toBeNull();
     } finally {
       db.close();
     }
