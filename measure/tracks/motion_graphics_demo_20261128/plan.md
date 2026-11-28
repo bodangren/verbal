@@ -18,4 +18,4 @@
     - [x] Export through the app; check video and audio streams and the planned duration within one frame.
       Evidence: `/home/daniebo/.cache/verbal-e2e-media/verbal-motion-graphics-demo-2026-11-28.mp4`, 46.033 s, H.264 1280x720 30 fps, 1,381 frames = plan; AAC 46.054 s; 9 scenes (2 brand cards, 3 talk, 2 inset slides incl. a 3-bullet list, 1 full-frame quote slide, 1 image card). Stills in `mg-demo-stills/`. Limits: the footage is a third-party TV news clip (ABS-CBN), mostly Tagalog — local test only; slide text is an English paraphrase; the image scene uses a store-format file (no upload route yet).
     - [x] Send the PM the file path for the Drive upload and Daniel's Task (sent 2026-11-28).
-    - [b] Drive link on Daniel's Task. deferred:pm
+    - [x] Drive link on Daniel's Task: video https://drive.google.com/file/d/1aUwRsk7h2TYo-ZdwE5wcabLQ5FpAAJhv/view, stills folder 1Hq2Uf8mzc1SO3hmqxaoXJHVQ4kZXWJH2, Task "Watch: Verbal motion graphics demo (2026-11-28)" (PM, 2026-11-28).
