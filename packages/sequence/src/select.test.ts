@@ -152,20 +152,68 @@ describe("word boundaries for overlapping words (S2-03)", () => {
     expect(boundaryAfter(words, 0, 10)).toBe(1.000001);
   });
 
-  it("uses one microsecond past the floored maximum when midpoints cross", () => {
+  it("keeps nearly aligned overlapping midpoints in separate groups", () => {
     const words: SourceWord[] = [
-      { id: "a", text: "one", start: 1, end: 2 },
-      { id: "b", text: "two", start: 1.2, end: 1.7 },
+      { id: "a", text: "one", start: 0, end: 2.000001 },
+      { id: "b", text: "two", start: 0.1, end: 1.900003 },
     ];
-    expect(boundaryAfter(words, 0, 10)).toBe(1.500001);
+    const state = makeState([clip("a", 0, 10)]);
+    const view = project(state, words);
+    const target = asTargets(resolveCut(state, view, words, ["b@a"]))[0];
+    if (!target || !("inSeconds" in target)) throw new Error("expected a ranged target");
+    expect(target.inSeconds).toBeGreaterThan(1.0000005);
+    const cut = apply(state, { kind: "cut", targets: [target!] }, "cut");
+    if (!cut.ok) throw new Error(cut.message);
+    const after = project(cut.state, words);
+    expect(after.find((word) => word.wordId === "a")?.state).toBe("kept");
+    expect(after.find((word) => word.wordId === "b")?.state).toBe("removed");
   });
 
-  it("uses one microsecond past the midpoint when midpoints are equal", () => {
-    const words: SourceWord[] = [
-      { id: "a", text: "one", start: 1, end: 2 },
-      { id: "b", text: "two", start: 1, end: 2 },
-    ];
-    expect(boundaryAfter(words, 0, 10)).toBe(1.500001);
+  it("cuts and restores nested words together when the first is selected", () => {
+    for (const text of [["one", "two"], ["สวัสดี", "ครับ"]]) {
+      const words: SourceWord[] = [
+        { id: "a", text: text[0]!, start: 0, end: 4 },
+        { id: "b", text: text[1]!, start: 1, end: 1.5 },
+      ];
+      const state = makeState([clip("a", 0, 10)]);
+      const cut = apply(state, { kind: "cut", targets: asTargets(resolveCut(state, project(state, words), words, ["a@a"])) }, "cut");
+      if (!cut.ok) throw new Error(cut.message);
+      const after = project(cut.state, words);
+      expect(after.filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["a", "b"]);
+      const removedId = after[0]!.itemId!;
+      const restore = resolveRestoreKeys(cut.state, after, words, [`a@${removedId}`, `b@${removedId}`]);
+      expect("targets" in restore).toBe(true);
+      if (!("targets" in restore)) continue;
+      const restored = apply(cut.state, { kind: "restore", targets: restore.targets }, "rs");
+      if (!restored.ok) throw new Error(restored.message);
+      expect(project(restored.state, words).every((word) => word.state === "kept")).toBe(true);
+    }
+  });
+
+  it("cuts nested words together when the second is selected", () => {
+    for (const text of [["one", "two"], ["สวัสดี", "ครับ"]]) {
+      const words: SourceWord[] = [
+        { id: "a", text: text[0]!, start: 0, end: 4 },
+        { id: "b", text: text[1]!, start: 1, end: 1.5 },
+      ];
+      const state = makeState([clip("a", 0, 10)]);
+      const cut = apply(state, { kind: "cut", targets: asTargets(resolveCut(state, project(state, words), words, ["b@a"])) }, "cut");
+      if (!cut.ok) throw new Error(cut.message);
+      expect(project(cut.state, words).filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["a", "b"]);
+    }
+  });
+
+  it("cuts equal-midpoint words together when the second is selected", () => {
+    for (const text of [["one", "two"], ["สวัสดี", "ครับ"]]) {
+      const words: SourceWord[] = [
+        { id: "a", text: text[0]!, start: 1, end: 2 },
+        { id: "b", text: text[1]!, start: 1, end: 2 },
+      ];
+      const state = makeState([clip("a", 0, 10)]);
+      const cut = apply(state, { kind: "cut", targets: asTargets(resolveCut(state, project(state, words), words, ["b@a"])) }, "cut");
+      if (!cut.ok) throw new Error(cut.message);
+      expect(project(cut.state, words).filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["a", "b"]);
+    }
   });
 
   it("cuts and restores crossed words together", () => {
@@ -176,7 +224,7 @@ describe("word boundaries for overlapping words (S2-03)", () => {
     const state = makeState([clip("a", 0.95, 12.5)]);
     const view = project(state, words);
     const target = asTargets(resolveCut(state, view, words, ["a@a"]))[0];
-    expect(target).toEqual({ itemId: "a", inSeconds: 0.95, outSeconds: 1.500001 });
+    expect(target).toEqual({ itemId: "a", inSeconds: 0.95, outSeconds: 2.05 });
     const cut = apply(state, { kind: "cut", targets: [target!] }, "cut");
     if (!cut.ok) throw new Error(cut.message);
     const removedId = cut.state.items.find((item) => item.kind === "removed")!.id;
@@ -184,6 +232,10 @@ describe("word boundaries for overlapping words (S2-03)", () => {
     expect(after.filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["a", "b"]);
     const restore = resolveRestoreKeys(cut.state, after, words, [`a@${removedId}`, `b@${removedId}`]);
     expect("targets" in restore).toBe(true);
+    if (!("targets" in restore)) return;
+    const restored = apply(cut.state, { kind: "restore", targets: restore.targets }, "rs");
+    if (!restored.ok) throw new Error(restored.message);
+    expect(project(restored.state, words).every((word) => word.state === "kept")).toBe(true);
   });
 
   it("places the English boundary after the first midpoint", () => {

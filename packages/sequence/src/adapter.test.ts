@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { searchTranscript, validateTranscript } from "@verbal/core";
 
 import { toTranscriptDocument } from "./adapter";
+import { apply, createSequence } from "./apply";
 import { THAI_DURATION_SECONDS, THAI_WORDS } from "./fixtures/thai";
 import { project } from "./project";
 import type { Clip, Gap, ProjectedWord, Removed, SequenceItem, SequenceState, SourceWord } from "./types";
@@ -64,6 +65,31 @@ const state = (items: SequenceItem[]): SequenceState => ({
 });
 
 describe("toTranscriptDocument", () => {
+  it("assigns unique ids when a cut removes a repeated occurrence", () => {
+    const initial = createSequence("seq_1", "src_1", 2);
+    const duplicated: SequenceState = {
+      ...initial,
+      items: [
+        { kind: "clip", id: "c1", inSeconds: 0, outSeconds: 2 },
+        { kind: "clip", id: "c2", inSeconds: 0, outSeconds: 2 },
+      ],
+    };
+    const cut = apply(
+      duplicated,
+      { kind: "cut", targets: [{ itemId: "c2", inSeconds: 0, outSeconds: 2 }] },
+      "cut",
+    );
+    expect(cut.ok).toBe(true);
+    if (!cut.ok) return;
+
+    const projection = project(cut.state, [word("w1", "first", 0, 1), word("w2", "second", 1, 2)]);
+    const { document } = toTranscriptDocument(cut.state, projection);
+
+    expect(document.words.map((entry) => entry.id)).toEqual(["w1", "w2", "w1#2", "w2#2"]);
+    expect(document.removedWordIds).toEqual(["w1#2", "w2#2"]);
+    expect(() => validateTranscript(document)).not.toThrow();
+  });
+
   it("keeps view order and lists removed words by id", () => {
     const projection = [
       kept(word("w1", "สวัสดี", 0, 0.5), "c1", true),

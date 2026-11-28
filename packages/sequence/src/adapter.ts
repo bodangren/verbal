@@ -25,26 +25,23 @@ export function toTranscriptDocument(
   const removedWordIds: string[] = [];
   const docIds: string[] = [];
   const keptOccurrences: KeptOccurrence[] = [];
-  const keptCounts = new Map<string, number>();
+  const occurrenceCounts = new Map<string, number>();
   const usedIds = new Set(projection.map((projected) => projected.wordId));
 
   projection.forEach((projected) => {
     let id = projected.wordId;
 
-    if (projected.state === "kept") {
-      const count = (keptCounts.get(projected.wordId) ?? 0) + 1;
-      keptCounts.set(projected.wordId, count);
-      if (count > 1) {
-        let suffix = 2;
-        while (usedIds.has(`${projected.wordId}#${suffix}`)) {
-          suffix += 1;
-        }
-        id = `${projected.wordId}#${suffix}`;
-        usedIds.add(id);
+    const count = (occurrenceCounts.get(projected.wordId) ?? 0) + 1;
+    occurrenceCounts.set(projected.wordId, count);
+    if (count > 1) {
+      let suffix = 2;
+      while (usedIds.has(`${projected.wordId}#${suffix}`)) {
+        suffix += 1;
       }
-    } else {
-      removedWordIds.push(id);
+      id = `${projected.wordId}#${suffix}`;
+      usedIds.add(id);
     }
+    if (projected.state === "removed") removedWordIds.push(id);
 
     const viewIndex = docIds.length;
     docIds.push(id);

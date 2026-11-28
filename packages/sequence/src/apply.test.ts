@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { apply, createSequence, sequenceDuration } from "./apply";
+import { project } from "./project";
+import { resolveRestoreKeys } from "./select";
 import type { ApplyResult, Clip, EditOperation, Gap, Point, Removed, SequenceItem, SequenceState, Target } from "./types";
 
 const clip = (id: string, inSeconds: number, outSeconds: number): Clip => ({ kind: "clip", id, inSeconds, outSeconds });
@@ -104,10 +106,10 @@ describe("cut", () => {
     ]);
   });
 
-  it("merges two touching removed ranges that one cut leaves", () => {
+  it("keeps touching removed ranges separate (S2-02)", () => {
     const state = sequence([clip("a", 0, 4), removed("r", 4, 6), clip("b", 6, 10)]);
     const result = accepted(apply(state, cutOf([{ itemId: "a", inSeconds: 2, outSeconds: 4 }]), "op"));
-    expect(result.items).toEqual([clip("a", 0, 2), removed("op:1", 2, 6), clip("b", 6, 10)]);
+    expect(result.items).toEqual([clip("a", 0, 2), removed("op:1", 2, 4), removed("r", 4, 6), clip("b", 6, 10)]);
   });
 
   it.each<[string, SequenceItem[], Target[]]>([
@@ -391,10 +393,44 @@ describe("item identity", () => {
     expect(accepted(apply(state, restoreOf([{ itemId: "r" }]), "rs")).items).toEqual([clip("a", 0, 10)]);
   });
 
-  it("keeps the earlier id when a cut merges two removed ranges", () => {
+  it("keeps each cut's exact range when a cut fills the gap between two removed ranges (S2-02)", () => {
     const state = sequence([removed("r1", 0, 3), clip("a", 3, 4), removed("r2", 4, 10)]);
     const cutState = accepted(apply(state, cutOf([{ itemId: "a", inSeconds: 3, outSeconds: 4 }]), "cut"));
-    expect(cutState.items).toEqual([removed("r1", 0, 10)]);
+    expect(cutState.items).toEqual([removed("r1", 0, 3), removed("a", 3, 4), removed("r2", 4, 10)]);
+  });
+
+  it("brings back exactly the second cut and keeps the first marker (S2-02)", () => {
+    const words = [
+      { id: "a", text: "one", start: 1.0, end: 1.1 },
+      { id: "b", text: "two", start: 1.1, end: 1.55 },
+    ];
+    const first = accepted(apply(base(), cutOf([{ itemId: "s:c0", inSeconds: 1.0, outSeconds: 1.1 }]), "c1"));
+    expect(first.items).toEqual([
+      clip("s:c0", 0, 1.0),
+      removed("c1:1", 1.0, 1.1),
+      clip("c1:2", 1.1, 10),
+    ]);
+    const second = accepted(apply(first, cutOf([{ itemId: "c1:2", inSeconds: 1.1, outSeconds: 1.55 }]), "c2"));
+    expect(second.items).toEqual([
+      clip("s:c0", 0, 1.0),
+      removed("c1:1", 1.0, 1.1),
+      removed("c1:2", 1.1, 1.55),
+      clip("c2:1", 1.55, 10),
+    ]);
+    const view = project(second, words);
+    const key = view.find((entry) => entry.wordId === "b" && entry.state === "removed")!.key;
+    const restore = resolveRestoreKeys(second, view, words, [key]);
+    expect("targets" in restore).toBe(true);
+    if (!("targets" in restore)) return;
+    expect(restore.targets).toEqual([{ itemId: "c1:2", inSeconds: 1.1, outSeconds: 1.55 }]);
+    const restored = accepted(apply(second, { kind: "restore", targets: restore.targets }, "rs"));
+    expect(restored.items).toEqual([
+      clip("s:c0", 0, 1.0),
+      removed("c1:1", 1.0, 1.1),
+      clip("c1:2", 1.1, 10),
+    ]);
+    expect(project(restored, words).find((entry) => entry.wordId === "a")?.state).toBe("removed");
+    expect(project(restored, words).find((entry) => entry.wordId === "b")?.state).toBe("kept");
   });
 
   it("gives the same output when the same operation runs twice from one state", () => {

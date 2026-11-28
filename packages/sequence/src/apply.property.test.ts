@@ -78,9 +78,17 @@ function randomOperation(state: SequenceState, random: () => number): EditOperat
     const start = Math.floor(random() * items.length);
     const count = 1 + Math.floor(random() * Math.min(3, items.length - start));
     const selected = items.slice(start, start + count);
-    const targets: Target[] = selected.map(item =>
-      item.kind === "clip" ? { itemId: item.id, inSeconds: item.inSeconds, outSeconds: item.outSeconds } : { itemId: item.id },
-    );
+    const targets: Target[] = selected.map(item => {
+      if (item.kind === "gap") return { itemId: item.id };
+      if (item.kind === "removed") {
+        if (random() < 0.5 || item.outSeconds - item.inSeconds < 0.03) return { itemId: item.id };
+        const from = between(random, item.inSeconds + 0.005, item.outSeconds - 0.015);
+        const to = between(random, from + 0.01, item.outSeconds - 0.005);
+        if (!(from < to)) return { itemId: item.id };
+        return { itemId: item.id, inSeconds: from, outSeconds: to };
+      }
+      return { itemId: item.id, inSeconds: item.inSeconds, outSeconds: item.outSeconds };
+    });
     const first = selected[0];
     const last = selected[selected.length - 1];
     if (first?.kind === "clip" && random() < 0.3 && first.outSeconds - first.inSeconds > 0.03) {
@@ -123,19 +131,19 @@ function expectValid(state: SequenceState): void {
   for (const time of breaks) expect(time >= 0 && time <= SOURCE).toBe(true);
 }
 
-/** Fails unless clips and removed ranges cover the source exactly once (spec D4a). */
+/** Fails unless clips and removed ranges chain exactly once over the source (spec D4a). */
 function expectCoverage(state: SequenceState): void {
   const spans = state.items.flatMap((item) =>
     isRanged(item) ? [[toMicro(item.inSeconds), toMicro(item.outSeconds)] as [number, number]] : [],
   );
   spans.sort((a, b) => a[0] - b[0]);
-  const merged: Array<[number, number]> = [];
+  let cursor = 0;
   for (const [from, to] of spans) {
-    const last = merged[merged.length - 1];
-    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
-    else merged.push([from, to]);
+    expect(from).toBe(cursor);
+    expect(to).toBeGreaterThan(from);
+    cursor = to;
   }
-  expect(merged).toEqual([[0, SOURCE * MICROSECONDS]]);
+  expect(cursor).toBe(SOURCE * MICROSECONDS);
 }
 
 const close = (a: number, b: number) => Math.abs(a - b) <= EPSILON;

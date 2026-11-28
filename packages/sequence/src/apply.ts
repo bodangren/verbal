@@ -69,9 +69,10 @@ function assignIds(nodes: Node[], opId: string): SequenceItem[] {
 }
 
 /**
- * Merges neighbouring clips (and neighbouring removed ranges) whose source
- * ranges touch in integer microseconds; the merged item keeps the earlier id.
- * Then numbers the fresh items from left to right.
+ * Merges neighbouring clips whose source ranges touch in integer
+ * microseconds; the merged clip keeps the earlier id. Removed ranges never
+ * merge: each keeps the exact range of the cut that made it. Then numbers
+ * the fresh items from left to right.
  */
 function normalize(nodes: Node[], opId: string): SequenceItem[] {
   const merged: Node[] = [];
@@ -79,9 +80,8 @@ function normalize(nodes: Node[], opId: string): SequenceItem[] {
     const last = merged[merged.length - 1];
     if (
       last &&
-      isRanged(last.item) &&
-      isRanged(node.item) &&
-      last.item.kind === node.item.kind &&
+      isClip(last.item) &&
+      isClip(node.item) &&
       toMicro(last.item.outSeconds) === toMicro(node.item.inSeconds)
     ) {
       last.item = { ...last.item, outSeconds: node.item.outSeconds };
