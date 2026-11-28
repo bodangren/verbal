@@ -17,6 +17,10 @@ describe("searchTranscript", () => {
     expect(searchTranscript(transcript, "hello world")).toEqual([{ fromIndex: 0, toIndex: 1 }]);
   });
 
+  it("keeps word boundaries for a Latin query with no spaces", () => {
+    expect(searchTranscript(transcript, "helloworld")).toEqual([]);
+  });
+
   it("ignores case and punctuation on both sides", () => {
     expect(searchTranscript(transcript, "HELLO,")).toEqual([{ fromIndex: 0, toIndex: 0 }]);
     expect(searchTranscript(transcript, "hello world again")).toEqual([
@@ -59,5 +63,40 @@ describe("searchTranscript", () => {
 
     expect(searchTranscript(edited, "hello again")).toEqual([]);
     expect(searchTranscript(edited, "hello")).toEqual([{ fromIndex: 0, toIndex: 0 }]);
+  });
+});
+
+const thai = createTranscript([
+  { text: "สวัสดี", start: 0, end: 0.5 },
+  { text: "ครับ", start: 0.6, end: 1 },
+  { text: "วันนี้", start: 1.1, end: 1.6 },
+]);
+
+describe("Thai searchTranscript", () => {
+  it("finds a single Thai word", () => {
+    expect(searchTranscript(thai, "ครับ")).toEqual([{ fromIndex: 1, toIndex: 1 }]);
+  });
+
+  it("matches a Thai query across two words", () => {
+    expect(searchTranscript(thai, "สวัสดีครับ")).toEqual([{ fromIndex: 0, toIndex: 1 }]);
+  });
+
+  it("matches a Thai query across three words", () => {
+    expect(searchTranscript(thai, "สวัสดีครับวันนี้")).toEqual([{ fromIndex: 0, toIndex: 2 }]);
+  });
+
+  it("starts and ends a Thai match inside the first and last words", () => {
+    expect(searchTranscript(thai, "วัสดีครับ")).toEqual([{ fromIndex: 0, toIndex: 1 }]);
+    expect(searchTranscript(thai, "สวัสดีครับวั")).toEqual([{ fromIndex: 0, toIndex: 2 }]);
+  });
+
+  it("still matches a Thai query that has spaces", () => {
+    expect(searchTranscript(thai, "สวัสดี ครับ")).toEqual([{ fromIndex: 0, toIndex: 1 }]);
+  });
+
+  it("does not match a Thai query across a removed word", () => {
+    const edited = removeWord(thai, "w1");
+
+    expect(searchTranscript(edited, "สวัสดีครับ")).toEqual([]);
   });
 });
