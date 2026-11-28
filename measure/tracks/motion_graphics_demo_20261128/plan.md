@@ -14,7 +14,8 @@
       Evidence: 765cef3 (slide/image scenes export in their layer's layout; the preview plans play time from the export's slices — the six-frame gap), 3e5aa1e (title/section/bullets/quote keep a 7% safe area, long titles step down and wrap). `npm run check` exit 0 (1,894 tests).
 - [x] Task: Build the demo project
     - [x] Real talking-head footage (the first 40 s of the card-2 YouTube video, downloaded to `~/.cache/verbal-e2e-media/`; local test only), transcribed, with three or more motion slides, one uploaded image scene (no paid generation: Daniel's money gate), and an opening and closing brand card, placed on the sequence.
-- [~] Task: Export the demo mp4 and hand it to the PM
+- [x] Task: Export the demo mp4 and hand it to the PM 8492811
     - [x] Export through the app; check video and audio streams and the planned duration within one frame.
       Evidence: `/home/daniebo/.cache/verbal-e2e-media/verbal-motion-graphics-demo-2026-11-28.mp4`, 46.033 s, H.264 1280x720 30 fps, 1,381 frames = plan; AAC 46.054 s; 9 scenes (2 brand cards, 3 talk, 2 inset slides incl. a 3-bullet list, 1 full-frame quote slide, 1 image card). Stills in `mg-demo-stills/`. Limits: the footage is a third-party TV news clip (ABS-CBN), mostly Tagalog — local test only; slide text is an English paraphrase; the image scene uses a store-format file (no upload route yet).
-    - [ ] Send the PM the file path for the Drive upload and Daniel's Task.
+    - [x] Send the PM the file path for the Drive upload and Daniel's Task (sent 2026-11-28).
+    - [b] Drive link on Daniel's Task. deferred:pm

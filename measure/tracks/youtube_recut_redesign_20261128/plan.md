@@ -8,9 +8,10 @@
 
 ## Phase 1
 
-- [ ] Task: Download the video
-    - [ ] `yt-dlp` to `~/.cache/verbal-e2e-media/` as mp4; record the file, duration and streams.
-- [ ] Task: Import and transcribe
+- [x] Task: Download the video 8492811
+    - [x] `yt-dlp` to `~/.cache/verbal-e2e-media/` as mp4; record the file, duration and streams.
+      Evidence: downloaded during card 1: `/home/daniebo/.cache/verbal-e2e-media/youtube-rJ_xapP1JUU.mp4` (720p or lower). Content: a TV news clip (ABS-CBN), mostly Tagalog with some English.
+- [~] Task: Import and transcribe (claude haiku, with the remaining tasks)
     - [ ] Import into a test project; transcribe locally (whisper or Typhoon, by the spoken language); record the engine and the word count.
 - [ ] Task: Recut it shorter
     - [ ] Cleanup removal (fillers, stutters, repeats) plus content cuts to a shorter target; record the before and after durations and the edits as operations.
