@@ -17,7 +17,7 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
 
 - [x] **Track: Motion Graphics Demo (light card)** [created: 2026-11-28] [completed: 2026-11-28] — a short exported mp4 of Remotion motion slides composited over footage; builds the smallest missing piece first if needed (Daniel via the PM, Task bjByejBVNm5DQ3M3NHdQRA). *Link: [./tracks/motion_graphics_demo_20261128](./tracks/motion_graphics_demo_20261128/)*
 
-- [~] **Track: YouTube Recut and Redesign (light card)** [created: 2026-11-28] — the automated workflow on https://youtu.be/rJ_xapP1JUU (8:16): download to `~/.cache`, transcribe, recut shorter, redesign with the card-1 motion graphics, export; local test only (Daniel). *Link: [./tracks/youtube_recut_redesign_20261128](./tracks/youtube_recut_redesign_20261128/)*
+- [x] **Track: YouTube Recut and Redesign (light card)** [created: 2026-11-28] [completed: 2026-11-28] — the automated workflow on https://youtu.be/rJ_xapP1JUU (8:16): download to `~/.cache`, transcribe, recut shorter, redesign with the card-1 motion graphics, export; local test only (Daniel). *Link: [./tracks/youtube_recut_redesign_20261128](./tracks/youtube_recut_redesign_20261128/)*
 
 > **Primary direction (Daniel, 2026-11-22): UI/UX.** The six UX tracks come first. See [the UX review](./review-ux-2026-11-22.md).
 > The six security and integrity tracks follow as a second block. Three of them go ahead of a UX track; [the directive](./current_directive.md) gives the merged order and the reasons.
