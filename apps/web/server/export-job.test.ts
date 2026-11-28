@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import { ExportError } from "@verbal/media";
-import { runExportJob } from "./export-job";
+import { compiledDuration, type CompiledItem } from "@verbal/sequence";
+import { frameRoundItems, runExportJob } from "./export-job";
 
 const now = () => new Date("2026-11-20T00:00:00.000Z");
 
@@ -88,5 +89,54 @@ describe("runExportJob", () => {
 
     expect(workSignal?.aborted).toBe(true);
     expect(registry.get(job.id)?.status).toBe("cancelled");
+  });
+});
+
+describe("frameRoundItems", () => {
+  it("derives each duration from two rounded cumulative boundaries", () => {
+    const items: CompiledItem[] = [
+      { kind: "video", startSeconds: 0, endSeconds: 1.02 },
+      { kind: "silence", durationSeconds: 0.5 },
+      { kind: "video", startSeconds: 3, endSeconds: 4.007 },
+    ];
+
+    const rounded = frameRoundItems(items, 30);
+
+    expect(rounded).toEqual([
+      { kind: "video", startSeconds: 0, endSeconds: 31 / 30 },
+      { kind: "silence", durationSeconds: 15 / 30 },
+      { kind: "video", startSeconds: 3, endSeconds: 3 + 30 / 30 },
+    ]);
+    expect(compiledDuration(rounded)).toBeCloseTo(1.033333 + 0.5 + 1, 5);
+  });
+
+  it("drops an item whose boundaries round to the same frame", () => {
+    const items: CompiledItem[] = [
+      { kind: "video", startSeconds: 0, endSeconds: 0.01 },
+      { kind: "video", startSeconds: 1, endSeconds: 2 },
+    ];
+
+    expect(frameRoundItems(items, 30)).toEqual([
+      { kind: "video", startSeconds: 1, endSeconds: 2 },
+    ]);
+  });
+
+  it("keeps the total error below one frame for 500 items", () => {
+    const items: CompiledItem[] = [];
+    for (let index = 0; index < 500; index += 1) {
+      items.push({ kind: "video", startSeconds: index * 0.173, endSeconds: index * 0.173 + 0.157 });
+    }
+    const duration = compiledDuration(items);
+
+    const rounded = frameRoundItems(items, 30);
+
+    expect(Math.abs(compiledDuration(rounded) - duration)).toBeLessThan(1 / 30);
+    expect(rounded.length).toBe(500);
+  });
+
+  it("refuses a frame rate that is not above zero", () => {
+    expect(() =>
+      frameRoundItems([{ kind: "video", startSeconds: 0, endSeconds: 1 }], 0),
+    ).toThrow(/fps/);
   });
 });

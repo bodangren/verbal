@@ -14,7 +14,6 @@ import {
   type TranscriptDocument,
 } from "@verbal/core";
 import { ProjectDb, checkLinkedSource, type SourceRow } from "@verbal/core/project-db";
-import { readProjectTranscriptView } from "./cleanup-api";
 import {
   RESERVED_SCENE_ID_PREFIX,
   STORYBOARD_SCHEMA_VERSION,
@@ -56,6 +55,12 @@ import {
   withPresetExtension,
   type MediaInfo,
 } from "@verbal/media";
+import {
+  project as projectWords,
+  toTranscriptDocument,
+  type SequenceState,
+  type SourceWord,
+} from "@verbal/sequence";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { requireCurrentProject } from "./project-guard";
@@ -65,7 +70,7 @@ import {
 } from "./remotion-renderer";
 import { runStoryboardExport } from "./storyboard-export";
 import { computeTalkItems } from "./talk-ranges";
-import { asRecord, requireAbsolutePath } from "./validation";
+import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
 function isNotFound(error: unknown): boolean {
   return (
@@ -99,16 +104,88 @@ function parseGeometry(value: unknown): PreviewGeometry {
   return { fps, width, height };
 }
 
+/** The sequence state, source words and adapter view of one revision. */
+export type SequenceSnapshot = {
+  state: SequenceState;
+  words: SourceWord[];
+  transcript: TranscriptDocument;
+};
+
+/** The revision a request names; both fields are optional in the storyboard path. */
+export type SequenceAt = { sequenceId?: string; revision?: number };
+
+export type SequenceSnapshotResult =
+  | { ok: true; snapshot: SequenceSnapshot }
+  | { ok: false; response: ApiResponse };
+
+function unknownRevision(revision: number): ApiResponse {
+  return {
+    status: 422,
+    body: { code: "unknown-revision", error: `revision ${revision} does not exist` },
+  };
+}
+
+/**
+ * Reads the state of one sequence revision with its source words and view.
+ *
+ * Without an explicit revision the active sequence and its current revision
+ * are used. A project without media or transcript gives 404. An unknown
+ * sequence or revision, or a sequence of another source, gives 422
+ * `unknown-revision` (spec D9a).
+ */
+export function readSequenceSnapshot(
+  root: string,
+  at: SequenceAt = {},
+): SequenceSnapshotResult {
+  const db = ProjectDb.open(root);
+  try {
+    const view = db.view();
+    if (view.sequenceId === null || view.sourceId === null) {
+      return { ok: false, response: { status: 404, body: { error: `no transcript at ${root}` } } };
+    }
+    const transcript = db.latestTranscript(view.sourceId);
+    if (transcript === null) {
+      return { ok: false, response: { status: 404, body: { error: `no transcript at ${root}` } } };
+    }
+    const sequenceId = at.sequenceId ?? view.sequenceId;
+    const revision = at.revision ?? view.revision;
+    const state = db.stateAt(sequenceId, revision);
+    if (state === null || state.sourceId !== view.sourceId) {
+      return { ok: false, response: unknownRevision(revision) };
+    }
+    const projection = projectWords(state, transcript.words);
+    return {
+      ok: true,
+      snapshot: {
+        state,
+        words: transcript.words,
+        transcript: toTranscriptDocument(state, projection).document,
+      },
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/** Reads an optional revision field; a present field must be a whole revision. */
+function optionalRevision(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ProjectError("invalid-document", "revision must be a non-negative integer");
+  }
+  return value;
+}
+
 export type StoryboardApiDeps = {
   fs: FileSystem;
-  /** Reads the adapter view of the active source. Null when there is no transcript. */
-  readTranscriptView: (root: string) => TranscriptDocument | null;
+  /** Reads the state, words and view of one sequence revision. */
+  readSequence?: (root: string, at?: SequenceAt) => SequenceSnapshotResult;
 };
 
 /** Storyboard document and preview endpoints. */
 export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) {
   const fs = overrides.fs ?? nodeFileSystem;
-  const readTranscriptView = overrides.readTranscriptView ?? readProjectTranscriptView;
+  const readSequence = overrides.readSequence ?? readSequenceSnapshot;
 
   return {
     async load(input: unknown): Promise<ApiResponse> {
@@ -149,11 +226,13 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           typeof body.version === "number" && Number.isInteger(body.version)
             ? body.version
             : 1;
+        const geometry = parseGeometry(body.geometry);
 
-        const transcript = readTranscriptView(root);
-        if (transcript === null) {
-          throw new ProjectError("not-found", `no transcript at ${root}`);
+        const loaded = readSequence(root);
+        if (!loaded.ok) {
+          return loaded.response;
         }
+        const { state, words, transcript } = loaded.snapshot;
         const storyboard = await readStoryboard(fs, root);
         const cache = createFileSlideCache(fs, path.join(root, "cache", "slides"));
 
@@ -163,7 +242,7 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           cache,
           tier,
           version,
-          geometry: parseGeometry(body.geometry),
+          geometry,
         });
 
         // A talk scene plays its kept words plus inserted silence, so the
@@ -174,9 +253,11 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
             return entry;
           }
           const items = computeTalkItems({
-            transcript,
+            state,
+            words,
             startWordId: scene.anchor.startWordId,
             endWordId: scene.anchor.endWordId,
+            fps: geometry.fps,
           });
           const playSeconds = items.reduce(
             (sum, item) =>
@@ -200,7 +281,8 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
 export type StartStoryboardExportDeps = {
   fs: FileSystem;
   /** Reads the adapter view of the active source. Null when there is no transcript. */
-  readTranscriptView?: (root: string) => TranscriptDocument | null;
+  /** Reads the state, words and view of one sequence revision. */
+  readSequence?: (root: string, at?: SequenceAt) => SequenceSnapshotResult;
   registry: JobRegistry;
   renderer: SlideRenderer;
   run: FfmpegRun;
@@ -318,6 +400,9 @@ export async function startStoryboardExport(
       return { status: 400, body: { error: messageOf(error) } };
     }
     const geometry = parseGeometry(body.geometry);
+    const requestedSequence =
+      body.sequenceId === undefined ? undefined : requireString(body.sequenceId, "sequenceId");
+    const requestedRevision = optionalRevision(body.revision);
 
     const db = ProjectDb.open(root);
     let source: SourceRow | null;
@@ -340,10 +425,16 @@ export async function startStoryboardExport(
       return sourceConflict;
     }
 
-    const transcript = (deps.readTranscriptView ?? readProjectTranscriptView)(root);
-    if (transcript === null) {
-      throw new ProjectError("not-found", `no transcript at ${root}`);
+    // The requested revision pins the talk ranges, even when an edit lands
+    // while the job runs (spec D9a).
+    const loaded = (deps.readSequence ?? readSequenceSnapshot)(root, {
+      sequenceId: requestedSequence,
+      revision: requestedRevision,
+    });
+    if (!loaded.ok) {
+      return loaded.response;
     }
+    const { state, words, transcript } = loaded.snapshot;
     const storyboard = await readStoryboard(deps.fs, root);
     for (const scene of storyboard.scenes) {
       assertExportable(scene);
@@ -373,9 +464,11 @@ export async function startStoryboardExport(
       // let the assembly concatenate it with the rendered slides.
       if (scene.visual === "talk") {
         const items = computeTalkItems({
-          transcript,
+          state,
+          words,
           startWordId: scene.anchor.startWordId,
           endWordId: scene.anchor.endWordId,
+          fps: geometry.fps,
         });
 
         items.forEach((item) => {

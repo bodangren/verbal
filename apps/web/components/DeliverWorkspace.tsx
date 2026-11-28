@@ -54,6 +54,9 @@ export type DeliverWorkspaceProps = {
   root: string;
   project: ProjectDocument | null;
   transcript: TranscriptDocument | null;
+  /** The sequence and revision that the Edit view shows (spec D9a). */
+  sequenceId: string | null;
+  revision: number | null;
   paneError: { pane: PaneId; copy: ErrorCopy } | null;
   onDismissPaneError: () => void;
   guard: (run: () => Promise<void>, pane?: PaneId) => Promise<void>;
@@ -73,6 +76,8 @@ export function DeliverWorkspace({
   root,
   project,
   transcript,
+  sequenceId,
+  revision,
   paneError,
   onDismissPaneError,
   guard,
@@ -283,8 +288,18 @@ export function DeliverWorkspace({
     return guard(async () => {
       setRequestError(null);
       setMessage(null);
+      if (sequenceId === null || revision === null) {
+        setRequestError({
+          message: "Open a transcript before exporting",
+          detail: "The export needs the sequence that the Edit view shows.",
+        });
+        setMessage("Export failed");
+        return;
+      }
       const record = await exportStoryboardApi({
         root,
+        sequenceId,
+        revision,
         outputPath,
         preset: presetId,
         includeBrand,
@@ -674,14 +689,18 @@ export function DeliverWorkspace({
             disabled={
               project === null ||
               storyboardEmpty ||
+              sequenceId === null ||
+              revision === null ||
               (includeBrand && brand.title.trim() === "")
             }
             reason={
               storyboardEmpty
                 ? "Create a storyboard first."
-                : includeBrand && brand.title.trim() === ""
-                  ? "Enter a title for the title card."
-                  : null
+                : sequenceId === null || revision === null
+                  ? "Open a transcript before exporting."
+                  : includeBrand && brand.title.trim() === ""
+                    ? "Enter a title for the title card."
+                    : null
             }
             job={exportJob}
             requestError={requestError}

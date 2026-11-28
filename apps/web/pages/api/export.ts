@@ -2,14 +2,26 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { realpath } from "node:fs/promises";
 import { ProjectError, resolveInsideProject } from "@verbal/core";
 import { ProjectDb, checkLinkedSource, type SourceRow } from "@verbal/core/project-db";
-import { readProjectTranscriptView } from "../../server/cleanup-api";
-import { buildTimeline, probeMedia, resolveExportDestination, runCommand, runExport } from "@verbal/media";
+import { probeMedia, resolveExportDestination, runCommand, runExport } from "@verbal/media";
 import { resolvePreset, withPresetExtension } from "@verbal/media/presets";
+import { compileSequence, type SequenceState } from "@verbal/sequence";
 import { failure } from "../../server/api-errors";
-import { runExportJob } from "../../server/export-job";
+import { frameRoundItems, runExportJob } from "../../server/export-job";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../server/http";
 import { getJobRegistry } from "../../server/registry";
-import { asRecord, requireAbsolutePath } from "../../server/validation";
+import { asRecord, requireAbsolutePath, requireString } from "../../server/validation";
+
+/** Reads the revision of one request; every export names a whole revision at or above zero. */
+function requireRevision(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ProjectError("invalid-document", "revision must be a non-negative integer");
+  }
+  return value;
+}
+
+function unknownRevision(message: string): { status: 422; body: { code: string; error: string } } {
+  return { status: 422, body: { code: "unknown-revision", error: message } };
+}
 
 export default async function handler(
   request: IncomingMessage,
@@ -29,11 +41,15 @@ export default async function handler(
       requireAbsolutePath(body.outputPath, "outputPath"),
       preset,
     );
+    const sequenceId = requireString(body.sequenceId, "sequenceId");
+    const revision = requireRevision(body.revision);
 
     const db = ProjectDb.open(projectRoot);
     let source: SourceRow | null;
+    let state: SequenceState | null;
     try {
       source = db.activeSource();
+      state = db.stateAt(sequenceId, revision);
     } finally {
       db.close();
     }
@@ -41,11 +57,22 @@ export default async function handler(
       sendJson(response, { status: 400, body: { error: "project has no media" } });
       return;
     }
+
+    // The linked-source check runs before the revision check (spec D3, D9a).
     const linked = await checkLinkedSource(projectRoot, source);
     if (!linked.ok) {
       sendJson(response, { status: 409, body: { code: "source-changed", error: linked.message } });
       return;
     }
+    if (state === null) {
+      sendJson(response, unknownRevision(`revision ${revision} does not exist`));
+      return;
+    }
+    if (state.sourceId !== source.id) {
+      sendJson(response, unknownRevision(`sequence ${sequenceId} is not the active sequence`));
+      return;
+    }
+
     const mediaPath =
       source.mode === "copy" ? resolveInsideProject(projectRoot, source.path) : source.path;
     try {
@@ -62,12 +89,18 @@ export default async function handler(
       throw error;
     }
 
-    const transcript = readProjectTranscriptView(projectRoot);
-    if (transcript === null) {
-      throw new ProjectError("not-found", `no transcript at ${projectRoot}`);
+    // The state of the requested revision is immutable, so this read pins the
+    // export even when an edit lands while the job runs (spec D9a).
+    const compiled = compileSequence(state);
+    if (compiled.length === 0) {
+      sendJson(response, {
+        status: 400,
+        body: { error: "the sequence has no playable items" },
+      });
+      return;
     }
+
     const info = await probeMedia(runCommand, mediaPath);
-    const items = buildTimeline({ transcript, durationSeconds: info.durationSeconds ?? 0 });
     const hasAudio = info.streams.some((stream) => stream.kind === "audio");
     const videoStream = info.streams.find((stream) => stream.kind === "video");
     const videoWidth = videoStream?.displayWidth ?? videoStream?.width;
@@ -82,6 +115,10 @@ export default async function handler(
             fps: videoStream.frameRate,
           }
         : undefined;
+    const items =
+      videoStream?.frameRate === undefined
+        ? compiled
+        : frameRoundItems(compiled, videoStream.frameRate);
 
     const registry = await getJobRegistry();
     const job = await registry.create("export");
@@ -102,7 +139,7 @@ export default async function handler(
         },
       });
 
-      return { outputPath, preset: preset.id };
+      return { outputPath, preset: preset.id, sequenceId, revision };
     });
 
     sendJson(response, { status: 202, body: job });

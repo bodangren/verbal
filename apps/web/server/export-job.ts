@@ -1,7 +1,45 @@
 import type { JobRegistry } from "@verbal/core";
-import { ExportError } from "@verbal/media";
+import { ExportError, type TimelineItem } from "@verbal/media";
+import { frameBoundaries } from "@verbal/sequence";
 
 export type JobReport = (fraction: number, message?: string) => void;
+
+/**
+ * Rounds the duration of each item to whole frames (spec D10).
+ *
+ * The cumulative sequence-time boundaries round to the nearest frame, and an
+ * item's duration is the distance between its two rounded boundaries. The
+ * total error stays below one frame for any number of items. An item whose
+ * boundaries round to the same frame plays nothing and is dropped. A video
+ * item keeps its source start, so the rounded timeline never moves the source.
+ * `frameBoundaries` refuses an fps that is not finite and above zero.
+ */
+export function frameRoundItems(
+  items: readonly TimelineItem[],
+  fps: number,
+): TimelineItem[] {
+  const bounds = frameBoundaries(items, fps);
+  const rounded: TimelineItem[] = [];
+
+  items.forEach((item, index) => {
+    const bound = bounds[index];
+    if (bound === undefined) return;
+    const frames = bound.endFrame - bound.startFrame;
+    if (frames < 1) return;
+    const durationSeconds = frames / fps;
+    if (item.kind === "video") {
+      rounded.push({
+        kind: "video",
+        startSeconds: item.startSeconds,
+        endSeconds: item.startSeconds + durationSeconds,
+      });
+      return;
+    }
+    rounded.push({ kind: "silence", durationSeconds });
+  });
+
+  return rounded;
+}
 
 /**
  * Runs a unit of work against a job's lifecycle.

@@ -379,11 +379,11 @@ describe("storyboard preview API", () => {
     const scene = (response.body as { scenes: { startSeconds: number; endSeconds: number; playSeconds?: number }[] })
       .scenes[0];
 
-    // Source span stays 0-4 s. Removing "two" with 0.05 s handles takes 1.1 s.
-    // The inserted 1.5 s of silence is added back.
+    // The source span stays 0-4 s. The cut removes second 2 exactly, and the
+    // compiled sequence adds the inserted 1.5 s of silence back.
     expect(scene?.startSeconds).toBe(0);
     expect(scene?.endSeconds).toBe(4);
-    expect(scene?.playSeconds).toBeCloseTo(4 - 1.1 + 1.5, 3);
+    expect(scene?.playSeconds).toBeCloseTo(10 - 1 + 1.5, 3);
   });
 
   it("leaves playSeconds off a slide scene", async () => {
@@ -561,7 +561,110 @@ describe("storyboard export API", () => {
     const starts = (run.mock.calls as unknown as [string, string[]][])
       .filter(([, args]) => args.includes("-ss"))
       .map(([, args]) => args[args.indexOf("-ss") + 1]);
-    expect(starts).toEqual(["0.000", "2.050"]);
+    expect(starts).toEqual(["0.000", "2.000"]);
+  });
+
+  it("exports the revision that the request names", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "talk",
+            anchor: { startWordId: "w0", endWordId: "w2" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      },
+    });
+    editProject(project, {
+      kind: "cut",
+      targets: [{ itemId: clipId(project), inSeconds: 1, outSeconds: 2 }],
+    });
+    const db = project.open();
+    let sequenceId: string;
+    try {
+      const view = db.view();
+      if (view.sequenceId === null) throw new Error("no sequence");
+      sequenceId = view.sequenceId;
+    } finally {
+      db.close();
+    }
+
+    const response = await startStoryboardExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      {
+        root,
+        outputPath: out(root, "final.mp4"),
+        brand: BRAND,
+        sequenceId,
+        revision: 0,
+      },
+    );
+
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const status = registry.get(jobId)?.status;
+      if (status === "done" || status === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(registry.get(jobId)).toMatchObject({ status: "done" });
+    const starts = (run.mock.calls as unknown as [string, string[]][])
+      .filter(([, args]) => args.includes("-ss"))
+      .map(([, args]) => args[args.indexOf("-ss") + 1]);
+    expect(starts).toEqual(["0.000"]);
+    expect(registry.get(jobId)?.result).toMatchObject({ outputPath: out(root, "final.mp4") });
+  });
+
+  it("answers 422 unknown-revision for a revision that does not exist", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({ media: true });
+    const db = project.open();
+    let sequenceId: string;
+    try {
+      const view = db.view();
+      if (view.sequenceId === null) throw new Error("no sequence");
+      sequenceId = view.sequenceId;
+    } finally {
+      db.close();
+    }
+    const before = registry.list().length;
+
+    const response = await startStoryboardExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      {
+        root,
+        outputPath: out(root, "final.mp4"),
+        brand: BRAND,
+        sequenceId,
+        revision: 4,
+      },
+    );
+
+    expect(response.status).toBe(422);
+    expect(response.body).toEqual({
+      code: "unknown-revision",
+      error: "revision 4 does not exist",
+    });
+    expect(registry.list().length).toBe(before);
+  });
+
+  it("answers 400 when the revision is not a whole number", async () => {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+
+    const response = await startStoryboardExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, revision: 1.5 },
+    );
+
+    expect(response.status).toBe(400);
+    expect((response.body as { error: string }).error).toContain("revision");
   });
 
   it("keeps moved talk ranges in transcript order", async () => {
@@ -1001,7 +1104,7 @@ describe("storyboard export API", () => {
       const secondPiece = calls.find(
         ([, args]) =>
           args.includes("-ss") &&
-          args[args.indexOf("-ss") + 1] === "2.050" &&
+          args[args.indexOf("-ss") + 1] === "2.000" &&
           !args.some((arg) => arg.includes("/assets/generated/")),
       );
       expect(secondPiece).toBeDefined();

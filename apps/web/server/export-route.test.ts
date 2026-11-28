@@ -15,6 +15,9 @@ const { runExport, create, probeMedia, realpath } = vi.hoisted(() => ({
   realpath: vi.fn(async (path: string) => path),
 }));
 
+/** The value the route's work function returned for the last job. */
+const jobResults = vi.hoisted(() => ({ current: undefined as unknown }));
+
 vi.mock("@verbal/media", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@verbal/media")>();
   return {
@@ -53,15 +56,21 @@ vi.mock("@verbal/media/presets", () => ({
 }));
 vi.mock("node:fs/promises", () => ({ realpath }));
 vi.mock("./registry", () => ({ getJobRegistry: async () => ({ create }) }));
-vi.mock("./export-job", () => ({
-  runExportJob: vi.fn(
-    (
-      _registry: unknown,
-      _jobId: string,
-      work: (report: () => void, signal: AbortSignal) => Promise<unknown>,
-    ) => work(() => undefined, new AbortController().signal),
-  ),
-}));
+vi.mock("./export-job", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./export-job")>();
+  return {
+    ...actual,
+    runExportJob: vi.fn(
+      async (
+        _registry: unknown,
+        _jobId: string,
+        work: (report: () => void, signal: AbortSignal) => Promise<unknown>,
+      ) => {
+        jobResults.current = await work(() => undefined, new AbortController().signal);
+      },
+    ),
+  };
+});
 vi.mock("./api-errors", () => ({
   failure: (error: Error) => ({
     status: error.message.startsWith("cannot check the export destination") ? 502 : 400,
@@ -141,6 +150,26 @@ function outputPath(project: TestProject, name = "out.mp4"): string {
   return path.join(project.root, "exports", name);
 }
 
+/** The sequence id and the current revision of a fixture. */
+function revisionOf(project: TestProject): { sequenceId: string; revision: number } {
+  const db = project.open();
+  try {
+    const view = db.view();
+    if (view.sequenceId === null) throw new Error("no sequence");
+    return { sequenceId: view.sequenceId, revision: view.revision };
+  } finally {
+    db.close();
+  }
+}
+
+/** A POST body that names the current revision of a fixture. */
+function bodyOf(
+  project: TestProject,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return { projectRoot: project.root, ...revisionOf(project), ...extra };
+}
+
 const LINKED_BYTES = "linked-media-bytes";
 
 /** Registers a real linked (external) file as the project's active source. */
@@ -168,7 +197,10 @@ function addLinkedSource(project: TestProject, words: SourceWord[]): SourceRow {
 }
 
 describe("POST /api/export linked-source check", () => {
-  afterEach(() => vi.clearAllMocks());
+  afterEach(() => {
+    vi.clearAllMocks();
+    jobResults.current = undefined;
+  });
 
   it("answers 409 before any job starts when the linked source changed on disk", async () => {
     const project = projectWithWords(WORDS);
@@ -182,7 +214,12 @@ describe("POST /api/export linked-source check", () => {
 
       const res = response();
       await handler(
-        request({ projectRoot: project.root, outputPath: outputPath(project) }),
+        request({
+          projectRoot: project.root,
+          sequenceId: "seq-missing",
+          revision: 0,
+          outputPath: outputPath(project),
+        }),
         res,
       );
 
@@ -209,10 +246,7 @@ describe("POST /api/export linked-source check", () => {
       create.mockResolvedValue({ id: "job-linked" });
 
       const res = response();
-      await handler(
-        request({ projectRoot: project.root, outputPath: outputPath(project) }),
-        res,
-      );
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
       expect(res.statusCode).toBe(202);
       const input = runExport.mock.calls[0]?.[0] as { inputPath: string };
@@ -225,7 +259,10 @@ describe("POST /api/export linked-source check", () => {
 });
 
 describe("POST /api/export destination safety", () => {
-  afterEach(() => vi.clearAllMocks());
+  afterEach(() => {
+    vi.clearAllMocks();
+    jobResults.current = undefined;
+  });
 
   it("rejects a destination equal to the source before creating a job", async () => {
     const project = projectWithWords(WORDS);
@@ -239,8 +276,10 @@ describe("POST /api/export destination safety", () => {
       if (source === null) throw new Error("no source");
       await handler(
         request({
-          projectRoot: project.root,
-          outputPath: source.mode === "copy" ? path.join(project.root, source.path) : source.path,
+          ...bodyOf(project, {
+            outputPath:
+              source.mode === "copy" ? path.join(project.root, source.path) : source.path,
+          }),
         }),
         res,
       );
@@ -265,7 +304,7 @@ describe("POST /api/export destination safety", () => {
       );
       probeMedia.mockResolvedValue({ durationSeconds: 1, streams: [] });
       const res = response();
-      await handler(request({ projectRoot: project.root, outputPath: "/alias.mp4" }), res);
+      await handler(request(bodyOf(project, { outputPath: "/alias.mp4" })), res);
       expect(res.statusCode).toBe(400);
       expect(res.body).toEqual({ error: "outputPath must not be the source video" });
       expect(create).not.toHaveBeenCalled();
@@ -285,7 +324,7 @@ describe("POST /api/export destination safety", () => {
       });
       probeMedia.mockResolvedValue({ durationSeconds: 1, streams: [] });
       const res = response();
-      await handler(request({ projectRoot: project.root, outputPath: "/cannot-check.mp4" }), res);
+      await handler(request(bodyOf(project, { outputPath: "/cannot-check.mp4" })), res);
       expect(res.statusCode).toBe(400);
       expect(res.body).toEqual({ error: "cannot check the export destination: EACCES" });
       expect(create).not.toHaveBeenCalled();
@@ -295,8 +334,118 @@ describe("POST /api/export destination safety", () => {
   });
 });
 
+describe("POST /api/export request validation", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+    jobResults.current = undefined;
+  });
+
+  it("answers 400 when sequenceId is missing or empty", async () => {
+    const project = projectWithWords(WORDS, 3);
+    try {
+      for (const sequenceId of [undefined, "", "  "]) {
+        const res = response();
+        await handler(
+          request({
+            projectRoot: project.root,
+            sequenceId,
+            revision: 0,
+            outputPath: outputPath(project),
+          }),
+          res,
+        );
+        expect(res.statusCode).toBe(400);
+        expect(res.body).toEqual({ error: "sequenceId is required" });
+      }
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("answers 400 when revision is not a non-negative integer", async () => {
+    const project = projectWithWords(WORDS, 3);
+    try {
+      for (const revision of [undefined, -1, 1.5, "2", null]) {
+        const res = response();
+        await handler(
+          request({
+            projectRoot: project.root,
+            ...revisionOf(project),
+            revision,
+            outputPath: outputPath(project),
+          }),
+          res,
+        );
+        expect(res.statusCode).toBe(400);
+        expect(res.body).toEqual({ error: "revision must be a non-negative integer" });
+      }
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("answers 422 unknown-revision for a revision that does not exist", async () => {
+    const project = projectWithWords(WORDS, 3);
+    try {
+      const body = bodyOf(project, { outputPath: outputPath(project) });
+      const res = response();
+      await handler(request({ ...body, revision: 7 }), res);
+
+      expect(res.statusCode).toBe(422);
+      expect(res.body).toEqual({
+        code: "unknown-revision",
+        error: "revision 7 does not exist",
+      });
+      expect(create).not.toHaveBeenCalled();
+      expect(runExport).not.toHaveBeenCalled();
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("answers 422 unknown-revision for an unknown sequence", async () => {
+    const project = projectWithWords(WORDS, 3);
+    try {
+      const res = response();
+      await handler(
+        request({
+          projectRoot: project.root,
+          sequenceId: "seq-missing",
+          revision: 0,
+          outputPath: outputPath(project),
+        }),
+        res,
+      );
+
+      expect(res.statusCode).toBe(422);
+      expect(res.body).toEqual({
+        code: "unknown-revision",
+        error: "revision 0 does not exist",
+      });
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      project.cleanup();
+    }
+  });
+});
+
 describe("POST /api/export timeline", () => {
-  afterEach(() => vi.clearAllMocks());
+  afterEach(() => {
+    vi.clearAllMocks();
+    jobResults.current = undefined;
+  });
+
+  function videoStream(fps = 30) {
+    return {
+      durationSeconds: 3,
+      streams: [
+        { kind: "video", width: 1920, height: 1080, frameRate: fps },
+        { kind: "audio" },
+      ],
+    };
+  }
 
   it("passes a reordered sequence's pieces in the new order to the runner", async () => {
     const project = projectWithWords(WORDS, 3);
@@ -308,20 +457,11 @@ describe("POST /api/export timeline", () => {
         targets: [{ itemId: clipId, inSeconds: 2, outSeconds: 3 }],
         to: { itemId: clipId, atSeconds: 1 },
       });
-      probeMedia.mockResolvedValue({
-        durationSeconds: 3,
-        streams: [
-          { kind: "video", width: 1920, height: 1080, frameRate: 30 },
-          { kind: "audio" },
-        ],
-      });
+      probeMedia.mockResolvedValue(videoStream());
       create.mockResolvedValue({ id: "job-1" });
 
       const res = response();
-      await handler(
-        request({ projectRoot: project.root, outputPath: outputPath(project) }),
-        res,
-      );
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
       expect(res.statusCode).toBe(202);
       expect(runExport).toHaveBeenCalledTimes(1);
@@ -336,7 +476,7 @@ describe("POST /api/export timeline", () => {
     }
   });
 
-  it("passes an inserted gap to the runner", async () => {
+  it("passes an inserted gap to the runner, rounded to whole frames", async () => {
     const project = projectWithWords(WORDS.slice(0, 2), 2);
     try {
       const clipId = viewOf(project);
@@ -352,10 +492,7 @@ describe("POST /api/export timeline", () => {
       create.mockResolvedValue({ id: "job-2" });
 
       const res = response();
-      await handler(
-        request({ projectRoot: project.root, outputPath: outputPath(project) }),
-        res,
-      );
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
       expect(res.statusCode).toBe(202);
       expect(runExport).toHaveBeenCalledTimes(1);
@@ -365,7 +502,7 @@ describe("POST /api/export timeline", () => {
       };
       expect(input.items).toEqual([
         { kind: "video", startSeconds: 0, endSeconds: 1 },
-        { kind: "silence", durationSeconds: 1.5 },
+        { kind: "silence", durationSeconds: 38 / 25 },
         { kind: "video", startSeconds: 1, endSeconds: 2 },
       ]);
       expect(input.video).toEqual({ width: 1280, height: 720, fps: 25 });
@@ -398,10 +535,7 @@ describe("POST /api/export timeline", () => {
       create.mockResolvedValue({ id: "job-rot" });
 
       const res = response();
-      await handler(
-        request({ projectRoot: project.root, outputPath: outputPath(project) }),
-        res,
-      );
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
       expect(res.statusCode).toBe(202);
       const input = runExport.mock.calls[0]?.[0] as {
@@ -413,7 +547,7 @@ describe("POST /api/export timeline", () => {
     }
   });
 
-  it("extends an unedited transcript to the probed media duration", async () => {
+  it("exports the initial sequence as one clip to the media duration", async () => {
     const project = projectWithWords(
       [
         { id: "w0", text: "start", start: 2, end: 30 },
@@ -432,10 +566,7 @@ describe("POST /api/export timeline", () => {
       create.mockResolvedValue({ id: "job-3" });
 
       const res = response();
-      await handler(
-        request({ projectRoot: project.root, outputPath: outputPath(project) }),
-        res,
-      );
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
       expect(res.statusCode).toBe(202);
       const input = runExport.mock.calls[0]?.[0] as { items: unknown[] };
@@ -445,37 +576,100 @@ describe("POST /api/export timeline", () => {
     }
   });
 
-  it("reads Thai and English words from the adapter view", async () => {
-    const project = projectWithWords(
-      [
-        { id: "w0", text: "สวัสดี", start: 0, end: 1 },
-        { id: "w1", text: "hello", start: 1, end: 2 },
-      ],
-      2,
-    );
+  it("exports the requested revision, not the newest one", async () => {
+    const project = projectWithWords(WORDS, 3);
     try {
-      probeMedia.mockResolvedValue({
-        durationSeconds: 2,
-        streams: [{ kind: "video", width: 320, height: 180, frameRate: 30 }],
+      const clipId = viewOf(project);
+      if (clipId === undefined) throw new Error("no clip");
+      edit(project, {
+        kind: "cut",
+        targets: [{ itemId: clipId, inSeconds: 1, outSeconds: 2 }],
       });
-      create.mockResolvedValue({ id: "job-th" });
+      probeMedia.mockResolvedValue(videoStream());
+      create.mockResolvedValue({ id: "job-4" });
 
       const res = response();
       await handler(
-        request({ projectRoot: project.root, outputPath: outputPath(project) }),
+        request({
+          projectRoot: project.root,
+          sequenceId: revisionOf(project).sequenceId,
+          revision: 0,
+          outputPath: outputPath(project),
+        }),
         res,
       );
 
       expect(res.statusCode).toBe(202);
-      const db = project.open();
-      try {
-        expect(db.readTranscriptView()?.words.map((word) => word.text)).toEqual([
-          "สวัสดี",
-          "hello",
-        ]);
-      } finally {
-        db.close();
-      }
+      const input = runExport.mock.calls[0]?.[0] as { items: unknown[] };
+      expect(input.items).toEqual([{ kind: "video", startSeconds: 0, endSeconds: 3 }]);
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("names the exported revision in the job result", async () => {
+    const project = projectWithWords(WORDS, 3);
+    try {
+      probeMedia.mockResolvedValue(videoStream());
+      create.mockResolvedValue({ id: "job-5" });
+
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+
+      expect(res.statusCode).toBe(202);
+      await vi.waitFor(() =>
+        expect(jobResults.current).toEqual({
+          outputPath: outputPath(project),
+          preset: "default",
+          sequenceId: revisionOf(project).sequenceId,
+          revision: 0,
+        }),
+      );
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("rounds the compiled duration to whole frames at the source rate", async () => {
+    const project = projectWithWords(WORDS, 2.03);
+    try {
+      probeMedia.mockResolvedValue({
+        durationSeconds: 2.03,
+        streams: [
+          { kind: "video", width: 1920, height: 1080, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "job-6" });
+
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+
+      expect(res.statusCode).toBe(202);
+      const input = runExport.mock.calls[0]?.[0] as { items: unknown[] };
+      expect(input.items).toEqual([{ kind: "video", startSeconds: 0, endSeconds: 61 / 30 }]);
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("answers 400 when the sequence plays nothing", async () => {
+    const project = projectWithWords(WORDS.slice(0, 1), 1);
+    try {
+      const clipId = viewOf(project);
+      if (clipId === undefined) throw new Error("no clip");
+      edit(project, {
+        kind: "cut",
+        targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 1 }],
+      });
+      probeMedia.mockResolvedValue(videoStream());
+
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toEqual({ error: "the sequence has no playable items" });
+      expect(create).not.toHaveBeenCalled();
     } finally {
       project.cleanup();
     }

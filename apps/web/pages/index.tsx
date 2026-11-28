@@ -666,6 +666,8 @@ function HomePage() {
             root={root}
             project={project}
             transcript={transcript}
+            sequenceId={editing.sequenceId}
+            revision={revision}
             paneError={paneError}
             onDismissPaneError={() => setPaneError(null)}
             guard={guard}

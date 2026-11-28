@@ -28,6 +28,8 @@ export type SequenceSaveState = "idle" | "saving" | "saved" | "error";
 export type SequenceController = {
   /** The current document, or null when no project is open. */
   document: TranscriptDocument | null;
+  /** The active sequence id, or null when no project is open. */
+  sequenceId: string | null;
   /** The newest acknowledged revision, or null when no project is open. */
   revision: number | null;
   /** True while intents are queued or a request is in flight. */
@@ -641,6 +643,7 @@ function textsFor(snapshot: Snapshot, words: readonly WordRef[]): string[] {
 
   return {
     document,
+    sequenceId: view?.sequenceId ?? null,
     revision: view?.revision ?? null,
     dirty: pending > 0,
     saveState,

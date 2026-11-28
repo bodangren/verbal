@@ -185,6 +185,9 @@ export function deletePrunableAssets(root: string): Promise<{ deleted: string[] 
 
 export function exportStoryboard(body: {
   root: string;
+  /** The sequence and the revision that the Edit view shows (spec D9a). */
+  sequenceId: string;
+  revision: number;
   outputPath: string;
   preset: ExportPresetId;
   includeBrand: boolean;

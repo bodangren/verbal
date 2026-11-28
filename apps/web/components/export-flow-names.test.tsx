@@ -201,6 +201,28 @@ describe("Export flow names and busy state", () => {
     expect(document.body.textContent).not.toContain("Export Storyboard");
   });
 
+  it("sends the sequence id and the shown revision with the export request", async () => {
+    await openExport();
+    fireEvent.click(screen.getByRole("button", { name: "Export Video" }));
+
+    await waitFor(() => {
+      const call = vi
+        .mocked(fetch)
+        .mock.calls.find(([input]) => String(input).startsWith("/api/storyboard/export"));
+      expect(call).toBeDefined();
+    });
+
+    const call = vi
+      .mocked(fetch)
+      .mock.calls.find(([input]) => String(input).startsWith("/api/storyboard/export"));
+    const body = JSON.parse(String((call?.[1] as RequestInit | undefined)?.body)) as {
+      sequenceId: string;
+      revision: number;
+    };
+    expect(body.sequenceId).toBe("seq-1");
+    expect(body.revision).toBe(0);
+  });
+
   it("has no Save button in Edit and no save clause in the source", async () => {
     await openProject();
 

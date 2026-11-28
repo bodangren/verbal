@@ -132,9 +132,11 @@ describe("POST and PUT endpoints", () => {
     expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p", apply: true });
   });
 
-  it("exports the storyboard with its full body", async () => {
+  it("exports the storyboard with the shown revision", async () => {
     const body = {
       root: "/p",
+      sequenceId: "seq-1",
+      revision: 3,
       outputPath: "/p/exports/final.mp4",
       preset: "web-h264" as const,
       includeBrand: true,

@@ -39,6 +39,7 @@ afterEach(() => {
 
 const editing: SequenceController = {
   document: null,
+  sequenceId: null,
   revision: null,
   dirty: false,
   saveState: "saved",
