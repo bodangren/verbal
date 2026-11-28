@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, promises as fsPromises, type Stats } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
@@ -791,4 +791,40 @@ function mapLogEntry(row: Row): LogEntry {
     op: JSON.parse(readText(row, "payload_json")) as LogEntry["op"],
     label: readNullableText(row, "label"),
   };
+}
+
+/** The message for a linked media file that is gone from disk (spec D3). */
+export const LINKED_SOURCE_MISSING_MESSAGE =
+  "The linked media file is missing. Import it again.";
+
+/** The message for a linked media file that changed on disk (spec D3). */
+export const LINKED_SOURCE_CHANGED_MESSAGE =
+  "The linked media file changed on disk. Import it again.";
+
+/**
+ * Checks a source's file against the size and modification time recorded at
+ * import (spec D3).
+ *
+ * A copied source lives under `assets/` and is never checked. A linked
+ * (external) source records an absolute path, so the check stats that path
+ * directly; `root` stays in the signature because callers hold it and a
+ * future mode may need it. The file's mtime is rounded before the compare,
+ * which is how registration stores it.
+ */
+export async function checkLinkedSource(
+  root: string,
+  source: SourceRow,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (source.mode !== "external") return { ok: true };
+
+  let info: Stats;
+  try {
+    info = await fsPromises.stat(source.path);
+  } catch {
+    return { ok: false, message: LINKED_SOURCE_MISSING_MESSAGE };
+  }
+  if (info.size !== source.sizeBytes || Math.round(info.mtimeMs) !== source.mtimeMs) {
+    return { ok: false, message: LINKED_SOURCE_CHANGED_MESSAGE };
+  }
+  return { ok: true };
 }

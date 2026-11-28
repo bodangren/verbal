@@ -2,6 +2,7 @@ import { ProjectError } from "@verbal/core";
 import {
   OLD_PROJECT_MESSAGE,
   ProjectDb,
+  checkLinkedSource,
   type ApplyOutcome,
   type SequenceView,
 } from "@verbal/core/project-db";
@@ -120,13 +121,20 @@ function applyResponse(outcome: ApplyOutcome): ApiResponse {
  */
 export function createSequenceApi() {
   return {
-    /** Returns the Edit view of the project at `query.root`. */
+    /** Returns the Edit view of the project at `query.root`, with the linked-source warning. */
     async get(query: { root: unknown }): Promise<ApiResponse> {
       try {
         const root = requireAbsolutePath(query.root, "root");
         const db = ProjectDb.open(root);
         try {
-          return { status: 200, body: db.view() };
+          const view = db.view();
+          const source = db.activeSource();
+          const check =
+            source === null ? { ok: true as const } : await checkLinkedSource(root, source);
+          return {
+            status: 200,
+            body: { ...view, sourceWarning: check.ok ? null : check.message },
+          };
         } finally {
           db.close();
         }

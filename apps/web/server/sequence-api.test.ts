@@ -1,11 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { OLD_PROJECT_MESSAGE, type SequenceView } from "@verbal/core/project-db";
+import {
+  LINKED_SOURCE_CHANGED_MESSAGE,
+  LINKED_SOURCE_MISSING_MESSAGE,
+  OLD_PROJECT_MESSAGE,
+  type SequenceView,
+} from "@verbal/core/project-db";
 import type { Operation, Removed } from "@verbal/sequence";
 import opsHandler from "../pages/api/sequence/ops";
 import { SEQUENCE_BODY_LIMIT_BYTES, createSequenceApi, describeOperation } from "./sequence-api";
@@ -98,6 +103,7 @@ describe("GET /api/sequence", () => {
         transcriptVersion: null,
         undo: null,
         redo: null,
+        sourceWarning: null,
       });
     } finally {
       empty.cleanup();
@@ -117,7 +123,71 @@ describe("GET /api/sequence", () => {
     expect(result.status).toBe(410);
     expect(result.body).toEqual({ code: "old-project", error: OLD_PROJECT_MESSAGE });
   });
+
+  it("reports no warning for a copied source", async () => {
+    const result = await api.get({ root: project.root });
+
+    expect(result.status).toBe(200);
+    expect((result.body as { sourceWarning?: unknown }).sourceWarning).toBeNull();
+  });
+
+  it("reports no warning while the linked file still matches", async () => {
+    addLinkedSource(project);
+
+    const result = await api.get({ root: project.root });
+
+    expect(result.status).toBe(200);
+    expect((result.body as { sourceWarning?: unknown }).sourceWarning).toBeNull();
+  });
+
+  it("reports the D3 message when the linked file changed on disk", async () => {
+    const { file } = addLinkedSource(project);
+    utimesSync(file, new Date(), new Date(1_700_000_100_000));
+
+    const result = await api.get({ root: project.root });
+
+    expect(result.status).toBe(200);
+    expect((result.body as { sourceWarning?: unknown }).sourceWarning).toBe(
+      LINKED_SOURCE_CHANGED_MESSAGE,
+    );
+  });
+
+  it("reports the missing message when the linked file is gone", async () => {
+    const { file } = addLinkedSource(project);
+    unlinkSync(file);
+
+    const result = await api.get({ root: project.root });
+
+    expect(result.status).toBe(200);
+    expect((result.body as { sourceWarning?: unknown }).sourceWarning).toBe(
+      LINKED_SOURCE_MISSING_MESSAGE,
+    );
+  });
 });
+
+/** The linked file a test registers, as an absolute path. */
+function addLinkedSource(project: TestProject): { file: string } {
+  const bytes = "linked-media-bytes";
+  const file = path.join(project.root, "linked.mp4");
+  writeFileSync(file, bytes);
+  const info = statSync(file);
+  const db = project.open();
+  try {
+    db.addSource({
+      contentHash: createHash("sha256").update(bytes).digest("hex"),
+      path: file,
+      mode: "external",
+      sizeBytes: info.size,
+      mtimeMs: Math.round(info.mtimeMs),
+      durationSeconds: 10,
+      hasVideo: true,
+      hasAudio: true,
+    });
+  } finally {
+    db.close();
+  }
+  return { file };
+}
 
 describe("POST /api/sequence/ops", () => {
   it("applies a cut and returns the new view", async () => {
@@ -273,6 +343,25 @@ describe("ops route", () => {
   it("answers 413 for a body above the limit", async () => {
     const request = fakeRequest("POST");
     request.headers = { "content-length": String(SEQUENCE_BODY_LIMIT_BYTES + 1) };
+    const res = fakeResponse();
+
+    await opsHandler(request, res);
+
+    expect(res.statusCode).toBe(413);
+  });
+
+  it("answers 413 for a pre-parsed body above the limit", async () => {
+    const request = fakeRequest("POST");
+    Object.assign(request, {
+      body: {
+        root: project.root,
+        opId: randomUUID(),
+        sequenceId: "sequence",
+        expectedRevision: 0,
+        op: { kind: "undo" },
+        padding: "x".repeat(SEQUENCE_BODY_LIMIT_BYTES),
+      },
+    });
     const res = fakeResponse();
 
     await opsHandler(request, res);

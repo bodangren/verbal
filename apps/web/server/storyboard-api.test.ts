@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { statSync, utimesSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename as renameFile, rm, symlink, link, unlink as unlinkFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -8,6 +9,7 @@ import {
   createMemoryJobStore,
   type FileSystem,
 } from "@verbal/core";
+import { LINKED_SOURCE_CHANGED_MESSAGE } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
 import type { SlideManifest, SlideRenderer } from "@verbal/compose";
 import { ExportError, type MediaInfo } from "@verbal/media";
@@ -161,6 +163,35 @@ function clipId(project: TestProject): string {
   } finally {
     db.close();
   }
+}
+
+/** Registers a real linked (external) file as the project's active source. */
+async function addLinkedSource(project: TestProject): Promise<string> {
+  const bytes = "linked-media-bytes";
+  const file = path.join(project.root, "linked-take.mp4");
+  await writeFile(file, bytes);
+  const info = statSync(file);
+  const db = project.open();
+  try {
+    const added = db.addSource({
+      contentHash: createHash("sha256").update(bytes).digest("hex"),
+      path: file,
+      mode: "external",
+      sizeBytes: info.size,
+      mtimeMs: Math.round(info.mtimeMs),
+      durationSeconds: 10,
+      hasVideo: true,
+      hasAudio: true,
+    });
+    db.addTranscriptVersion(added.source.id, {
+      engine: "test",
+      language: "en",
+      words: SEED_WORDS,
+    });
+  } finally {
+    db.close();
+  }
+  return file;
 }
 
 /** Mocks ffmpeg for the concat step by writing the output file it names. */
@@ -355,6 +386,37 @@ describe("storyboard export API", () => {
     );
 
     expect(response.status).toBe(400);
+  });
+
+  it("answers 409 before a job starts when the linked source changed on disk", async () => {
+    const { fs, root, project, registry, renderer, run } = await setup({ media: true });
+    const file = await addLinkedSource(project);
+    utimesSync(file, new Date(), new Date(1_700_000_100_000));
+    const before = registry.list().length;
+
+    const response = await startStoryboardExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
+    );
+
+    expect(response.status).toBe(409);
+    expect(response.body).toEqual({
+      code: "source-changed",
+      error: LINKED_SOURCE_CHANGED_MESSAGE,
+    });
+    expect(registry.list().length).toBe(before);
+  });
+
+  it("starts the export when the linked source still matches", async () => {
+    const { fs, root, project, registry, renderer, run } = await setup({ media: true });
+    await addLinkedSource(project);
+
+    const response = await startStoryboardExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
+    );
+
+    expect(response.status).toBe(202);
   });
 
   it("refuses a renderer-dependent export when Remotion is not installed", async () => {
@@ -1457,14 +1519,15 @@ describe("storyboard export atomic publication", () => {
     await writeFile(source, "source");
     const { fs, root, project } = seeded();
     const hash = createHash("sha256").update(source).digest("hex");
+    const info = statSync(source);
     const db = project.open();
     try {
       db.addSource({
         contentHash: hash,
         path: source,
         mode: "external",
-        sizeBytes: Buffer.byteLength("source"),
-        mtimeMs: 0,
+        sizeBytes: info.size,
+        mtimeMs: Math.round(info.mtimeMs),
         durationSeconds: 10,
         hasVideo: true,
         hasAudio: true,

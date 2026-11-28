@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -6,10 +6,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { OperationRequest, SourceWord } from "@verbal/sequence";
 import { ProjectError, type ProjectErrorCode } from "./errors";
 import {
+  LINKED_SOURCE_CHANGED_MESSAGE,
+  LINKED_SOURCE_MISSING_MESSAGE,
   OLD_PROJECT_MESSAGE,
   PROJECT_DB_FILE,
   PROJECT_DB_VERSION,
   ProjectDb,
+  checkLinkedSource,
   type NewSource,
   type SourceRow,
 } from "./project-db";
@@ -693,5 +696,74 @@ describe("ProjectDb freezes", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe("checkLinkedSource", () => {
+  function storedSource(overrides: Partial<SourceRow> = {}): SourceRow {
+    return { id: "src_test", createdAt: NOW().toISOString(), ...sourceOf(), ...overrides };
+  }
+
+  /** A real file outside the project, plus the source row that links it. */
+  function linkedSource(root: string, bytes = "linked-media"): { file: string; source: SourceRow } {
+    const file = path.join(root, "linked.mp4");
+    writeFileSync(file, bytes);
+    const info = statSync(file);
+    return {
+      file,
+      source: storedSource({
+        contentHash: HASH_B,
+        path: file,
+        mode: "external",
+        sizeBytes: info.size,
+        mtimeMs: Math.round(info.mtimeMs),
+      }),
+    };
+  }
+
+  it("accepts a copied source without touching the disk", async () => {
+    const root = tempRoot();
+
+    await expect(checkLinkedSource(root, storedSource())).resolves.toEqual({ ok: true });
+  });
+
+  it("accepts a linked source whose file still matches", async () => {
+    const root = tempRoot();
+    const { source } = linkedSource(root);
+
+    await expect(checkLinkedSource(root, source)).resolves.toEqual({ ok: true });
+  });
+
+  it("rejects a linked source whose file is missing", async () => {
+    const root = tempRoot();
+    const { file, source } = linkedSource(root);
+    rmSync(file);
+
+    await expect(checkLinkedSource(root, source)).resolves.toEqual({
+      ok: false,
+      message: LINKED_SOURCE_MISSING_MESSAGE,
+    });
+  });
+
+  it("rejects a linked source whose file changed size", async () => {
+    const root = tempRoot();
+    const { file, source } = linkedSource(root);
+    appendFileSync(file, "extra bytes");
+
+    await expect(checkLinkedSource(root, source)).resolves.toEqual({
+      ok: false,
+      message: LINKED_SOURCE_CHANGED_MESSAGE,
+    });
+  });
+
+  it("rejects a linked source whose file changed mtime", async () => {
+    const root = tempRoot();
+    const { file, source } = linkedSource(root);
+    utimesSync(file, new Date(), new Date(1_700_000_100_000));
+
+    await expect(checkLinkedSource(root, source)).resolves.toEqual({
+      ok: false,
+      message: LINKED_SOURCE_CHANGED_MESSAGE,
+    });
   });
 });

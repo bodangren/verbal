@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { realpath } from "node:fs/promises";
-import { ProjectError, nodeFileSystem, openProject, resolveInsideProject } from "@verbal/core";
+import { ProjectError, resolveInsideProject } from "@verbal/core";
+import { ProjectDb, checkLinkedSource, type SourceRow } from "@verbal/core/project-db";
 import { readProjectTranscriptView } from "../../server/cleanup-api";
 import { buildTimeline, probeMedia, resolveExportDestination, runCommand, runExport } from "@verbal/media";
 import { resolvePreset, withPresetExtension } from "@verbal/media/presets";
@@ -29,16 +30,24 @@ export default async function handler(
       preset,
     );
 
-    const project = await openProject(nodeFileSystem, projectRoot);
-    const mediaPath =
-      project.media?.assetPath !== undefined
-        ? resolveInsideProject(projectRoot, project.media.assetPath)
-        : project.media?.externalPath;
-
-    if (mediaPath === undefined) {
+    const db = ProjectDb.open(projectRoot);
+    let source: SourceRow | null;
+    try {
+      source = db.activeSource();
+    } finally {
+      db.close();
+    }
+    if (source === null) {
       sendJson(response, { status: 400, body: { error: "project has no media" } });
       return;
     }
+    const linked = await checkLinkedSource(projectRoot, source);
+    if (!linked.ok) {
+      sendJson(response, { status: 409, body: { code: "source-changed", error: linked.message } });
+      return;
+    }
+    const mediaPath =
+      source.mode === "copy" ? resolveInsideProject(projectRoot, source.path) : source.path;
     try {
       await resolveExportDestination(mediaPath, outputPath, realpath);
     } catch (error) {

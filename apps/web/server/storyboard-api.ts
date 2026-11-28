@@ -3,7 +3,6 @@ import { rm } from "node:fs/promises";
 import path from "node:path";
 import {
   nodeFileSystem,
-  openProject,
   projectPaths,
   resolveContainedFile,
   resolveInsideProject,
@@ -14,6 +13,7 @@ import {
   type RealpathFn,
   type TranscriptDocument,
 } from "@verbal/core";
+import { ProjectDb, checkLinkedSource, type SourceRow } from "@verbal/core/project-db";
 import { readProjectTranscriptView } from "./cleanup-api";
 import {
   RESERVED_SCENE_ID_PREFIX,
@@ -314,15 +314,22 @@ export async function startStoryboardExport(
     }
     const geometry = parseGeometry(body.geometry);
 
-    const project = await openProject(deps.fs, root);
-    const mediaPath =
-      project.media?.assetPath !== undefined
-        ? resolveInsideProject(root, project.media.assetPath)
-        : project.media?.externalPath;
-
-    if (mediaPath === undefined) {
+    const db = ProjectDb.open(root);
+    let source: SourceRow | null;
+    try {
+      source = db.activeSource();
+    } finally {
+      db.close();
+    }
+    if (source === null) {
       return { status: 400, body: { error: "project has no media" } };
     }
+    const linked = await checkLinkedSource(root, source);
+    if (!linked.ok) {
+      return { status: 409, body: { code: "source-changed", error: linked.message } };
+    }
+    const mediaPath =
+      source.mode === "copy" ? resolveInsideProject(root, source.path) : source.path;
     const sourceConflict = await checkDestination(mediaPath, outputPath, deps.realpath);
     if (sourceConflict !== undefined) {
       return sourceConflict;

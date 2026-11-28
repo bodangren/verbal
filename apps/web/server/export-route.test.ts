@@ -1,9 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { statSync, utimesSync, writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { Operation, SourceWord } from "@verbal/sequence";
+import { LINKED_SOURCE_CHANGED_MESSAGE, type SourceRow } from "@verbal/core/project-db";
 import { makeTestProject, type TestProject } from "./test-project";
 
 const { runExport, create, probeMedia, realpath } = vi.hoisted(() => ({
@@ -138,6 +140,89 @@ function edit(project: TestProject, op: Operation): void {
 function outputPath(project: TestProject, name = "out.mp4"): string {
   return path.join(project.root, "exports", name);
 }
+
+const LINKED_BYTES = "linked-media-bytes";
+
+/** Registers a real linked (external) file as the project's active source. */
+function addLinkedSource(project: TestProject, words: SourceWord[]): SourceRow {
+  const file = path.join(project.root, "linked-take.mp4");
+  writeFileSync(file, LINKED_BYTES);
+  const info = statSync(file);
+  const db = project.open();
+  try {
+    const added = db.addSource({
+      contentHash: createHash("sha256").update(LINKED_BYTES).digest("hex"),
+      path: file,
+      mode: "external",
+      sizeBytes: info.size,
+      mtimeMs: Math.round(info.mtimeMs),
+      durationSeconds: 10,
+      hasVideo: true,
+      hasAudio: true,
+    });
+    db.addTranscriptVersion(added.source.id, { engine: "test", language: "en", words });
+    return added.source;
+  } finally {
+    db.close();
+  }
+}
+
+describe("POST /api/export linked-source check", () => {
+  afterEach(() => vi.clearAllMocks());
+
+  it("answers 409 before any job starts when the linked source changed on disk", async () => {
+    const project = projectWithWords(WORDS);
+    try {
+      addLinkedSource(project, WORDS);
+      const db = project.open();
+      const source = db.activeSource();
+      db.close();
+      if (source === null) throw new Error("no source");
+      utimesSync(source.path, new Date(), new Date(1_700_000_100_000));
+
+      const res = response();
+      await handler(
+        request({ projectRoot: project.root, outputPath: outputPath(project) }),
+        res,
+      );
+
+      expect(res.statusCode).toBe(409);
+      expect(res.body).toEqual({ code: "source-changed", error: LINKED_SOURCE_CHANGED_MESSAGE });
+      expect(create).not.toHaveBeenCalled();
+      expect(runExport).not.toHaveBeenCalled();
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("exports when the linked source still matches its recorded size and mtime", async () => {
+    const project = projectWithWords(WORDS);
+    try {
+      addLinkedSource(project, WORDS);
+      probeMedia.mockResolvedValue({
+        durationSeconds: 10,
+        streams: [
+          { kind: "video", width: 1920, height: 1080, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "job-linked" });
+
+      const res = response();
+      await handler(
+        request({ projectRoot: project.root, outputPath: outputPath(project) }),
+        res,
+      );
+
+      expect(res.statusCode).toBe(202);
+      const input = runExport.mock.calls[0]?.[0] as { inputPath: string };
+      expect(input.inputPath).not.toBe(project.mediaPath);
+      expect(input.inputPath.endsWith("linked-take.mp4")).toBe(true);
+    } finally {
+      project.cleanup();
+    }
+  });
+});
 
 describe("POST /api/export destination safety", () => {
   afterEach(() => vi.clearAllMocks());
