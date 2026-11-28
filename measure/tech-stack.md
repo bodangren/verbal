@@ -84,6 +84,9 @@ packages/core       project format, storage, migrations, atomic writes
 packages/media      ffprobe parsing, filtergraph builders, FFmpeg runner
 packages/storyboard storyboard IR, anchor resolution, patches/diff
 packages/takes      script beats, take alignment, review schema, EDL
+packages/sequence   the edit as an ordered sequence of source ranges: pure operations,
+                    undo/redo fold, transcript projection, selection, compile for export.
+                    Imports no Node module; client and server share it (2026-11-28)
 packages/slides     Remotion compositions + Player wrappers
 packages/ai         ASR + LLM provider abstraction (no vendor SDKs outside)
 tools/remotion      Remotion render entry point (Node CLI, frames out)

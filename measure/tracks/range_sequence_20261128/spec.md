@@ -45,7 +45,8 @@ Every request carries `opId` (a client UUID), `sequenceId`, `expectedRevision` a
 - When two clips merge, the merged clip keeps the id of the earlier clip in the sequence.
 - A move keeps the ids of the moved items. A target that is part of a clip splits off first, with the split rule, and the moved part keeps the id of its fragment.
 - A `to` point inside a clip that the move also splits refers to the clip as it is before the move. The split at `to` happens first, then the targets move.
-- A restored part that touches the end of the clip before it merges into that clip. When the merged clip then touches the start of the next item in source time, the next item merges too.
+- When a restored part merges, the existing clip keeps its id. When a part bridges two existing clips, the earlier one keeps its id and the later id disappears. A restored part gets a new id only when it merges into no clip.
+- When a gap lies between the two clips that a cut left, the sequence no longer records which side the cut range came from. Rule (2) then puts it after the gap. Undo is the exact reversal of a cut; restore is a placement rule.
 
 A **point** in the sequence is `{itemId, atSeconds}` (a source time inside that clip; the clip splits there), `{itemId}` (directly before that item), or `null` (the end).
 
@@ -54,7 +55,7 @@ A **target** is `{itemId, inSeconds, outSeconds}` for part of a clip, with `inSe
 | Operation | Fields | Effect | Refusal (HTTP 422, code `invalid-operation`) |
 |---|---|---|---|
 | `cut` | `targets[]` (one or more, any order) | Removes each target. A clip that loses its middle splits in two. A clip that loses all of it is removed. Batch cleanup removal is one `cut` with many targets, so it is one undo step. | Empty list, unknown item, overlapping targets, bounds outside the clip, a time range on a gap. |
-| `restore` | `inSeconds`, `outSeconds` (source times) | Adds back the parts of the range that no clip holds. Each part goes directly after the item that holds the latest kept source time before the part, or at the sequence start when there is none. A part that touches that clip's end merges into it. Restored material keeps its source position after earlier moves. | `inSeconds >= outSeconds`, a range outside the source, nothing to restore. |
+| `restore` | `inSeconds`, `outSeconds` (source times) | Adds back the parts of the range that no clip holds. Each part is placed by the first rule that applies: (1) **bridge**: a clip ends at the part's start and the item directly after it is a clip that starts at the part's end: the three merge; (2) **next clip**: a clip starts at the part's end: the part goes directly before it and merges into it; (3) **previous clip**: a clip ends at the part's start: the part merges into it; (4) the part goes directly after the clip with the latest `outSeconds` at or before the part's start; (5) at the sequence start. Restored material keeps its source position after earlier moves. | `inSeconds >= outSeconds`, a range outside the source, nothing to restore. |
 | `move` | `targets[]` (contiguous in sequence order), `to` (a point) | Removes the targets and inserts them at `to` in their current order. | Targets not contiguous, `to` inside the targets. |
 | `insertGap` | `at` (a point), `seconds` (0 < seconds ≤ 60) | Inserts a gap at `at`. "Insert silence after a word" uses the point at the end of that word. | Seconds out of range, unknown item. |
 | `setParagraphBreak` | `atSeconds` (source time), `on` (boolean) | Adds or removes a paragraph break. It changes no media. Split in the Edit view sends `on: true` at the start of the selected word. | A time outside the source. A break that is already in the requested state. |
@@ -133,7 +134,8 @@ Both routes select the project with the `root` parameter, as the current routes 
 **Acceptance Criteria:**
 - Given a sequence and an operation, When the pure `apply` function runs, Then it returns a new state or a refusal from the operation table, and it never changes the input.
 - Given 1,000 random operation lists, When each list is applied, Then the sequence duration equals the sum of its clip and gap durations within one frame at 30 fps, and no clip has `outSeconds` at or before `inSeconds`.
-- Given a cut of a word selection, When the same words are restored, Then the sequence equals the sequence before the cut. This holds after a move of other material between the two operations.
+- Given a cut of a word selection with no gap next to the cut, When the same words are restored, Then the sequence equals the sequence before the cut, including item ids.
+- Given any cut, and any move of other material between the cut and the restore, When the same words are restored, Then the source coverage (the union of clip ranges) equals the coverage before the cut.
 - Given a list of edits with undo and redo between them, When the log is folded, Then the state equals the state of the same edits without the undone ones, and a new edit after an undo clears the redo history.
 - Given the same source range used twice, When both occurrences are in the sequence, Then each has its own item id and view key, and a cut of one leaves the other.
 - Given Thai and English fixtures, When search runs on the adapter, Then a Thai query matches across word boundaries.

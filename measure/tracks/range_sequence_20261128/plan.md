@@ -74,30 +74,37 @@ _Story ref: spec.md#story-s2-edit-a-sequence-of-source-ranges_
 
 Pure code only. The app does not change in this phase.
 
-- [~] Task: Contract and schema definition (types: orchestrator; validators: claude haiku)
-    - [ ] Files: `packages/sequence/package.json`, `packages/sequence/src/index.ts`, `packages/sequence/src/types.ts`, `packages/sequence/src/time.ts`, `packages/sequence/src/validate.ts`, `packages/sequence/src/validate.test.ts`, `aliases.ts` (the `@verbal/sequence` alias), `tsconfig.json` (the `paths` entry; the repository has no per-package tsconfig), `package-lock.json` (the workspace link from `npm install`).
-    - [ ] Types from spec D4 and the operation table. Validators refuse every case in the "Refusal" column with code and message.
-- [~] Task: Apply operations (codex luna)
-    - [ ] Files: `packages/sequence/src/apply.ts`, `packages/sequence/src/apply.test.ts`, `packages/sequence/src/apply.property.test.ts`.
-    - [ ] `apply(state, request)` for `cut`, `restore`, `move`, `insertGap`, `setParagraphBreak`; the item identity rules of the spec; the input never changes.
-    - [ ] Identity tests: split, merge, a move that splits its own clip, a `to` point inside a split clip; two replays give equal ids.
-    - [ ] Property test: 1,000 seeded random lists keep the duration rule and the clip rule; cut then restore gives the start state, with a move between.
-- [~] Task: Linear history (deepseek flash)
-    - [ ] Files: `packages/sequence/src/history.ts`, `packages/sequence/src/history.test.ts`.
-    - [ ] `fold(initial, log, applyEdit)` with `undo` and `redo`; `nothing-to-undo`, `nothing-to-redo`; a new edit clears redo; labels for Undo and Redo.
-- [~] Task: Projection and selection (mimo 2.6 flash)
-    - [ ] Files: `packages/sequence/src/project.ts`, `packages/sequence/src/select.ts`, `packages/sequence/src/project.test.ts`, `packages/sequence/src/select.test.ts`, `packages/sequence/src/fixtures/thai.ts`, `packages/sequence/src/fixtures/english.ts`.
-    - [ ] Kept and removed words, view keys, paragraphs, the approved boundary rule on source-time neighbours, two occurrences of one range.
-    - [ ] A cut and a restore of the same words resolve to the same source range.
-- [~] Task: Compile for export (muse spark contributor)
-    - [ ] Files: `packages/sequence/src/compile.ts`, `packages/sequence/src/compile.test.ts`, `packages/sequence/src/compile.property.test.ts`.
-    - [ ] `compileSequence(state)` gives `CompiledItem[]` (the same shape as `TimelineItem` in `packages/media/src/timeline.ts`); the compiled duration equals the sequence duration within one frame for 1,000 seeded lists.
-    - [ ] `frameBoundaries(items, fps)` rounds cumulative boundaries (spec D10); a 500-item sequence stays within one frame.
-- [~] Task: Adapter and Thai search (hy4 flash free)
-    - [ ] Files: `packages/sequence/src/adapter.ts`, `packages/sequence/src/adapter.test.ts`, `packages/core/src/search.ts`, `packages/core/src/search.test.ts`.
-    - [ ] `toTranscriptDocument` with the spec limits; `normalise` keeps Thai letters; a Thai query matches across word boundaries.
-- [ ] Task: Docs
-    - [ ] JSDoc on each export. Orchestrator: add `packages/sequence` to `measure/tech-stack.md`.
+- [x] Task: Contract and schema definition (types: orchestrator; validators: claude haiku) 8c2f1a3
+    - [x] Files: `packages/sequence/package.json`, `packages/sequence/src/index.ts`, `packages/sequence/src/types.ts`, `packages/sequence/src/time.ts`, `packages/sequence/src/validate.ts`, `packages/sequence/src/validate.test.ts`, `aliases.ts` (the `@verbal/sequence` alias), `tsconfig.json` (the `paths` entry; the repository has no per-package tsconfig), `package-lock.json` (the workspace link, `npm install --package-lock-only`).
+    - [x] Types from spec D4 and the operation table. Validators refuse every case in the "Refusal" column with code and message.
+      Evidence: 36 validate tests pass; lockfile adds only the workspace link (8 lines).
+- [x] Task: Apply operations (codex luna: incomplete, self-reported FAIL; reassigned to claude haiku) 33ba7a7
+    - [x] Files: `packages/sequence/src/apply.ts`, `packages/sequence/src/apply.test.ts`, `packages/sequence/src/apply.property.test.ts`.
+    - [x] `apply(state, op, opId)` for `cut`, `restore`, `move`, `insertGap`, `setParagraphBreak`; the item identity rules of the spec; the input never changes.
+    - [x] Identity tests: split, merge, a move that splits its own clip, a `to` point inside a split clip; two replays give equal ids.
+    - [x] Property test: 1,000 seeded random lists keep the duration rule and the clip rule; cut then restore gives the start state (exact with ids when no gap touches the cut; equal coverage otherwise).
+      Evidence: 68 tests pass. The worker found that the first restore rule misplaced a part at a clip start or across a gap; the spec restore row now has a 5-rule placement (2026-11-28).
+- [x] Task: Linear history (deepseek flash) 4cbd969
+    - [x] Files: `packages/sequence/src/history.ts`, `packages/sequence/src/history.test.ts`.
+    - [x] `fold(initial, log, applyEdit)` with `undo` and `redo`; `nothing-to-undo`, `nothing-to-redo`; a new edit clears redo; labels for Undo and Redo.
+      Evidence: 21 tests pass.
+- [x] Task: Projection and selection (mimo 2.6 flash) c42c3eb
+    - [x] Files: `packages/sequence/src/project.ts`, `packages/sequence/src/select.ts`, `packages/sequence/src/project.test.ts`, `packages/sequence/src/select.test.ts`, `packages/sequence/src/fixtures/thai.ts`, `packages/sequence/src/fixtures/english.ts`.
+    - [x] Kept and removed words, view keys, paragraphs, the approved boundary rule on source-time neighbours, two occurrences of one range.
+    - [x] A cut and a restore of the same words resolve to the same source range.
+      Evidence: 49 tests pass. Orchestrator change: `gapPointAfterWord` takes the state, so it sees the real clip end and a following gap, and refuses an unknown or removed key instead of returning `null` (which means "the end").
+- [x] Task: Compile for export (muse spark contributor) 38b6760
+    - [x] Files: `packages/sequence/src/compile.ts`, `packages/sequence/src/compile.test.ts`, `packages/sequence/src/compile.property.test.ts`.
+    - [x] `compileSequence(state)` gives `CompiledItem[]` (the same shape as `TimelineItem` in `packages/media/src/timeline.ts`); the compiled duration equals the sequence duration within one frame for 1,000 seeded lists.
+    - [x] `frameBoundaries(items, fps)` rounds cumulative boundaries (spec D10); a 500-item sequence stays within one frame.
+      Evidence: 15 tests pass. Orchestrator change: one test array typed as `CompiledItem[]` for `tsc`.
+- [x] Task: Adapter and Thai search (hy4 flash free) 76774de
+    - [x] Files: `packages/sequence/src/adapter.ts`, `packages/sequence/src/adapter.test.ts`, `packages/core/src/search.ts`, `packages/core/src/search.test.ts`.
+    - [x] `toTranscriptDocument` with the spec limits; `normalise` keeps Thai letters; a Thai query matches across word boundaries.
+      Evidence: 21 tests pass. Orchestrator change: the joined-word match runs only for a Thai query, so a Latin query with no spaces ("helloworld") keeps word boundaries; one test added.
+- [x] Task: Docs
+    - [x] JSDoc on each export. Orchestrator: add `packages/sequence` to `measure/tech-stack.md`.
+      Evidence: `measure/tech-stack.md` "Package Layout". S2 gate: `vitest run packages/sequence packages/core/src/search` 210/210, `tsc --noEmit` clean, `eslint` clean.
 - [ ] Task: Measure - User Manual Verification 'Phase S2: Edit a sequence of source ranges' (Protocol in workflow.md)
 
 ## Phase S3: Keep every edit in one project database
