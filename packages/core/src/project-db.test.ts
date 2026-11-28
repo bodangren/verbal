@@ -915,11 +915,14 @@ describe("stored operation states", () => {
     }
   }, 120_000);
 
-  it("answers undo and redo from stored states under 20 ms on a 2,000-operation log", () => {
+  it("answers undo and redo far faster than a replay of the log (no replay)", () => {
+    // Undo and redo read stored states; only the target lookup walks the log.
+    // A replay applies every operation. Both run in this process, so machine
+    // load affects both alike (S3-20).
     const root = tempRoot();
     const db = ProjectDb.create(root, { name: "Timing", now: NOW });
     try {
-      db.addSource(sourceOf({ durationSeconds: 1000 }), NOW);
+      const { source, sequenceId } = db.addSource(sourceOf({ durationSeconds: 1000 }), NOW);
       for (let index = 0; index < 2000; index += 1) {
         const view = db.view();
         const cut = cutFor(view);
@@ -931,28 +934,38 @@ describe("stored operation states", () => {
         if (outcome.status !== 200) throw new Error(`cut ${index} refused`);
       }
 
+      const median = (values: number[]): number =>
+        [...values].sort((left, right) => left - right)[Math.floor(values.length / 2)]!;
+      const { rows } = readRows(root);
+      const replayTimes: number[] = [];
+      for (let index = 0; index < 5; index += 1) {
+        const started = performance.now();
+        foldAt(source, sequenceId, rows, rows.length);
+        replayTimes.push(performance.now() - started);
+      }
+
       const undoTimes: number[] = [];
       const redoTimes: number[] = [];
       for (let index = 0; index < 21; index += 1) {
         const view = db.view();
         const kind = index % 2 === 0 ? "undo" : "redo";
-        const start = performance.now();
+        const started = performance.now();
         const outcome = db.applyOperation(
           { opId: `h-${index}`, sequenceId: view.sequenceId!, expectedRevision: view.revision, op: { kind } },
           null,
         );
-        const ms = performance.now() - start;
+        const ms = performance.now() - started;
         if (outcome.status !== 200) throw new Error(`${kind} refused`);
         (kind === "undo" ? undoTimes : redoTimes).push(ms);
       }
-      const median = (values: number[]): number =>
-        [...values].sort((left, right) => left - right)[Math.floor(values.length / 2)]!;
-      expect(median(undoTimes)).toBeLessThan(20);
-      expect(median(redoTimes)).toBeLessThan(20);
+
+      const replay = median(replayTimes);
+      expect(median(undoTimes)).toBeLessThan(replay / 3);
+      expect(median(redoTimes)).toBeLessThan(replay / 3);
     } finally {
       db.close();
     }
-  }, 120_000);
+  }, 180_000);
 
   it("answers stateAt from the stored state of that revision", () => {
     const root = tempRoot();
