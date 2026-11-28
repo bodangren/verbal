@@ -38,10 +38,20 @@ afterAll(() => {
   }
 });
 
-/** Runs the writer until it has printed `killAfter` ACK lines, then kills it. */
-async function runWriter(root: string, killAfter: number): Promise<number[]> {
+/** Runs the writer until it has printed `killAfter` ACK lines, then kills it.
+ *  With `crashAt`, the writer instead exits itself inside the transaction on
+ *  that op index (no ACK for it), and the kill machinery stays idle. */
+async function runWriter(
+  root: string,
+  killAfter: number,
+  options: { crashAt?: number } = {},
+): Promise<number[]> {
   const child = spawn(process.execPath, [bundlePath, root], {
     stdio: ["ignore", "pipe", "pipe"],
+    env:
+      options.crashAt === undefined
+        ? process.env
+        : { ...process.env, VERBAL_WRITER_CRASH_AT: String(options.crashAt) },
   });
 
   const acked: number[] = [];
@@ -59,7 +69,7 @@ async function runWriter(root: string, killAfter: number): Promise<number[]> {
     if (match === null) return;
     const revision = Number(match[1]);
     acked.push(revision);
-    if (!killed && acked.length >= killAfter) {
+    if (!killed && options.crashAt === undefined && acked.length >= killAfter) {
       killed = true;
       child.kill("SIGKILL");
     }
@@ -80,7 +90,9 @@ async function runWriter(root: string, killAfter: number): Promise<number[]> {
     lines.close();
   }
 
-  expect(killed, `the writer stopped before ${killAfter} ACKs: ${errors}`).toBe(true);
+  if (options.crashAt === undefined) {
+    expect(killed, `the writer stopped before ${killAfter} ACKs: ${errors}`).toBe(true);
+  }
   return acked;
 }
 
@@ -164,4 +176,50 @@ describe("project.db crash safety", () => {
       }
     }, 60_000);
   }
+
+  it("keeps no trace of an operation whose writer died inside the transaction", async () => {
+    const crashAt = 3;
+    const { root } = setupProject();
+    try {
+      const acked = await runWriter(root, crashAt, { crashAt });
+      expect(acked).toEqual([1, 2, 3]);
+
+      const { rows, revisions, integrity } = readLog(root);
+      expect(rows.some((row) => row.opId === `crash-cut-${crashAt}`)).toBe(false);
+      expect(revisions).toEqual([1, 2, 3]);
+      expect(integrity).toBe("ok");
+
+      const db = ProjectDb.open(root);
+      try {
+        const view = db.view();
+        const clip = view.items.find((item) => item.kind === "clip");
+        if (clip === undefined || clip.kind !== "clip" || view.sequenceId === null) {
+          throw new Error("no clip");
+        }
+        const outcome = db.applyOperation(
+          {
+            opId: `crash-cut-${crashAt}`,
+            sequenceId: view.sequenceId,
+            expectedRevision: view.revision,
+            op: {
+              kind: "cut",
+              targets: [
+                {
+                  itemId: clip.id,
+                  inSeconds: clip.inSeconds,
+                  outSeconds: Math.min(clip.inSeconds + 0.1, clip.outSeconds),
+                },
+              ],
+            },
+          },
+          "cut again",
+        );
+        expect(outcome.status).toBe(200);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

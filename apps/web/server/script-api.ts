@@ -5,6 +5,7 @@ import {
   writeFileAtomic,
   type FileSystem,
 } from "@verbal/core";
+import { assertCurrentProject } from "./project-guard";
 import { asRecord, requireAbsolutePath } from "./validation";
 
 const SCRIPT_FILE = "script.md";
@@ -50,6 +51,7 @@ export function createScriptApi(overrides: Partial<ScriptApiDeps> = {}) {
     async write(input: unknown): Promise<string> {
       const body = asRecord(input);
       const root = requireAbsolutePath(body.root, "root");
+      await assertCurrentProject(root);
       const script = body.script;
 
       if (typeof script !== "string") {

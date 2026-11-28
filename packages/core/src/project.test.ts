@@ -1,6 +1,7 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { nodeFileSystem } from "./atomic";
 import {
@@ -150,7 +151,7 @@ describe("serializeProjectDocument", () => {
 });
 
 describe("createProject", () => {
-  it("creates a project.db and no project.json", async () => {
+  it("creates a project.db and no old-format files", async () => {
     const root = path.join(tempRoot(), "demo");
 
     const document = await createProject(nodeFileSystem, root, {
@@ -165,9 +166,46 @@ describe("createProject", () => {
       name: "Demo",
       createdAt: "2026-11-20T00:00:00.000Z",
     });
+    expect(existsSync(path.join(root, "project.json"))).toBe(false);
+    expect(existsSync(path.join(root, "transcript.json"))).toBe(false);
+    expect(existsSync(path.join(root, "edit.json"))).toBe(false);
     const db = ProjectDb.open(root);
     try {
       expect(db.project()).toMatchObject({ id: "p-1", name: "Demo" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("leaves no half-made database when create fails", async () => {
+    const root = path.join(tempRoot(), "demo");
+
+    await expect(
+      createProject(nodeFileSystem, root, {
+        name: "Demo",
+        now: () => {
+          throw new Error("clock exploded");
+        },
+      }),
+    ).rejects.toThrow(/clock exploded/);
+
+    expect(existsSync(path.join(root, "project.db"))).toBe(false);
+  });
+
+  it("re-creates a database that a crashed create left without a version", async () => {
+    const root = path.join(tempRoot(), "demo");
+    ProjectDb.create(root, { name: "Stuck" }).close();
+    const raw = new DatabaseSync(path.join(root, "project.db"));
+    raw.exec("PRAGMA user_version = 0");
+    raw.close();
+
+    await expect(
+      createProject(nodeFileSystem, root, { name: "Fresh", id: "p-2" }),
+    ).resolves.toMatchObject({ name: "Fresh", id: "p-2" });
+
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.project()).toMatchObject({ id: "p-2", name: "Fresh" });
     } finally {
       db.close();
     }
@@ -305,6 +343,21 @@ describe("saveProject", () => {
       code: "invalid-document",
       message: "saveProject cannot change the media. Register a new source instead.",
     });
+  });
+
+  it("compares the media before it renames", async () => {
+    const root = path.join(tempRoot(), "demo");
+    const created = await createProject(nodeFileSystem, root, { name: "Before", id: "p-1" });
+
+    await expect(
+      saveProject(nodeFileSystem, root, {
+        ...created,
+        name: "After",
+        media: { externalPath: "/elsewhere.mp4" },
+      }),
+    ).rejects.toMatchObject({ code: "invalid-document" });
+
+    await expect(openProject(nodeFileSystem, root)).resolves.toMatchObject({ name: "Before" });
   });
 
   it("reports a missing project as not-found", async () => {

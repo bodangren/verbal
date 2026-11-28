@@ -4,6 +4,7 @@ import { serializeStoryboard, type StoryboardDocument } from "@verbal/storyboard
 import type { AssetStore } from "@verbal/compose";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
+import { requireCurrentProject } from "./project-guard";
 import { readStoryboard } from "./storyboard-api";
 import { asRecord, requireAbsolutePath } from "./validation";
 
@@ -27,6 +28,10 @@ export async function generateSceneImage(
   try {
     const body = asRecord(input);
     const root = requireAbsolutePath(body.root, "root");
+    const guard = await requireCurrentProject(root);
+    if (guard !== null) {
+      return guard;
+    }
     const sceneId = typeof body.sceneId === "string" ? body.sceneId : "";
     const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
 

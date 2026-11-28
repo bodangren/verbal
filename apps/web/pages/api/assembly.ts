@@ -15,6 +15,7 @@ import { normalizeTakeId } from "../../server/take-api";
 import { takeMediaPath } from "../../server/take-store";
 import { readTakeTranscript } from "../../server/take-transcript";
 import { asRecord, requireAbsolutePath } from "../../server/validation";
+import { requireCurrentProject } from "../../server/project-guard";
 
 /**
  * Builds the EDL for one take, and optionally renders it.
@@ -35,6 +36,11 @@ export default async function handler(
   try {
     const body = asRecord(await readJsonBody(request));
     const root = requireAbsolutePath(body.root, "root");
+    const guard = await requireCurrentProject(root);
+    if (guard !== null) {
+      sendJson(response, guard);
+      return;
+    }
     const takeId = normalizeTakeId(body.takeId);
     const script = await createScriptApi().read(root);
     const transcript = await readTakeTranscript(nodeFileSystem, root, takeId);

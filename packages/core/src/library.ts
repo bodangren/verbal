@@ -19,6 +19,10 @@ export type ProjectSummary = {
   createdAt: string;
   /** True for a folder with `project.json` only; open it read-only. */
   oldVersion?: boolean;
+  /** True when the folder holds a project.db that cannot be opened. */
+  damaged?: boolean;
+  /** Why the project cannot be opened; set with `damaged`. */
+  error?: string;
 };
 
 export type LibraryDeps = {
@@ -39,14 +43,19 @@ async function readOldSummary(root: string): Promise<{ name: string; createdAt: 
   }
 }
 
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Summarises the projects one level below a folder.
  *
  * A folder is a project when it holds a `project.db`. A folder with a
  * `project.json` only is an old project: it lists with `oldVersion` instead
- * of failing the scan. Any other folder is skipped. A missing transcript
- * costs the word counts, not the row, since the project is still openable
- * and transcribable.
+ * of failing the scan. A project.db that cannot be opened lists with
+ * `damaged` and its error, and the other rows stay. Any other folder is
+ * skipped. A missing transcript costs the word counts, not the row, since
+ * the project is still openable and transcribable.
  */
 export async function scanLibrary(
   folder: string,
@@ -59,8 +68,9 @@ export async function scanLibrary(
     const root = path.join(folder, entry);
 
     if (existsSync(path.join(root, PROJECT_DB_FILE))) {
-      const db = ProjectDb.open(root);
+      let db: ProjectDb | null = null;
       try {
+        db = ProjectDb.open(root);
         const row = db.project();
         const source = db.activeSource();
         const view = db.view();
@@ -80,10 +90,20 @@ export async function scanLibrary(
           }),
           createdAt: row.createdAt,
         });
-      } catch {
-        continue;
+      } catch (error) {
+        summaries.push({
+          root,
+          name: entry,
+          hasMedia: false,
+          transcriptWords: 0,
+          removedWords: 0,
+          durationSeconds: 0,
+          createdAt: "1970-01-01T00:00:00.000Z",
+          damaged: true,
+          error: messageOf(error),
+        });
       } finally {
-        db.close();
+        db?.close();
       }
       continue;
     }

@@ -222,9 +222,6 @@ export async function saveProject(
 ): Promise<void> {
   const db = ProjectDb.open(root);
   try {
-    if (document.name !== db.project().name) {
-      db.rename(document.name);
-    }
     const source = db.activeSource();
     const current =
       source === null
@@ -237,6 +234,9 @@ export async function saveProject(
         "invalid-document",
         "saveProject cannot change the media. Register a new source instead.",
       );
+    }
+    if (document.name !== db.project().name) {
+      db.rename(document.name);
     }
   } finally {
     db.close();

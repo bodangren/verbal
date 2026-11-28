@@ -240,6 +240,41 @@ describe("storyboard document API", () => {
 
     expect((await api.load({ root: "demo" })).status).toBe(400);
   });
+
+  it("answers 410 and writes nothing on an old folder", async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), "verbal-storyboard-old-"));
+    const root = path.join(parent, "old");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "project.json"), "{}");
+    try {
+      const api = createStoryboardApi();
+
+      const response = await api.save({ root, document: { schemaVersion: 1, scenes: [] } });
+
+      expect(response.status).toBe(410);
+      expect(response.body).toMatchObject({ code: "old-project" });
+      await expect(readFile(path.join(root, "storyboard.json"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("answers 404 on a folder with no project", async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), "verbal-storyboard-missing-"));
+    const root = path.join(parent, "empty");
+    await mkdir(root, { recursive: true });
+    try {
+      const api = createStoryboardApi();
+
+      const response = await api.save({ root, document: { schemaVersion: 1, scenes: [] } });
+
+      expect(response.status).toBe(404);
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("storyboard preview API", () => {

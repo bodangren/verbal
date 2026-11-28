@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, promises as fsPromises, type Stats } from "node:fs";
+import { existsSync, mkdirSync, promises as fsPromises, rmSync, type Stats } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
@@ -7,7 +7,7 @@ import {
   checkRedo,
   checkUndo,
   createSequence,
-  fold,
+  normalizeWords,
   project,
   toTranscriptDocument,
   type LogEntry,
@@ -151,6 +151,7 @@ CREATE TABLE operations (
   payload_json TEXT NOT NULL,
   target_seq INTEGER,
   label TEXT,
+  state_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   UNIQUE (sequence_id, revision)
 );
@@ -270,6 +271,28 @@ function readUserVersion(db: DatabaseSync): number {
   return row ? readNumber(row, "user_version") : 0;
 }
 
+/** Removes a database file and its WAL side files. */
+function removeDatabaseFiles(file: string): void {
+  rmSync(file, { force: true });
+  rmSync(`${file}-wal`, { force: true });
+  rmSync(`${file}-shm`, { force: true });
+}
+
+/** True when the file is a SQLite database with no schema version: the mark of a half-made create. */
+function isHalfMadeDatabase(file: string): boolean {
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(file);
+  } catch {
+    return false;
+  }
+  try {
+    return readUserVersion(db) === 0;
+  } finally {
+    db.close();
+  }
+}
+
 /** One project database. Synchronous: SQLite is synchronous. */
 export class ProjectDb {
   private readonly statements = new Map<string, StatementSync>();
@@ -292,7 +315,13 @@ export class ProjectDb {
     const paths = projectPaths(root);
     const file = path.join(root, PROJECT_DB_FILE);
     if (existsSync(file) || existsSync(paths.project)) {
-      throw new ProjectError("already-exists", `a project already exists at ${root}`);
+      // A database without a schema version is the half-made result of a
+      // crashed create: remove it and try again. Anything else is a project.
+      const halfMade = existsSync(file) && !existsSync(paths.project) && isHalfMadeDatabase(file);
+      if (!halfMade) {
+        throw new ProjectError("already-exists", `a project already exists at ${root}`);
+      }
+      removeDatabaseFiles(file);
     }
 
     mkdirSync(path.join(paths.assets, "sources"), { recursive: true });
@@ -302,13 +331,21 @@ export class ProjectDb {
     const db = new DatabaseSync(file);
     try {
       configure(db);
-      db.exec(SCHEMA_SQL);
-      db.exec(`PRAGMA user_version = ${PROJECT_DB_VERSION}`);
-      db.prepare(
-        "INSERT INTO project (id, name, created_at, active_source_id) VALUES (?, ?, ?, NULL)",
-      ).run(options.id ?? randomUUID(), name, (options.now?.() ?? new Date()).toISOString());
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.exec(SCHEMA_SQL);
+        db.exec(`PRAGMA user_version = ${PROJECT_DB_VERSION}`);
+        db.prepare(
+          "INSERT INTO project (id, name, created_at, active_source_id) VALUES (?, ?, ?, NULL)",
+        ).run(options.id ?? randomUUID(), name, (options.now?.() ?? new Date()).toISOString());
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
     } catch (error) {
       db.close();
+      removeDatabaseFiles(file);
       throw error;
     }
 
@@ -490,36 +527,47 @@ export class ProjectDb {
       throw new ProjectError("not-found", `no source ${sourceId}`);
     }
 
-    const latest = this.statement(
-      "SELECT MAX(version) AS version FROM transcripts WHERE source_id = ?",
-    ).get(sourceId);
-    const version = Number(latest?.["version"] ?? 0) + 1;
-    const id = `${sourceId}:t${version}`;
-    const createdAt = now().toISOString();
+    // Normalise once here, so every reader (projection, selection, export)
+    // sees words whose midpoints are at least a microsecond apart.
+    const words = normalizeWords(input.words);
 
-    this.statement(
-      `INSERT INTO transcripts
-         (id, source_id, version, engine, language, words_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      sourceId,
-      version,
-      input.engine,
-      input.language,
-      JSON.stringify(input.words),
-      createdAt,
-    );
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const latest = this.statement(
+        "SELECT MAX(version) AS version FROM transcripts WHERE source_id = ?",
+      ).get(sourceId);
+      const version = Number(latest?.["version"] ?? 0) + 1;
+      const id = `${sourceId}:t${version}`;
+      const createdAt = now().toISOString();
 
-    return {
-      id,
-      sourceId,
-      version,
-      engine: input.engine,
-      language: input.language,
-      words: input.words,
-      createdAt,
-    };
+      this.statement(
+        `INSERT INTO transcripts
+           (id, source_id, version, engine, language, words_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        sourceId,
+        version,
+        input.engine,
+        input.language,
+        JSON.stringify(words),
+        createdAt,
+      );
+      this.db.exec("COMMIT");
+
+      return {
+        id,
+        sourceId,
+        version,
+        engine: input.engine,
+        language: input.language,
+        words,
+        createdAt,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** Reads the newest transcript version of a source, or null. */
@@ -530,8 +578,25 @@ export class ProjectDb {
     return row ? mapTranscriptRow(row) : null;
   }
 
-  /** Reads the Edit view of the active sequence. */
+  /** Reads the Edit view of the active sequence in one WAL snapshot. */
   view(): SequenceView {
+    this.db.exec("BEGIN");
+    try {
+      const result = this.viewUnlocked();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // The transaction may already be gone; the original error is what counts.
+      }
+      throw error;
+    }
+  }
+
+  /** The view body without its own transaction, for callers inside a write transaction. */
+  private viewUnlocked(): SequenceView {
     const source = this.activeSource();
     if (!source) return emptyView();
 
@@ -573,7 +638,7 @@ export class ProjectDb {
       );
       if (known) {
         this.db.exec("COMMIT");
-        return { status: 200, view: this.view(), replayed: true };
+        return { status: 200, view: this.viewUnlocked(), replayed: true };
       }
 
       const source = this.activeSource();
@@ -616,8 +681,35 @@ export class ProjectDb {
           return { status: 422, code: check.code, message: check.message };
         }
         targetSeq = check.targetSeq;
-        const next = [...log, this.pendingEntry(log, request.opId, op, null)];
-        state = fold(initialState(source, sequence.id), next, apply).state;
+        if (op.kind === "undo") {
+          // The log's seq order and its revision order are the same order, so
+          // the row before the target's push is its predecessor revision. The
+          // UNIQUE (sequence_id, revision) index serves that point lookup.
+          const target = this.statement(
+            "SELECT revision FROM operations WHERE sequence_id = ? AND seq = ?",
+          ).get(sequence.id, check.targetSeq);
+          if (!target) {
+            throw new Error(`corrupt log: the undo target at seq ${check.targetSeq} is missing`);
+          }
+          const previousRevision = readNumber(target, "revision") - 1;
+          const previous =
+            previousRevision >= 1
+              ? this.statement(
+                  "SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?",
+                ).get(sequence.id, previousRevision)
+              : undefined;
+          state = previous
+            ? parseState(readText(previous, "state_json"))
+            : initialState(source, sequence.id);
+        } else {
+          const target = this.statement(
+            "SELECT state_json FROM operations WHERE sequence_id = ? AND seq = ?",
+          ).get(sequence.id, check.targetSeq);
+          if (!target) {
+            throw new Error(`corrupt log: the redo target at seq ${check.targetSeq} is missing`);
+          }
+          state = parseState(readText(target, "state_json"));
+        }
       } else {
         const applied = apply(parseState(sequence.state_json), op, request.opId);
         if (!applied.ok) {
@@ -631,8 +723,8 @@ export class ProjectDb {
       const createdAt = now().toISOString();
       this.statement(
         `INSERT INTO operations
-           (sequence_id, revision, op_id, kind, payload_json, target_seq, label, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           (sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         sequence.id,
         revision,
@@ -641,6 +733,7 @@ export class ProjectDb {
         JSON.stringify(op),
         targetSeq,
         storedLabel,
+        JSON.stringify(state),
         createdAt,
       );
       this.statement(
@@ -648,27 +741,26 @@ export class ProjectDb {
       ).run(revision, JSON.stringify(state), createdAt, sequence.id);
       this.db.exec("COMMIT");
 
-      return { status: 200, view: this.view() };
+      return { status: 200, view: this.viewUnlocked() };
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
   }
 
-  /** Folds the log entries of one revision or earlier. Null when the revision does not exist. */
+  /** Reads the stored state of one revision. Null when the revision does not exist. */
   stateAt(sequenceId: string, revision: number): SequenceState | null {
     if (!Number.isInteger(revision) || revision < 0) return null;
     const sequence = this.sequence(sequenceId);
     if (!sequence || revision > sequence.revision) return null;
     const source = this.source(sequence.source_id);
     if (!source) return null;
+    if (revision === 0) return initialState(source, sequenceId);
 
-    const entries = this.statement(
-      `SELECT seq, op_id, payload_json, label FROM operations
-       WHERE sequence_id = ? AND revision <= ? ORDER BY seq`,
-    ).all(sequenceId, revision);
-
-    return fold(initialState(source, sequenceId), entries.map(mapLogEntry), apply).state;
+    const row = this.statement(
+      "SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?",
+    ).get(sequenceId, revision);
+    return row ? parseState(readText(row, "state_json")) : null;
   }
 
   /**
@@ -769,17 +861,6 @@ export class ProjectDb {
       "SELECT seq, op_id, payload_json, label FROM operations WHERE sequence_id = ? ORDER BY seq",
     ).all(sequenceId);
     return rows.map(mapLogEntry);
-  }
-
-  /** Builds the log entry a write is about to append. */
-  private pendingEntry(
-    log: readonly LogEntry[],
-    opId: string,
-    op: LogEntry["op"],
-    label: string | null,
-  ): LogEntry {
-    const last = log[log.length - 1];
-    return { seq: (last ? last.seq : 0) + 1, opId, op, label };
   }
 }
 

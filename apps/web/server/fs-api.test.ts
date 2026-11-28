@@ -134,6 +134,37 @@ describe("fs listing", () => {
     });
   });
 
+  it("lists a damaged database instead of failing", async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), "verbal-fs-damaged-"));
+    try {
+      await mkdir(path.join(parent, "bad"), { recursive: true });
+      await writeFile(path.join(parent, "bad", "project.db"), "not a database");
+      const db = ProjectDb.create(path.join(parent, "fine"), { name: "Fine" });
+      db.close();
+
+      const listing = await createFsApi().listing(parent);
+
+      const damaged = listing.entries.find((entry) => entry.name === "bad");
+      expect(damaged?.isProject).toBe(true);
+      expect(damaged?.summary).toMatchObject({
+        name: "bad",
+        damaged: true,
+        hasMedia: false,
+        transcriptWords: 0,
+        durationSeconds: 0,
+      });
+      expect(typeof damaged?.summary?.error).toBe("string");
+      expect(damaged?.summary?.error).not.toBe("");
+
+      expect(listing.entries.find((entry) => entry.name === "fine")?.summary).toMatchObject({
+        name: "Fine",
+      });
+      expect(listing.entries.find((entry) => entry.name === "fine")?.summary?.damaged).toBeUndefined();
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+
   it("offers the parent folder, but not above the filesystem root", async () => {
     expect((await createFsApi().listing(root)).parent).toBe(path.dirname(path.resolve(root)));
     expect((await createFsApi().listing(path.parse(root).root)).parent).toBeNull();

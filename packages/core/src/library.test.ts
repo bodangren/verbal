@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createFakeFileSystem } from "../../../apps/web/server/test-support";
 import type { SourceWord } from "@verbal/sequence";
 import { scanLibrary } from "./library";
-import { ProjectDb } from "./project-db";
+import { PROJECT_DB_FILE, ProjectDb } from "./project-db";
 
 const SCRATCH = process.env.TMPDIR ?? tmpdir();
 const roots: string[] = [];
@@ -205,5 +205,30 @@ describe("scanLibrary", () => {
     });
 
     expect(summaries.map((summary) => summary.name)).toEqual(["New", "Zed", "Old"]);
+  });
+
+  it("lists a damaged database instead of failing", async () => {
+    const folder = tempFolder();
+    createDbProject(folder, "good", { name: "Good", createdAt: "2026-11-20T00:00:00.000Z" });
+    mkdirSync(path.join(folder, "bad"), { recursive: true });
+    writeFileSync(path.join(folder, "bad", PROJECT_DB_FILE), "not a database");
+
+    const summaries = await scanLibrary(folder, {
+      fs: createFakeFileSystem(),
+      listDirectory: async () => ["good", "bad"],
+    });
+
+    expect(summaries.find((summary) => summary.name === "Good")).toBeDefined();
+    const bad = summaries.find((summary) => summary.damaged === true);
+    expect(bad).toMatchObject({
+      root: path.join(folder, "bad"),
+      name: "bad",
+      damaged: true,
+      hasMedia: false,
+      transcriptWords: 0,
+      durationSeconds: 0,
+    });
+    expect(typeof bad?.error).toBe("string");
+    expect(bad?.error).not.toBe("");
   });
 });

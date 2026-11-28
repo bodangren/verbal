@@ -36,6 +36,21 @@ const entries: FsEntry[] = [
       oldVersion: true,
     },
   },
+  {
+    name: "broken",
+    path: "/home/me/broken",
+    isProject: true,
+    kind: "directory",
+    summary: {
+      name: "Broken",
+      transcriptWords: 0,
+      hasMedia: false,
+      createdAt: "1970-01-01T00:00:00.000Z",
+      durationSeconds: 0,
+      damaged: true,
+      error: "project.db is not a database",
+    },
+  },
 ];
 
 function mockMatchMedia(matches: boolean) {
@@ -222,6 +237,29 @@ describe("ProjectBrowser", () => {
 
     expect(onOpen).not.toHaveBeenCalled();
     expect(screen.getByText(OLD_PROJECT_MESSAGE)).toBeTruthy();
+  });
+
+  it("shows a muted note instead of a word count on a damaged row", () => {
+    setup({ currentRoot: "" });
+
+    const row = screen.getByTitle("Open broken").closest(".entry");
+    expect(row?.textContent).toContain("Damaged project");
+    expect(row?.textContent).not.toContain("word");
+  });
+
+  it("shows the damage message inline instead of opening a damaged row", () => {
+    const onOpen = vi.fn();
+    setup({ currentRoot: "", onOpen });
+
+    const row = screen.getByTitle("Open broken").closest(".entry");
+    const openButton = [...(row?.querySelectorAll("button") ?? [])].find(
+      (button) => button.textContent === "Open",
+    );
+    expect(openButton).toBeTruthy();
+    fireEvent.click(openButton!);
+
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(screen.getByText("project.db is not a database")).toBeTruthy();
   });
 
   it("opens a current project from its row button", () => {

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +20,10 @@ export type FsEntrySummary = {
   durationSeconds: number;
   /** True for a folder with `project.json` only; open it read-only. */
   oldVersion?: boolean;
+  /** True when the folder holds a project.db that cannot be opened. */
+  damaged?: boolean;
+  /** Why the project cannot be opened; set with `damaged`. */
+  error?: string;
 };
 
 export type FsEntryKind = "directory" | "file";
@@ -64,22 +69,45 @@ function isNotFound(error: unknown): boolean {
   );
 }
 
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The row a folder with an unopenable project.db gets. */
+function damagedSummary(directory: string, error: unknown): FsEntrySummary {
+  return {
+    name: path.basename(directory),
+    transcriptWords: 0,
+    hasMedia: false,
+    createdAt: "1970-01-01T00:00:00.000Z",
+    durationSeconds: 0,
+    damaged: true,
+    error: messageOf(error),
+  };
+}
+
 /**
  * Reads a folder's project metadata from its `project.db`, or null when it is
  * not a project. A folder with a `project.json` only is an old project: it
- * lists with `oldVersion` instead of failing the browse.
+ * lists with `oldVersion` instead of failing the browse. A project.db that
+ * cannot be opened lists with `damaged` and its error, and the other rows
+ * stay.
  *
  * The summary is best-effort: a missing transcript costs the word count, not
  * the row, because the project is still openable and transcribable.
  */
 async function summariseProject(directory: string): Promise<FsEntrySummary | null> {
-  try {
-    await readFile(path.join(directory, PROJECT_DB_FILE));
-  } catch {
+  if (!existsSync(path.join(directory, PROJECT_DB_FILE))) {
     return summariseOldProject(directory);
   }
 
-  const db = ProjectDb.open(directory);
+  let db: ProjectDb;
+  try {
+    db = ProjectDb.open(directory);
+  } catch (error) {
+    return damagedSummary(directory, error);
+  }
+
   try {
     const row = db.project();
     const source = db.activeSource();
@@ -100,6 +128,8 @@ async function summariseProject(directory: string): Promise<FsEntrySummary | nul
         paragraphBreaks: view.paragraphBreaks,
       }),
     };
+  } catch (error) {
+    return damagedSummary(directory, error);
   } finally {
     db.close();
   }

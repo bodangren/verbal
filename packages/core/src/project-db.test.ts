@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import type { OperationRequest, SourceWord } from "@verbal/sequence";
+import { apply, fold, isNormalized, type LogEntry, type Operation, type OperationRequest, type SourceWord } from "@verbal/sequence";
 import { ProjectError, type ProjectErrorCode } from "./errors";
 import {
   LINKED_SOURCE_CHANGED_MESSAGE,
@@ -13,7 +13,9 @@ import {
   PROJECT_DB_VERSION,
   ProjectDb,
   checkLinkedSource,
+  initialState,
   type NewSource,
+  type SequenceView,
   type SourceRow,
 } from "./project-db";
 import { validateTranscript } from "./transcript";
@@ -352,6 +354,31 @@ describe("ProjectDb transcripts", () => {
       expect(db.view().projection).toHaveLength(2);
       expect(db.stateAt(sequenceId, 0)?.items).toHaveLength(1);
       expect(db.view().revision).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("normalises overlapping words when it stores a version", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    try {
+      const stored = db.addTranscriptVersion(source.id, {
+        engine: "whisper",
+        language: "th",
+        words: [
+          { id: "a", text: "สวัสดี", start: 1, end: 3 },
+          { id: "b", text: "ครับ", start: 1.5, end: 2 },
+          { id: "c", text: "วันนี้", start: 3.5, end: 4 },
+        ],
+      });
+      // "b" lies inside "a", so the two merge into one word with Thai text joined.
+      expect(stored.words).toEqual([
+        { id: "a", text: "สวัสดีครับ", start: 1, end: 3 },
+        { id: "c", text: "วันนี้", start: 3.5, end: 4 },
+      ]);
+      expect(db.latestTranscript(source.id)?.words).toEqual(stored.words);
+      expect(isNormalized(db.latestTranscript(source.id)?.words ?? [])).toBe(true);
     } finally {
       db.close();
     }
@@ -765,5 +792,218 @@ describe("checkLinkedSource", () => {
       ok: false,
       message: LINKED_SOURCE_CHANGED_MESSAGE,
     });
+  });
+});
+
+describe("stored operation states", () => {
+  type RawRow = {
+    seq: number;
+    opId: string;
+    op: Operation;
+    label: string | null;
+    stateJson: string;
+  };
+
+  function readRows(root: string): { rows: RawRow[]; stored: string } {
+    const db = raw(root);
+    try {
+      const rows = db
+        .prepare("SELECT seq, op_id, payload_json, label, state_json FROM operations ORDER BY seq")
+        .all()
+        .map((row) => ({
+          seq: Number(row["seq"]),
+          opId: String(row["op_id"]),
+          op: JSON.parse(String(row["payload_json"])) as Operation,
+          label: row["label"] === null ? null : String(row["label"]),
+          stateJson: String(row["state_json"]),
+        }));
+      const stored = String(
+        db.prepare("SELECT state_json FROM sequences").get()?.["state_json"] ?? "",
+      );
+      return { rows, stored };
+    } finally {
+      db.close();
+    }
+  }
+
+  function foldAt(
+    source: SourceRow,
+    sequenceId: string,
+    rows: readonly RawRow[],
+    count: number,
+  ): unknown {
+    const entries: LogEntry[] = rows.slice(0, count).map((row) => ({
+      seq: row.seq,
+      opId: row.opId,
+      op: row.op,
+      label: row.label,
+    }));
+    return fold(initialState(source, sequenceId), entries, apply).state;
+  }
+
+  function cutFor(view: SequenceView): Operation | null {
+    const clip = view.items.find((item) => item.kind === "clip");
+    if (clip === undefined || clip.kind !== "clip") return null;
+    const width = Math.min(0.4, clip.outSeconds - clip.inSeconds);
+    if (width <= 0) return null;
+    return {
+      kind: "cut",
+      targets: [{ itemId: clip.id, inSeconds: clip.inSeconds, outSeconds: clip.inSeconds + width }],
+    };
+  }
+
+  function runRandomOp(db: ProjectDb, view: SequenceView, opId: string, roll: number): void {
+    const cut = roll < 0.6 ? cutFor(view) : null;
+    const op: Operation = cut ?? (roll < 0.8 ? { kind: "undo" } : { kind: "redo" });
+    const outcome = db.applyOperation(
+      {
+        opId,
+        sequenceId: view.sequenceId!,
+        expectedRevision: view.revision,
+        op,
+      },
+      "test",
+    );
+    if (outcome.status !== 200 && outcome.status !== 422) {
+      throw new Error(`unexpected outcome ${outcome.status}`);
+    }
+  }
+
+  it("keeps every stored state equal to the fold of the log", () => {
+    let seed = 0x5eed;
+    const random = (): number => {
+      seed = (seed * 1103515245 + 12345) | 0;
+      return ((seed >>> 16) & 0x7fff) / 0x8000;
+    };
+
+    for (let trial = 0; trial < 300; trial += 1) {
+      const root = tempRoot();
+      const { db, source, sequenceId } = pairedProject(root);
+      try {
+        let view = db.view();
+        for (let step = 0; step < 12; step += 1) {
+          runRandomOp(db, view, `t${trial}-${step}`, random());
+          view = db.view();
+
+          const { rows, stored } = readRows(root);
+          const entries: LogEntry[] = rows.map((row) => ({
+            seq: row.seq,
+            opId: row.opId,
+            op: row.op,
+            label: row.label,
+          }));
+          const folded = fold(initialState(source, sequenceId), entries, apply);
+          expect(JSON.parse(stored)).toEqual(folded.state);
+          for (let index = 0; index < rows.length; index += 1) {
+            expect(JSON.parse(rows[index]!.stateJson)).toEqual(
+              foldAt(source, sequenceId, rows, index + 1),
+            );
+          }
+        }
+      } finally {
+        db.close();
+      }
+    }
+  }, 120_000);
+
+  it("answers undo and redo from stored states under 20 ms on a 2,000-operation log", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Timing", now: NOW });
+    try {
+      db.addSource(sourceOf({ durationSeconds: 1000 }), NOW);
+      for (let index = 0; index < 2000; index += 1) {
+        const view = db.view();
+        const cut = cutFor(view);
+        if (cut === null || view.sequenceId === null) throw new Error("no clip to cut");
+        const outcome = db.applyOperation(
+          { opId: `t-${index}`, sequenceId: view.sequenceId, expectedRevision: view.revision, op: cut },
+          "cut",
+        );
+        if (outcome.status !== 200) throw new Error(`cut ${index} refused`);
+      }
+
+      const undoTimes: number[] = [];
+      const redoTimes: number[] = [];
+      for (let index = 0; index < 21; index += 1) {
+        const view = db.view();
+        const kind = index % 2 === 0 ? "undo" : "redo";
+        const start = performance.now();
+        const outcome = db.applyOperation(
+          { opId: `h-${index}`, sequenceId: view.sequenceId!, expectedRevision: view.revision, op: { kind } },
+          null,
+        );
+        const ms = performance.now() - start;
+        if (outcome.status !== 200) throw new Error(`${kind} refused`);
+        (kind === "undo" ? undoTimes : redoTimes).push(ms);
+      }
+      const median = (values: number[]): number =>
+        [...values].sort((left, right) => left - right)[Math.floor(values.length / 2)]!;
+      expect(median(undoTimes)).toBeLessThan(20);
+      expect(median(redoTimes)).toBeLessThan(20);
+    } finally {
+      db.close();
+    }
+  }, 120_000);
+
+  it("answers stateAt from the stored state of that revision", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = pairedProject(root);
+    try {
+      const first = db.view();
+      runRandomOp(db, first, "s-1", 0.1);
+      const second = db.view();
+      runRandomOp(db, second, "s-2", 0.2);
+
+      const { rows } = readRows(root);
+      expect(rows.length).toBe(2);
+      expect(db.stateAt(sequenceId, 0)).toEqual(initialState(source, sequenceId));
+      expect(db.stateAt(sequenceId, 1)).toEqual(foldAt(source, sequenceId, rows, 1));
+      expect(db.stateAt(sequenceId, 2)).toEqual(foldAt(source, sequenceId, rows, 2));
+      expect(db.stateAt(sequenceId, 3)).toBeNull();
+      expect(db.stateAt(sequenceId, -1)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("stores the pre-edit state for an undo and the post-edit state for a redo", () => {
+    const root = tempRoot();
+    const { db } = pairedProject(root);
+    try {
+      const first = db.view();
+      runRandomOp(db, first, "h-1", 0.1);
+      const second = db.view();
+      runRandomOp(db, second, "h-2", 0.1);
+      const { rows } = readRows(root);
+      const stateAfterFirst = rows[0]!.stateJson;
+      const stateAfterSecond = rows[1]!.stateJson;
+
+      const undo = db.view();
+      runRandomOp(db, undo, "h-3", 0.7);
+      expect(readRows(root).stored).toBe(JSON.stringify(JSON.parse(stateAfterFirst)));
+
+      const redo = db.view();
+      runRandomOp(db, redo, "h-4", 0.9);
+      expect(readRows(root).stored).toBe(stateAfterSecond);
+      expect(readRows(root).rows[2]!.stateJson).toBe(stateAfterFirst);
+      expect(readRows(root).rows[3]!.stateJson).toBe(stateAfterSecond);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps the database usable after a view read", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      const view = db.view();
+      const outcome = db.applyOperation(
+        { opId: "v-1", sequenceId, expectedRevision: view.revision, op: { kind: "undo" } },
+        null,
+      );
+      expect(outcome.status).toBe(422);
+    } finally {
+      db.close();
+    }
   });
 });

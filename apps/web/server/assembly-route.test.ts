@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { mkdtemp, rm, stat as statFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat as statFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -133,5 +133,23 @@ describe("POST /api/assembly media registration", () => {
 
     // The rendered file stays: it is a user file, not a temporary.
     expect(await statFile(path.join(root, "assets", "assembled-job-1.mp4"))).toBeDefined();
+  });
+
+  it("answers 410 and writes nothing on an old folder", async () => {
+    const parent = await mkdtemp(path.join(process.env.TMPDIR ?? os.tmpdir(), "verbal-assembly-old-"));
+    const root = path.join(parent, "old");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "project.json"), "{}");
+    try {
+      const res = response();
+
+      await handler(request({ root, takeId: "take-1", render: true }), res);
+
+      expect(res.statusCode).toBe(410);
+      expect((res.body as { code?: string }).code).toBe("old-project");
+      expect(await statFile(path.join(root, "assets")).catch(() => null)).toBeNull();
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
   });
 });

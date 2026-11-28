@@ -1,18 +1,19 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AssetRecord } from "@verbal/compose";
 import handler from "../pages/api/storyboard/prune";
 import { createPruneApi } from "./prune-api";
 import { createFakeFileSystem } from "./test-support";
+import { ProjectDb } from "@verbal/core/project-db";
 
 /** A stored asset id is the SHA-256 hex of its bytes; the parser enforces it. */
 const KEEP_ID = "a".repeat(64);
 
-const ROOT = path.join(path.sep, "tmp", "verbal-prune");
 const STORYBOARD = JSON.stringify({
   schemaVersion: 1,
   scenes: [
@@ -30,10 +31,46 @@ function record(id: string, createdAt: string, source: AssetRecord["source"] = "
   return { id, mediaType: "image/png", source, createdAt };
 }
 
+const roots: string[] = [];
+
+afterEach(() => {
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** A real project folder; the storyboard and assets stay on the fake fs. */
+function realProject(): string {
+  const parent = mkdtempSync(path.join(tmpdir(), "verbal-prune-"));
+  const root = path.join(parent, "project");
+  ProjectDb.create(root, { name: "Prune" }).close();
+  roots.push(parent);
+  return root;
+}
+
+/** A folder with `project.json` only. */
+function oldFolder(): string {
+  const parent = mkdtempSync(path.join(tmpdir(), "verbal-prune-old-"));
+  const root = path.join(parent, "old");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(
+    path.join(root, "project.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      id: "old-1",
+      name: "Old",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }),
+  );
+  roots.push(parent);
+  return root;
+}
+
 describe("prune service", () => {
-  function makeApi(options: { apply?: boolean } = {}) {
+  function makeApi(apply: boolean) {
+    const root = realProject();
     const fs = createFakeFileSystem();
-    fs.files.set(path.join(ROOT, "storyboard.json"), STORYBOARD);
+    fs.files.set(path.join(root, "storyboard.json"), STORYBOARD);
 
     const removeAsset = vi.fn(async () => undefined);
     const api = createPruneApi({
@@ -47,13 +84,13 @@ describe("prune service", () => {
       now: () => new Date("2026-11-21T12:00:00.000Z"),
     });
 
-    return { api, removeAsset, apply: options.apply === true };
+    return { api, removeAsset, root, apply };
   }
 
   it("reports the plan without deleting when apply is absent", async () => {
-    const { api, removeAsset } = makeApi();
+    const { api, removeAsset, root } = makeApi(false);
 
-    const result = await api.prune({ root: ROOT });
+    const result = await api.prune({ root });
 
     expect(result.plan.keep).toEqual([KEEP_ID]);
     expect(result.plan.retained).toEqual(["fresh"]);
@@ -63,19 +100,39 @@ describe("prune service", () => {
   });
 
   it("deletes exactly the planned assets when apply is true", async () => {
-    const { api, removeAsset } = makeApi({ apply: true });
+    const { api, removeAsset, root } = makeApi(true);
 
-    const result = await api.prune({ root: ROOT, apply: true });
+    const result = await api.prune({ root, apply: true });
 
     expect(result.deleted).toEqual(["old"]);
     expect(removeAsset).toHaveBeenCalledTimes(1);
-    expect(removeAsset).toHaveBeenCalledWith(path.join(ROOT, "assets", "generated"), "old");
+    expect(removeAsset).toHaveBeenCalledWith(path.join(root, "assets", "generated"), "old");
   });
 
   it("reports a project without a storyboard as not found", async () => {
+    const root = realProject();
     const api = createPruneApi({ fs: createFakeFileSystem() });
 
-    await expect(api.prune({ root: ROOT })).rejects.toThrow(/no storyboard/i);
+    await expect(api.prune({ root })).rejects.toThrow(/no storyboard/i);
+  });
+
+  it("refuses an old folder before it reads or deletes anything", async () => {
+    const root = oldFolder();
+    const api = createPruneApi({ fs: createFakeFileSystem() });
+
+    await expect(api.prune({ root, apply: true })).rejects.toMatchObject({
+      code: "old-project",
+    });
+    expect(existsSync(path.join(root, "storyboard.json"))).toBe(false);
+  });
+
+  it("refuses a folder with no project", async () => {
+    const root = realProject();
+    const api = createPruneApi({ fs: createFakeFileSystem() });
+
+    await expect(api.prune({ root: path.join(root, "missing") })).rejects.toMatchObject({
+      code: "not-found",
+    });
   });
 });
 
@@ -85,14 +142,15 @@ describe("POST /api/storyboard/prune", () => {
   let base = "";
 
   beforeAll(async () => {
-    root = await mkdtemp(path.join(tmpdir(), "verbal-prune-route-"));
+    root = mkdtempSync(path.join(tmpdir(), "verbal-prune-route-"));
+    ProjectDb.create(root, { name: "Prune route" }).close();
     const generated = path.join(root, "assets", "generated");
-    await mkdir(generated, { recursive: true });
-    await writeFile(path.join(root, "storyboard.json"), STORYBOARD);
+    mkdirSync(generated, { recursive: true });
+    writeFileSync(path.join(root, "storyboard.json"), STORYBOARD);
 
     for (const id of [KEEP_ID, "old"]) {
-      await writeFile(path.join(generated, id), Buffer.from([1, 2, 3]));
-      await writeFile(
+      writeFileSync(path.join(generated, id), Buffer.from([1, 2, 3]));
+      writeFileSync(
         path.join(generated, `${id}.json`),
         JSON.stringify(record(id, "2026-10-01T00:00:00.000Z")),
       );
@@ -107,7 +165,7 @@ describe("POST /api/storyboard/prune", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    await rmSync(root, { recursive: true, force: true });
   });
 
   it("reports the plan and deletes nothing by default", async () => {
@@ -143,6 +201,22 @@ describe("POST /api/storyboard/prune", () => {
       () => null,
     );
     expect(referenced).not.toBeNull();
+  });
+
+  it("answers 410 and deletes nothing on an old folder", async () => {
+    const old = oldFolder();
+    const filesBefore = existsSync(path.join(old, "assets"));
+
+    const response = await fetch(`${base}/api/storyboard/prune`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root: old, apply: true }),
+    });
+
+    expect(response.status).toBe(410);
+    const body = (await response.json()) as { code?: string };
+    expect(body.code).toBe("old-project");
+    expect(existsSync(path.join(old, "assets"))).toBe(filesBefore);
   });
 
   it("rejects a relative root and another method", async () => {

@@ -9,6 +9,7 @@ import { takeMediaPath } from "../../server/take-store";
 import { runTranscriptionJob } from "../../server/transcribe-job";
 import { createTranscribeService } from "../../server/transcribe-service";
 import { asRecord, requireAbsolutePath } from "../../server/validation";
+import { requireCurrentProject } from "../../server/project-guard";
 
 export default async function handler(
   request: IncomingMessage,
@@ -34,6 +35,11 @@ export default async function handler(
     if (method === "POST") {
       const body = asRecord(await readJsonBody(request));
       const root = requireAbsolutePath(body.root, "root");
+      const guard = await requireCurrentProject(root);
+      if (guard !== null) {
+        sendJson(response, guard);
+        return;
+      }
       const takeId = normalizeTakeId(body.takeId);
 
       const registry = await getJobRegistry();

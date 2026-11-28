@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { projectPaths } from "@verbal/core";
 import type { ImageProvider } from "@verbal/ai";
 import { createFileAssetStore, type AssetFileSystem } from "@verbal/compose";
@@ -156,5 +159,43 @@ describe("generateSceneImage", () => {
     );
 
     expect(response.status).toBe(400);
+  });
+
+  it("answers 410 on an old folder and writes nothing", async () => {
+    const parent = mkdtempSync(path.join(tmpdir(), "verbal-image-old-"));
+    try {
+      const root = path.join(parent, "old");
+      mkdirSync(root, { recursive: true });
+      writeFileSync(
+        path.join(root, "project.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          id: "old-1",
+          name: "Old",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+      const provider: ImageProvider = {
+        id: "fake",
+        estimateCost: () => 0.25,
+        generate: vi.fn(async () => ({
+          data: Uint8Array.from([9, 9, 9]),
+          mediaType: "image/png",
+          model: "fake-image",
+          prompt: "a diagram",
+        })),
+      };
+
+      const response = await generateSceneImage(
+        { fs: createFakeFileSystem(), assets: createFileAssetStore(new FakeAssetFs(), path.join(parent, "gen")), provider, now },
+        { root, sceneId: "g1", prompt: "a diagram" },
+      );
+
+      expect(response.status).toBe(410);
+      expect(response.body).toMatchObject({ code: "old-project" });
+      expect(existsSync(path.join(root, "storyboard.json"))).toBe(false);
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
   });
 });

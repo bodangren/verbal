@@ -8,6 +8,7 @@ import {
 } from "@verbal/core";
 import { parseStoryboard } from "@verbal/storyboard";
 import { planAssetPrune, type AssetRecord, type PrunePlan } from "@verbal/compose";
+import { assertCurrentProject } from "./project-guard";
 
 export type PruneResult = {
   plan: PrunePlan;
@@ -99,6 +100,7 @@ export function createPruneApi(overrides: Partial<PruneApiDeps> = {}) {
   return {
     async prune(input: { root: string; apply?: boolean }): Promise<PruneResult> {
       const { root, apply = false } = input;
+      await assertCurrentProject(root);
 
       let raw: string;
       try {

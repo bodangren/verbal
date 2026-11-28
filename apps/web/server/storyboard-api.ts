@@ -58,6 +58,7 @@ import {
 } from "@verbal/media";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
+import { requireCurrentProject } from "./project-guard";
 import {
   rendererDependenciesInstalled,
   resolveRendererPath,
@@ -123,6 +124,10 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
       try {
         const body = asRecord(input);
         const root = requireAbsolutePath(body.root, "root");
+        const guard = await requireCurrentProject(root);
+        if (guard !== null) {
+          return guard;
+        }
         const document = validateStoryboard(body.document);
         await writeFileAtomic(
           fs,
