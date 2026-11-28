@@ -13,5 +13,6 @@
     Evidence: `describeStepAudioMismatch` (`packages/compose/src/assemble.ts`); test "stops before the join when a step has another audio format".
 - [x] Task: Gates: `npm run check`, `npm run e2e`, UX gate 8e3c169
     Evidence: check exit 0 (1,899 tests), e2e PASS, UX gate PASS; logs `~/.cache/verbal-gate-out/audio-*.log`.
-- [~] Task: Sol acceptance
+- [x] Task: Sol acceptance 9a54a33
+    Evidence: round 1 REJECT (AUD-01 Major: the check demanded AAC, so WebM/Opus exports failed), fixed in 9a54a33; round 2 ACCEPT WITH FIXES. Real-media probes PASS: mono and 5.1 AAC at 44.1 kHz, WebM Opus; 242 tests. AUD-02 (Minor: Opus timestamp warnings at WebM segment joins, audio intact) is tech debt.
 - [ ] Task: Export the YouTube recut again and hand it to the PM
