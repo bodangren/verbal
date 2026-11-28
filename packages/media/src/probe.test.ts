@@ -124,6 +124,31 @@ describe("parseProbeOutput stream durations", () => {
     expect(info.streams[1]?.durationSeconds).toBeCloseTo(3.03, 6);
   });
 
+  it("reads a Matroska stream length from its DURATION tag (S6-21)", () => {
+    const info = parseProbeOutput(
+      JSON.stringify({
+        streams: [
+          {
+            index: 0,
+            codec_name: "h264",
+            codec_type: "video",
+            width: 160,
+            height: 120,
+            r_frame_rate: "30/1",
+            tags: { DURATION: "00:00:03.000000000" },
+          },
+          { index: 1, codec_name: "opus", codec_type: "audio", tags: { DURATION: "00:00:03.030000000" } },
+          { index: 2, codec_name: "aac", codec_type: "audio", tags: { DURATION: "not a time" } },
+        ],
+        format: { format_name: "matroska,webm", duration: "3.030000" },
+      }),
+    );
+
+    expect(info.streams[0]?.durationSeconds).toBeCloseTo(3, 6);
+    expect(info.streams[1]?.durationSeconds).toBeCloseTo(3.03, 6);
+    expect(info.streams[2]?.durationSeconds).toBeUndefined();
+  });
+
   it("omits a stream duration the container does not report", () => {
     const info = parseProbeOutput(ODD_FRAME_RATE);
 

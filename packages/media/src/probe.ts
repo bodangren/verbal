@@ -165,6 +165,26 @@ function resolveSampleAspectRatio(
   return 1;
 }
 
+/**
+ * Reads a Matroska stream DURATION tag ("HH:MM:SS.nnnnnnnnn") as seconds, or
+ * null when the tag is missing or malformed (S6-21).
+ */
+function parseTagDuration(tags: unknown): number | null {
+  if (!isRecord(tags)) {
+    return null;
+  }
+  const raw = tags.DURATION ?? tags.duration;
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const match = /^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/.exec(raw.trim());
+  if (match === null) {
+    return null;
+  }
+  const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  return Number.isFinite(seconds) ? seconds : null;
+}
+
 function parseStream(value: unknown): MediaStream {
   if (!isRecord(value)) {
     throw new ProbeError("ffprobe stream entry is not an object");
@@ -176,7 +196,8 @@ function parseStream(value: unknown): MediaStream {
     codec: typeof value.codec_name === "string" ? value.codec_name : null,
   };
 
-  const durationSeconds = toNumber(value.duration);
+  // Matroska keeps a stream's length in its DURATION tag, not in `duration`.
+  const durationSeconds = toNumber(value.duration) ?? parseTagDuration(value.tags);
   if (durationSeconds !== null) {
     stream.durationSeconds = durationSeconds;
   }
