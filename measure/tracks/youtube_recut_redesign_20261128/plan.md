@@ -4,7 +4,7 @@
 **Source:** Daniel (2026-11-28: "download a short video to test an entire automated workflow after all the current measure work is finished", https://youtu.be/rJ_xapP1JUU) and the PM (Task bjByejBVNm5DQ3M3NHdQRA: "I requested a YouTube video be recut and redesigned").
 **Video:** "What I've Been Going Through", Kim Chiu PH, 8:16, 1920x1080.
 **Result:** a shorter, redesigned mp4 made by Verbal's automated workflow, using the motion graphics from `motion_graphics_demo_20261128`.
-**Rules:** light card (no spec, no review gates). Download with `yt-dlp` into `~/.cache/verbal-e2e-media/`, never into the repository. Local test only: never published, never in company material, never committed. Heavy lock for transcription and renders. Starts after `motion_graphics_demo_20261128`.
+**Rules:** light card (no spec, no review gates). Server rule (PM, 2026-11-28 18:47): start the app server outside heavy-run, run only the heavy steps (transcribe, render, export) inside heavy-run, and stop the server when the run ends. Download with `yt-dlp` into `~/.cache/verbal-e2e-media/`, never into the repository. Local test only: never published, never in company material, never committed. Heavy lock for transcription and renders. Starts after `motion_graphics_demo_20261128`.
 
 ## Phase 1
 

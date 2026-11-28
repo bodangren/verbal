@@ -158,3 +158,7 @@
 - **Balance the work across the approved models.** Cap any one model at about 25% of worker tokens. Check each model's share after every round and report it.
 - **Fix reviewer gaps by default (Daniel, 2026-11-28).** Treat each reviewer finding as correct and fix it. Do not ask Daniel each round. Ask only for one of his four gates.
 - **Incident.** In the 27 Nov run, 34 worker sessions used `deepseek/deepseek-v4-pro` without approval. They cost $12.02 and used 69% of all worker tokens. Do not repeat this.
+
+## Demo Servers (PM, 2026-11-28)
+
+- **A demo server is not a heavy job.** Start `node dist/standalone/server.js` outside `heavy-run.sh`; run only the heavy steps (transcription, renders, export, `npm run check`) inside it; stop the server when the run ends. A server left inside heavy-run holds a slot that other projects wait for.
