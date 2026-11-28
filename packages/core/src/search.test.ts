@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createTranscript, removeWord } from "@verbal/core";
+import { createTranscript } from "@verbal/core";
 import { searchTranscript } from "./search";
 
 const transcript = createTranscript([
@@ -53,13 +53,13 @@ describe("searchTranscript", () => {
   });
 
   it("does not match removed words", () => {
-    const edited = removeWord(transcript, "w1");
+    const edited = { ...transcript, removedWordIds: ["w1"] };
 
     expect(searchTranscript(edited, "world")).toEqual([]);
   });
 
   it("does not match a phrase across a removed word", () => {
-    const edited = removeWord(transcript, "w1");
+    const edited = { ...transcript, removedWordIds: ["w1"] };
 
     expect(searchTranscript(edited, "hello again")).toEqual([]);
     expect(searchTranscript(edited, "hello")).toEqual([{ fromIndex: 0, toIndex: 0 }]);
@@ -95,7 +95,7 @@ describe("Thai searchTranscript", () => {
   });
 
   it("does not match a Thai query across a removed word", () => {
-    const edited = removeWord(thai, "w1");
+    const edited = { ...thai, removedWordIds: ["w1"] };
 
     expect(searchTranscript(edited, "สวัสดีครับ")).toEqual([]);
   });

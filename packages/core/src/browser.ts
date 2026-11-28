@@ -3,7 +3,6 @@
 // component or hook cannot drag `node:crypto`, `node:fs`, or `node:path` into
 // the client bundle.
 export * from "./batch";
-export * from "./history";
 export * from "./search";
 export * from "./sync";
 export * from "./transcript";

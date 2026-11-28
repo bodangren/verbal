@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  createTranscript,
-  removeWord,
-  type TranscriptDocument,
-  type TranscriptWord,
-} from "@verbal/core";
+import { createTranscript, type TranscriptDocument, type TranscriptWord } from "@verbal/core";
 import { detectProposals } from "./detect";
 
 function transcriptOf(texts: readonly string[]): TranscriptDocument {
@@ -107,7 +102,8 @@ describe("detectProposals", () => {
   });
 
   it("skips words that are already removed", () => {
-    const transcript = removeWord(transcriptOf(["so", "um", "today"]), "w1");
+    const base = transcriptOf(["so", "um", "today"]);
+    const transcript = { ...base, removedWordIds: ["w1"] };
 
     expect(detectProposals(transcript)).toEqual([]);
   });

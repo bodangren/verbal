@@ -146,8 +146,7 @@ export type ProjectedWord = {
 export const MAX_GAP_SECONDS = 60;
 
 /**
- * The most a cut boundary may lie from a word edge (spec "Boundary rule").
- * Equal to `DEFAULT_HANDLE_SECONDS` in `@verbal/media`; kept here so this
- * package imports nothing.
+ * The most a cut boundary may lie from a word edge (spec "Boundary rule"):
+ * 50 ms, the handle the old cut list used.
  */
 export const BOUNDARY_HANDLE_SECONDS = 0.05;

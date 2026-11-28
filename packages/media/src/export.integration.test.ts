@@ -3,8 +3,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createTranscript, removeRange } from "@verbal/core";
-import { buildCutList } from "./cutlist";
 import { runExport } from "./export";
 import { resolvePreset } from "./presets";
 import { probeMedia } from "./probe";
@@ -59,24 +57,21 @@ describe.skipIf(!ffmpegAvailable)("export integration", () => {
   });
 
   it("exports the kept ranges and reports the expected duration", async () => {
-    const transcript = createTranscript([
-      { text: "keep", start: 0, end: 0.4 },
-      { text: "drop", start: 0.45, end: 0.9 },
-      { text: "keep", start: 1.8, end: 9.9 },
-    ]);
-
-    const cutList = buildCutList({
-      transcript: removeRange(transcript, 1, 1),
-      durationSeconds: 10,
-      handleSeconds: 0.05,
-    });
+    const items = [
+      { kind: "video" as const, startSeconds: 0, endSeconds: 0.4 },
+      { kind: "video" as const, startSeconds: 0.95, endSeconds: 10 },
+    ];
+    const expectedSeconds = items.reduce(
+      (total, item) => total + item.endSeconds - item.startSeconds,
+      0,
+    );
 
     const progress: number[] = [];
 
     await runExport({
       inputPath: fixture,
       outputPath: output,
-      kept: cutList.kept,
+      items,
       hasAudio: true,
       codecs: { videoCodec: "mpeg4", videoArgs: ["-q:v", "5"] },
       onProgress: (event) => progress.push(event.percent),
@@ -85,7 +80,7 @@ describe.skipIf(!ffmpegAvailable)("export integration", () => {
     const info = await probeMedia(runCommand, output);
 
     expect(info.durationSeconds).not.toBeNull();
-    expect(info.durationSeconds ?? 0).toBeCloseTo(cutList.keptDurationSeconds, 0);
+    expect(info.durationSeconds ?? 0).toBeCloseTo(expectedSeconds, 0);
     expect(info.streams.some((stream) => stream.kind === "video")).toBe(true);
     expect(info.streams.some((stream) => stream.kind === "audio")).toBe(true);
     expect(progress.at(-1)).toBe(1);

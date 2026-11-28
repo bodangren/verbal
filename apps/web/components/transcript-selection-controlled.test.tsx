@@ -8,13 +8,7 @@ import { join } from "node:path";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  createTranscript,
-  removeRange,
-  restoreRange,
-  type SpokenWord,
-  type TranscriptDocument,
-} from "@verbal/core/browser";
+import { createTranscript, type SpokenWord, type TranscriptDocument } from "@verbal/core/browser";
 import { TranscriptEditor, type WordSelection } from "./TranscriptEditor";
 
 const css = readFileSync(join(__dirname, "..", "styles", "globals.css"), "utf8");
@@ -86,12 +80,27 @@ function ControlledTranscript({ words: spoken }: { words: SpokenWord[] }) {
       onWordClick={(_wordId, index) => setSelection({ fromIndex: index, toIndex: index })}
       onDeleteSelection={() => {
         if (selection !== null) {
-          setDoc((current) => removeRange(current, selection.fromIndex, selection.toIndex));
+          setDoc((current) => ({
+            ...current,
+            removedWordIds: current.words
+              .filter(
+                (word, index) =>
+                  current.removedWordIds.includes(word.id) ||
+                  (index >= selection.fromIndex && index <= selection.toIndex),
+              )
+              .map((word) => word.id),
+          }));
           setSelection(null);
         }
       }}
       onRestore={(fromIndex, toIndex) => {
-        setDoc((current) => restoreRange(current, fromIndex, toIndex));
+        setDoc((current) => ({
+          ...current,
+          removedWordIds: current.removedWordIds.filter((id) => {
+            const index = current.words.findIndex((word) => word.id === id);
+            return index < fromIndex || index > toIndex;
+          }),
+        }));
       }}
     />
   );

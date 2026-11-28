@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createTranscript, removeWord } from "@verbal/core/browser";
+import { createTranscript } from "@verbal/core/browser";
 import { TranscriptEditor } from "./TranscriptEditor";
 
 afterEach(cleanup);
@@ -53,7 +53,7 @@ describe("TranscriptEditor", () => {
   });
 
   it("marks removed words as disabled with a data attribute", () => {
-    const edited = removeWord(transcript, "w1");
+    const edited = { ...transcript, removedWordIds: ["w1"] };
     render(<TranscriptEditor transcript={edited} />);
 
     const option = screen.getByRole("option", { name: "world" });
@@ -176,7 +176,7 @@ describe("TranscriptEditor", () => {
     const onRestore = vi.fn();
     render(
       <TranscriptEditor
-        transcript={removeWord(transcript, "w1")}
+        transcript={{ ...transcript, removedWordIds: ["w1"] }}
         selectedRange={{ fromIndex: 1, toIndex: 1 }}
         onRestore={onRestore}
       />,

@@ -4,7 +4,22 @@ import { promises as nodeFs } from "node:fs";
 import { dirname, basename, resolve } from "node:path";
 import { publishAtomically } from "./publish";
 import type { CutRange } from "./cutlist";
-import type { TimelineItem } from "./timeline";
+
+/** A kept source-video range, in source seconds. */
+export type TimelineVideo = {
+  kind: "video";
+  startSeconds: number;
+  endSeconds: number;
+};
+
+/** Inserted air, rendered as black video and silent audio. */
+export type TimelineSilence = {
+  kind: "silence";
+  durationSeconds: number;
+};
+
+/** One piece of the ordered export timeline. */
+export type TimelineItem = TimelineVideo | TimelineSilence;
 
 export type ExportErrorCode =
   | "empty-cut-list"
