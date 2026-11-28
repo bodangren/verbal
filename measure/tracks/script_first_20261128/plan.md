@@ -36,15 +36,15 @@
 
 ## Phase S0: Spec review
 
-- [~] Task: Independent spec review, fix every finding (Sol)
+- [x] Task: Independent spec review, fix every finding (Sol)
     - [x] Round 1: Sol, ACCEPT WITH FIXES (14 Major, 4 Minor: SF-01 to SF-18). Every finding applied to `spec.md` and this plan; record in `spec-review.md`.
     - [x] Round 2: Sol, ACCEPT WITH FIXES (8 resolved, 10 partial, 0 open; new SF2-01 to SF2-13, 11 Major, 2 Minor). Every finding applied; record in `spec-review.md`.
-    - [ ] Round 3: Sol confirms the round 2 fixes (report-only).
+    - [x] Round 3: Sol, ACCEPT; five Minor points fixed by default. Commits `32d2ad7`, `820e8ae`, `726e471`; record in `spec-review.md`.
 
 ## Phase S1: Align Thai and English scripts correctly
 _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
 
-- [ ] Task: Thai-aware tokens (D3)
+- [~] Task: Thai-aware tokens (D3)
     - [ ] Files: `packages/takes/src/tokens.ts` (new), `packages/takes/src/tokens.test.ts` (new), `packages/takes/src/align.ts`, `packages/takes/src/align.test.ts`, `packages/takes/src/index.ts`.
     - [ ] `tokenize(text, language)` with `Intl.Segmenter`; each token keeps original and normalized text; the `ๆ` repeat rule; concatenation matching of consecutive tokens in both directions. English results unchanged.
 - [ ] Task: Thai fixtures from the S1 run (baseline and final)
