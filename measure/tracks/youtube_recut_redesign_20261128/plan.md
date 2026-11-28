@@ -27,4 +27,4 @@
     - [x] Export through the app; check streams and the planned duration within one frame.
       Evidence: `/home/daniebo/.cache/verbal-e2e-media/verbal-youtube-recut-redesign-2026-11-28.mp4`, 124.833 s (2:05), H.264 1280x720 30 fps, 3,745 frames = plan; AAC 124.854 s. Stills in `recut-stills/`. No code changed in this card; the server ran outside heavy-run and is stopped.
     - [x] Send the PM the file path for the Drive upload and Daniel's Task (sent 2026-11-28).
-    - [b] Drive link on Daniel's Task. deferred:pm
+    - [x] Drive link on Daniel's Task: https://drive.google.com/file/d/18cg_dfIfx2dpxwYXQXvGAqm31AXC_3CT/view, Task "Watch (internal test only): Verbal YouTube recut and redesign (2026-11-28)" with the internal-only note (PM, 2026-11-28).
