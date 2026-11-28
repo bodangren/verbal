@@ -338,15 +338,27 @@ export type StartStoryboardExportDeps = {
   probe?: (file: string) => Promise<MediaInfo>;
 };
 
-/** Reports whether a source has an audio stream. A failed probe counts as audio. */
-async function sourceHasAudio(
+/** The source properties an export needs: audio presence and the source frame rate. */
+type SourceStreams = {
+  hasAudio: boolean;
+  /** The source's own frame rate, for the last-frame rule (spec S6-13). */
+  fps?: number;
+};
+
+/** Reads a source's audio presence and frame rate in one probe. A failed probe counts as audio. */
+async function probeSourceStreams(
   probe: (file: string) => Promise<MediaInfo>,
   file: string,
-): Promise<boolean> {
+): Promise<SourceStreams> {
   try {
-    return (await probe(file)).streams.some((stream) => stream.kind === "audio");
+    const info = await probe(file);
+    const video = info.streams.find((stream) => stream.kind === "video");
+    return {
+      hasAudio: info.streams.some((stream) => stream.kind === "audio"),
+      ...(video?.frameRate === undefined ? {} : { fps: video.frameRate }),
+    };
   } catch {
-    return true;
+    return { hasAudio: true };
   }
 }
 
@@ -493,7 +505,8 @@ export async function startStoryboardExport(
     }
 
     const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
-    const hasAudio = await sourceHasAudio(probe, mediaPath);
+    const streams = await probeSourceStreams(probe, mediaPath);
+    const hasAudio = streams.hasAudio;
 
     const scenes = new Map<string, StepScene>();
     const resolved: { sceneId: string; startSeconds: number; endSeconds: number }[] = [];
@@ -507,6 +520,7 @@ export async function startStoryboardExport(
       scenes: sceneAnchors(storyboard),
       fps: geometry.fps,
       sourceDurationSeconds: state.sourceDurationSeconds,
+      ...(streams.fps === undefined ? {} : { sourceFps: streams.fps }),
     });
 
     for (const slice of slices) {
@@ -556,7 +570,7 @@ export async function startStoryboardExport(
         scenes.set(scene.id, {
           template: scene.template,
           props: scene.props ?? {},
-          sliceAudio: { input: mediaPath, items: slice.items, hasAudio },
+          sliceMedia: { input: mediaPath, items: slice.items, hasAudio },
         });
         resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });
         continue;
@@ -574,7 +588,7 @@ export async function startStoryboardExport(
         scenes.set(scene.id, {
           assetPath,
           assetKind: scene.visual === "generated-video" ? "video" : "image",
-          sliceAudio: { input: mediaPath, items: slice.items, hasAudio },
+          sliceMedia: { input: mediaPath, items: slice.items, hasAudio },
         });
         otherInputs.push(assetPath);
         resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });

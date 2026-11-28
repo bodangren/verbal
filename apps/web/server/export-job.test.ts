@@ -163,7 +163,7 @@ describe("frameRoundItems", () => {
       { kind: "video", startSeconds: 59.98, endSeconds: 60 },
     ];
 
-    const rounded = frameRoundItems(items, 30, 60);
+    const rounded = frameRoundItems(items, 30, { durationSeconds: 60, fps: 30 });
 
     const last = rounded[1];
     expect(last?.kind).toBe("video");
@@ -173,11 +173,29 @@ describe("frameRoundItems", () => {
     }
   });
 
+  it("uses the source frame rate for the last frame, not the output rate", () => {
+    const rounded = frameRoundItems(
+      [
+        { kind: "video", startSeconds: 0, endSeconds: 5.9 },
+        { kind: "video", startSeconds: 5.98, endSeconds: 6 },
+      ],
+      30,
+      { durationSeconds: 6, fps: 25 },
+    );
+
+    const last = rounded[1];
+    expect(last?.kind).toBe("video");
+    if (last?.kind === "video") {
+      expect(last.startSeconds).toBeCloseTo(5.96, 9);
+      expect(last.endSeconds).toBeCloseTo(5.96 + 1 / 30, 9);
+    }
+  });
+
   it("keeps a start that already lies on a real source frame", () => {
     const rounded = frameRoundItems(
       [{ kind: "video", startSeconds: 1, endSeconds: 2 }],
       30,
-      60,
+      { durationSeconds: 60, fps: 30 },
     );
 
     expect(rounded).toEqual([{ kind: "video", startSeconds: 1, endSeconds: 2 }]);

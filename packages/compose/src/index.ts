@@ -10,7 +10,7 @@ export * from "./preview";
 export * from "./provenance";
 export * from "./render-step";
 export * from "./slides";
-export * from "./slice-audio";
+export * from "./slice-media";
 export * from "./types";
 export * from "./video-range";
 export * from "./worker";

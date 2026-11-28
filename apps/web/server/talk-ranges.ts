@@ -46,6 +46,8 @@ export type SceneSlicesInput = {
   fps?: number;
   /** Source length, so a rounded start stays on a real source frame (spec S6-13). */
   sourceDurationSeconds?: number;
+  /** The source's own frame rate, which the last-frame rule uses (spec S6-13). */
+  sourceFps?: number;
 };
 
 function toMicroseconds(value: number): number {
@@ -257,11 +259,10 @@ export function computeSceneSlices(input: SceneSlicesInput): SceneSlice[] {
   }
 
   const fps = input.fps;
-  const entries = frameRoundTimeline(
-    compiled,
-    fps,
-    input.sourceDurationSeconds ?? input.state.sourceDurationSeconds,
-  );
+  const entries = frameRoundTimeline(compiled, fps, {
+    durationSeconds: input.sourceDurationSeconds ?? input.state.sourceDurationSeconds,
+    fps: input.sourceFps ?? fps,
+  });
   const totalFrames = entries.length > 0 ? (entries[entries.length - 1]?.endFrame ?? 0) : 0;
   let previousFrame = 0;
   const bounds: SceneBounds[] = ordered.map((scene, index) => {

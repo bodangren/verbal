@@ -11,27 +11,41 @@ export type FrameItem = {
   endFrame: number;
 };
 
+/** The source's own length and frame rate, for the last-frame rule. */
+export type SourceFrame = {
+  durationSeconds?: number;
+  /** The source's frame rate, not the output rate. */
+  fps?: number;
+};
+
 /**
  * Moves a video start back onto the source's last real frame (spec S6-13).
  *
  * A source of `durationSeconds` holds frames before its end; a trim that starts
- * at or after `durationSeconds - 1/fps` can begin after the last frame and
- * encode nothing, so FFmpeg fails. The rounded frame count stays the same, and
- * the item then overlaps a real frame.
+ * at or after the source's last frame time can begin after that frame and
+ * encode nothing, so FFmpeg fails. The last frame time uses the SOURCE frame
+ * rate, so a 25 fps source exported at 30 fps keeps a real frame. The rounded
+ * frame count stays the same, and the item then overlaps a real frame. Without
+ * a source frame rate the output rate is the fallback.
  */
 function sourceFrameStart(
   startSeconds: number,
-  sourceDurationSeconds: number | undefined,
-  fps: number,
+  source: SourceFrame | undefined,
+  outputFps: number,
 ): number {
+  const durationSeconds = source?.durationSeconds;
   if (
-    sourceDurationSeconds === undefined ||
-    !Number.isFinite(sourceDurationSeconds) ||
-    sourceDurationSeconds <= 0
+    durationSeconds === undefined ||
+    !Number.isFinite(durationSeconds) ||
+    durationSeconds <= 0
   ) {
     return startSeconds;
   }
-  const lastFrameStart = Math.max(0, sourceDurationSeconds - 1 / fps);
+  const sourceFps =
+    source?.fps !== undefined && Number.isFinite(source.fps) && source.fps > 0
+      ? source.fps
+      : outputFps;
+  const lastFrameStart = Math.max(0, durationSeconds - 1 / sourceFps);
   return Math.min(startSeconds, lastFrameStart);
 }
 
@@ -43,13 +57,13 @@ function sourceFrameStart(
  * frame for any item count. An item whose boundaries round to the same frame
  * plays nothing and is dropped. A video item keeps its source start, unless
  * that start lies past the source's last frame; it then moves back onto that
- * frame (spec S6-13). `sourceDurationSeconds` is optional, so a caller without
- * a source keeps the plain rounding.
+ * frame at the source's own rate (spec S6-13). `source` is optional, so a
+ * caller without a source keeps the plain rounding.
  */
 export function frameRoundTimeline(
   items: readonly TimelineItem[],
   fps: number,
-  sourceDurationSeconds?: number,
+  source?: SourceFrame,
 ): FrameItem[] {
   const bounds = frameBoundaries(items, fps);
   const rounded: FrameItem[] = [];
@@ -62,7 +76,7 @@ export function frameRoundTimeline(
     const durationSeconds = frames / fps;
     const startSeconds =
       item.kind === "video"
-        ? sourceFrameStart(item.startSeconds, sourceDurationSeconds, fps)
+        ? sourceFrameStart(item.startSeconds, source, fps)
         : 0;
     rounded.push({
       item:
@@ -93,9 +107,9 @@ export function frameRoundTimeline(
 export function frameRoundItems(
   items: readonly TimelineItem[],
   fps: number,
-  sourceDurationSeconds?: number,
+  source?: SourceFrame,
 ): TimelineItem[] {
-  return frameRoundTimeline(items, fps, sourceDurationSeconds).map((entry) => entry.item);
+  return frameRoundTimeline(items, fps, source).map((entry) => entry.item);
 }
 
 /**

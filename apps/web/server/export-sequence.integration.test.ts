@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
@@ -19,9 +19,11 @@ import {
   type SequenceState,
   type SourceWord,
 } from "@verbal/sequence";
+import type { SlideManifest, SlideRenderer } from "@verbal/compose";
 import exportHandler from "../pages/api/export";
 import { frameRoundItems } from "./export-job";
 import { registerProjectMedia } from "./project-sources";
+import { startStoryboardExport } from "./storyboard-api";
 import { setJobRegistry } from "./registry";
 
 /** The frame rate of the fixture source and of every export here. */
@@ -502,7 +504,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
         { kind: "video", startSeconds: 59.98, endSeconds: 60 },
       ],
       FPS,
-      60,
+      { durationSeconds: 60, fps: FPS },
     );
 
     const output = path.join(projectRoot, "exports", "tail.mp4");
@@ -550,6 +552,288 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     expect(Math.abs(durations.video - planned)).toBeLessThan(1 / FPS);
     expect(Math.abs(durations.audio - planned)).toBeLessThan(1 / FPS);
   }, 600_000);
+
+  it("keeps a video stream for a 25 fps source exported at 30 fps", async () => {
+    const source25 = path.join(directory, "source-25.mp4");
+    await runCommand("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=gray:s=160x120:r=25:d=6",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:duration=6",
+      "-c:v",
+      "mpeg4",
+      "-q:v",
+      "3",
+      "-c:a",
+      "aac",
+      "-shortest",
+      source25,
+    ]);
+    const info = await probeMedia(runCommand, source25);
+    const video = info.streams.find((stream) => stream.kind === "video");
+    expect(video?.frameRate).toBe(25);
+    const sourceGeometry = {
+      width: video?.width ?? 160,
+      height: video?.height ?? 120,
+      fps: 25,
+    };
+
+    // Plain path: the export runs at the source's own rate.
+    const items: CompiledItem[] = [
+      { kind: "video", startSeconds: 0, endSeconds: 5.9 },
+      { kind: "video", startSeconds: 5.98, endSeconds: 6 },
+    ];
+    const plainOutput = path.join(projectRoot, "exports", "tail-25.mp4");
+    await runExport({
+      inputPath: source25,
+      outputPath: plainOutput,
+      items: frameRoundItems(items, 25, { durationSeconds: 6, fps: 25 }),
+      hasAudio: true,
+      codecs: EXPORT_CODECS,
+      video: sourceGeometry,
+    });
+    const plainInfo = await probeMedia(runCommand, plainOutput);
+    expect(plainInfo.streams.some((stream) => stream.kind === "video")).toBe(true);
+    expect(Math.abs((plainInfo.durationSeconds ?? 0) - compiledDuration(items))).toBeLessThan(
+      1 / 25,
+    );
+
+    // Storyboard path: 30 fps output over the 25 fps source, through the
+    // production storyboard export, with a 20 ms tail clip.
+    const mixedRoot = path.join(directory, "project-25");
+    await createProject(nodeFileSystem, mixedRoot, { name: "S6 25 fps" });
+    const registered = await registerProjectMedia(mixedRoot, source25, { mode: "copy" });
+    const db = ProjectDb.open(mixedRoot);
+    let sequenceId: string;
+    let revision: number;
+    try {
+      db.addTranscriptVersion(registered.source.id, {
+        engine: "test",
+        language: "en",
+        words: [{ id: "w0", text: "all", start: 0.1, end: 0.9 }],
+      });
+      const view = db.view();
+      if (view.sequenceId === null) throw new Error("no sequence");
+      sequenceId = view.sequenceId;
+      const clip = view.items[0];
+      if (clip === undefined || clip.kind !== "clip") throw new Error("no clip");
+      const outcome = db.applyOperation(
+        {
+          opId: randomUUID(),
+          sequenceId,
+          expectedRevision: view.revision,
+          op: {
+            kind: "cut",
+            targets: [{ itemId: clip.id, inSeconds: 5.9, outSeconds: 5.98 }],
+          },
+        },
+        "cut tail",
+      );
+      if (outcome.status !== 200) throw new Error("cut refused");
+      revision = outcome.view.revision;
+    } finally {
+      db.close();
+    }
+    await writeFile(
+      path.join(mixedRoot, "storyboard.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "talk",
+            anchor: { startWordId: "w0", endWordId: "w0" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      }),
+    );
+
+    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const storyOutput = path.join(mixedRoot, "exports", "tail-30.mp4");
+    const response = await startStoryboardExport(
+      {
+        fs: nodeFileSystem,
+        registry,
+        renderer: {
+          render: async () => {
+            throw new Error("a talk-only storyboard needs no slide renderer");
+          },
+        },
+        run: async (file, args) => runCommand(file, args),
+        now,
+        rendererReady: () => true,
+      },
+      {
+        root: mixedRoot,
+        outputPath: storyOutput,
+        brand: {
+          title: { text: "T" },
+          outro: { text: "" },
+          contact: { name: "" },
+          lowerThird: { name: "" },
+          loudnessLufs: -16,
+        },
+        includeBrand: false,
+        sequenceId,
+        revision,
+        geometry: { fps: 30, width: 160, height: 120 },
+      },
+    );
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
+      timeout: 120_000,
+      interval: 50,
+    });
+
+    const storyInfo = await probeMedia(runCommand, storyOutput);
+    expect(storyInfo.streams.some((stream) => stream.kind === "video")).toBe(true);
+    expect(storyInfo.streams.some((stream) => stream.kind === "audio")).toBe(true);
+    // The storyboard plan is the timeline rounded once at the 30 fps output.
+    const planned = compiledDuration(
+      frameRoundItems(items, 30, { durationSeconds: 6, fps: 25 }),
+    );
+    expect(Math.abs((storyInfo.durationSeconds ?? 0) - planned)).toBeLessThan(1 / 30);
+  }, 180_000);
+
+  it("renders a talk, slide and generated scene with video and audio", async () => {
+    const mixedRoot = path.join(directory, "project-mixed");
+    await createProject(nodeFileSystem, mixedRoot, { name: "S6 mixed" });
+    const registered = await registerProjectMedia(mixedRoot, source, { mode: "copy" });
+    const db = ProjectDb.open(mixedRoot);
+    let sequenceId: string;
+    let revision: number;
+    try {
+      db.addTranscriptVersion(registered.source.id, {
+        engine: "test",
+        language: "en",
+        words,
+      });
+      const view = db.view();
+      if (view.sequenceId === null) throw new Error("no sequence");
+      sequenceId = view.sequenceId;
+      revision = view.revision;
+    } finally {
+      db.close();
+    }
+
+    const assetId = "d".repeat(64);
+    const assetPath = path.join(mixedRoot, "assets", "generated", assetId);
+    await mkdir(path.dirname(assetPath), { recursive: true });
+    await runCommand("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=red:s=160x120",
+      "-frames:v",
+      "1",
+      "-f",
+      "image2",
+      "-c:v",
+      "png",
+      assetPath,
+    ]);
+    await writeFile(
+      path.join(mixedRoot, "storyboard.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "talk",
+            anchor: { startWordId: "w0", endWordId: "w0" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+          {
+            id: "title",
+            anchor: { startWordId: "w1", endWordId: "w1" },
+            visual: "slide",
+            layer: "speaker-inset",
+            template: "title",
+            props: { title: "Hello" },
+          },
+          {
+            id: "hero",
+            anchor: { startWordId: "w2", endWordId: "w2" },
+            visual: "generated-image",
+            layer: "speaker-inset",
+            assetId,
+          },
+        ],
+      }),
+    );
+
+    const renderer: SlideRenderer = {
+      async render(request, options): Promise<SlideManifest> {
+        const frames = Math.max(1, Math.round(request.durationSeconds * request.fps));
+        await mkdir(options.outputDirectory, { recursive: true });
+        await runCommand("ffmpeg", [
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          `color=c=0x3366FF:s=${request.width}x${request.height}:r=${request.fps}:d=${request.durationSeconds}`,
+          "-frames:v",
+          String(frames),
+          path.join(options.outputDirectory, "frame-%04d.png"),
+        ]);
+        return {
+          frames,
+          fps: request.fps,
+          width: request.width,
+          height: request.height,
+          hasAlpha: false,
+          pattern: "frame-%04d.png",
+        };
+      },
+    };
+
+    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const output = path.join(mixedRoot, "exports", "mixed.mp4");
+    const response = await startStoryboardExport(
+      {
+        fs: nodeFileSystem,
+        registry,
+        renderer,
+        run: async (file, args) => runCommand(file, args),
+        now,
+        rendererReady: () => true,
+      },
+      {
+        root: mixedRoot,
+        outputPath: output,
+        brand: {
+          title: { text: "T" },
+          outro: { text: "" },
+          contact: { name: "" },
+          lowerThird: { name: "" },
+          loudnessLufs: -16,
+        },
+        includeBrand: false,
+        sequenceId,
+        revision,
+        geometry: { fps: 30, width: 160, height: 120 },
+      },
+    );
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
+      timeout: 180_000,
+      interval: 50,
+    });
+
+    const info = await probeMedia(runCommand, output);
+    expect(info.streams.some((stream) => stream.kind === "video")).toBe(true);
+    expect(info.streams.some((stream) => stream.kind === "audio")).toBe(true);
+    expect(Math.abs((info.durationSeconds ?? 0) - 6)).toBeLessThan(1 / 30);
+  }, 300_000);
 });
 
 describe("frame rounding at scale", () => {

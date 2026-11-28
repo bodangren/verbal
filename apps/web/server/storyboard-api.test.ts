@@ -1828,7 +1828,7 @@ describe("storyboard export API", () => {
       const composites = calls.filter(
         (args) =>
           args.includes("-filter_complex") &&
-          args.some((arg) => arg.includes("slice-audio-")),
+          args.some((arg) => arg.includes("slice-media-")),
       );
       return { status: registry.get(jobId)?.status, filters, composites };
     }
@@ -1838,8 +1838,9 @@ describe("storyboard export API", () => {
 
       expect(status).toBe("done");
       expect(filters.some((filter) => filter.includes("[0:a]"))).toBe(true);
+      expect(filters.some((filter) => filter.includes("concat=n="))).toBe(true);
       expect(composites.length).toBeGreaterThan(0);
-      expect(composites[0]?.some((arg) => arg.includes("slice-audio-"))).toBe(true);
+      expect(composites[0]?.some((arg) => arg.includes("slice-media-"))).toBe(true);
     });
 
     it("feeds silence when the probed source has no audio stream", async () => {

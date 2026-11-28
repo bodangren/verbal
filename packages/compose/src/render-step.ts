@@ -6,7 +6,7 @@ import { buildCompositeArgs } from "./composite";
 import { buildSilenceArgs, buildVideoRangeArgs } from "./video-range";
 import type { PreviewGeometry } from "./preview";
 import { renderSceneSlide } from "./slides";
-import { buildSliceAudioArgs, type SliceAudioItem } from "./slice-audio";
+import { buildSliceMediaArgs, type SliceMediaItem } from "./slice-media";
 import type { SlideRenderer } from "./types";
 
 /** Template and props for one scene, or an already-rendered asset. */
@@ -22,12 +22,13 @@ export type StepScene = {
   /** Render a black frame with silent audio (inserted air). */
   silence?: boolean;
   /**
-   * Programme audio of this scene's compiled slice (spec S6-14).
+   * Media of this scene's compiled slice (spec S6-14).
    *
-   * A slide or asset scene shows its visual over this audio, so the slice's
-   * speech plays once and never twice.
+   * A slide or asset scene shows its visual over this media, so the slice's
+   * speech plays once and never twice, and the speaker-inset layout still
+   * receives a speaker video.
    */
-  sliceAudio?: { input: string; items: readonly SliceAudioItem[]; hasAudio?: boolean };
+  sliceMedia?: { input: string; items: readonly SliceMediaItem[]; hasAudio?: boolean };
 };
 
 /** Runs one ffmpeg subprocess; the signal aborts the child when cancelled. */
@@ -177,27 +178,39 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
       return outputPath;
     }
 
-    // A slide or asset scene shows its visual over the audio of its slice, so
-    // the source speech of that slice plays exactly once (spec S6-14).
+    // A slide or asset scene shows its visual over the media of its slice, so
+    // the source speech of that slice plays exactly once and the layout still
+    // receives a speaker video (spec S6-14).
     let speaker = speakerFor(step, deps.speaker);
-    if (scene?.sliceAudio !== undefined) {
-      const audioPath = path.join(
+    if (scene?.sliceMedia !== undefined) {
+      const mediaPath = path.join(
         deps.workDirectory,
-        `slice-audio-${String(index).padStart(3, "0")}.m4a`,
+        `slice-media-${String(index).padStart(3, "0")}.mp4`,
       );
       await deps.run(
         "ffmpeg",
-        buildSliceAudioArgs({
-          input: scene.sliceAudio.input,
-          items: scene.sliceAudio.items,
-          outputPath: audioPath,
-          ...(scene.sliceAudio.hasAudio === undefined
+        buildSliceMediaArgs({
+          input: scene.sliceMedia.input,
+          items: scene.sliceMedia.items,
+          outputPath: mediaPath,
+          width: deps.geometry.width,
+          height: deps.geometry.height,
+          fps: deps.geometry.fps,
+          ...(scene.sliceMedia.hasAudio === undefined
             ? {}
-            : { hasAudio: scene.sliceAudio.hasAudio }),
+            : { hasAudio: scene.sliceMedia.hasAudio }),
+          ...(deps.codecs?.videoCodec === undefined
+            ? {}
+            : { videoCodec: deps.codecs.videoCodec }),
+          ...(deps.codecs?.audioCodec === undefined
+            ? {}
+            : { audioCodec: deps.codecs.audioCodec }),
+          ...(deps.codecs?.videoArgs === undefined ? {} : { videoArgs: deps.codecs.videoArgs }),
+          ...(deps.codecs?.audioArgs === undefined ? {} : { audioArgs: deps.codecs.audioArgs }),
         }),
         { signal: deps.signal },
       );
-      speaker = { input: audioPath, hasAudio: true };
+      speaker = { input: mediaPath, hasAudio: true };
     }
 
     // An asset-backed scene skips the renderer entirely: the image already

@@ -111,7 +111,10 @@ export default async function handler(
     const items =
       videoStream?.frameRate === undefined
         ? compiled
-        : frameRoundItems(compiled, videoStream.frameRate, state.sourceDurationSeconds);
+        : frameRoundItems(compiled, videoStream.frameRate, {
+            durationSeconds: state.sourceDurationSeconds,
+            fps: videoStream.frameRate,
+          });
     // Rounding can drop every item, so the check runs on the final timeline.
     if (items.length === 0) {
       sendJson(response, {

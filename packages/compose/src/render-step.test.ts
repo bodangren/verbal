@@ -275,7 +275,7 @@ describe("createStepRenderer", () => {
     expect(argsOf(run)).not.toContain("-ss");
   });
 
-  it("renders the slice audio and composites the slide over it", async () => {
+  it("renders the slice media and composites the slide over it", async () => {
     const { deps, run } = makeDeps({
       scenes: new Map([
         [
@@ -283,7 +283,7 @@ describe("createStepRenderer", () => {
           {
             template: "bullets",
             props: { title: "Point" },
-            sliceAudio: {
+            sliceMedia: {
               input: "/media/speaker.mp4",
               items: [
                 { kind: "video", startSeconds: 1, endSeconds: 2 },
@@ -300,27 +300,58 @@ describe("createStepRenderer", () => {
     await render({ kind: "scene", sceneId: "s1", durationSeconds: 1.5 }, 0);
 
     expect(run).toHaveBeenCalledTimes(2);
-    const audioArgs = argsAt(run, 0);
-    const audioFilter = audioArgs[audioArgs.indexOf("-filter_complex") + 1] ?? "";
-    expect(audioFilter).toContain("atrim=start=1.000000:end=2.000000");
-    expect(audioFilter).toContain("anullsrc=r=48000:cl=stereo:d=0.500000");
-    expect(audioArgs).toContain("/media/speaker.mp4");
+    const mediaArgs = argsAt(run, 0);
+    const mediaFilter = mediaArgs[mediaArgs.indexOf("-filter_complex") + 1] ?? "";
+    expect(mediaFilter).toContain("trim=start=1.000000:end=2.000000");
+    expect(mediaFilter).toContain("atrim=start=1.000000:end=2.000000");
+    expect(mediaFilter).toContain("anullsrc=r=48000:cl=stereo:d=0.500000");
+    expect(mediaFilter).toContain("concat=n=2:v=1:a=1");
+    expect(mediaArgs).toContain("/media/speaker.mp4");
 
     const compositeArgs = argsAt(run, 1);
-    expect(compositeArgs).toContain("/tmp/work/slice-audio-000.m4a");
+    expect(compositeArgs).toContain("/tmp/work/slice-media-000.mp4");
     expect(compositeArgs).not.toContain("-ss");
     const compositeFilter = compositeArgs[compositeArgs.indexOf("-filter_complex") + 1] ?? "";
+    expect(compositeFilter).toContain("[1:v]");
     expect(compositeFilter).toContain("[1:a]");
   });
 
-  it("renders the slice audio for an asset scene", async () => {
+  it("composites a full-frame slide over its slice media", async () => {
+    const { deps, run } = makeDeps({
+      sceneLayout: "full-frame",
+      scenes: new Map([
+        [
+          "s1",
+          {
+            template: "bullets",
+            props: { title: "Point" },
+            sliceMedia: {
+              input: "/media/speaker.mp4",
+              items: [{ kind: "video", startSeconds: 0, endSeconds: 1 }],
+            },
+          },
+        ],
+      ]),
+    });
+    const render = createStepRenderer(deps);
+
+    await render({ kind: "scene", sceneId: "s1", durationSeconds: 1 }, 0);
+
+    expect(run).toHaveBeenCalledTimes(2);
+    const compositeArgs = argsAt(run, 1);
+    const compositeFilter = compositeArgs[compositeArgs.indexOf("-filter_complex") + 1] ?? "";
+    expect(compositeFilter).toContain("[1:a]");
+    expect(compositeFilter).not.toContain("chromakey");
+  });
+
+  it("renders the slice media for an asset scene", async () => {
     const { deps, renderer, run } = makeDeps({
       scenes: new Map([
         [
           "img",
           {
             assetPath: "/project/assets/generated/abc",
-            sliceAudio: {
+            sliceMedia: {
               input: "/media/speaker.mp4",
               items: [{ kind: "video", startSeconds: 4, endSeconds: 6 }],
             },
@@ -335,7 +366,7 @@ describe("createStepRenderer", () => {
     expect(renderer.render).not.toHaveBeenCalled();
     expect(run).toHaveBeenCalledTimes(2);
     const compositeArgs = argsAt(run, 1);
-    expect(compositeArgs).toContain("/tmp/work/slice-audio-000.m4a");
+    expect(compositeArgs).toContain("/tmp/work/slice-media-000.mp4");
     expect(compositeArgs).toContain("/project/assets/generated/abc");
   });
 
