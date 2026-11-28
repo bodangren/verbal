@@ -200,6 +200,8 @@ _Story ref: spec.md#story-s5-edit-the-transcript-through-operations_
       Evidence: `npm run e2e` → `browser: no console or page errors`, `walkthrough: PASS`; `node tools/e2e/ux-gates.mjs` → clicks 5, tab stops 6, per word 1, live regions 1, PASS (no budget changed); `vitest run tools/e2e` 16/16.
 - [~] Task: Measure - User Manual Verification 'Phase S5: Edit the transcript through operations' (Protocol in workflow.md)
     - [x] Opus UI acceptance review of S5 (report-only): REJECT, 1 Blocker (S5-01: Move moves the selection before the server answers, so the next edit hits the wrong word), 7 Majors (S5-02 a failed request is resent silently; S5-03 a new opId per send applies a lost-answer edit twice; S5-04 Undo retried after 409 undoes a different edit; S5-05 failure messages cleared too early; S5-06 save errors not announced, success announced before the answer; S5-07 cleanup proposals dropped before the answer; S5-08 reload during a request leaves a stale view), 10 Minors (S5-09 to S5-18) and an S6 risk note (S5-19). Scripts and screenshots in `/home/daniebo/.cache/verbal-review-s5/`.
+    - [x] Opus UI acceptance, round 2: ACCEPT WITH FIXES. S5-01 to S5-19 FIXED (live runs live.mjs to live6.mjs); new Minors S5-20 (queued edits behind a failed edit dropped unnamed), S5-21 (a failed reload hides the transcript), S5-22 (focus after Dismiss), S5-23 (server texts without an instruction).
+    - [~] Fix S5-20 to S5-23 (claude haiku).
     - [x] Fix S5-01 to S5-19 (caa2dd9, d53e813, dcb5e5a): client queue, selection, messages, announcements, cleanup, reload, shortcuts, sourceWarning display, GET /api/transcript removal (claude haiku); error-state CSS, sourceWarning in the POST answer, Thai label join (hy4 flash free).
 
 ## Phase S6: Export the sequence
@@ -217,6 +219,7 @@ The migration window closes at the end of this phase.
     - [x] Files: `apps/web/server/export-sequence.integration.test.ts`.
     - [x] A frame-number and tone source made with FFmpeg `lavfi`; a cut, a move and a gap; check the order and the duration within one frame; an edit during the export leaves the export on its revision.
       Evidence: deepseek flash; full suite 1,913/1,913; real-FFmpeg integration 3/3 (colour order after cut, move and gap; duration within one frame; an edit during an export keeps the start revision; 500-item frame error < 1 frame). Gap: the storyboard job result does not name the revision (hy4 fixing). Sol S6 acceptance running.
+- [~] Task: S6 round-2 fixes (Sol round 2: S6-01 to S6-11 FIXED; new S6-12 Blocker scene order, S6-13 end-of-source short clip, S6-14 mixed storyboards duplicate speech, S6-15 validation order, S6-16 reversed anchors refuse export). Spec storyboard rule extended: every scene owns the slice from its first anchor's sequence time to the next scene, in sequence order (deepseek flash).
 - [x] Task: S6 acceptance fixes 7209940 (Sol review: REJECT, S6-01/S6-02 Blockers — storyboard scenes duplicate or drop material; S6-03/04/06–10 Majors; S6-11 Minor; S6-05 fixed d53e813). Spec "Adapter limits" storyboard row decided: one compiled timeline split into scenes, each path rounds once at its own output fps (deepseek flash).
 - [x] Task: Close the migration window 7209940
     - [x] Orchestrator: `npm run check`, the UX gate and `npm run e2e` pass through the heavy lock.
