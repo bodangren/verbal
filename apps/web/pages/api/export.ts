@@ -92,13 +92,6 @@ export default async function handler(
     // The state of the requested revision is immutable, so this read pins the
     // export even when an edit lands while the job runs (spec D9a).
     const compiled = compileSequence(state);
-    if (compiled.length === 0) {
-      sendJson(response, {
-        status: 400,
-        body: { error: "the sequence has no playable items" },
-      });
-      return;
-    }
 
     const info = await probeMedia(runCommand, mediaPath);
     const hasAudio = info.streams.some((stream) => stream.kind === "audio");
@@ -119,6 +112,14 @@ export default async function handler(
       videoStream?.frameRate === undefined
         ? compiled
         : frameRoundItems(compiled, videoStream.frameRate);
+    // Rounding can drop every item, so the check runs on the final timeline.
+    if (items.length === 0) {
+      sendJson(response, {
+        status: 400,
+        body: { error: "the sequence has no playable items" },
+      });
+      return;
+    }
 
     const registry = await getJobRegistry();
     const job = await registry.create("export");

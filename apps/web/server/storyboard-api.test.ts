@@ -9,7 +9,7 @@ import {
   createMemoryJobStore,
   type FileSystem,
 } from "@verbal/core";
-import { LINKED_SOURCE_CHANGED_MESSAGE } from "@verbal/core/project-db";
+import { LINKED_SOURCE_CHANGED_MESSAGE, ProjectDb } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
 import type { SlideManifest, SlideRenderer } from "@verbal/compose";
 import { ExportError, type MediaInfo } from "@verbal/media";
@@ -149,6 +149,18 @@ function sourcePath(project: TestProject): string {
     const source = db.activeSource();
     if (source === null) throw new Error("no source");
     return source.mode === "copy" ? path.join(project.root, source.path) : source.path;
+  } finally {
+    db.close();
+  }
+}
+
+/** The active sequence id and revision of a fixture. */
+function currentSequence(project: TestProject): { sequenceId: string; revision: number } {
+  const db = project.open();
+  try {
+    const view = db.view();
+    if (view.sequenceId === null) throw new Error("no sequence");
+    return { sequenceId: view.sequenceId, revision: view.revision };
   } finally {
     db.close();
   }
@@ -399,6 +411,27 @@ describe("storyboard preview API", () => {
   });
 });
 
+/** Fills the revision that the current view shows unless the test names one. */
+async function startExport(
+  deps: Parameters<typeof startStoryboardExport>[0],
+  body: Record<string, unknown>,
+): Promise<Awaited<ReturnType<typeof startStoryboardExport>>> {
+  if (body.sequenceId !== undefined || body.revision !== undefined) {
+    return startStoryboardExport(deps, body);
+  }
+  const db = ProjectDb.open(String(body.root));
+  let sequenceId: string;
+  let revision: number;
+  try {
+    const view = db.view();
+    sequenceId = view.sequenceId ?? "seq_missing";
+    revision = view.revision;
+  } finally {
+    db.close();
+  }
+  return startStoryboardExport(deps, { ...body, sequenceId, revision });
+}
+
 describe("storyboard export API", () => {
   async function setup(options: { media: boolean; storyboard?: unknown; words?: typeof THREE_WORDS }) {
     const fixture = options.media
@@ -415,7 +448,7 @@ describe("storyboard export API", () => {
   it("rejects a project without media", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: false });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
@@ -429,7 +462,7 @@ describe("storyboard export API", () => {
     utimesSync(file, new Date(), new Date(1_700_000_100_000));
     const before = registry.list().length;
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
@@ -446,7 +479,7 @@ describe("storyboard export API", () => {
     const { fs, root, project, registry, renderer, run } = await setup({ media: true });
     await addLinkedSource(project);
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
@@ -458,7 +491,7 @@ describe("storyboard export API", () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
     const before = registry.list().length;
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => false },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
@@ -471,7 +504,7 @@ describe("storyboard export API", () => {
   it("starts a renderer-dependent export when Remotion is installed", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
@@ -495,7 +528,7 @@ describe("storyboard export API", () => {
       },
     });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
@@ -540,7 +573,7 @@ describe("storyboard export API", () => {
       targets: [{ itemId: clipId(project), inSeconds: 1, outSeconds: 2 }],
     });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
@@ -598,7 +631,7 @@ describe("storyboard export API", () => {
       db.close();
     }
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
@@ -644,7 +677,7 @@ describe("storyboard export API", () => {
     }
     const before = registry.list().length;
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
@@ -663,12 +696,52 @@ describe("storyboard export API", () => {
     expect(registry.list().length).toBe(before);
   });
 
-  it("answers 400 when the revision is not a whole number", async () => {
+  it("answers 400 when sequenceId is missing", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
 
     const response = await startStoryboardExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: out(root, "final.mp4"), brand: BRAND, revision: 1.5 },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, revision: 0 },
+    );
+
+    expect(response.status).toBe(400);
+    expect((response.body as { error: string }).error).toContain("sequenceId");
+  });
+
+  it("answers 400 when revision is missing", async () => {
+    const { fs, root, project, registry, renderer, run } = await setup({ media: true });
+    const { sequenceId } = currentSequence(project);
+
+    const response = await startStoryboardExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, sequenceId },
+    );
+
+    expect(response.status).toBe(400);
+    expect((response.body as { error: string }).error).toContain("revision");
+  });
+
+  it("answers 409 before an unknown revision when the linked source changed", async () => {
+    const { fs, root, project, registry, renderer, run } = await setup({ media: true });
+    const file = await addLinkedSource(project);
+    utimesSync(file, new Date(), new Date(1_700_000_100_000));
+    const { sequenceId } = currentSequence(project);
+
+    const response = await startStoryboardExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, sequenceId, revision: 9 },
+    );
+
+    expect(response.status).toBe(409);
+  });
+
+  it("answers 400 when the revision is not a whole number", async () => {
+    const { fs, root, project, registry, renderer, run } = await setup({ media: true });
+    const { sequenceId } = currentSequence(project);
+
+    const response = await startStoryboardExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, sequenceId, revision: 1.5 },
     );
 
     expect(response.status).toBe(400);
@@ -697,7 +770,7 @@ describe("storyboard export API", () => {
       to: null,
     });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
@@ -741,7 +814,7 @@ describe("storyboard export API", () => {
       seconds: 1.5,
     });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );
@@ -773,7 +846,7 @@ describe("storyboard export API", () => {
   it("follows the preset's container and codecs", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND, preset: "webm-vp9" },
     );
@@ -803,7 +876,7 @@ describe("storyboard export API", () => {
   it("starts an export job that completes with provenance", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
@@ -839,7 +912,7 @@ describe("storyboard export API", () => {
   it("omits the brand bookends when includeBrand is false", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
@@ -867,7 +940,7 @@ describe("storyboard export API", () => {
   it("renders only the title card when outro and contact are empty", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
@@ -899,7 +972,7 @@ describe("storyboard export API", () => {
   it("rejects a non-boolean includeBrand", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       {
         root,
@@ -929,7 +1002,7 @@ describe("storyboard export API", () => {
       },
     });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       {
         fs,
         registry,
@@ -978,7 +1051,7 @@ describe("storyboard export API", () => {
     async function exportOf(storyboard: unknown) {
       const { fs, root, registry, renderer, run } = await setup({ media: true, storyboard });
       const create = vi.spyOn(registry, "create");
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
         { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
@@ -1012,7 +1085,7 @@ describe("storyboard export API", () => {
       });
       const create = vi.spyOn(registry, "create");
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
         { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
@@ -1038,7 +1111,7 @@ describe("storyboard export API", () => {
         },
       });
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
         { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
@@ -1092,7 +1165,7 @@ describe("storyboard export API", () => {
         targets: [{ itemId: clipId(project), inSeconds: 1, outSeconds: 2 }],
       });
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
         { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
@@ -1139,7 +1212,7 @@ describe("storyboard export API", () => {
         storyboard: GENERATED_STORYBOARD("../x"),
       });
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
         { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
@@ -1157,7 +1230,7 @@ describe("storyboard export API", () => {
       const escaping = async (value: string) =>
         value.endsWith(ASSET_ID) ? "/etc/passwd" : value;
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: escaping },
         { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
@@ -1170,7 +1243,7 @@ describe("storyboard export API", () => {
     it("rejects brand music that climbs out of the project", async () => {
       const { fs, root, registry, renderer, run } = await setup({ media: true });
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
         {
           root,
@@ -1188,7 +1261,7 @@ describe("storyboard export API", () => {
       const escaping = async (value: string) =>
         value.endsWith("music.mp3") ? "/etc/music.mp3" : value;
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: escaping },
         {
           root,
@@ -1273,14 +1346,14 @@ describe("storyboard export API", () => {
       const { deps } = exportDeps(fs, registry, renderer, run);
 
       await saveStoryboard(root, STORYBOARD);
-      const first = await startStoryboardExport(deps, {
+      const first = await startExport(deps, {
         root,
         outputPath: out(root, "a.mp4"),
         brand: BRAND,
         geometry: GEOMETRY,
       });
       await saveStoryboard(root, TALK_STORYBOARD);
-      const second = await startStoryboardExport(deps, {
+      const second = await startExport(deps, {
         root,
         outputPath: out(root, "b.mp4"),
         brand: BRAND,
@@ -1310,7 +1383,7 @@ describe("storyboard export API", () => {
       const { run } = delayedRunner(fs);
       const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
 
-      const response = await startStoryboardExport(deps, {
+      const response = await startExport(deps, {
         root,
         outputPath: out(root, "final.mp4"),
         brand: BRAND,
@@ -1332,7 +1405,7 @@ describe("storyboard export API", () => {
       const { run } = delayedRunner(fs, true);
       const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
 
-      const response = await startStoryboardExport(deps, {
+      const response = await startExport(deps, {
         root,
         outputPath: out(root, "final.mp4"),
         brand: BRAND,
@@ -1415,7 +1488,7 @@ describe("storyboard export API", () => {
       );
 
       const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
-      const response = await startStoryboardExport(deps, {
+      const response = await startExport(deps, {
         root,
         outputPath: out(root, "final.mp4"),
         brand: BRAND,
@@ -1468,7 +1541,7 @@ describe("storyboard export API", () => {
       );
 
       const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
-      const response = await startStoryboardExport(deps, {
+      const response = await startExport(deps, {
         root,
         outputPath: out(root, "final.mp4"),
         brand: BRAND,
@@ -1516,7 +1589,7 @@ describe("storyboard export API", () => {
       const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
       const run = vi.fn(concatWritingRun(fs));
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, probe, realpath: identity },
         {
           root,
@@ -1573,7 +1646,7 @@ describe("storyboard export API", () => {
       const create = vi.spyOn(registry, "create");
       const takePath = sourcePath(project);
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
         { root, outputPath: takePath, brand: BRAND },
       );
@@ -1608,7 +1681,7 @@ describe("storyboard export API", () => {
       const aliasAsset = async (value: string) =>
         value === out(root, "final.mp4") ? assetPath : value;
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: aliasAsset },
         { root, outputPath: out(root, "final.mp4"), brand: BRAND },
       );
@@ -1628,7 +1701,7 @@ describe("storyboard export API", () => {
       const aliasMusic = async (value: string) =>
         value === out(root, "final.mp4") ? musicPath : value;
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: aliasMusic },
         {
           root,
@@ -1694,7 +1767,7 @@ describe("storyboard export atomic publication", () => {
       const run = vi.fn(async () => undefined);
       const create = vi.spyOn(registry, "create");
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true },
         { root, outputPath: source, brand: BRAND },
       );
@@ -1719,7 +1792,7 @@ describe("storyboard export atomic publication", () => {
       const run = vi.fn(async () => undefined);
       const create = vi.spyOn(registry, "create");
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true },
         { root, outputPath: alias, brand: BRAND },
       );
@@ -1744,7 +1817,7 @@ describe("storyboard export atomic publication", () => {
       const run = vi.fn(async () => undefined);
       const create = vi.spyOn(registry, "create");
 
-      const response = await startStoryboardExport(
+      const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true },
         { root, outputPath: alias, brand: BRAND },
       );
@@ -1779,7 +1852,7 @@ describe("storyboard export atomic publication", () => {
       }
     });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: destination, brand: BRAND },
     );
@@ -1809,7 +1882,7 @@ describe("storyboard export atomic publication", () => {
       return originalRename(from, to);
     });
 
-    const response = await startStoryboardExport(
+    const response = await startExport(
       { fs, registry, renderer, run, now, rendererReady: () => true },
       { root, outputPath: out(root, "final.mp4"), brand: BRAND },
     );

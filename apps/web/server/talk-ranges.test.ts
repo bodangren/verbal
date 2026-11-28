@@ -2,27 +2,23 @@ import { describe, expect, it } from "vitest";
 import { StoryboardError } from "@verbal/storyboard";
 import {
   compileSequence,
+  compiledDuration,
   createSequence,
   type SequenceItem,
   type SequenceState,
   type SourceWord,
 } from "@verbal/sequence";
 import { frameRoundItems } from "./export-job";
-import { computeTalkItems, computeTalkRanges } from "./talk-ranges";
+import { computeTalkScenes } from "./talk-ranges";
 
 const WORDS: SourceWord[] = [
-  { id: "w0", text: "one", start: 0, end: 1 },
-  { id: "w1", text: "two", start: 1, end: 2 },
-  { id: "w2", text: "three", start: 2, end: 3 },
+  { id: "w0", text: "one", start: 0.1, end: 0.9 },
+  { id: "w1", text: "two", start: 1.1, end: 1.9 },
+  { id: "w2", text: "three", start: 2.1, end: 2.9 },
 ];
 
-const LAST_WORD = "w2";
-
 /** A state with the given items and a source long enough for them. */
-function stateWith(
-  items: SequenceItem[],
-  sourceDurationSeconds = 3,
-): SequenceState {
+function stateWith(items: SequenceItem[], sourceDurationSeconds = 3): SequenceState {
   return {
     sequenceId: "seq_test",
     sourceId: "src_test",
@@ -32,170 +28,291 @@ function stateWith(
   };
 }
 
-/** The initial one-clip state of a source. */
 function initial(durationSeconds = 3): SequenceState {
   return createSequence("seq_test", "src_test", durationSeconds);
 }
 
-function itemsFor(
+const ONE_CLIP: SequenceItem[] = [{ kind: "clip", id: "c0", inSeconds: 0, outSeconds: 3 }];
+
+function scenes(
   state: SequenceState,
-  startWordId = "w0",
-  endWordId = LAST_WORD,
+  anchors: { id: string; startWordId: string; endWordId: string }[],
+  words: readonly SourceWord[] = WORDS,
   fps?: number,
 ) {
-  return computeTalkItems({ state, words: WORDS, startWordId, endWordId, fps });
+  return computeTalkScenes({ state, words, scenes: anchors, fps });
 }
 
-describe("computeTalkItems", () => {
-  it("returns the compiled items of the whole revision", () => {
+/** Merges touching video fragments back into the ranges they came from. */
+function mergedVideos(items: readonly { kind: string; startSeconds?: number; endSeconds?: number }[]) {
+  const ranges: { startSeconds: number; endSeconds: number }[] = [];
+  for (const item of items) {
+    if (item.kind !== "video" || item.startSeconds === undefined || item.endSeconds === undefined) {
+      continue;
+    }
+    const last = ranges[ranges.length - 1];
+    if (last !== undefined && Math.abs(last.endSeconds - item.startSeconds) < 1e-9) {
+      last.endSeconds = item.endSeconds;
+      continue;
+    }
+    ranges.push({ startSeconds: item.startSeconds, endSeconds: item.endSeconds });
+  }
+  return ranges;
+}
+
+function expectRangesClose(
+  actual: readonly { startSeconds: number; endSeconds: number }[],
+  expected: readonly { startSeconds: number; endSeconds: number }[],
+): void {
+  expect(actual.length).toBe(expected.length);
+  actual.forEach((range, index) => {
+    expect(range.startSeconds).toBeCloseTo(expected[index]?.startSeconds ?? NaN, 9);
+    expect(range.endSeconds).toBeCloseTo(expected[index]?.endSeconds ?? NaN, 9);
+  });
+}
+
+function totalSeconds(items: readonly { kind: string; startSeconds?: number; endSeconds?: number; durationSeconds?: number }[]): number {
+  return items.reduce(
+    (sum, item) => sum + (item.kind === "video" ? (item.endSeconds ?? 0) - (item.startSeconds ?? 0) : (item.durationSeconds ?? 0)),
+    0,
+  );
+}
+
+describe("computeTalkScenes", () => {
+  it("returns the whole compiled timeline in one scene", () => {
     const state = initial(3);
 
-    expect(itemsFor(state)).toEqual([
-      { kind: "video", startSeconds: 0, endSeconds: 3 },
+    expect(scenes(state, [{ id: "a", startWordId: "w0", endWordId: "w2" }])).toEqual([
+      { id: "a", items: [{ kind: "video", startSeconds: 0, endSeconds: 3 }] },
     ]);
   });
 
-  it("plays the compiled order, not the source order, after a move", () => {
+  it("splits a clip divided by a paragraph break without duplicating it", () => {
+    const state = { ...stateWith(ONE_CLIP), paragraphBreaks: [1] };
+
+    const split = scenes(state, [
+      { id: "a", startWordId: "w0", endWordId: "w0" },
+      { id: "b", startWordId: "w1", endWordId: "w2" },
+    ]);
+
+    expect(split).toEqual([
+      { id: "a", items: [{ kind: "video", startSeconds: 0, endSeconds: 1.1 }] },
+      { id: "b", items: [{ kind: "video", startSeconds: 1.1, endSeconds: 3 }] },
+    ]);
+    expect(totalSeconds(split.flatMap((scene) => scene.items))).toBeCloseTo(
+      compiledDuration(compileSequence(state)),
+      9,
+    );
+  });
+
+  it("keeps a leading gap in the first scene", () => {
+    const state = stateWith([
+      { kind: "gap", id: "g0", seconds: 0.5 },
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 3 },
+    ]);
+
+    const split = scenes(state, [
+      { id: "a", startWordId: "w1", endWordId: "w1" },
+      { id: "b", startWordId: "w2", endWordId: "w2" },
+    ]);
+
+    expect(split[0]?.items).toEqual([
+      { kind: "silence", durationSeconds: 0.5 },
+      { kind: "video", startSeconds: 0, endSeconds: 2.1 },
+    ]);
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 2.1, endSeconds: 3 }]);
+  });
+
+  it("keeps a clip without anchor words with the scene before it", () => {
+    const words: SourceWord[] = [
+      { id: "w0", text: "one", start: 0.1, end: 0.9 },
+      { id: "w2", text: "three", start: 2.1, end: 2.9 },
+    ];
+    const state = stateWith([
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
+      { kind: "removed", id: "r1", inSeconds: 1, outSeconds: 1.5 },
+      { kind: "clip", id: "c1", inSeconds: 1.5, outSeconds: 2.5 },
+      { kind: "clip", id: "c2", inSeconds: 2.5, outSeconds: 3 },
+    ]);
+
+    const split = scenes(
+      state,
+      [
+        { id: "a", startWordId: "w0", endWordId: "w0" },
+        { id: "b", startWordId: "w2", endWordId: "w2" },
+      ],
+      words,
+    );
+
+    expect(split[0]?.items).toEqual([
+      { kind: "video", startSeconds: 0, endSeconds: 1 },
+      { kind: "video", startSeconds: 1.5, endSeconds: 2.5 },
+    ]);
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 2.5, endSeconds: 3 }]);
+  });
+
+  it("splits in sequence order, not source order, after a move", () => {
     const state = stateWith([
       { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
       { kind: "clip", id: "c2", inSeconds: 2, outSeconds: 3 },
       { kind: "clip", id: "c1", inSeconds: 1, outSeconds: 2 },
     ]);
 
-    expect(itemsFor(state, "w0", "w1")).toEqual([
+    const split = scenes(state, [
+      { id: "a", startWordId: "w0", endWordId: "w0" },
+      { id: "b", startWordId: "w1", endWordId: "w1" },
+    ]);
+
+    expect(split[0]?.items).toEqual([
       { kind: "video", startSeconds: 0, endSeconds: 1 },
       { kind: "video", startSeconds: 2, endSeconds: 3 },
-      { kind: "video", startSeconds: 1, endSeconds: 2 },
+      { kind: "video", startSeconds: 1, endSeconds: 1.1 },
     ]);
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 1.1, endSeconds: 2 }]);
   });
 
-  it("skips a removed range left by a cut", () => {
+  it("splits a gap that falls inside a scene boundary", () => {
+    const state = stateWith([
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
+      { kind: "gap", id: "g1", seconds: 1 },
+      { kind: "clip", id: "c1", inSeconds: 1, outSeconds: 3 },
+    ]);
+
+    const split = scenes(state, [
+      { id: "a", startWordId: "w0", endWordId: "w0" },
+      { id: "b", startWordId: "w1", endWordId: "w1" },
+    ]);
+
+    expect(split[0]?.items).toEqual([
+      { kind: "video", startSeconds: 0, endSeconds: 1 },
+      { kind: "silence", durationSeconds: 1 },
+      { kind: "video", startSeconds: 1, endSeconds: 1.1 },
+    ]);
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 1.1, endSeconds: 3 }]);
+  });
+
+  it("splits a Thai transcript the same way", () => {
+    const words: SourceWord[] = [
+      { id: "w0", text: "สวัสดี", start: 0.1, end: 0.9 },
+      { id: "w1", text: "ครับ", start: 1.1, end: 1.9 },
+    ];
+    const state = stateWith(ONE_CLIP);
+
+    const split = scenes(
+      state,
+      [
+        { id: "a", startWordId: "w0", endWordId: "w0" },
+        { id: "b", startWordId: "w1", endWordId: "w1" },
+      ],
+      words,
+    );
+
+    expect(split[0]?.items).toEqual([{ kind: "video", startSeconds: 0, endSeconds: 1.1 }]);
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 1.1, endSeconds: 3 }]);
+  });
+
+  it("starts a scene at the position of a removed anchor word", () => {
     const state = stateWith([
       { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
       { kind: "removed", id: "r1", inSeconds: 1, outSeconds: 2 },
       { kind: "clip", id: "c2", inSeconds: 2, outSeconds: 3 },
     ]);
 
-    expect(itemsFor(state)).toEqual([
-      { kind: "video", startSeconds: 0, endSeconds: 1 },
-      { kind: "video", startSeconds: 2, endSeconds: 3 },
+    const split = scenes(state, [
+      { id: "a", startWordId: "w0", endWordId: "w0" },
+      { id: "b", startWordId: "w1", endWordId: "w2" },
     ]);
+
+    expect(split[0]?.items).toEqual([{ kind: "video", startSeconds: 0, endSeconds: 1 }]);
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 2, endSeconds: 3 }]);
   });
 
-  it("plays an inserted gap as one silence item", () => {
-    const state = stateWith([
-      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
-      { kind: "gap", id: "g1", seconds: 1.5 },
-      { kind: "clip", id: "c1", inSeconds: 1, outSeconds: 3 },
-    ]);
-
-    expect(itemsFor(state)).toEqual([
-      { kind: "video", startSeconds: 0, endSeconds: 1 },
-      { kind: "silence", durationSeconds: 1.5 },
-      { kind: "video", startSeconds: 1, endSeconds: 3 },
-    ]);
-  });
-
-  it("keeps a scene to the items that hold its anchors", () => {
-    const state = stateWith([
-      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
-      { kind: "clip", id: "c1", inSeconds: 1, outSeconds: 2 },
-      { kind: "clip", id: "c2", inSeconds: 2.5, outSeconds: 3 },
-    ]);
-
-    expect(itemsFor(state, "w1", "w2")).toEqual([
-      { kind: "video", startSeconds: 1, endSeconds: 2 },
-      { kind: "video", startSeconds: 2.5, endSeconds: 3 },
-    ]);
-  });
-
-  it("drops a gap before the scene and keeps a gap after it", () => {
-    const state = stateWith([
-      { kind: "gap", id: "g0", seconds: 0.5 },
-      { kind: "clip", id: "c1", inSeconds: 1, outSeconds: 2 },
-      { kind: "gap", id: "g1", seconds: 0.5 },
-      { kind: "clip", id: "c2", inSeconds: 2, outSeconds: 3 },
-    ]);
-
-    expect(itemsFor(state, "w1", "w1")).toEqual([
-      { kind: "video", startSeconds: 1, endSeconds: 2 },
-      { kind: "silence", durationSeconds: 0.5 },
-    ]);
-  });
-
-  it("uses the occurrence id of a repeated range", () => {
-    const state = stateWith([
-      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 2 },
-      { kind: "clip", id: "c1", inSeconds: 0, outSeconds: 2 },
-    ]);
-
-    expect(computeTalkItems({ state, words: WORDS, startWordId: "w1#2", endWordId: "w1#2" })).toEqual([
-      { kind: "video", startSeconds: 0, endSeconds: 2 },
-    ]);
-  });
-
-  it("returns nothing when every anchor is removed", () => {
-    const state = stateWith([{ kind: "removed", id: "r0", inSeconds: 0, outSeconds: 3 }]);
-
-    expect(itemsFor(state)).toEqual([]);
-  });
-
-  it("rounds item durations to whole frames when an fps is given", () => {
-    const state = stateWith([
-      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
-      { kind: "gap", id: "g1", seconds: 1.5 },
-      { kind: "clip", id: "c1", inSeconds: 1, outSeconds: 2 },
-    ]);
-
-    expect(itemsFor(state, "w0", LAST_WORD, 25)).toEqual([
-      { kind: "video", startSeconds: 0, endSeconds: 1 },
-      { kind: "silence", durationSeconds: 38 / 25 },
-      { kind: "video", startSeconds: 1, endSeconds: 2 },
-    ]);
-  });
-
-  it("equals the plain export items of the same revision", () => {
+  it("covers the timeline once, in order, across scenes", () => {
     const state = stateWith([
       { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 0.7 },
       { kind: "removed", id: "r1", inSeconds: 0.7, outSeconds: 1.4 },
       { kind: "clip", id: "c2", inSeconds: 1.4, outSeconds: 2.1 },
       { kind: "gap", id: "g3", seconds: 0.4 },
       { kind: "clip", id: "c4", inSeconds: 2.1, outSeconds: 3 },
-    ], 3);
+    ]);
+    const split = scenes(state, [
+      { id: "a", startWordId: "w0", endWordId: "w0" },
+      { id: "b", startWordId: "w1", endWordId: "w2" },
+    ]);
 
-    expect(itemsFor(state, "w0", LAST_WORD, 30)).toEqual(
-      frameRoundItems(compileSequence(state), 30),
+    const items = split.flatMap((scene) => scene.items);
+    expect(totalSeconds(items)).toBeCloseTo(compiledDuration(compileSequence(state)), 9);
+    expectRangesClose(mergedVideos(items), mergedVideos(compileSequence(state)));
+  });
+
+  it("equals the plain export items of the same revision at the same fps", () => {
+    const state = stateWith([
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 0.7 },
+      { kind: "removed", id: "r1", inSeconds: 0.7, outSeconds: 1.4 },
+      { kind: "clip", id: "c2", inSeconds: 1.4, outSeconds: 2.1 },
+      { kind: "gap", id: "g3", seconds: 0.4 },
+      { kind: "clip", id: "c4", inSeconds: 2.1, outSeconds: 3 },
+    ]);
+    const plain = frameRoundItems(compileSequence(state), 30);
+
+    const split = scenes(state, [{ id: "a", startWordId: "w0", endWordId: "w2" }], WORDS, 30);
+
+    expect(split[0]?.items).toEqual(plain);
+  });
+
+  it("rounds the whole timeline once, not once per scene", () => {
+    const state = stateWith([
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 0.51 },
+      { kind: "clip", id: "c1", inSeconds: 1, outSeconds: 1.51 },
+      { kind: "clip", id: "c2", inSeconds: 2, outSeconds: 2.51 },
+    ]);
+    const fps = 30;
+    const plainFrames = frameRoundItems(compileSequence(state), fps);
+
+    const split = scenes(
+      state,
+      [
+        { id: "a", startWordId: "w0", endWordId: "w0" },
+        { id: "b", startWordId: "w1", endWordId: "w1" },
+        { id: "c", startWordId: "w2", endWordId: "w2" },
+      ],
+      WORDS,
+      fps,
     );
+
+    const items = split.flatMap((scene) => scene.items);
+    expectRangesClose(mergedVideos(items), mergedVideos(plainFrames));
+    expect(totalSeconds(items)).toBeCloseTo(totalSeconds(plainFrames), 9);
+  });
+
+  it("splits at exact microseconds when no fps is given", () => {
+    const state = stateWith(ONE_CLIP);
+
+    const split = scenes(state, [
+      { id: "a", startWordId: "w0", endWordId: "w0" },
+      { id: "b", startWordId: "w1", endWordId: "w1" },
+    ]);
+
+    expect(split[0]?.items).toEqual([{ kind: "video", startSeconds: 0, endSeconds: 1.1 }]);
+    expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 1.1, endSeconds: 3 }]);
+  });
+
+  it("returns no scenes when the storyboard has no talk scene", () => {
+    expect(scenes(initial(3), [])).toEqual([]);
   });
 
   it("refuses an unknown anchor", () => {
-    const state = initial(3);
-
-    expect(() => itemsFor(state, "w9", LAST_WORD)).toThrow(StoryboardError);
-    expect(() => itemsFor(state, "w9", LAST_WORD)).toThrow(/unknown anchor/);
+    expect(() => scenes(initial(3), [{ id: "a", startWordId: "w9", endWordId: "w0" }])).toThrow(
+      StoryboardError,
+    );
+    expect(() => scenes(initial(3), [{ id: "a", startWordId: "w9", endWordId: "w0" }])).toThrow(
+      /unknown anchor/,
+    );
   });
 
   it("refuses a reversed anchor pair", () => {
-    const state = initial(3);
-
-    expect(() => itemsFor(state, "w2", "w0")).toThrow(/reversed anchor/);
-  });
-});
-
-describe("computeTalkRanges", () => {
-  it("returns the kept source ranges of a cut", () => {
-    const transcript = {
-      schemaVersion: 1,
-      words: WORDS,
-      segments: [],
-      removedWordIds: ["w1"],
-      silences: [],
-    };
-
-    const ranges = computeTalkRanges({ startSeconds: 0, endSeconds: 3, transcript });
-
-    expect(ranges.length).toBe(2);
-    expect(ranges[0]?.startSeconds).toBe(0);
-    expect(ranges[1]?.endSeconds).toBeCloseTo(3, 6);
+    expect(() => scenes(initial(3), [{ id: "a", startWordId: "w2", endWordId: "w0" }])).toThrow(
+      /reversed anchor/,
+    );
   });
 });

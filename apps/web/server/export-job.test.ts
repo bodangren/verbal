@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import { ExportError } from "@verbal/media";
 import { compiledDuration, type CompiledItem } from "@verbal/sequence";
-import { frameRoundItems, runExportJob } from "./export-job";
+import { frameRoundItems, frameRoundTimeline, runExportJob } from "./export-job";
 
 const now = () => new Date("2026-11-20T00:00:00.000Z");
 
@@ -89,6 +89,29 @@ describe("runExportJob", () => {
 
     expect(workSignal?.aborted).toBe(true);
     expect(registry.get(job.id)?.status).toBe("cancelled");
+  });
+});
+
+describe("frameRoundTimeline", () => {
+  it("reports the frame range of every rounded item", () => {
+    const items: CompiledItem[] = [
+      { kind: "video", startSeconds: 0, endSeconds: 1.02 },
+      { kind: "silence", durationSeconds: 0.01 },
+      { kind: "video", startSeconds: 3, endSeconds: 4 },
+    ];
+
+    expect(frameRoundTimeline(items, 30)).toEqual([
+      {
+        item: { kind: "video", startSeconds: 0, endSeconds: 31 / 30 },
+        startFrame: 0,
+        endFrame: 31,
+      },
+      {
+        item: { kind: "video", startSeconds: 3, endSeconds: 4 },
+        startFrame: 31,
+        endFrame: 61,
+      },
+    ]);
   });
 });
 

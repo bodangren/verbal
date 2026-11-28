@@ -1,123 +1,262 @@
-import type { TranscriptDocument } from "@verbal/core";
-import { buildCutList, type TimelineItem } from "@verbal/media";
+import type { TimelineItem } from "@verbal/media";
 import {
   compileSequence,
   project,
   toTranscriptDocument,
+  type CompiledItem,
+  type ProjectedWord,
   type SequenceState,
   type SourceWord,
 } from "@verbal/sequence";
 import { StoryboardError } from "@verbal/storyboard";
-import { frameRoundItems } from "./export-job";
+import { frameRoundTimeline } from "./export-job";
 
-/** Kept fragments shorter than this are dropped from the result. */
-const MIN_TALK_SECONDS = 0.05;
+/** One second holds this many integer microseconds (spec D10). */
+const MICROSECONDS = 1_000_000;
 
 /** An item of a talk scene's export timeline, in sequence order. */
 export type TalkItem = TimelineItem;
 
-export type TalkItemsInput = {
+/** The anchor pair of one talk scene, by transcript document id. */
+export type TalkSceneAnchor = {
+  id: string;
+  startWordId: string;
+  endWordId: string;
+};
+
+/** The items one talk scene plays. */
+export type TalkSceneItems = {
+  id: string;
+  items: TalkItem[];
+};
+
+export type TalkScenesInput = {
   /** The sequence state of the exported revision. */
   state: SequenceState;
   /** Every word of the source's newest transcript version, in source order. */
   words: readonly SourceWord[];
-  startWordId: string;
-  endWordId: string;
-  /** Output frame rate. When given, item durations round to whole frames (spec D10). */
+  /** The talk scenes of the storyboard, in document order. */
+  scenes: readonly TalkSceneAnchor[];
+  /** Output frame rate. The whole timeline rounds once at this rate (spec D10). */
   fps?: number;
 };
 
-/**
- * Builds the export timeline of one talk scene.
- *
- * The items come from `compileSequence`, so the scene plays the edit, not an
- * inference from word times. A scene covers whole sequence items: from the item
- * that holds its start word through the item that holds its end word, and gap
- * items that follow that item. A scene boundary never cuts inside an item.
- * With `fps`, `frameRoundItems` gives the durations of a plain export of the
- * same revision (spec D10).
- */
-export function computeTalkItems(input: TalkItemsInput): TalkItem[] {
-  const projection = project(input.state, input.words);
-  const ids = toTranscriptDocument(input.state, projection).document.words.map(
-    (word) => word.id,
-  );
-  const from = ids.indexOf(input.startWordId);
-  const to = ids.indexOf(input.endWordId);
-  const anchors = `${input.startWordId}..${input.endWordId}`;
-
-  if (from === -1 || to === -1) {
-    throw new StoryboardError("unknown-anchor", `unknown anchor: ${anchors}`);
-  }
-  if (to < from) {
-    throw new StoryboardError("invalid-anchor", `reversed anchor: ${anchors}`);
-  }
-
-  const playable = new Set<string>();
-  for (let index = from; index <= to; index += 1) {
-    const entry = projection[index];
-    if (entry?.state === "kept" && entry.itemId !== null) {
-      playable.add(entry.itemId);
-    }
-  }
-  if (playable.size === 0) {
-    return [];
-  }
-
-  const positions = input.state.items.flatMap((item, index) =>
-    playable.has(item.id) ? [index] : [],
-  );
-  const first = positions[0];
-  let last = positions[positions.length - 1];
-  if (first === undefined || last === undefined) {
-    return [];
-  }
-  while (last + 1 < input.state.items.length && input.state.items[last + 1]?.kind === "gap") {
-    last += 1;
-  }
-
-  const sceneState: SequenceState = {
-    ...input.state,
-    items: input.state.items.slice(first, last + 1),
-  };
-  const items = compileSequence(sceneState);
-  return input.fps === undefined ? items : frameRoundItems(items, input.fps);
+function toMicroseconds(value: number): number {
+  return Math.round(value * MICROSECONDS);
 }
 
-export type TalkRange = {
-  startSeconds: number;
-  endSeconds: number;
-};
+/** Length of one compiled item in whole microseconds. */
+function itemMicroseconds(item: CompiledItem): number {
+  return item.kind === "video"
+    ? toMicroseconds(item.endSeconds) - toMicroseconds(item.startSeconds)
+    : toMicroseconds(item.durationSeconds);
+}
 
-export type TalkRangeInput = {
-  startSeconds: number;
-  endSeconds: number;
-  transcript: TranscriptDocument;
-};
-
-/**
- * Computes the kept source ranges of one talk scene.
- *
- * Removals come from the transcript. Each kept range is clipped to the scene
- * and fragments too short to use are dropped.
- */
-export function computeTalkRanges(input: TalkRangeInput): TalkRange[] {
-  const lastWordEnd = input.transcript.words.reduce(
-    (latest, word) => Math.max(latest, word.end),
-    0,
-  );
-  const cutList = buildCutList({
-    transcript: input.transcript,
-    durationSeconds: Math.max(input.endSeconds, lastWordEnd),
-  });
-
-  const ranges: TalkRange[] = [];
-  for (const kept of cutList.kept) {
-    const startSeconds = Math.max(kept.start, input.startSeconds);
-    const endSeconds = Math.min(kept.end, input.endSeconds);
-    if (endSeconds - startSeconds >= MIN_TALK_SECONDS) {
-      ranges.push({ startSeconds, endSeconds });
+/** The playable sequence time before each state item, in whole microseconds. */
+function itemOffsets(state: SequenceState): Map<string, number> {
+  const offsets = new Map<string, number>();
+  let elapsed = 0;
+  for (const item of state.items) {
+    offsets.set(item.id, elapsed);
+    if (item.kind === "clip") {
+      elapsed += toMicroseconds(item.outSeconds) - toMicroseconds(item.inSeconds);
+    } else if (item.kind === "gap") {
+      elapsed += toMicroseconds(item.seconds);
     }
   }
-  return ranges;
+  return offsets;
+}
+
+/** The sequence position of one kept or removed word occurrence, in microseconds. */
+function wordPosition(
+  entry: ProjectedWord,
+  state: SequenceState,
+  offsets: ReadonlyMap<string, number>,
+): number {
+  const base = entry.itemId === null ? 0 : (offsets.get(entry.itemId) ?? 0);
+  if (entry.state !== "kept" || entry.itemId === null) {
+    return base;
+  }
+  const item = state.items.find((candidate) => candidate.id === entry.itemId);
+  if (item === undefined || item.kind !== "clip") {
+    return base;
+  }
+  return base + Math.max(0, toMicroseconds(entry.start) - toMicroseconds(item.inSeconds));
+}
+
+/** One scene's slice of the timeline, as a frame range at the export rate. */
+type SceneBounds = { id: string; startFrame: number; endFrame: number };
+
+/** One scene's slice of the timeline, as a microsecond range without an fps. */
+type SceneMicroBounds = { id: string; startUs: number; endUs: number };
+
+function videoFragment(
+  item: Extract<CompiledItem, { kind: "video" }>,
+  offsetSeconds: number,
+  durationSeconds: number,
+): TalkItem {
+  return {
+    kind: "video",
+    startSeconds: item.startSeconds + offsetSeconds,
+    endSeconds: item.startSeconds + offsetSeconds + durationSeconds,
+  };
+}
+
+/**
+ * Cuts one rounded timeline into scenes on frame boundaries (spec S6-01).
+ *
+ * `bounds` are sorted, non-overlapping, and cover `[0, totalFrames)`. A video
+ * item that a boundary falls inside splits into two touching source ranges, so
+ * every playable frame lands in exactly one scene.
+ */
+function splitByFrames(
+  entries: ReturnType<typeof frameRoundTimeline>,
+  bounds: readonly SceneBounds[],
+  fps: number,
+): Map<string, TalkItem[]> {
+  const result = new Map<string, TalkItem[]>();
+  for (const bound of bounds) {
+    result.set(bound.id, []);
+  }
+  for (const entry of entries) {
+    for (const bound of bounds) {
+      const from = Math.max(entry.startFrame, bound.startFrame);
+      const to = Math.min(entry.endFrame, bound.endFrame);
+      if (to <= from) {
+        continue;
+      }
+      const durationSeconds = (to - from) / fps;
+      const offsetSeconds = (from - entry.startFrame) / fps;
+      const items = result.get(bound.id);
+      if (items === undefined) {
+        continue;
+      }
+      items.push(
+        entry.item.kind === "video"
+          ? videoFragment(entry.item, offsetSeconds, durationSeconds)
+          : { kind: "silence", durationSeconds },
+      );
+    }
+  }
+  return result;
+}
+
+/**
+ * Cuts one compiled timeline into scenes on exact microseconds.
+ *
+ * Used by the preview, which needs no frame grid. `bounds` are sorted,
+ * non-overlapping, and cover `[0, totalMicroseconds)`.
+ */
+function splitByMicroseconds(
+  items: readonly CompiledItem[],
+  bounds: readonly SceneMicroBounds[],
+): Map<string, TalkItem[]> {
+  const result = new Map<string, TalkItem[]>();
+  for (const bound of bounds) {
+    result.set(bound.id, []);
+  }
+  let elapsed = 0;
+  for (const item of items) {
+    const startUs = elapsed;
+    const endUs = elapsed + itemMicroseconds(item);
+    elapsed = endUs;
+    for (const bound of bounds) {
+      const from = Math.max(startUs, bound.startUs);
+      const to = Math.min(endUs, bound.endUs);
+      if (to <= from) {
+        continue;
+      }
+      const durationSeconds = (to - from) / MICROSECONDS;
+      const offsetSeconds = (from - startUs) / MICROSECONDS;
+      const sceneItems = result.get(bound.id);
+      if (sceneItems === undefined) {
+        continue;
+      }
+      sceneItems.push(
+        item.kind === "video"
+          ? videoFragment(item, offsetSeconds, durationSeconds)
+          : { kind: "silence", durationSeconds },
+      );
+    }
+  }
+  return result;
+}
+
+/**
+ * Splits the compiled timeline of one revision into talk scenes.
+ *
+ * `compileSequence` runs once, so no scene infers media from word times and no
+ * clip is played twice (spec S6-01, S6-02). A scene starts at the sequence
+ * position of its first anchor word: the offset of the clip that holds the word
+ * plus the word start inside that clip. The first scene starts at 0, so it
+ * holds leading gaps and clips before the first anchor. Every playable
+ * microsecond then belongs to exactly one scene, in sequence order.
+ *
+ * With `fps`, the cumulative boundaries of the whole timeline round once at
+ * that rate and scenes split on frame boundaries; the concatenated scenes equal
+ * the plain export items of the same revision (spec S6-03).
+ */
+export function computeTalkScenes(input: TalkScenesInput): TalkSceneItems[] {
+  if (input.scenes.length === 0) {
+    return [];
+  }
+
+  const projection = project(input.state, input.words);
+  const documentWords = toTranscriptDocument(input.state, projection).document.words;
+  const indexById = new Map(documentWords.map((word, index) => [word.id, index] as const));
+  const offsets = itemOffsets(input.state);
+
+  const starts = input.scenes.map((scene) => {
+    const anchors = `${scene.startWordId}..${scene.endWordId}`;
+    const from = indexById.get(scene.startWordId);
+    const to = indexById.get(scene.endWordId);
+    if (from === undefined || to === undefined) {
+      throw new StoryboardError("unknown-anchor", `unknown anchor: ${anchors}`);
+    }
+    if (to < from) {
+      throw new StoryboardError("invalid-anchor", `reversed anchor: ${anchors}`);
+    }
+    const entry = projection[from];
+    return {
+      id: scene.id,
+      startUs: entry === undefined ? 0 : wordPosition(entry, input.state, offsets),
+    };
+  });
+
+  const ordered = [...starts].sort((left, right) => left.startUs - right.startUs);
+
+  const compiled = compileSequence(input.state);
+
+  if (input.fps === undefined) {
+    let previous = 0;
+    const bounds: SceneMicroBounds[] = ordered.map((scene, index) => {
+      const startUs = index === 0 ? 0 : Math.max(previous, scene.startUs);
+      previous = startUs;
+      return { id: scene.id, startUs, endUs: 0 };
+    });
+    const totalUs = compiled.reduce((sum, item) => sum + itemMicroseconds(item), 0);
+    bounds.forEach((bound, index) => {
+      bound.endUs = index + 1 < bounds.length ? Math.min(totalUs, bounds[index + 1]!.startUs) : totalUs;
+    });
+    const split = splitByMicroseconds(compiled, bounds);
+    return input.scenes.map((scene) => ({ id: scene.id, items: split.get(scene.id) ?? [] }));
+  }
+
+  const fps = input.fps;
+  const entries = frameRoundTimeline(compiled, fps);
+  const totalFrames = entries.length > 0 ? (entries[entries.length - 1]?.endFrame ?? 0) : 0;
+  let previousFrame = 0;
+  const bounds: SceneBounds[] = ordered.map((scene, index) => {
+    const frame = index === 0 ? 0 : Math.max(previousFrame, Math.round((scene.startUs * fps) / MICROSECONDS));
+    previousFrame = frame;
+    return { id: scene.id, startFrame: frame, endFrame: 0 };
+  });
+  bounds.forEach((bound, index) => {
+    bound.endFrame =
+      index + 1 < bounds.length
+        ? Math.min(totalFrames, bounds[index + 1]!.startFrame)
+        : totalFrames;
+  });
+  const split = splitByFrames(entries, bounds, fps);
+  return input.scenes.map((scene) => ({ id: scene.id, items: split.get(scene.id) ?? [] }));
 }

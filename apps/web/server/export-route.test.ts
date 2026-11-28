@@ -653,6 +653,28 @@ describe("POST /api/export timeline", () => {
     }
   });
 
+  it("answers 400 when rounding leaves no playable frame", async () => {
+    const project = projectWithWords(WORDS, 0.01);
+    try {
+      probeMedia.mockResolvedValue({
+        durationSeconds: 0.01,
+        streams: [
+          { kind: "video", width: 1920, height: 1080, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toEqual({ error: "the sequence has no playable items" });
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      project.cleanup();
+    }
+  });
+
   it("answers 400 when the sequence plays nothing", async () => {
     const project = projectWithWords(WORDS.slice(0, 1), 1);
     try {

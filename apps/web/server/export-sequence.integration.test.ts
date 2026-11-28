@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, createProject, nodeFileSystem } from "@verbal/core";
 import { ProjectDb } from "@verbal/core/project-db";
@@ -17,8 +19,10 @@ import {
   type SequenceState,
   type SourceWord,
 } from "@verbal/sequence";
-import { frameRoundItems, runExportJob } from "./export-job";
+import exportHandler from "../pages/api/export";
+import { frameRoundItems } from "./export-job";
 import { registerProjectMedia } from "./project-sources";
+import { setJobRegistry } from "./registry";
 
 /** The frame rate of the fixture source and of every export here. */
 const FPS = 30;
@@ -28,6 +32,39 @@ const COLOURS = ["red", "green", "blue", "yellow", "cyan", "magenta"];
 
 /** One tone per source second, so the audio changes with the picture. */
 const FREQUENCIES = [300, 400, 500, 600, 700, 800];
+
+/**
+ * The planned output of the cut, the move and the gap, in order.
+ *
+ * These source seconds are written by hand: the boundary rule cuts second 2
+ * from 1.95 to 2.95, the move takes 5-6 s before second 1, and the gap adds
+ * 0.5 s at 1.5 s. No export code computes this list.
+ */
+const PLANNED_ITEMS = [
+  { kind: "video" as const, startSeconds: 0, endSeconds: 1 },
+  { kind: "video" as const, startSeconds: 5, endSeconds: 6 },
+  { kind: "video" as const, startSeconds: 1, endSeconds: 1.5 },
+  { kind: "silence" as const, durationSeconds: 0.5 },
+  { kind: "video" as const, startSeconds: 1.5, endSeconds: 1.95 },
+  { kind: "video" as const, startSeconds: 2.95, endSeconds: 5 },
+];
+
+/** The planned duration of the same edit, in seconds. */
+const PLANNED_SECONDS = 5.5;
+
+/**
+ * The expected picture and tone of each output second, by hand.
+ *
+ * `sourceSeconds` names the source frame that must play at that output time;
+ * null means the inserted silence.
+ */
+const EXPECTED_SECONDS = [
+  { at: 0.5, sourceSeconds: 0.5, frequency: 300 },
+  { at: 1.5, sourceSeconds: 5.5, frequency: 800 },
+  { at: 2.5, sourceSeconds: null, frequency: 0 },
+  { at: 3.5, sourceSeconds: 3, frequency: 600 },
+  { at: 4.5, sourceSeconds: 4, frequency: 700 },
+];
 
 const now = () => new Date("2026-11-28T00:00:00.000Z");
 
@@ -77,22 +114,101 @@ async function sampleColour(file: string, seconds: number, directory: string): P
   return [bytes[0] ?? 0, bytes[1] ?? 0, bytes[2] ?? 0];
 }
 
+/** Estimates the dominant frequency of 0.2 s of audio from its zero crossings. */
+async function sampleFrequency(file: string, seconds: number, directory: string): Promise<number> {
+  const name = `${path.basename(file, path.extname(file))}-${seconds.toFixed(3)}.pcm`;
+  const target = path.join(directory, name);
+  await runCommand("ffmpeg", [
+    "-v",
+    "error",
+    "-y",
+    "-i",
+    file,
+    "-ss",
+    seconds.toFixed(3),
+    "-t",
+    "0.2",
+    "-af",
+    "aresample=8000",
+    "-ac",
+    "1",
+    "-f",
+    "s16le",
+    target,
+  ]);
+  const bytes = await readFile(target);
+  const samples = Math.floor(bytes.length / 2);
+  if (samples < 800) {
+    throw new Error(`no audio at ${seconds.toFixed(3)} s in ${file}`);
+  }
+  let crossings = 0;
+  let previous = 0;
+  for (let index = 0; index + 1 < samples * 2; index += 2) {
+    const sign = bytes.readInt16LE(index) >= 0 ? 1 : -1;
+    if (previous !== 0 && sign !== previous) {
+      crossings += 1;
+    }
+    previous = sign;
+  }
+  return crossings / (2 * (samples / 8000));
+}
+
 function isNear(actual: Rgb, expected: Rgb, tolerance = 48): boolean {
   return actual.every((channel, index) => Math.abs(channel - (expected[index] ?? 0)) <= tolerance);
 }
 
-/** The source time that plays at `outputSeconds`, or null for a silence item. */
-function sourceTimeAt(items: readonly CompiledItem[], outputSeconds: number): number | null {
-  let elapsed = 0;
-  for (const item of items) {
-    const length =
-      item.kind === "video" ? item.endSeconds - item.startSeconds : item.durationSeconds;
-    if (outputSeconds < elapsed + length) {
-      return item.kind === "video" ? item.startSeconds + (outputSeconds - elapsed) : null;
-    }
-    elapsed += length;
-  }
-  return null;
+type StreamDuration = { codec_type?: string; duration?: string };
+
+/** Reads each stream's reported duration from ffprobe. */
+async function streamDurations(file: string): Promise<{ video: number; audio: number }> {
+  const { stdout } = await runCommand("ffprobe", [
+    "-v",
+    "error",
+    "-print_format",
+    "json",
+    "-show_entries",
+    "stream=codec_type,duration",
+    "-i",
+    file,
+  ]);
+  const parsed = JSON.parse(stdout) as { streams?: StreamDuration[] };
+  const byKind = new Map((parsed.streams ?? []).map((stream) => [stream.codec_type, stream]));
+  return {
+    video: Number(byKind.get("video")?.duration ?? Number.NaN),
+    audio: Number(byKind.get("audio")?.duration ?? Number.NaN),
+  };
+}
+
+function request(body: unknown): IncomingMessage {
+  const message = new EventEmitter() as IncomingMessage;
+  message.method = "POST";
+  message.headers = {};
+  (message as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
+    yield Buffer.from(JSON.stringify(body));
+  };
+  return message;
+}
+
+function response(): ServerResponse & { statusCode?: number; body?: unknown } {
+  const result: {
+    statusCode?: number;
+    body?: unknown;
+    writeHead(status: number): unknown;
+    setHeader(): unknown;
+    end(body: string): void;
+  } = {
+    writeHead(status: number) {
+      result.statusCode = status;
+      return result;
+    },
+    setHeader() {
+      return result;
+    },
+    end(body: string) {
+      result.body = JSON.parse(body);
+    },
+  };
+  return result as unknown as ServerResponse & { statusCode?: number; body?: unknown };
 }
 
 describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
@@ -108,7 +224,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     const segments: string[] = [];
 
     for (const [index, colour] of COLOURS.entries()) {
-      const segment = path.join(directory, `second-${index}.mp4`);
+      const segment = path.join(directory, `second-${index}.mkv`);
       await runCommand("ffmpeg", [
         "-y",
         "-f",
@@ -118,13 +234,13 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
         "-f",
         "lavfi",
         "-i",
-        `sine=frequency=${FREQUENCIES[index]}:duration=1`,
+        `sine=frequency=${FREQUENCIES[index] ?? 300}:duration=1`,
         "-c:v",
         "mpeg4",
         "-q:v",
         "3",
         "-c:a",
-        "aac",
+        "pcm_s16le",
         "-shortest",
         segment,
       ]);
@@ -133,7 +249,8 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
 
     const list = path.join(directory, "list.txt");
     await writeFile(list, segments.map((segment) => `file '${segment}'`).join("\n"));
-    source = path.join(directory, "source.mp4");
+    // PCM audio keeps the source duration exact, so the plan needs no tail.
+    source = path.join(directory, "source.mkv");
     await runCommand("ffmpeg", [
       "-y",
       "-f",
@@ -147,7 +264,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
       "-q:v",
       "3",
       "-c:a",
-      "aac",
+      "pcm_s16le",
       source,
     ]);
 
@@ -179,6 +296,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
   }, 120_000);
 
   afterAll(async () => {
+    setJobRegistry(undefined);
     if (directory !== "") {
       await rm(directory, { recursive: true, force: true });
     }
@@ -242,31 +360,10 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     return targets;
   }
 
-  /** Exports one item list and reports the probed duration. */
-  async function exportTo(outputName: string, items: CompiledItem[]): Promise<number> {
-    const output = path.join(projectRoot, "exports", outputName);
-    await runExport({
-      inputPath: source,
-      outputPath: output,
-      items,
-      hasAudio: true,
-      codecs: EXPORT_CODECS,
-      video: geometry,
-    });
-    const info = await probeMedia(runCommand, output);
-    expect(info.streams.some((stream) => stream.kind === "audio")).toBe(true);
-    return info.durationSeconds ?? Number.NaN;
-  }
-
-  it("plays a cut, a move and a gap in the edited order within one frame", async () => {
+  it("plays the planned cut, move and gap in the planned order", async () => {
     const base = currentState();
     const revisionAfterCut = edit({ kind: "cut", targets: cutTargets(base.state, "w2") });
 
-    const afterCut = exportItems(revisionAfterCut);
-    const movedSource = afterCut.some(
-      (item) => item.kind === "video" && item.startSeconds <= 5 && item.endSeconds >= 6,
-    );
-    expect(movedSource).toBe(true);
     const afterCutState = currentState().state;
     const tail = afterCutState.items.find(
       (item) => item.kind === "clip" && item.outSeconds >= 6,
@@ -285,64 +382,67 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
       (item) => item.kind === "clip" && item.inSeconds < 1.5 && item.outSeconds > 1.5,
     );
     if (gapClip === undefined) throw new Error("no clip for the gap");
-    const revision = edit({
+    edit({
       kind: "insertGap",
       at: { itemId: gapClip.id, atSeconds: 1.5 },
       seconds: 0.5,
     });
+    expect(revisionAfterCut).toBeGreaterThan(base.revision);
 
-    const items = exportItems(revision);
-    expect(items.some((item) => item.kind === "silence")).toBe(true);
-    const expected = compiledDuration(items);
-    const duration = await exportTo("edited.mp4", items);
+    const state = currentState().state;
+    expect(compileSequence(state)).toEqual(PLANNED_ITEMS);
 
-    expect(Math.abs(duration - expected)).toBeLessThan(1 / FPS);
+    const output = path.join(projectRoot, "exports", "edited.mp4");
+    await runExport({
+      inputPath: source,
+      outputPath: output,
+      items: frameRoundItems(compileSequence(state), FPS),
+      hasAudio: true,
+      codecs: EXPORT_CODECS,
+      video: geometry,
+    });
 
-    const sampled: number[] = [];
-    for (let second = 0; second < Math.floor(expected); second += 1) {
-      const at = second + 0.5;
-      const sourceSeconds = sourceTimeAt(items, at);
-      const sample = await sampleColour(
-        path.join(projectRoot, "exports", "edited.mp4"),
-        at,
-        directory,
-      );
-      if (sourceSeconds === null) {
+    const info = await probeMedia(runCommand, output);
+    expect(info.streams.some((stream) => stream.kind === "audio")).toBe(true);
+    expect(Math.abs((info.durationSeconds ?? 0) - PLANNED_SECONDS)).toBeLessThan(1 / FPS);
+
+    for (const expected of EXPECTED_SECONDS) {
+      const sample = await sampleColour(output, expected.at, directory);
+      if (expected.sourceSeconds === null) {
         expect(isNear(sample, [0, 0, 0])).toBe(true);
-        sampled.push(-1);
+        expect(await sampleFrequency(output, expected.at, directory)).toBeLessThan(15);
         continue;
       }
-      const expectedRgb = await sampleColour(source, sourceSeconds, directory);
+      const expectedRgb = await sampleColour(source, expected.sourceSeconds, directory);
       expect(isNear(sample, expectedRgb)).toBe(true);
-      sampled.push(second);
+      const frequency = await sampleFrequency(output, expected.at, directory);
+      expect(Math.abs(frequency - expected.frequency)).toBeLessThanOrEqual(
+        Math.max(20, expected.frequency * 0.05),
+      );
     }
-    expect(sampled.length).toBe(Math.floor(expected));
-  }, 120_000);
+  }, 180_000);
 
   it("keeps the start revision when an edit lands during the export", async () => {
     const start = currentState();
-    const items = frameRoundItems(compileSequence(start.state), FPS);
-    const expected = compiledDuration(items);
+    const planned = compiledDuration(compileSequence(start.state));
     const output = path.join(projectRoot, "exports", "during-edit.mp4");
     const registry = await JobRegistry.open(createMemoryJobStore(), now);
-    const job = await registry.create("export");
+    setJobRegistry(registry);
 
-    void runExportJob(registry, job.id, async (_report, signal) => {
-      await runExport({
-        inputPath: source,
+    const res = response();
+    await exportHandler(
+      request({
+        projectRoot,
+        sequenceId,
+        revision: start.revision,
         outputPath: output,
-        jobId: job.id,
-        items,
-        hasAudio: true,
-        codecs: EXPORT_CODECS,
-        video: geometry,
-        signal,
-      });
+      }),
+      res,
+    );
+    expect(res.statusCode).toBe(202);
+    const jobId = (res.body as { id: string }).id;
 
-      return { outputPath: output, revision: start.revision };
-    });
-
-    await vi.waitFor(() => expect(registry.get(job.id)?.status).toBe("running"), {
+    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("running"), {
       timeout: 30_000,
       interval: 20,
     });
@@ -351,17 +451,70 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     const laterRevision = edit({ kind: "cut", targets: cutTargets(later.state, "w0") });
     expect(laterRevision).toBeGreaterThan(start.revision);
 
-    await vi.waitFor(() => expect(registry.get(job.id)?.status).toBe("done"), {
+    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
       timeout: 120_000,
       interval: 50,
     });
 
-    expect(registry.get(job.id)?.result).toMatchObject({ revision: start.revision });
-    expect(exportItems(laterRevision)).not.toEqual(items);
+    expect(registry.get(jobId)?.result).toMatchObject({ revision: start.revision });
+    expect(exportItems(laterRevision)).not.toEqual(exportItems(start.revision));
 
     const info = await probeMedia(runCommand, output);
-    expect(Math.abs((info.durationSeconds ?? 0) - expected)).toBeLessThan(1 / FPS);
+    expect(Math.abs((info.durationSeconds ?? 0) - planned)).toBeLessThan(1 / FPS);
+
+    setJobRegistry(undefined);
   }, 180_000);
+
+  it("keeps both stream durations within one frame for 500 short items", async () => {
+    const longSource = path.join(directory, "long.mp4");
+    await runCommand("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=gray:s=160x120:r=${FPS}:d=60`,
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:duration=60",
+      "-c:v",
+      "mpeg4",
+      "-q:v",
+      "3",
+      "-c:a",
+      "aac",
+      "-shortest",
+      longSource,
+    ]);
+
+    const items: CompiledItem[] = [];
+    let cursor = 0;
+    for (let index = 0; index < 500; index += 1) {
+      const length = 0.04 + (index % 9) * 0.02;
+      items.push({
+        kind: "video",
+        startSeconds: cursor,
+        endSeconds: cursor + length,
+      });
+      cursor += length;
+    }
+    const planned = compiledDuration(items);
+    expect(Math.abs(planned - 60)).toBeLessThan(0.5);
+
+    const output = path.join(projectRoot, "exports", "many.mp4");
+    await runExport({
+      inputPath: longSource,
+      outputPath: output,
+      items: frameRoundItems(items, FPS),
+      hasAudio: true,
+      codecs: EXPORT_CODECS,
+      video: geometry,
+    });
+
+    const durations = await streamDurations(output);
+    expect(Math.abs(durations.video - planned)).toBeLessThan(1 / FPS);
+    expect(Math.abs(durations.audio - planned)).toBeLessThan(1 / FPS);
+  }, 600_000);
 });
 
 describe("frame rounding at scale", () => {
