@@ -69,6 +69,7 @@ import {
   resolveRendererPath,
 } from "./remotion-renderer";
 import { runStoryboardExport } from "./storyboard-export";
+import { resolvePropCues } from "./prop-cues";
 import { computeSceneSlices, type SceneAnchor } from "./talk-ranges";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
@@ -569,7 +570,8 @@ export async function startStoryboardExport(
       if (scene.visual === "slide" && scene.template !== undefined) {
         scenes.set(scene.id, {
           template: scene.template,
-          props: scene.props ?? {},
+          // Items that name a cue word reveal on that word (`cueSeconds`).
+          props: resolvePropCues(scene.props ?? {}, words, slice.items),
           layout: scene.layer,
           sliceMedia: { input: mediaPath, items: slice.items, hasAudio },
         });

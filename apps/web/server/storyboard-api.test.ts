@@ -561,6 +561,45 @@ describe("storyboard export API", () => {
     expect(rangeCall).toBeDefined();
   });
 
+  it("gives a slide item the time of its cue word inside the scene", async () => {
+    const { fs, root, registry, renderer, run } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "night",
+            anchor: { startWordId: "w0", endWordId: "w2" },
+            visual: "slide",
+            layer: "full-frame",
+            template: "timeline",
+            props: { events: [{ time: "1:05", cueWordId: "w1" }, { time: "6:00" }] },
+          },
+        ],
+      },
+    });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, includeBrand: false },
+    );
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const status = registry.get(jobId)?.status;
+      if (status === "done" || status === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(registry.get(jobId)?.status).toBe("done");
+    const request = JSON.stringify(vi.mocked(renderer.render).mock.calls[0]?.[0]);
+    // The scene starts on w0 at 0 s, so w1 (1 s in the source) is spoken 1 s in.
+    expect(request).toContain('{"time":"1:05","cueWordId":"w1","cueSeconds":1}');
+    expect(request).toContain('{"time":"6:00"}');
+  });
+
   it("stops before the join when a step has another audio format", async () => {
     const { fs, root, registry, renderer, run } = await setup({ media: true });
     let probed = 0;
