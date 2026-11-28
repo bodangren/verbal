@@ -139,19 +139,22 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
   const chroma = `chromakey=color=${color}:similarity=${similarity}:blend=${blend},despill=type=green`;
 
   const filters: string[] = [];
+  // A short visual holds its last frame for the whole slice, so the speech
+  // still plays to the end and the frame count can reach the plan (spec S6-19).
+  const hold = `tpad=stop_mode=clone:stop_duration=${duration}`;
 
   switch (request.layout) {
     case "full-frame":
       filters.push(
-        `[0:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1[vout]`,
+        `[0:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,${hold}[vout]`,
       );
       break;
 
     case "speaker-inset": {
       const insetWidth = Math.round(W / 4);
-      filters.push(`[1:v]${chroma},scale=${insetWidth}:-1[spk]`);
+      filters.push(`[1:v]${chroma},scale=${insetWidth}:-1,${hold}[spk]`);
       filters.push(
-        `[0:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1[base]`,
+        `[0:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,${hold}[base]`,
       );
       filters.push(
         `[base][spk]overlay=x=${W}-overlay_w-40:y=${H}-overlay_h-40:shortest=1[vout]`,
@@ -162,10 +165,10 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
     case "side-by-side": {
       const half = Math.round(W / 2);
       filters.push(
-        `[0:v]scale=${half}:${H}:force_original_aspect_ratio=decrease,pad=${half}:${H}:(ow-iw)/2:(oh-ih)/2[slide]`,
+        `[0:v]scale=${half}:${H}:force_original_aspect_ratio=decrease,pad=${half}:${H}:(ow-iw)/2:(oh-ih)/2,${hold}[slide]`,
       );
       filters.push(
-        `[1:v]${chroma},scale=${half}:${H}:force_original_aspect_ratio=decrease[spk]`,
+        `[1:v]${chroma},scale=${half}:${H}:force_original_aspect_ratio=decrease,${hold}[spk]`,
       );
       filters.push(`color=c=black:s=${half}x${H}:d=${duration}[bg]`);
       filters.push(`[bg][spk]overlay=(W-w)/2:(H-h)/2[spkfull]`);

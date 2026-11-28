@@ -44,8 +44,11 @@ export type SceneSlicesInput = {
   scenes: readonly SceneAnchor[];
   /** Output frame rate. The whole timeline rounds once at this rate (spec D10). */
   fps?: number;
-  /** Source length, so a rounded start stays on a real source frame (spec S6-13). */
-  sourceDurationSeconds?: number;
+  /**
+   * The source's VIDEO stream length, so a rounded start stays on a real video
+   * frame (spec S6-13, S6-20). Defaults to the state's container duration.
+   */
+  sourceVideoDurationSeconds?: number;
   /** The source's own frame rate, which the last-frame rule uses (spec S6-13). */
   sourceFps?: number;
 };
@@ -260,7 +263,7 @@ export function computeSceneSlices(input: SceneSlicesInput): SceneSlice[] {
 
   const fps = input.fps;
   const entries = frameRoundTimeline(compiled, fps, {
-    durationSeconds: input.sourceDurationSeconds ?? input.state.sourceDurationSeconds,
+    durationSeconds: input.sourceVideoDurationSeconds ?? input.state.sourceDurationSeconds,
     fps: input.sourceFps ?? fps,
   });
   const totalFrames = entries.length > 0 ? (entries[entries.length - 1]?.endFrame ?? 0) : 0;

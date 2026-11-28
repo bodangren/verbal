@@ -826,6 +826,152 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     expect(Math.abs((info.durationSeconds ?? 0) - planned)).toBeLessThan(1 / 30);
   }, 600_000);
 
+  it("keeps a video stream when the source audio runs past its video", async () => {
+    const shortSource = path.join(directory, "video-3-audio-303.mp4");
+    await runCommand("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=gray:s=160x120:r=30:d=3",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:duration=3.03",
+      "-map",
+      "0:v",
+      "-map",
+      "1:a",
+      "-c:v",
+      "mpeg4",
+      "-q:v",
+      "3",
+      "-c:a",
+      "aac",
+      shortSource,
+    ]);
+    const probed = await probeMedia(runCommand, shortSource);
+    const probedVideo = probed.streams.find((stream) => stream.kind === "video");
+    expect(probedVideo?.durationSeconds).toBeCloseTo(3, 2);
+    expect(probed.durationSeconds ?? 0).toBeGreaterThan(3.01);
+
+    const shortRoot = path.join(directory, "project-video-short");
+    await createProject(nodeFileSystem, shortRoot, { name: "S6 video shorter" });
+    const registered = await registerProjectMedia(shortRoot, shortSource, { mode: "copy" });
+    const db = ProjectDb.open(shortRoot);
+    let sequenceId: string;
+    let revision: number;
+    try {
+      db.addTranscriptVersion(registered.source.id, {
+        engine: "test",
+        language: "en",
+        words: [{ id: "w0", text: "all", start: 0.1, end: 0.9 }],
+      });
+      const view = db.view();
+      if (view.sequenceId === null) throw new Error("no sequence");
+      sequenceId = view.sequenceId;
+      const clip = view.items[0];
+      if (clip === undefined || clip.kind !== "clip") throw new Error("no clip");
+      // Keep only the final 20 ms, which lies past the video stream's end.
+      const outcome = db.applyOperation(
+        {
+          opId: randomUUID(),
+          sequenceId,
+          expectedRevision: view.revision,
+          op: {
+            kind: "cut",
+            targets: [{ itemId: clip.id, inSeconds: 0, outSeconds: 3.01 }],
+          },
+        },
+        "cut to tail",
+      );
+      if (outcome.status !== 200) throw new Error("cut refused");
+      revision = outcome.view.revision;
+    } finally {
+      db.close();
+    }
+
+    // Plain path through the production route.
+    const plainRegistry = await JobRegistry.open(createMemoryJobStore(), now);
+    setJobRegistry(plainRegistry);
+    const plainOutput = path.join(shortRoot, "exports", "plain-tail.mp4");
+    const plainResponse = response();
+    await exportHandler(
+      request({
+        projectRoot: shortRoot,
+        sequenceId,
+        revision,
+        outputPath: plainOutput,
+      }),
+      plainResponse,
+    );
+    expect(plainResponse.statusCode).toBe(202);
+    const plainJob = (plainResponse.body as { id: string }).id;
+    await vi.waitFor(() => expect(plainRegistry.get(plainJob)?.status).toBe("done"), {
+      timeout: 60_000,
+      interval: 50,
+    });
+    setJobRegistry(undefined);
+    const plainInfo = await probeMedia(runCommand, plainOutput);
+    expect(plainInfo.streams.some((stream) => stream.kind === "video")).toBe(true);
+
+    // Storyboard path at 30 fps.
+    await writeFile(
+      path.join(shortRoot, "storyboard.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "talk",
+            anchor: { startWordId: "w0", endWordId: "w0" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      }),
+    );
+    const storyRegistry = await JobRegistry.open(createMemoryJobStore(), now);
+    const storyOutput = path.join(shortRoot, "exports", "story-tail.mp4");
+    const storyResponse = await startStoryboardExport(
+      {
+        fs: nodeFileSystem,
+        registry: storyRegistry,
+        renderer: {
+          render: async () => {
+            throw new Error("a talk-only storyboard needs no slide renderer");
+          },
+        },
+        run: async (file, args) => runCommand(file, args),
+        now,
+        rendererReady: () => true,
+      },
+      {
+        root: shortRoot,
+        outputPath: storyOutput,
+        brand: {
+          title: { text: "T" },
+          outro: { text: "" },
+          contact: { name: "" },
+          lowerThird: { name: "" },
+          loudnessLufs: -16,
+        },
+        includeBrand: false,
+        sequenceId,
+        revision,
+        geometry: { fps: 30, width: 160, height: 120 },
+      },
+    );
+    expect(storyResponse.status).toBe(202);
+    const storyJob = (storyResponse.body as { id: string }).id;
+    await vi.waitFor(() => expect(storyRegistry.get(storyJob)?.status).toBe("done"), {
+      timeout: 60_000,
+      interval: 50,
+    });
+    const storyInfo = await probeMedia(runCommand, storyOutput);
+    expect(storyInfo.streams.some((stream) => stream.kind === "video")).toBe(true);
+    expect(storyInfo.streams.some((stream) => stream.kind === "audio")).toBe(true);
+  }, 180_000);
+
   it("renders a talk, slide and generated scene with video and audio", async () => {
     const mixedRoot = path.join(directory, "project-mixed");
     await createProject(nodeFileSystem, mixedRoot, { name: "S6 mixed" });

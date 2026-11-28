@@ -338,11 +338,13 @@ export type StartStoryboardExportDeps = {
   probe?: (file: string) => Promise<MediaInfo>;
 };
 
-/** The source properties an export needs: audio presence and the source frame rate. */
+/** The source properties an export needs: audio presence, frame rate and video length. */
 type SourceStreams = {
   hasAudio: boolean;
   /** The source's own frame rate, for the last-frame rule (spec S6-13). */
   fps?: number;
+  /** The video stream's own length, not the container's (spec S6-20). */
+  videoDurationSeconds?: number;
 };
 
 /** Reads a source's audio presence and frame rate in one probe. A failed probe counts as audio. */
@@ -356,6 +358,9 @@ async function probeSourceStreams(
     return {
       hasAudio: info.streams.some((stream) => stream.kind === "audio"),
       ...(video?.frameRate === undefined ? {} : { fps: video.frameRate }),
+      ...(video?.durationSeconds === undefined
+        ? {}
+        : { videoDurationSeconds: video.durationSeconds }),
     };
   } catch {
     return { hasAudio: true };
@@ -519,7 +524,9 @@ export async function startStoryboardExport(
       words,
       scenes: sceneAnchors(storyboard),
       fps: geometry.fps,
-      sourceDurationSeconds: state.sourceDurationSeconds,
+      ...(streams.videoDurationSeconds === undefined
+        ? {}
+        : { sourceVideoDurationSeconds: streams.videoDurationSeconds }),
       ...(streams.fps === undefined ? {} : { sourceFps: streams.fps }),
     });
 

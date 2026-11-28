@@ -6,6 +6,8 @@ export type MediaStream = {
   index: number;
   kind: StreamKind;
   codec: string | null;
+  /** The stream's own length. A container's audio may run past a shorter video (spec S6-20). */
+  durationSeconds?: number;
   width?: number;
   height?: number;
   /** Sample aspect ratio (pixel width / pixel height); 1 for square pixels. */
@@ -173,6 +175,11 @@ function parseStream(value: unknown): MediaStream {
     kind: toKind(value.codec_type),
     codec: typeof value.codec_name === "string" ? value.codec_name : null,
   };
+
+  const durationSeconds = toNumber(value.duration);
+  if (durationSeconds !== null) {
+    stream.durationSeconds = durationSeconds;
+  }
 
   if (stream.kind === "video") {
     if (typeof value.width === "number") {

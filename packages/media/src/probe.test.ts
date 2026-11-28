@@ -92,6 +92,45 @@ const UNROTATED_160 = JSON.stringify({
   format: { format_name: "mp4", duration: "2.0" },
 });
 
+describe("parseProbeOutput stream durations", () => {
+  it("keeps each stream's own length beside the container length", () => {
+    const info = parseProbeOutput(
+      JSON.stringify({
+        streams: [
+          {
+            index: 0,
+            codec_name: "h264",
+            codec_type: "video",
+            width: 160,
+            height: 120,
+            r_frame_rate: "30/1",
+            duration: "3.000000",
+          },
+          {
+            index: 1,
+            codec_name: "aac",
+            codec_type: "audio",
+            channels: 2,
+            sample_rate: "48000",
+            duration: "3.030000",
+          },
+        ],
+        format: { format_name: "mov", duration: "3.030000" },
+      }),
+    );
+
+    expect(info.durationSeconds).toBeCloseTo(3.03, 6);
+    expect(info.streams[0]?.durationSeconds).toBeCloseTo(3, 6);
+    expect(info.streams[1]?.durationSeconds).toBeCloseTo(3.03, 6);
+  });
+
+  it("omits a stream duration the container does not report", () => {
+    const info = parseProbeOutput(ODD_FRAME_RATE);
+
+    expect(info.streams[0]?.durationSeconds).toBeUndefined();
+  });
+});
+
 describe("parseProbeOutput", () => {
   it("parses a video with audio", () => {
     const info = parseProbeOutput(VIDEO_AUDIO);

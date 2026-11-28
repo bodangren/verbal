@@ -100,4 +100,85 @@ describe.skipIf(!ffmpegAvailable)("composite integration", () => {
     expect(info.streams.some((stream) => stream.kind === "video")).toBe(true);
     expect(info.streams.some((stream) => stream.kind === "audio")).toBe(true);
   }, 60_000);
+
+  it("holds a short video asset for the whole slice", async () => {
+    const shortAsset = path.join(directory, "short-asset.mp4");
+    await runCommand("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=0x3366FF:s=320x180:d=0.5:r=30",
+      "-c:v",
+      "mpeg4",
+      "-q:v",
+      "4",
+      shortAsset,
+    ]);
+    const longSpeaker = path.join(directory, "speaker-25.mp4");
+    await runCommand("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=0x00FF00:s=320x180:d=2.5:r=30",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:duration=2.5",
+      "-c:v",
+      "mpeg4",
+      "-q:v",
+      "4",
+      "-c:a",
+      "aac",
+      "-shortest",
+      longSpeaker,
+    ]);
+    const result = path.join(directory, "short-asset-composite.mp4");
+
+    await runCommand(
+      "ffmpeg",
+      buildCompositeArgs({
+        outputPath: result,
+        width: 320,
+        height: 180,
+        fps: 30,
+        durationSeconds: 2.5,
+        layout: "speaker-inset",
+        slide: { input: shortAsset },
+        speaker: { input: longSpeaker, hasAudio: true },
+        key: {},
+        audio: { loudnessLufs: -16 },
+      }),
+    );
+
+    const frames = Number(
+      (
+        JSON.parse(
+          (
+            await runCommand("ffprobe", [
+              "-v",
+              "error",
+              "-count_frames",
+              "-select_streams",
+              "v:0",
+              "-show_entries",
+              "stream=nb_read_frames",
+              "-print_format",
+              "json",
+              "-i",
+              result,
+            ])
+          ).stdout,
+        ) as { streams?: { nb_read_frames?: string }[] }
+      ).streams?.[0]?.nb_read_frames ?? Number.NaN,
+    );
+    expect(frames).toBe(75);
+
+    const info = await probeMedia(runCommand, result);
+    const audio = info.streams.find((stream) => stream.kind === "audio");
+    expect(Math.abs((audio?.durationSeconds ?? 0) - 2.5)).toBeLessThan(1 / 30);
+    expect(Math.abs((info.durationSeconds ?? 0) - 2.5)).toBeLessThan(1 / 30);
+  }, 60_000);
 });

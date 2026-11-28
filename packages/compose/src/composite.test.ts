@@ -104,6 +104,15 @@ describe("buildCompositeArgs", () => {
     expect(buildCompositeArgs(request())).toEqual(buildCompositeArgs(request()));
   });
 
+  it("holds a short visual for the whole slice before composition", () => {
+    const graph = graphOf(buildCompositeArgs(request({ durationSeconds: 2.5, fps: 30 })));
+
+    expect(graph).toContain(
+      "setsar=1,tpad=stop_mode=clone:stop_duration=2.500000[base]",
+    );
+    expect(graph).toContain("scale=480:-1,tpad=stop_mode=clone:stop_duration=2.500000[spk]");
+  });
+
   it("bounds the picture and the sound to the planned frame count", () => {
     const args = buildCompositeArgs(request({ durationSeconds: 5.5, fps: 30 }));
     const graph = graphOf(args);
