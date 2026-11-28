@@ -411,7 +411,8 @@ describe("ProjectDb.applyOperation", () => {
       expect(outcome.view.revision).toBe(1);
       expect(outcome.view.items).toEqual([
         { kind: "clip", id: `${sequenceId}:c0`, inSeconds: 0, outSeconds: 2 },
-        { kind: "clip", id: "op-cut:1", inSeconds: 3, outSeconds: 10 },
+        { kind: "removed", id: "op-cut:1", inSeconds: 2, outSeconds: 3 },
+        { kind: "clip", id: "op-cut:2", inSeconds: 3, outSeconds: 10 },
       ]);
       expect(outcome.view.undo).toEqual({ label: 'cut "three"' });
       expect(outcome.view.redo).toBeNull();
@@ -430,7 +431,7 @@ describe("ProjectDb.applyOperation", () => {
       expect(stale).toEqual({ status: 409, code: "stale-revision", revision: 1 });
       expect(operationCount(root)).toBe(1);
       expect(db.view().revision).toBe(1);
-      expect(db.view().items).toHaveLength(2);
+      expect(db.view().items).toHaveLength(3);
     } finally {
       db.close();
     }
@@ -596,7 +597,8 @@ describe("ProjectDb.stateAt", () => {
       db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), "cut");
       expect(db.stateAt(sequenceId, 1)?.items).toEqual([
         { kind: "clip", id: `${sequenceId}:c0`, inSeconds: 0, outSeconds: 2 },
-        { kind: "clip", id: "op-cut:1", inSeconds: 3, outSeconds: 10 },
+        { kind: "removed", id: "op-cut:1", inSeconds: 2, outSeconds: 3 },
+        { kind: "clip", id: "op-cut:2", inSeconds: 3, outSeconds: 10 },
       ]);
       db.applyOperation(
         { opId: "op-undo", sequenceId, expectedRevision: 1, op: { kind: "undo" } },
@@ -621,7 +623,7 @@ describe("ProjectDb.view performance", () => {
 
       for (let index = 0; index < 2000; index += 1) {
         const view = db.view();
-        const clip = view.items[0];
+        const clip = view.items.find((item) => item.kind === "clip");
         if (view.sequenceId === null || clip === undefined || clip.kind !== "clip") {
           throw new Error(`the sequence is not editable at operation ${index}`);
         }

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { apply, createSequence, sequenceDuration } from "./apply";
 import { compiledDuration, compileSequence, frameBoundaries } from "./compile";
 import { roundSeconds } from "./time";
-import type { Clip, EditOperation, Point, SequenceItem, SequenceState, Target } from "./types";
+import type { Clip, EditOperation, Point, Removed, SequenceItem, SequenceState, Target } from "./types";
 
 const SOURCE_SECONDS = 300;
 const OPS_SOURCE_SECONDS = 120;
@@ -37,7 +37,7 @@ function randomState(rand: () => number, tag: string): SequenceState {
 
 function stateTotal(state: SequenceState): number {
   return state.items.reduce(
-    (sum, item) => sum + (item.kind === "clip" ? item.outSeconds - item.inSeconds : item.seconds),
+    (sum, item) => sum + (item.kind === "clip" ? item.outSeconds - item.inSeconds : item.kind === "gap" ? item.seconds : 0),
     0,
   );
 }
@@ -93,10 +93,11 @@ describe("compile properties", () => {
   });
 });
 
-/** One random cut, move, gap insert or restore. Refused picks return undefined. */
+/** One random cut, restore, move or gap insert. Refused picks return undefined. */
 function randomEdit(state: SequenceState, rand: () => number): EditOperation | undefined {
   const items = state.items;
   const clips = items.filter((item): item is Clip => item.kind === "clip");
+  const removeds = items.filter((item): item is Removed => item.kind === "removed");
   const roll = rand();
   if (roll < 0.35 && clips.length > 0) {
     const clip = clips[Math.floor(rand() * clips.length)]!;
@@ -107,7 +108,16 @@ function randomEdit(state: SequenceState, rand: () => number): EditOperation | u
     const to = roundSeconds(from + 0.01 + rand() * (clip.outSeconds - from - 0.01));
     return { kind: "cut", targets: [{ itemId: clip.id, inSeconds: from, outSeconds: to }] };
   }
-  if (roll < 0.6 && items.length > 0) {
+  if (roll < 0.5 && removeds.length > 0) {
+    const gone = removeds[Math.floor(rand() * removeds.length)]!;
+    if (rand() < 0.5 || gone.outSeconds - gone.inSeconds < 0.05) {
+      return { kind: "restore", targets: [{ itemId: gone.id }] };
+    }
+    const from = roundSeconds(gone.inSeconds + rand() * (gone.outSeconds - 0.02 - gone.inSeconds));
+    const to = roundSeconds(from + 0.01 + rand() * (gone.outSeconds - from - 0.01));
+    return { kind: "restore", targets: [{ itemId: gone.id, inSeconds: from, outSeconds: to }] };
+  }
+  if (roll < 0.7 && items.length > 0) {
     const start = Math.floor(rand() * items.length);
     const count = 1 + Math.floor(rand() * Math.min(3, items.length - start));
     const selected = items.slice(start, start + count);
@@ -128,10 +138,5 @@ function randomEdit(state: SequenceState, rand: () => number): EditOperation | u
   if (roll < 0.75) {
     return { kind: "insertGap", at: null, seconds: roundSeconds(0.5 + rand() * 4.5) };
   }
-  const from = roundSeconds(rand() * OPS_SOURCE_SECONDS);
-  const to = roundSeconds(Math.min(from + 0.01 + rand() * 10, OPS_SOURCE_SECONDS));
-  if (to <= from || from >= OPS_SOURCE_SECONDS) {
-    return undefined;
-  }
-  return { kind: "restore", ranges: [{ inSeconds: from, outSeconds: to }] };
+  return undefined;
 }

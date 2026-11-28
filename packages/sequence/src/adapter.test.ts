@@ -4,7 +4,7 @@ import { searchTranscript, validateTranscript } from "@verbal/core";
 import { toTranscriptDocument } from "./adapter";
 import { THAI_DURATION_SECONDS, THAI_WORDS } from "./fixtures/thai";
 import { project } from "./project";
-import type { Clip, Gap, ProjectedWord, SequenceItem, SequenceState, SourceWord } from "./types";
+import type { Clip, Gap, ProjectedWord, Removed, SequenceItem, SequenceState, SourceWord } from "./types";
 
 const word = (id: string, text: string, start: number, end: number): SourceWord => ({
   id,
@@ -28,19 +28,26 @@ const kept = (
   paragraphStart,
 });
 
-const removed = (source: SourceWord): ProjectedWord => ({
-  key: `${source.id}@removed`,
+const removedWord = (source: SourceWord, removedId: string): ProjectedWord => ({
+  key: `${source.id}@${removedId}`,
   wordId: source.id,
   text: source.text,
   start: source.start,
   end: source.end,
   state: "removed",
-  itemId: null,
+  itemId: removedId,
   paragraphStart: false,
 });
 
 const clip = (id: string, inSeconds: number, outSeconds: number): Clip => ({
   kind: "clip",
+  id,
+  inSeconds,
+  outSeconds,
+});
+
+const removed = (id: string, inSeconds: number, outSeconds: number): Removed => ({
+  kind: "removed",
   id,
   inSeconds,
   outSeconds,
@@ -60,12 +67,12 @@ describe("toTranscriptDocument", () => {
   it("keeps view order and lists removed words by id", () => {
     const projection = [
       kept(word("w1", "สวัสดี", 0, 0.5), "c1", true),
-      removed(word("w2", "cut", 1, 1.4)),
+      removedWord(word("w2", "cut", 1, 1.4), "r1"),
       kept(word("w3", "ครับ", 2, 2.5), "c2"),
     ];
 
     const { document, droppedLeadingGapSeconds } = toTranscriptDocument(
-      state([clip("c1", 0, 1), gap("g1", 0.5), clip("c2", 2, 3)]),
+      state([clip("c1", 0, 1), removed("r1", 1, 2), gap("g1", 0.5), clip("c2", 2, 3)]),
       projection,
     );
 
@@ -98,7 +105,7 @@ describe("toTranscriptDocument", () => {
       kept(word("w1", "a", 0, 0.4), "c1", true),
       kept(word("w2", "b", 0.5, 0.9), "c1"),
       kept(word("w3", "c", 1, 1.4), "c2", true),
-      removed(word("w4", "d", 1.5, 1.9)),
+      removedWord(word("w4", "d", 1.5, 1.9), "r1"),
       kept(word("w5", "e", 2, 2.4), "c2"),
     ];
 
@@ -140,6 +147,21 @@ describe("toTranscriptDocument", () => {
     ]);
   });
 
+  it("looks back past a removed range for the last kept word before a gap", () => {
+    const projection = [
+      kept(word("w1", "a", 0, 0.4), "c1", true),
+      removedWord(word("w2", "gone", 1, 1.4), "r1"),
+      kept(word("w3", "c", 2, 2.4), "c2"),
+    ];
+
+    const { document } = toTranscriptDocument(
+      state([clip("c1", 0, 1), removed("r1", 1, 2), gap("g1", 0.6), clip("c2", 2, 3)]),
+      projection,
+    );
+
+    expect(document.silences).toEqual([{ afterWordId: "w1", seconds: 0.6 }]);
+  });
+
   it("anchors a gap to a repeated occurrence by its numbered id", () => {
     const projection = [
       kept(word("w1", "go", 0, 0.4), "c1", true),
@@ -158,7 +180,7 @@ describe("toTranscriptDocument", () => {
     const projection = [kept(word("w1", "a", 0, 0.4), "c1", true)];
 
     const result = toTranscriptDocument(
-      state([gap("g0", 0.7), gap("g0b", 0.3), clip("c1", 0, 1), gap("g1", 0.2)]),
+      state([removed("r0", 0, 0.5), gap("g0", 0.7), gap("g0b", 0.3), clip("c1", 0, 1), gap("g1", 0.2)]),
       projection,
     );
 
@@ -184,7 +206,7 @@ describe("toTranscriptDocument", () => {
     const projection = [
       kept(word("w1", "สวัสดี", 0, 0.5), "c1", true),
       kept(word("w1", "สวัสดี", 1, 1.5), "c2"),
-      removed(word("w2", "cut", 2, 2.4)),
+      removedWord(word("w2", "cut", 2, 2.4), "r1"),
       kept(word("w3", "ครับ", 3, 3.5), "c3", true),
     ];
 
@@ -193,6 +215,7 @@ describe("toTranscriptDocument", () => {
         clip("c1", 0, 1),
         gap("g1", 0.2),
         clip("c2", 1, 2),
+        removed("r1", 2, 3),
         clip("c3", 3, 4),
         gap("g2", 0.4),
       ]),

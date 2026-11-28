@@ -31,22 +31,22 @@ describe("validateOperation accepts each kind", () => {
     });
   });
 
-  it("accepts restore with several ranges and drops extra keys", () => {
+  it("accepts restore with a whole and a part target and drops extra keys", () => {
     expect(
       validateOperation({
         kind: "restore",
-        ranges: [
-          { inSeconds: 0, outSeconds: 4.5, junk: 1 },
-          { inSeconds: 6, outSeconds: 7 },
+        targets: [
+          { itemId: "r1" },
+          { itemId: "r2", inSeconds: 1, outSeconds: 4.5, junk: 1 },
         ],
       }),
     ).toEqual({
       ok: true,
       op: {
         kind: "restore",
-        ranges: [
-          { inSeconds: 0, outSeconds: 4.5 },
-          { inSeconds: 6, outSeconds: 7 },
+        targets: [
+          { itemId: "r1" },
+          { itemId: "r2", inSeconds: 1, outSeconds: 4.5 },
         ],
       },
     });
@@ -157,49 +157,27 @@ describe("validateOperation refusals", () => {
     );
   });
 
-  it("refuses a restore with no ranges, or ranges that are not an array", () => {
-    expectRefusal(validateOperation({ kind: "restore", ranges: [] }), "ranges must not be empty");
-    expectRefusal(validateOperation({ kind: "restore" }), "ranges must be an array");
-    expectRefusal(validateOperation({ kind: "restore", ranges: { inSeconds: 0, outSeconds: 1 } }), "ranges must be an array");
+  it("refuses a restore with no targets, or targets that are not an array", () => {
+    expectRefusal(validateOperation({ kind: "restore", targets: [] }), "targets must not be empty");
+    expectRefusal(validateOperation({ kind: "restore" }), "targets must be an array");
+    expectRefusal(validateOperation({ kind: "restore", targets: { itemId: "r1" } }), "targets must be an array");
   });
 
-  it("refuses a restore whose range is not an object", () => {
-    expectRefusal(validateOperation({ kind: "restore", ranges: [1] }), "each range must be an object");
+  it("refuses a restore target that is not an object", () => {
+    expectRefusal(validateOperation({ kind: "restore", targets: [1] }), "target must be an object");
   });
 
-  it("refuses a restore range with inSeconds not less than outSeconds", () => {
-    expectRefusal(validateOperation({ kind: "restore", ranges: [{ inSeconds: 3, outSeconds: 3 }] }), "inSeconds");
+  it("refuses a restore target with inSeconds not less than outSeconds", () => {
+    expectRefusal(validateOperation({ kind: "restore", targets: [{ itemId: "r1", inSeconds: 3, outSeconds: 3 }] }), "inSeconds");
   });
 
-  it("refuses a restore range with a missing or non-number time", () => {
-    expectRefusal(validateOperation({ kind: "restore", ranges: [{ inSeconds: 0 }] }), "outSeconds");
-    expectRefusal(validateOperation({ kind: "restore", ranges: [{ inSeconds: "0", outSeconds: 1 }] }), "inSeconds");
+  it("refuses a restore target with a missing or non-number time", () => {
+    expectRefusal(validateOperation({ kind: "restore", targets: [{ itemId: "r1", inSeconds: 0 }] }), "outSeconds");
+    expectRefusal(validateOperation({ kind: "restore", targets: [{ itemId: "r1", inSeconds: "0", outSeconds: 1 }] }), "inSeconds");
   });
 
-  it("refuses a restore range with a NaN time", () => {
-    expectRefusal(validateOperation({ kind: "restore", ranges: [{ inSeconds: Number.NaN, outSeconds: 1 }] }), "inSeconds");
-  });
-
-  it("refuses restore ranges that overlap, and accepts ranges that touch", () => {
-    expectRefusal(
-      validateOperation({
-        kind: "restore",
-        ranges: [
-          { inSeconds: 1, outSeconds: 3 },
-          { inSeconds: 2, outSeconds: 4 },
-        ],
-      }),
-      "must not overlap",
-    );
-    expect(
-      validateOperation({
-        kind: "restore",
-        ranges: [
-          { inSeconds: 1, outSeconds: 2 },
-          { inSeconds: 2, outSeconds: 3 },
-        ],
-      }),
-    ).toMatchObject({ ok: true });
+  it("refuses a restore target with a NaN time", () => {
+    expectRefusal(validateOperation({ kind: "restore", targets: [{ itemId: "r1", inSeconds: Number.NaN, outSeconds: 1 }] }), "inSeconds");
   });
 
   it("refuses a move with a missing to field", () => {

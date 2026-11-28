@@ -14,6 +14,17 @@ export type Clip = {
   outSeconds: number;
 };
 
+/**
+ * A removed range of the sequence's source, in source seconds. A cut leaves it
+ * in place; it plays nothing and compiles to nothing. `inSeconds < outSeconds`.
+ */
+export type Removed = {
+  kind: "removed";
+  id: ItemId;
+  inSeconds: number;
+  outSeconds: number;
+};
+
 /** Inserted air: black video and silent audio. `0 < seconds <= MAX_GAP_SECONDS`. */
 export type Gap = {
   kind: "gap";
@@ -21,13 +32,17 @@ export type Gap = {
   seconds: number;
 };
 
-export type SequenceItem = Clip | Gap;
+export type SequenceItem = Clip | Removed | Gap;
 
-/** One sequence belongs to one source. Every clip refers to that source. */
+/**
+ * One sequence belongs to one source. Every clip and every removed range
+ * refers to that source. Together they cover `[0, sourceDurationSeconds]`
+ * exactly once, with no overlap (spec D4a). Each item has its own id.
+ */
 export type SequenceState = {
   sequenceId: string;
   sourceId: string;
-  /** Length of the source; clips and restore ranges stay inside `[0, sourceDurationSeconds]`. */
+  /** Length of the source; clips and removed ranges stay inside `[0, sourceDurationSeconds]`. */
   sourceDurationSeconds: number;
   items: SequenceItem[];
   /** Sorted, unique source times where a paragraph starts. They change no media. */
@@ -43,17 +58,16 @@ export type SequenceState = {
 export type Point = { itemId: ItemId; atSeconds: number } | { itemId: ItemId } | null;
 
 /**
- * A target: part of a clip (`inSeconds < outSeconds`, inside the clip bounds),
- * or a whole gap (`{itemId}` only).
+ * A target: `{itemId, inSeconds, outSeconds}` for part of a clip or of a
+ * removed range, with `inSeconds < outSeconds` inside the item bounds,
+ * or `{itemId}` for a whole gap or a whole removed range.
  */
 export type Target = { itemId: ItemId; inSeconds: number; outSeconds: number } | { itemId: ItemId };
 
 export type CutOperation = { kind: "cut"; targets: Target[] };
-/** A source range in source seconds, `inSeconds < outSeconds`. */
-export type SourceRange = { inSeconds: number; outSeconds: number };
 
-/** One operation that adds back several source ranges, as one undo step. Ranges do not overlap. */
-export type RestoreOperation = { kind: "restore"; ranges: SourceRange[] };
+/** One operation that turns removed ranges back into clips, as one undo step. */
+export type RestoreOperation = { kind: "restore"; targets: Target[] };
 export type MoveOperation = { kind: "move"; targets: Target[]; to: Point };
 export type InsertGapOperation = { kind: "insertGap"; at: Point; seconds: number };
 export type SetParagraphBreakOperation = { kind: "setParagraphBreak"; atSeconds: number; on: boolean };
@@ -115,14 +129,14 @@ export type SourceWord = {
 
 /** One word of the transcript view. */
 export type ProjectedWord = {
-  /** `<wordId>@<itemId>` for a kept occurrence; `<wordId>@removed` for a removed word. */
+  /** `<wordId>@<itemId>` for a kept occurrence; `<wordId>@<removedId>` for a removed word. */
   key: string;
   wordId: string;
   text: string;
   start: number;
   end: number;
   state: "kept" | "removed";
-  /** The clip that keeps the word; null when removed. */
+  /** The clip that keeps the word, or the removed range that holds it. Null only when the state leaves the word outside every clip and removed range. */
   itemId: ItemId | null;
   /** True for the first kept word at or after a paragraph break, and for the first word. */
   paragraphStart: boolean;

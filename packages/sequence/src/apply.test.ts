@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { apply, createSequence, sequenceDuration } from "./apply";
-import type { ApplyResult, Clip, EditOperation, Gap, Point, SequenceItem, SequenceState, Target } from "./types";
+import type { ApplyResult, Clip, EditOperation, Gap, Point, Removed, SequenceItem, SequenceState, Target } from "./types";
 
 const clip = (id: string, inSeconds: number, outSeconds: number): Clip => ({ kind: "clip", id, inSeconds, outSeconds });
+const removed = (id: string, inSeconds: number, outSeconds: number): Removed => ({ kind: "removed", id, inSeconds, outSeconds });
 const gap = (id: string, seconds: number): Gap => ({ kind: "gap", id, seconds });
 const sequence = (items: SequenceItem[], paragraphBreaks: number[] = []): SequenceState => ({
   sequenceId: "s",
@@ -13,8 +14,7 @@ const sequence = (items: SequenceItem[], paragraphBreaks: number[] = []): Sequen
 });
 const base = () => createSequence("s", "src", 10);
 const cutOf = (targets: Target[]): EditOperation => ({ kind: "cut", targets });
-const restoreOf = (inSeconds: number, outSeconds: number): EditOperation => ({ kind: "restore", ranges: [{ inSeconds, outSeconds }] });
-const restoreRanges = (ranges: { inSeconds: number; outSeconds: number }[]): EditOperation => ({ kind: "restore", ranges });
+const restoreOf = (targets: Target[]): EditOperation => ({ kind: "restore", targets });
 const moveOf = (targets: Target[], to: Point): EditOperation => ({ kind: "move", targets, to });
 const insertOf = (at: Point, seconds: number): EditOperation => ({ kind: "insertGap", at, seconds });
 
@@ -44,25 +44,30 @@ describe("createSequence and sequenceDuration", () => {
     });
   });
 
-  it("adds the clip and gap seconds", () => {
-    expect(sequenceDuration(sequence([clip("a", 0, 2.5), gap("g", 1.25)]))).toBe(3.75);
+  it("adds the clip and gap seconds and skips the removed seconds", () => {
+    expect(sequenceDuration(sequence([clip("a", 0, 2.5), removed("r", 2.5, 4), gap("g", 1.25)]))).toBe(3.75);
   });
 });
 
 describe("cut", () => {
-  it("splits a clip and removes its middle", () => {
+  it("turns the middle of a clip into a removed range in place", () => {
     const result = accepted(apply(base(), cutOf([{ itemId: "s:c0", inSeconds: 3, outSeconds: 7 }]), "op"));
-    expect(result.items).toEqual([clip("s:c0", 0, 3), clip("op:1", 7, 10)]);
+    expect(result.items).toEqual([clip("s:c0", 0, 3), removed("op:1", 3, 7), clip("op:2", 7, 10)]);
   });
 
-  it("keeps the id of the first piece that remains when the start is cut", () => {
+  it("keeps the id on the left fragment when the start is cut", () => {
     const result = accepted(apply(base(), cutOf([{ itemId: "s:c0", inSeconds: 0, outSeconds: 3 }]), "op"));
-    expect(result.items).toEqual([clip("s:c0", 3, 10)]);
+    expect(result.items).toEqual([removed("s:c0", 0, 3), clip("op:1", 3, 10)]);
   });
 
-  it("removes a clip that loses all of its source", () => {
+  it("keeps the id on the left fragment when the end is cut", () => {
+    const result = accepted(apply(base(), cutOf([{ itemId: "s:c0", inSeconds: 7, outSeconds: 10 }]), "op"));
+    expect(result.items).toEqual([clip("s:c0", 0, 7), removed("op:1", 7, 10)]);
+  });
+
+  it("turns a wholly cut clip into one removed range that keeps the id", () => {
     const result = accepted(apply(base(), cutOf([{ itemId: "s:c0", inSeconds: 0, outSeconds: 10 }]), "op"));
-    expect(result.items).toEqual([]);
+    expect(result.items).toEqual([removed("s:c0", 0, 10)]);
   });
 
   it("removes a gap", () => {
@@ -70,20 +75,39 @@ describe("cut", () => {
     expect(accepted(apply(state, cutOf([{ itemId: "g" }]), "op")).items).toEqual([clip("a", 0, 2)]);
   });
 
-  it("removes two parts of one clip and numbers the new pieces in order", () => {
+  it("cuts two parts of one clip and numbers the new pieces in order", () => {
     const targets = [
       { itemId: "s:c0", inSeconds: 5, outSeconds: 6 },
       { itemId: "s:c0", inSeconds: 1, outSeconds: 2 },
     ];
     const result = accepted(apply(base(), cutOf(targets), "op"));
-    expect(result.items).toEqual([clip("s:c0", 0, 1), clip("op:1", 2, 5), clip("op:2", 6, 10)]);
+    expect(result.items).toEqual([
+      clip("s:c0", 0, 1),
+      removed("op:1", 1, 2),
+      clip("op:2", 2, 5),
+      removed("op:3", 5, 6),
+      clip("op:4", 6, 10),
+    ]);
   });
 
-  it("removes parts of two clips and a gap in one step", () => {
+  it("cuts parts of two clips and a gap in one step", () => {
     const state = sequence([clip("a", 0, 4), gap("g", 2), clip("b", 6, 10)]);
     const targets: Target[] = [{ itemId: "a", inSeconds: 1, outSeconds: 2 }, { itemId: "g" }, { itemId: "b", inSeconds: 8, outSeconds: 9 }];
     const result = accepted(apply(state, cutOf(targets), "op"));
-    expect(result.items).toEqual([clip("a", 0, 1), clip("op:1", 2, 4), clip("b", 6, 8), clip("op:2", 9, 10)]);
+    expect(result.items).toEqual([
+      clip("a", 0, 1),
+      removed("op:1", 1, 2),
+      clip("op:2", 2, 4),
+      clip("b", 6, 8),
+      removed("op:3", 8, 9),
+      clip("op:4", 9, 10),
+    ]);
+  });
+
+  it("merges two touching removed ranges that one cut leaves", () => {
+    const state = sequence([clip("a", 0, 4), removed("r", 4, 6), clip("b", 6, 10)]);
+    const result = accepted(apply(state, cutOf([{ itemId: "a", inSeconds: 2, outSeconds: 4 }]), "op"));
+    expect(result.items).toEqual([clip("a", 0, 2), removed("op:1", 2, 6), clip("b", 6, 10)]);
   });
 
   it.each<[string, SequenceItem[], Target[]]>([
@@ -102,61 +126,103 @@ describe("cut", () => {
     ["an empty range", [clip("s:c0", 0, 10)], [{ itemId: "s:c0", inSeconds: 4, outSeconds: 4 }]],
     ["a time range on a gap", [gap("g", 1)], [{ itemId: "g", inSeconds: 0, outSeconds: 1 }]],
     ["no time range on a clip", [clip("s:c0", 0, 10)], [{ itemId: "s:c0" }]],
+    ["a part of a removed range", [removed("r", 1, 5)], [{ itemId: "r", inSeconds: 2, outSeconds: 3 }]],
+    ["a whole removed range", [removed("r", 1, 5)], [{ itemId: "r" }]],
   ])("refuses a cut with %s", (_name, items, targets) => {
     expect(apply(sequence(items), cutOf(targets), "op")).toMatchObject({ ok: false, code: "invalid-operation" });
   });
 });
 
 describe("restore", () => {
-  it("restores a cut range and merges it into both neighbours", () => {
-    const cutState = accepted(apply(base(), cutOf([{ itemId: "s:c0", inSeconds: 3, outSeconds: 7 }]), "op"));
-    expect(accepted(apply(cutState, restoreOf(3, 7), "rs")).items).toEqual([clip("s:c0", 0, 10)]);
+  const marked = () => sequence([clip("a", 0, 3), removed("r", 3, 7), clip("b", 7, 10)]);
+
+  it("turns a whole removed range back into a clip between its neighbours", () => {
+    expect(accepted(apply(marked(), restoreOf([{ itemId: "r" }]), "rs")).items).toEqual([clip("a", 0, 10)]);
   });
 
-  it("inserts a new clip after the clip that ends before the range", () => {
-    const state = sequence([clip("a", 0, 2), clip("b", 5, 10)]);
-    expect(accepted(apply(state, restoreOf(3, 4), "rs")).items).toEqual([clip("a", 0, 2), clip("rs:1", 3, 4), clip("b", 5, 10)]);
+  it("turns part of a removed range into a clip in place", () => {
+    expect(accepted(apply(marked(), restoreOf([{ itemId: "r", inSeconds: 4, outSeconds: 6 }]), "rs")).items).toEqual([
+      clip("a", 0, 3),
+      removed("r", 3, 4),
+      clip("rs:1", 4, 6),
+      removed("rs:2", 6, 7),
+      clip("b", 7, 10),
+    ]);
   });
 
-  it("inserts a new clip at the start when no clip ends before the range", () => {
-    const state = sequence([clip("a", 5, 10)]);
-    expect(accepted(apply(state, restoreOf(0, 2), "rs")).items).toEqual([clip("rs:1", 0, 2), clip("a", 5, 10)]);
+  it("merges a restored part that touches its clip neighbour", () => {
+    expect(accepted(apply(marked(), restoreOf([{ itemId: "r", inSeconds: 3, outSeconds: 5 }]), "rs")).items).toEqual([
+      clip("a", 0, 5),
+      removed("rs:1", 5, 7),
+      clip("b", 7, 10),
+    ]);
   });
 
-  it.each<[string, number, number, SequenceItem[]]>([
-    ["an empty range", 4, 4, [clip("s:c0", 0, 10)]],
-    ["a reversed range", 5, 3, [clip("s:c0", 0, 10)]],
-    ["a range before the source", -1, 5, [clip("s:c0", 0, 5)]],
-    ["a range after the source", 5, 11, [clip("s:c0", 0, 5)]],
-    ["a range that the sequence already holds", 2, 4, [clip("s:c0", 0, 10)]],
-  ])("refuses a restore of %s", (_name, inSeconds, outSeconds, items) => {
-    expect(apply(sequence(items), restoreOf(inSeconds, outSeconds), "rs")).toMatchObject({
+  it("restores a removed range at the start and keeps the order", () => {
+    const state = sequence([removed("r", 0, 3), clip("b", 3, 10)]);
+    expect(accepted(apply(state, restoreOf([{ itemId: "r" }]), "rs")).items).toEqual([clip("r", 0, 10)]);
+  });
+
+  it("restores several removed ranges in one step and merges what touches", () => {
+    const state = sequence([removed("r1", 0, 2), clip("a", 2, 4), removed("r2", 4, 6)]);
+    expect(accepted(apply(state, restoreOf([{ itemId: "r1" }, { itemId: "r2", inSeconds: 4, outSeconds: 5 }]), "rs")).items).toEqual([
+      clip("r1", 0, 5),
+      removed("rs:1", 5, 6),
+    ]);
+  });
+
+  it("undoes a cut exactly, with the same items and ids", () => {
+    const before = base();
+    const cutState = accepted(apply(before, cutOf([{ itemId: "s:c0", inSeconds: 3.2, outSeconds: 3.9 }]), "cut"));
+    const removedId = cutState.items[1]!.id;
+    expect(accepted(apply(cutState, restoreOf([{ itemId: removedId }]), "rs"))).toEqual(before);
+  });
+
+  it("restores the original order when a gap precedes the cut (S2-17)", () => {
+    const before = sequence([gap("g", 1), clip("s:c0", 0, 10)]);
+    const cutState = accepted(apply(before, cutOf([{ itemId: "s:c0", inSeconds: 0, outSeconds: 3 }]), "cut"));
+    expect(cutState.items).toEqual([gap("g", 1), removed("s:c0", 0, 3), clip("cut:1", 3, 10)]);
+    const removedId = cutState.items[1]!.id;
+    expect(accepted(apply(cutState, restoreOf([{ itemId: removedId }]), "rs"))).toEqual(before);
+  });
+
+  it("restores the original order of [2,3],[0,2] after a cut and a restore (S2-17)", () => {
+    const before = sequence([clip("a", 2, 3), clip("b", 0, 2)]);
+    const cutState = accepted(apply(before, cutOf([{ itemId: "a", inSeconds: 2, outSeconds: 3 }]), "cut"));
+    expect(cutState.items).toEqual([removed("a", 2, 3), clip("b", 0, 2)]);
+    expect(accepted(apply(cutState, restoreOf([{ itemId: "a" }]), "rs"))).toEqual(before);
+  });
+
+  it("restores only the cut occurrence of a repeated range (S2-18)", () => {
+    const before = sequence([clip("a", 5, 6), removed("r", 5, 6), clip("b", 5, 6)]);
+    const cutState = accepted(apply(before, cutOf([{ itemId: "a", inSeconds: 5, outSeconds: 6 }]), "cut"));
+    expect(cutState.items).toEqual([removed("a", 5, 6), removed("r", 5, 6), clip("b", 5, 6)]);
+    const restored = accepted(apply(cutState, restoreOf([{ itemId: "a" }]), "rs"));
+    expect(restored.items).toEqual([clip("a", 5, 6), removed("r", 5, 6), clip("b", 5, 6)]);
+    expect(restored).toEqual(before);
+  });
+
+  it.each<[string, SequenceItem[], Target[]]>([
+    ["an empty target list", [removed("r", 0, 5)], []],
+    ["an unknown item", [removed("r", 0, 5)], [{ itemId: "x" }]],
+    [
+      "overlapping targets on one removed range",
+      [removed("r", 0, 5)],
+      [
+        { itemId: "r", inSeconds: 1, outSeconds: 3 },
+        { itemId: "r", inSeconds: 2, outSeconds: 4 },
+      ],
+    ],
+    ["a range outside the removed range", [removed("r", 0, 5)], [{ itemId: "r", inSeconds: 4, outSeconds: 6 }]],
+    ["an empty range", [removed("r", 0, 5)], [{ itemId: "r", inSeconds: 2, outSeconds: 2 }]],
+    ["a part of a clip", [clip("a", 0, 5)], [{ itemId: "a", inSeconds: 1, outSeconds: 2 }]],
+    ["a whole clip", [clip("a", 0, 5)], [{ itemId: "a" }]],
+    ["a whole gap", [gap("g", 1)], [{ itemId: "g" }]],
+  ])("refuses a restore of %s", (_name, items, targets) => {
+    expect(apply(sequence(items), restoreOf(targets), "rs")).toMatchObject({
       ok: false,
       code: "invalid-operation",
     });
-  });
-});
-
-describe("restore placement", () => {
-  const wide = (items: SequenceItem[]): SequenceState => ({ ...sequence(items), sourceDurationSeconds: 20 });
-
-  it("restores the original order when a gap precedes a cut at the clip start", () => {
-    const before = sequence([gap("g", 1), clip("s:c0", 0, 10)]);
-    const cutState = accepted(apply(before, cutOf([{ itemId: "s:c0", inSeconds: 0, outSeconds: 3 }]), "cut"));
-    expect(accepted(apply(cutState, restoreOf(0, 3), "rs")).items).toEqual([gap("g", 1), clip("s:c0", 0, 10)]);
-  });
-
-  it("restores the original order when a gap follows the clip before a cut at the clip start", () => {
-    const before = sequence([clip("p", 0, 5), gap("g", 1), clip("c", 5, 10)]);
-    const cutState = accepted(apply(before, cutOf([{ itemId: "c", inSeconds: 5, outSeconds: 7 }]), "cut"));
-    expect(accepted(apply(cutState, restoreOf(5, 7), "rs")).items).toEqual([clip("p", 0, 5), gap("g", 1), clip("c", 5, 10)]);
-  });
-
-  it("documents the limit: a part goes before the next clip when a gap lies between", () => {
-    const before = wide([clip("c", 0, 10), gap("g", 1), clip("d", 10, 20)]);
-    const cutState = accepted(apply(before, cutOf([{ itemId: "c", inSeconds: 7, outSeconds: 10 }]), "cut"));
-    expect(cutState.items).toEqual([clip("c", 0, 7), gap("g", 1), clip("d", 10, 20)]);
-    expect(accepted(apply(cutState, restoreOf(7, 10), "rs")).items).toEqual([clip("c", 0, 7), gap("g", 1), clip("d", 7, 20)]);
   });
 });
 
@@ -171,6 +237,24 @@ describe("move", () => {
     const state = sequence([clip("a", 0, 2), gap("g", 1), clip("b", 5, 10)]);
     const result = accepted(apply(state, moveOf([{ itemId: "g" }], { itemId: "a" }), "mv"));
     expect(result.items).toEqual([gap("g", 1), clip("a", 0, 2), clip("b", 5, 10)]);
+  });
+
+  it("moves a whole removed range and keeps its id", () => {
+    const state = sequence([clip("a", 0, 2), removed("r", 2, 5), clip("b", 5, 10)]);
+    const result = accepted(apply(state, moveOf([{ itemId: "r" }], null), "mv"));
+    expect(result.items).toEqual([clip("a", 0, 2), clip("b", 5, 10), removed("r", 2, 5)]);
+  });
+
+  it("moves part of a removed range to the end", () => {
+    const state = sequence([clip("a", 0, 2), removed("r", 2, 5), clip("b", 5, 10)]);
+    const result = accepted(apply(state, moveOf([{ itemId: "r", inSeconds: 2, outSeconds: 3 }], null), "mv"));
+    expect(result.items).toEqual([clip("a", 0, 2), removed("mv:1", 3, 5), clip("b", 5, 10), removed("r", 2, 3)]);
+  });
+
+  it("moves a clip before a removed range", () => {
+    const state = sequence([removed("r", 2, 5), clip("a", 0, 2)]);
+    const result = accepted(apply(state, moveOf([{ itemId: "a", inSeconds: 0, outSeconds: 2 }], { itemId: "r" }), "mv"));
+    expect(result.items).toEqual([clip("a", 0, 2), removed("r", 2, 5)]);
   });
 
   it("splits its own clip at both edges of a middle selection", () => {
@@ -215,6 +299,7 @@ describe("move", () => {
     ["a point time inside the selected range", [clip("s:c0", 0, 10)], [{ itemId: "s:c0", inSeconds: 3, outSeconds: 5 }], { itemId: "s:c0", atSeconds: 4 }],
     ["a point that does not exist", [gap("g", 1)], [{ itemId: "g" }], { itemId: "nope" }],
     ["a point time on a gap", [clip("a", 0, 2), gap("g", 1)], [{ itemId: "a", inSeconds: 0, outSeconds: 1 }], { itemId: "g", atSeconds: 0.5 }],
+    ["a point time on a removed range", [clip("a", 0, 2), removed("r", 2, 5)], [{ itemId: "a", inSeconds: 0, outSeconds: 1 }], { itemId: "r", atSeconds: 3 }],
     ["a point time at a clip edge", [clip("a", 0, 10), gap("g", 1)], [{ itemId: "g" }], { itemId: "a", atSeconds: 0 }],
     ["a target range outside its clip", [clip("s:c0", 0, 10)], [{ itemId: "s:c0", inSeconds: 5, outSeconds: 12 }], null],
     ["the same item twice", [clip("a", 0, 4)], [{ itemId: "a", inSeconds: 0, outSeconds: 1 }, { itemId: "a", inSeconds: 2, outSeconds: 3 }], null],
@@ -231,6 +316,11 @@ describe("insertGap", () => {
   it("inserts a gap before an item", () => {
     const state = sequence([clip("a", 0, 2), clip("b", 5, 10)]);
     expect(accepted(apply(state, insertOf({ itemId: "b" }, 1), "ig")).items).toEqual([clip("a", 0, 2), gap("ig:1", 1), clip("b", 5, 10)]);
+  });
+
+  it("inserts a gap before a removed range", () => {
+    const state = sequence([clip("a", 0, 2), removed("r", 2, 5)]);
+    expect(accepted(apply(state, insertOf({ itemId: "r" }, 1), "ig")).items).toEqual([clip("a", 0, 2), gap("ig:1", 1), removed("r", 2, 5)]);
   });
 
   it("splits a clip at the point and puts the gap between the parts", () => {
@@ -283,30 +373,28 @@ describe("setParagraphBreak", () => {
 });
 
 describe("item identity", () => {
-  it("numbers the new pieces of two splits in one cut in sequence order", () => {
+  it("numbers the new pieces of two cuts in one cut in sequence order", () => {
     const state = sequence([clip("a", 0, 4), clip("b", 5, 9)]);
     const targets: Target[] = [{ itemId: "a", inSeconds: 1, outSeconds: 2 }, { itemId: "b", inSeconds: 6, outSeconds: 7 }];
     expect(accepted(apply(state, cutOf(targets), "op")).items).toEqual([
       clip("a", 0, 1),
-      clip("op:1", 2, 4),
+      removed("op:1", 1, 2),
+      clip("op:2", 2, 4),
       clip("b", 5, 6),
-      clip("op:2", 7, 9),
+      removed("op:3", 6, 7),
+      clip("op:4", 7, 9),
     ]);
   });
 
   it("keeps the earlier id when a restore merges two clips", () => {
-    const state = sequence([clip("a", 0, 3), clip("b", 4, 10)]);
-    expect(accepted(apply(state, restoreOf(3, 4), "rs")).items).toEqual([clip("a", 0, 10)]);
+    const state = sequence([clip("a", 0, 3), removed("r", 3, 4), clip("b", 4, 10)]);
+    expect(accepted(apply(state, restoreOf([{ itemId: "r" }]), "rs")).items).toEqual([clip("a", 0, 10)]);
   });
 
-  it("keeps the id of the next clip when a restored part merges into it", () => {
-    const state = sequence([clip("a", 5, 10)]);
-    expect(accepted(apply(state, restoreOf(3, 5), "rs")).items).toEqual([clip("a", 3, 10)]);
-  });
-
-  it("keeps the id of the previous clip when a restored part merges into it", () => {
-    const state = sequence([clip("a", 0, 3), gap("g", 1), clip("b", 8, 10)]);
-    expect(accepted(apply(state, restoreOf(3, 5), "rs")).items).toEqual([clip("a", 0, 5), gap("g", 1), clip("b", 8, 10)]);
+  it("keeps the earlier id when a cut merges two removed ranges", () => {
+    const state = sequence([removed("r1", 0, 3), clip("a", 3, 4), removed("r2", 4, 10)]);
+    const cutState = accepted(apply(state, cutOf([{ itemId: "a", inSeconds: 3, outSeconds: 4 }]), "cut"));
+    expect(cutState.items).toEqual([removed("r1", 0, 10)]);
   });
 
   it("gives the same output when the same operation runs twice from one state", () => {
@@ -321,11 +409,11 @@ describe("item identity", () => {
 
 describe("input", () => {
   it("never changes a frozen input state", () => {
-    const state = deepFreeze(sequence([clip("a", 0, 4), gap("g", 1), clip("b", 5, 10)], [2]));
+    const state = deepFreeze(sequence([clip("a", 0, 4), removed("r", 4, 6), gap("g", 1), clip("b", 6, 10)], [2]));
     const snapshot = JSON.stringify(state);
     const operations: EditOperation[] = [
       cutOf([{ itemId: "a", inSeconds: 1, outSeconds: 2 }]),
-      restoreOf(4, 5),
+      restoreOf([{ itemId: "r" }]),
       moveOf([{ itemId: "g" }], { itemId: "b" }),
       insertOf({ itemId: "a", atSeconds: 2 }, 1),
       { kind: "setParagraphBreak", atSeconds: 3, on: true },
@@ -343,29 +431,26 @@ describe("round trip", () => {
   it("restores a cut from the middle of a clip with the same ids", () => {
     const before = base();
     const cutState = accepted(apply(before, cutOf([{ itemId: "s:c0", inSeconds: 3.2, outSeconds: 3.9 }]), "cut"));
-    expect(accepted(apply(cutState, restoreOf(3.2, 3.9), "rs"))).toEqual(before);
+    const removedId = cutState.items[1]!.id;
+    expect(accepted(apply(cutState, restoreOf([{ itemId: removedId }]), "rs"))).toEqual(before);
   });
 
   it("restores a cut after another item moves, and keeps that move", () => {
     const before = sequence([clip("s:c0", 0, 10), gap("g", 1)]);
     const cutState = accepted(apply(before, cutOf([{ itemId: "s:c0", inSeconds: 3.2, outSeconds: 3.9 }]), "cut"));
     const moved = accepted(apply(cutState, moveOf([{ itemId: "g" }], { itemId: "s:c0" }), "mv"));
-    expect(accepted(apply(moved, restoreOf(3.2, 3.9), "rs")).items).toEqual([gap("g", 1), clip("s:c0", 0, 10)]);
+    const removedId = moved.items.find((item) => item.kind === "removed")!.id;
+    expect(accepted(apply(moved, restoreOf([{ itemId: removedId }]), "rs")).items).toEqual([gap("g", 1), clip("s:c0", 0, 10)]);
   });
 });
 
 describe("review S2 findings", () => {
-  // S2-04: a duplicate source occurrence must not hide a valid bridge.
-  it("bridges through a later clip pair when an earlier pair does not bridge", () => {
-    const state = sequence([clip("a", 0, 1), clip("b", 8, 9), clip("c", 0, 1), clip("d", 2, 3)]);
-    expect(accepted(apply(state, restoreOf(1, 2), "rs")).items).toEqual([clip("a", 0, 1), clip("b", 8, 9), clip("c", 0, 3)]);
-  });
-
   // S2-05: one microsecond is a valid clip, and distinct microseconds never compare equal.
-  it("restores a one-microsecond cut to the same state", () => {
+  it("cuts and restores a one-microsecond range to the same state", () => {
     const before = createSequence("s", "src", 10);
     const cutState = accepted(apply(before, cutOf([{ itemId: "s:c0", inSeconds: 1, outSeconds: 1.000001 }]), "op"));
-    expect(accepted(apply(cutState, restoreOf(1, 1.000001), "rs"))).toEqual(before);
+    const removedId = cutState.items[1]!.id;
+    expect(accepted(apply(cutState, restoreOf([{ itemId: removedId }]), "rs"))).toEqual(before);
   });
 
   it("accepts two targets that touch at one microsecond", () => {
@@ -386,7 +471,7 @@ describe("review S2 findings", () => {
 
   it.each<[string, EditOperation]>([
     ["a cut with a NaN time", cutOf([{ itemId: "s:c0", inSeconds: NaN, outSeconds: 2 }])],
-    ["a restore with a NaN time", restoreOf(NaN, 2)],
+    ["a restore with a NaN time", restoreOf([{ itemId: "r", inSeconds: NaN, outSeconds: 2 }])],
     ["a paragraph break with a NaN time", { kind: "setParagraphBreak", atSeconds: NaN, on: true }],
     ["an insert with a NaN point time", insertOf({ itemId: "s:c0", atSeconds: NaN }, 1)],
   ])("refuses %s", (_name, op) => {
@@ -425,49 +510,5 @@ describe("review S2 findings", () => {
       { itemId: "s:c0", inSeconds: 3, outSeconds: 4 },
     ];
     expect(apply(base(), moveOf(targets, null), "mv")).toMatchObject({ ok: false, code: "invalid-operation" });
-  });
-});
-
-describe("restore with several ranges", () => {
-  it("places each range in order and numbers the new clips once, from left to right", () => {
-    const state = sequence([clip("a", 0, 1), clip("b", 5, 6)]);
-    expect(accepted(apply(state, restoreRanges([{ inSeconds: 2, outSeconds: 3 }, { inSeconds: 7, outSeconds: 8 }]), "rs")).items).toEqual([
-      clip("a", 0, 1),
-      clip("rs:1", 2, 3),
-      clip("b", 5, 6),
-      clip("rs:2", 7, 8),
-    ]);
-  });
-
-  it("joins touching ranges into one clip that keeps the earlier id", () => {
-    const state = sequence([clip("a", 0, 1), clip("b", 3, 4)]);
-    expect(accepted(apply(state, restoreRanges([{ inSeconds: 1, outSeconds: 2 }, { inSeconds: 2, outSeconds: 3 }]), "rs")).items).toEqual([
-      clip("a", 0, 4),
-    ]);
-  });
-
-  it("adds the new range and skips the range that is already held", () => {
-    const state = sequence([clip("a", 0, 5)]);
-    expect(accepted(apply(state, restoreRanges([{ inSeconds: 1, outSeconds: 2 }, { inSeconds: 6, outSeconds: 7 }]), "rs")).items).toEqual([
-      clip("a", 0, 5),
-      clip("rs:1", 6, 7),
-    ]);
-  });
-
-  it.each<[string, { inSeconds: number; outSeconds: number }[]]>([
-    ["an empty range list", []],
-    [
-      "overlapping ranges",
-      [
-        { inSeconds: 1, outSeconds: 3 },
-        { inSeconds: 2, outSeconds: 4 },
-      ],
-    ],
-    ["an empty range", [{ inSeconds: 4, outSeconds: 4 }]],
-    ["a range before the source", [{ inSeconds: -1, outSeconds: 2 }]],
-    ["a range after the source", [{ inSeconds: 5, outSeconds: 11 }]],
-    ["ranges that the sequence already holds", [{ inSeconds: 2, outSeconds: 3 }, { inSeconds: 5, outSeconds: 6 }]],
-  ])("refuses a restore of %s", (_name, ranges) => {
-    expect(apply(base(), restoreRanges(ranges), "rs")).toMatchObject({ ok: false, code: "invalid-operation" });
   });
 });

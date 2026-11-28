@@ -6,12 +6,12 @@ import type { ProjectedWord, SequenceState, SourceWord } from "./types";
  *
  * Kept words follow the clip order, each clip in source time. A word whose
  * midpoint lies in `[in, out)` of a clip is a kept occurrence with the key
- * `<wordId>@<clipId>`. A word that no clip keeps becomes one removed word
- * with the key `<wordId>@removed`, placed directly after the kept word that
- * precedes it in source time, or at the start of the view. The first word of
- * the view and, for each paragraph break, the first view occurrence of the
- * kept word with the smallest start at or after the break start a paragraph.
- * The input array is not changed.
+ * `<wordId>@<clipId>`. A word whose midpoint lies inside a removed range
+ * shows struck through at that removed range's position in the view, with the
+ * key `<wordId>@<removedId>`, in source order within the range. A word in two
+ * occurrences shows twice. The first word of the view and, for each paragraph
+ * break, the first view occurrence of the kept word with the smallest start
+ * at or after the break start a paragraph. The input array is not changed.
  */
 export function project(
   state: SequenceState,
@@ -23,7 +23,7 @@ export function project(
   const view: ProjectedWord[] = [];
 
   for (const item of state.items) {
-    if (item.kind !== "clip") continue;
+    if (item.kind !== "clip" && item.kind !== "removed") continue;
     for (const word of sorted) {
       const midpoint = (word.start + word.end) / 2;
       if (midpoint < item.inSeconds || midpoint >= item.outSeconds) continue;
@@ -33,19 +33,23 @@ export function project(
         text: word.text,
         start: roundSeconds(word.start),
         end: roundSeconds(word.end),
-        state: "kept",
+        state: item.kind === "clip" ? "kept" : "removed",
         itemId: item.id,
         paragraphStart: false,
       });
-      keptIds.add(word.id);
-      lastOccurrence.set(word.id, view.length - 1);
+      if (item.kind === "clip") {
+        keptIds.add(word.id);
+        lastOccurrence.set(word.id, view.length - 1);
+      }
     }
   }
 
   const keptInSource = collectKeptInSourceOrder(sorted, keptIds);
+  const viewedIds = new Set(view.map((entry) => entry.wordId));
   const removedAtAnchor = new Map<number, SourceWord[]>();
   for (const word of sorted) {
     if (keptIds.has(word.id)) continue;
+    if (viewedIds.has(word.id)) continue;
     const predecessor = latestBefore(keptInSource, word.start);
     const anchor = predecessor ? lastOccurrence.get(predecessor.id) ?? -1 : -1;
     const bucket = removedAtAnchor.get(anchor);
@@ -104,7 +108,7 @@ function latestBefore(kept: readonly SourceWord[], startTime: number): SourceWor
   return found;
 }
 
-/** One removed word in the view. */
+/** One removed word of a state that covers none of its ranges. */
 function removedEntry(word: SourceWord): ProjectedWord {
   return {
     key: `${word.id}@removed`,

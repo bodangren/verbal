@@ -4,7 +4,7 @@ import { ENGLISH_DURATION_SECONDS, ENGLISH_WORDS } from "./fixtures/english";
 import type { EditOperation, LogEntry } from "./types";
 
 describe("sequence history integration", () => {
-  it("folds real edits and history entries like direct effective replay", () => {
+  it("folds real edits, redoes an undo with the same item ids, and clears redo on a new edit", () => {
     const initial = createSequence("history-seq", "history-src", ENGLISH_DURATION_SECONDS);
     const log: LogEntry[] = [];
     let state = initial;
@@ -30,18 +30,30 @@ describe("sequence history integration", () => {
 
     addCut(1);
     addCut(4);
+    const beforeUndo = state;
     history("undo");
     expect(checkUndo(log)).toEqual({ ok: true, targetSeq: 1, label: 'cut "morning"' });
+    history("redo");
+    expect(state.items.map((item) => item.id)).toEqual(beforeUndo.items.map((item) => item.id));
+    expect(state).toEqual(beforeUndo);
     addCut(8);
     const redo = checkRedo(log);
     expect(redo.ok).toBe(false);
     if (!redo.ok) expect(redo.code).toBe("nothing-to-redo");
 
     const effective: { op: EditOperation; opId: string }[] = [];
+    const undone: { op: EditOperation; opId: string }[] = [];
     for (const entry of log) {
-      if (entry.op.kind === "undo") effective.pop();
-      else if (entry.op.kind === "redo") continue;
-      else effective.push({ op: entry.op, opId: entry.opId });
+      if (entry.op.kind === "undo") {
+        const removedOp = effective.pop();
+        if (removedOp) undone.push(removedOp);
+      } else if (entry.op.kind === "redo") {
+        const restoredOp = undone.pop();
+        if (restoredOp) effective.push(restoredOp);
+      } else {
+        effective.push({ op: entry.op, opId: entry.opId });
+        undone.length = 0;
+      }
     }
     let replay = initial;
     for (const entry of effective) {

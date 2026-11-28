@@ -5,10 +5,15 @@ import {
   type ProjectedWord,
   type Refusal,
   type SequenceState,
-  type SourceRange,
   type SourceWord,
   type Target,
 } from "./types";
+
+/** One second holds this many integer microseconds (spec D10). */
+const MICROSECONDS = 1_000_000;
+
+/** Rounds seconds to whole microseconds. */
+const toMicro = (seconds: number): number => Math.round(seconds * MICROSECONDS);
 
 /** A selection that the selection resolvers refuse, with code and message. */
 function refusal(message: string): Refusal {
@@ -19,12 +24,6 @@ function refusal(message: string): Refusal {
 function sortedWords(words: readonly SourceWord[]): SourceWord[] {
   return [...words].sort((a, b) => a.start - b.start);
 }
-
-/**
- * One microsecond past a word midpoint: the tightest boundary after it
- * (spec "Word boundaries for overlapping words").
- */
-const OVERLAP_MARGIN = 1e-6;
 
 /** The source position of each word id in the sorted transcript. */
 function sourceIndexById(sorted: readonly SourceWord[]): Map<string, number> {
@@ -42,12 +41,13 @@ function sourceIndexById(sorted: readonly SourceWord[]): Map<string, number> {
  * The boundary is the midpoint of the gap to the next source word. It never
  * lies more than `BOUNDARY_HANDLE_SECONDS` after the word end, and never
  * after the next word start. On equal distance the earlier position wins.
- * The result is then clamped to `(midpoint of this word, midpoint of the
- * next word]`, so a cut never keeps the selected word and never removes the
- * neighbour, even when word times overlap. When the midpoints cross, the
- * lower bound wins and the selected word is always removed. The last word
- * ends at the source duration or one handle past its end. The caller passes
- * the words sorted by start.
+ * The rule runs in whole microseconds, then clamps into `(midpoint of this
+ * word, midpoint of the next word]`, so a cut never keeps the selected word
+ * and never removes the neighbour, even when word times overlap. When no
+ * such microsecond exists (the midpoints cross or are equal), the boundary
+ * is one microsecond past the greater midpoint, so the two words cut and
+ * restore together. The last word ends at the source duration or one handle
+ * past its end. The caller passes the words sorted by start.
  */
 export function boundaryAfter(
   words: readonly SourceWord[],
@@ -61,11 +61,16 @@ export function boundaryAfter(
   const word = sorted[position] ?? first;
   const next = sorted[position + 1];
   if (!next) return roundSeconds(Math.min(durationSeconds, word.end + BOUNDARY_HANDLE_SECONDS));
-  const midpoint = (word.end + next.start) / 2;
-  const candidate = Math.min(midpoint, word.end + BOUNDARY_HANDLE_SECONDS, next.start);
-  const lower = roundSeconds((word.start + word.end) / 2 + OVERLAP_MARGIN);
-  const upper = roundSeconds((next.start + next.end) / 2);
-  return roundSeconds(Math.max(lower, Math.min(candidate, upper)));
+  const endA = toMicro(word.end);
+  const startB = toMicro(next.start);
+  const gapMid = Math.round((endA + startB) / 2);
+  const candidate = Math.min(gapMid, endA + toMicro(BOUNDARY_HANDLE_SECONDS), startB);
+  const midA2 = toMicro(word.start) + toMicro(word.end);
+  const midB2 = toMicro(next.start) + toMicro(next.end);
+  const lower = Math.floor(midA2 / 2) + 1;
+  const upper = Math.floor(midB2 / 2);
+  if (lower > upper) return (Math.floor(Math.max(midA2, midB2) / 2) + 1) / MICROSECONDS;
+  return Math.min(Math.max(candidate, lower), upper) / MICROSECONDS;
 }
 
 /**
@@ -170,9 +175,9 @@ export function resolveCut(
  * them: the first clip runs from the boundary before its selected words to
  * its clip end, the last clip runs from its clip start to the boundary
  * after its selected words, every clip between them moves whole as its full
- * range, and every gap between them moves as `{itemId}`. Refuses an empty
- * selection, an unknown or removed key, a hole, and a clip that is not in
- * the sequence.
+ * range, and every gap or removed range between them moves as `{itemId}`.
+ * Refuses an empty selection, an unknown or removed key, a hole, and a clip
+ * that is not in the sequence.
  */
 export function resolveMove(
   state: SequenceState,
@@ -244,7 +249,7 @@ export function resolveMove(
   for (let index = firstIndex; index <= lastIndex; index += 1) {
     const item = state.items[index];
     if (!item) continue;
-    if (item.kind === "gap") {
+    if (item.kind !== "clip") {
       targets.push({ itemId: item.id });
       continue;
     }
@@ -293,70 +298,82 @@ export function resolveMove(
 }
 
 /**
- * The source ranges of a restore of `wordIds` (spec "Selection"). The selected
- * words form runs that are next to each other in source order among all
- * transcript words, so no unselected word lies between two words of a run.
- * Each run gives one range from the boundary before its first word to the
- * boundary after its last, with the same rule a cut uses. Ranges come in
- * source order.
- */
-export function resolveRestore(
-  words: readonly SourceWord[],
-  wordIds: readonly string[],
-  durationSeconds: number,
-): { ranges: SourceRange[] } | Refusal {
-  if (wordIds.length === 0) return refusal("Select at least one word.");
-  const sorted = sortedWords(words);
-  const indexOfWord = sourceIndexById(sorted);
-  const indices = new Set<number>();
-  for (const wordId of wordIds) {
-    const index = indexOfWord.get(wordId);
-    if (index === undefined) return refusal("That word is not in the transcript.");
-    indices.add(index);
-  }
-  const ordered = [...indices].sort((a, b) => a - b);
-  const ranges: SourceRange[] = [];
-  let runStart = 0;
-  while (runStart < ordered.length) {
-    let runEnd = runStart;
-    while (runEnd + 1 < ordered.length && ordered[runEnd + 1] === (ordered[runEnd] ?? 0) + 1) runEnd += 1;
-    const first = ordered[runStart] ?? 0;
-    const last = ordered[runEnd] ?? 0;
-    const inSeconds = boundaryBefore(sorted, first, durationSeconds);
-    const outSeconds = boundaryAfter(sorted, last, durationSeconds);
-    if (inSeconds >= outSeconds) return refusal("The selection gives an empty range.");
-    ranges.push({ inSeconds, outSeconds });
-    runStart = runEnd + 1;
-  }
-  return { ranges };
-}
-
-/**
- * The source ranges of a restore of view keys (spec "Selection"). Every key
- * must exist in the current projection and name a removed word, so a stale
- * key and a kept key are refused by name. The ranges follow `resolveRestore`.
+ * Resolves selected removed keys of the view into restore targets (spec
+ * "Selection"). Every key must name a removed word of the current view, as
+ * `<wordId>@<removedId>`. Keys group by removed range; within one range, runs
+ * of selected words that are next to each other in source order give one
+ * target each, from the boundary before the first to the boundary after the
+ * last, clamped to the removed range. A removed word between two selected
+ * words that is not selected stays removed.
  */
 export function resolveRestoreKeys(
+  state: SequenceState,
   projection: readonly ProjectedWord[],
   words: readonly SourceWord[],
   keys: readonly string[],
-  durationSeconds: number,
-): { ranges: SourceRange[] } | Refusal {
-  if (keys.length === 0) return refusal("Select at least one word.");
+): { targets: Target[] } | Refusal {
+  if (keys.length === 0) return refusal("Select at least one removed word.");
+  const sorted = sortedWords(words);
+  const indexOfWord = sourceIndexById(sorted);
   const byKey = new Map(projection.map((entry) => [entry.key, entry]));
-  const wordIds: string[] = [];
+  const indicesByItem = new Map<string, number[]>();
   const seen = new Set<string>();
+
   for (const key of keys) {
     if (seen.has(key)) continue;
     seen.add(key);
     const entry = byKey.get(key);
     if (!entry) return refusal(`The word ${key} is not in the transcript view.`);
-    if (entry.state !== "removed") {
+    if (entry.state !== "removed" || entry.itemId === null) {
       return refusal(`The word ${key} is kept; restore only removed words.`);
     }
-    wordIds.push(entry.wordId);
+    const item = state.items.find((candidate) => candidate.id === entry.itemId);
+    if (!item || item.kind !== "removed") {
+      return refusal(`The word ${key} is kept; restore only removed words.`);
+    }
+    const sourceIndex = indexOfWord.get(entry.wordId);
+    if (sourceIndex === undefined) return refusal("That selection is not in the transcript.");
+    const bucket = indicesByItem.get(item.id);
+    if (bucket) bucket.push(sourceIndex);
+    else indicesByItem.set(item.id, [sourceIndex]);
   }
-  return resolveRestore(words, wordIds, durationSeconds);
+
+  const targets: Target[] = [];
+  const coveredItems = new Set<string>();
+  for (const item of state.items) {
+    if (item.kind !== "removed") continue;
+    const indices = indicesByItem.get(item.id);
+    if (!indices) continue;
+    coveredItems.add(item.id);
+    indices.sort((a, b) => a - b);
+    let runStart = 0;
+    while (runStart < indices.length) {
+      let runEnd = runStart;
+      while (runEnd + 1 < indices.length && indices[runEnd + 1] === (indices[runEnd] ?? 0) + 1) runEnd += 1;
+      const firstIndex = indices[runStart] ?? 0;
+      const lastIndex = indices[runEnd] ?? 0;
+      const inSeconds = roundSeconds(
+        Math.max(
+          item.inSeconds,
+          boundaryBefore(sorted, firstIndex, state.sourceDurationSeconds),
+        ),
+      );
+      const outSeconds = roundSeconds(
+        Math.min(
+          item.outSeconds,
+          boundaryAfter(sorted, lastIndex, state.sourceDurationSeconds),
+        ),
+      );
+      if (inSeconds >= outSeconds) return refusal("The selection gives an empty range.");
+      targets.push({ itemId: item.id, inSeconds, outSeconds });
+      runStart = runEnd + 1;
+    }
+  }
+
+  if (coveredItems.size !== indicesByItem.size) {
+    return refusal("That removed range is not in the sequence.");
+  }
+  return { targets };
 }
 
 /**

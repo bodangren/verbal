@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { compiledDuration, compileSequence, frameBoundaries } from "./compile";
 import type { CompiledItem, SequenceState } from "./types";
-
 function state(items: SequenceState["items"]): SequenceState {
   return {
     sequenceId: "seq",
@@ -141,6 +140,41 @@ describe("compileSequence", () => {
     });
     expect(compiled.length).toBe(40000);
     expect(compiledDuration(compiled)).toBe(0.04);
+  });
+});
+
+describe("compileSequence skips removed ranges", () => {
+  it("compiles nothing for a removed range", () => {
+    expect(
+      compileSequence(
+        state([
+          { kind: "clip", id: "a", inSeconds: 0, outSeconds: 5 },
+          { kind: "removed", id: "r", inSeconds: 5, outSeconds: 6 },
+          { kind: "clip", id: "b", inSeconds: 6, outSeconds: 9 },
+        ]),
+      ),
+    ).toEqual([
+      { kind: "video", startSeconds: 0, endSeconds: 5 },
+      { kind: "video", startSeconds: 6, endSeconds: 9 },
+    ]);
+  });
+
+  it("merges videos that touch across a skipped removed range", () => {
+    expect(
+      compileSequence(
+        state([
+          { kind: "clip", id: "a", inSeconds: 0, outSeconds: 5 },
+          { kind: "removed", id: "r", inSeconds: 8, outSeconds: 9 },
+          { kind: "clip", id: "b", inSeconds: 5, outSeconds: 10 },
+        ]),
+      ),
+    ).toEqual([{ kind: "video", startSeconds: 0, endSeconds: 10 }]);
+  });
+
+  it("returns no items for a removed-only state", () => {
+    expect(
+      compileSequence(state([{ kind: "removed", id: "r", inSeconds: 0, outSeconds: 3 }])),
+    ).toEqual([]);
   });
 });
 

@@ -4,12 +4,8 @@ import {
   type OperationRequest,
   type Point,
   type Refusal,
-  type SourceRange,
   type Target,
 } from "./types";
-
-/** Whole microseconds, the unit in which overlap is checked. */
-const toMicro = (seconds: number): number => Math.round(seconds * 1_000_000);
 
 /** An `opId` is a UUID: 8-4-4-4-12 hexadecimal digits, in any case. */
 const OP_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,27 +47,6 @@ function timeRange(record: Record<string, unknown>): Checked<{ inSeconds: number
     return refuse("inSeconds must be less than outSeconds");
   }
   return { ok: true, value: { inSeconds: inSeconds.value, outSeconds: outSeconds.value } };
-}
-
-/** Checks a non-empty list of source ranges that do not overlap. Extra keys are dropped. */
-function sourceRanges(value: unknown): Checked<SourceRange[]> {
-  if (!Array.isArray(value)) return refuse("ranges must be an array");
-  if (value.length === 0) return refuse("ranges must not be empty");
-  const result: SourceRange[] = [];
-  for (const entry of value) {
-    if (!isRecord(entry)) return refuse("each range must be an object");
-    const range = timeRange(entry);
-    if (!range.ok) return range;
-    result.push(range.value);
-  }
-  for (const [index, range] of result.entries()) {
-    const overlaps = result.some(
-      (other, otherIndex) =>
-        otherIndex !== index && toMicro(range.inSeconds) < toMicro(other.outSeconds) && toMicro(other.inSeconds) < toMicro(range.outSeconds),
-    );
-    if (overlaps) return refuse("ranges must not overlap");
-  }
-  return { ok: true, value: result };
 }
 
 function target(value: unknown): Checked<Target> {
@@ -126,9 +101,9 @@ export function validateOperation(value: unknown): { ok: true; op: Operation } |
       return { ok: true, op: { kind: "cut", targets: list.value } };
     }
     case "restore": {
-      const ranges = sourceRanges(value.ranges);
-      if (!ranges.ok) return ranges;
-      return { ok: true, op: { kind: "restore", ranges: ranges.value } };
+      const list = targets(value.targets);
+      if (!list.ok) return list;
+      return { ok: true, op: { kind: "restore", targets: list.value } };
     }
     case "move": {
       const list = targets(value.targets);

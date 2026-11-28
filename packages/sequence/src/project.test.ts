@@ -2,12 +2,19 @@ import { describe, expect, it } from "vitest";
 import { ENGLISH_DURATION_SECONDS, ENGLISH_WORDS } from "./fixtures/english";
 import { THAI_WORDS } from "./fixtures/thai";
 import { project } from "./project";
-import type { ProjectedWord, SequenceItem, SequenceState, SourceWord } from "./types";
-
+import type { Clip, ProjectedWord, Removed, SequenceItem, SequenceState, SourceWord } from "./types";
 const DURATION = ENGLISH_DURATION_SECONDS;
 
-function clip(id: string, inSeconds: number, outSeconds: number): SequenceItem {
+function clip(id: string, inSeconds: number, outSeconds: number): Clip {
   return { kind: "clip", id, inSeconds, outSeconds };
+}
+
+function removed(id: string, inSeconds: number, outSeconds: number): Removed {
+  return { kind: "removed", id, inSeconds, outSeconds };
+}
+
+function gapItem(id: string, seconds: number): SequenceItem {
+  return { kind: "gap", id, seconds };
 }
 
 function makeState(items: SequenceItem[], paragraphBreaks: number[] = []): SequenceState {
@@ -59,7 +66,7 @@ describe("project keeps clip words in sequence order", () => {
   });
 
   it("keeps a half-open clip range by word midpoint", () => {
-    const state = makeState([clip("a", 0, 6.0)]);
+    const state = makeState([clip("a", 0, 6.0), removed("r", 6.0, 12.5)]);
     const kept = view(state).filter((word) => word.state === "kept");
     expect(kept).toHaveLength(16);
     expect(kept.at(-1)?.key).toBe("w15@a");
@@ -79,33 +86,33 @@ describe("project keeps clip words in sequence order", () => {
   });
 });
 
-describe("project places removed words at their source position", () => {
-  const partial = makeState([clip("a", 0, 3), clip("b", 6, 12.5)]);
+describe("project shows removed words at their removed range", () => {
+  const marked = makeState([clip("a", 0, 3), removed("r", 3, 6), clip("b", 6, 12.5)]);
 
-  it("shows a word that no clip keeps as removed", () => {
-    const removed = view(partial).filter((word) => word.state === "removed");
-    expect(removed.map((word) => word.wordId)).toEqual([
+  it("shows a word inside a removed range as removed with the range key", () => {
+    const gone = view(marked).filter((word) => word.state === "removed");
+    expect(gone.map((word) => word.wordId)).toEqual([
       "w8", "w9", "w10", "w11", "w12", "w13", "w14", "w15",
     ]);
-    expect(removed.every((word) => word.itemId === null)).toBe(true);
-    expect(removed.every((word) => word.key === `${word.wordId}@removed`)).toBe(true);
+    expect(gone.every((word) => word.itemId === "r")).toBe(true);
+    expect(gone.every((word) => word.key === `${word.wordId}@r`)).toBe(true);
   });
 
-  it("places removed words directly after the kept word that precedes them", () => {
-    const result = view(partial);
+  it("places removed words at the removed range position in sequence order", () => {
+    const result = view(marked);
     expect(result.map((word) => word.key)).toEqual([
       "w0@a", "w1@a", "w2@a", "w3@a", "w4@a", "w5@a", "w6@a", "w7@a",
-      "w8@removed", "w9@removed", "w10@removed", "w11@removed",
-      "w12@removed", "w13@removed", "w14@removed", "w15@removed",
+      "w8@r", "w9@r", "w10@r", "w11@r",
+      "w12@r", "w13@r", "w14@r", "w15@r",
       "w16@b", "w17@b", "w18@b", "w19@b", "w20@b", "w21@b", "w22@b",
       "w23@b", "w24@b", "w25@b", "w26@b", "w27@b", "w28@b", "w29@b",
     ]);
     expect(result[7]?.key).toBe("w7@a");
-    expect(result[8]?.key).toBe("w8@removed");
+    expect(result[8]?.key).toBe("w8@r");
   });
 
-  it("places removed words at the start when no kept word precedes them", () => {
-    const state = makeState([clip("b", 6, 12.5)]);
+  it("places removed words at the start when the sequence starts with them", () => {
+    const state = makeState([removed("r", 0, 6), clip("b", 6, 12.5)]);
     const result = view(state);
     expect(result.slice(0, 16).every((word) => word.state === "removed")).toBe(true);
     expect(result.slice(0, 16).map((word) => word.wordId)).toEqual(
@@ -115,8 +122,8 @@ describe("project places removed words at their source position", () => {
     expect(result[0]?.paragraphStart).toBe(true);
   });
 
-  it("places removed words after the last occurrence of their predecessor", () => {
-    const state = makeState([clip("a", 0, 3), clip("c", 0, 3), clip("d", 6, 12.5)]);
+  it("shows each occurrence separately for a repeated range", () => {
+    const state = makeState([clip("a", 0, 3), clip("c", 0, 3), removed("r", 3, 6), clip("d", 6, 12.5)]);
     const result = view(state);
     expect(result).toHaveLength(38);
     expect(result.slice(0, 8).map((word) => word.key)).toEqual(
@@ -127,44 +134,52 @@ describe("project places removed words at their source position", () => {
     );
     expect(result[15]?.key).toBe("w7@c");
     expect(result.slice(16, 24).map((word) => word.key)).toEqual(
-      ENGLISH_WORDS.slice(8, 16).map((word) => `${word.id}@removed`),
+      ENGLISH_WORDS.slice(8, 16).map((word) => `${word.id}@r`),
     );
     expect(result.slice(24).map((word) => word.key)).toEqual(
       ENGLISH_WORDS.slice(16).map((word) => `${word.id}@d`),
     );
   });
 
-  it("gives a removed word no paragraph start unless it is first in the view", () => {
-    const state = makeState([clip("a", 0, 3), clip("b", 6, 12.5)], [3.0]);
+  it("skips gaps and keeps the order of clips and removed ranges", () => {
+    const state = makeState([clip("a", 0, 3), gapItem("g", 1), removed("r", 3, 6), clip("b", 6, 12.5)]);
     const result = view(state);
-    const marked = result.filter((word) => word.paragraphStart).map((word) => word.key);
-    expect(marked).toEqual(["w0@a", "w16@b"]);
+    expect(result[7]?.key).toBe("w7@a");
+    expect(result[8]?.key).toBe("w8@r");
+    expect(result[16]?.key).toBe("w16@b");
+  });
+
+  it("gives a removed word no paragraph start unless it is first in the view", () => {
+    const state = makeState([clip("a", 0, 3), removed("r", 3, 6), clip("b", 6, 12.5)], [3.0]);
+    const result = view(state);
+    const markedKeys = result.filter((word) => word.paragraphStart).map((word) => word.key);
+    expect(markedKeys).toEqual(["w0@a", "w16@b"]);
   });
 });
 
 describe("project marks paragraph starts", () => {
   it("marks the first kept word at or after each break", () => {
     const state = makeState([clip("a", 0, 12.5)], [6.1, 8.5]);
-    const marked = view(state)
+    const markedKeys = view(state)
       .filter((word) => word.paragraphStart)
       .map((word) => word.key);
-    expect(marked).toEqual(["w0@a", "w16@a", "w22@a"]);
+    expect(markedKeys).toEqual(["w0@a", "w16@a", "w22@a"]);
   });
 
   it("marks at most one word for each break", () => {
     const state = makeState([clip("a", 0, 12.5)], [6.1, 6.2]);
-    const marked = view(state)
+    const markedKeys = view(state)
       .filter((word) => word.paragraphStart)
       .map((word) => word.key);
-    expect(marked).toEqual(["w0@a", "w16@a"]);
+    expect(markedKeys).toEqual(["w0@a", "w16@a"]);
   });
 
   it("marks a word whose start equals the break", () => {
     const state = makeState([clip("a", 0, 12.5)], [6.4]);
-    const marked = view(state)
+    const markedKeys = view(state)
       .filter((word) => word.paragraphStart)
       .map((word) => word.key);
-    expect(marked).toEqual(["w0@a", "w16@a"]);
+    expect(markedKeys).toEqual(["w0@a", "w16@a"]);
   });
 
   it("keeps the break mark on its source word after a move", () => {
@@ -192,8 +207,8 @@ describe("project follows the same rules for Thai words", () => {
     expect(result.slice(1).every((word) => !word.paragraphStart)).toBe(true);
   });
 
-  it("places Thai removed words after their predecessor", () => {
-    const state = makeState([clip("a", 0, 4), clip("b", 5, 12)]);
+  it("places Thai removed words at their removed range", () => {
+    const state = makeState([clip("a", 0, 4), removed("r", 4, 5), clip("b", 5, 12)]);
     const result = view(state, THAI_WORDS);
     expect(result.map((word) => word.wordId)).toEqual([
       "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7",
@@ -203,7 +218,7 @@ describe("project follows the same rules for Thai words", () => {
       "w24", "w25", "w26", "w27", "w28", "w29",
     ]);
     expect(result[13]?.key).toBe("w13@a");
-    expect(result.slice(14, 17).every((word) => word.state === "removed")).toBe(true);
+    expect(result.slice(14, 17).every((word) => word.state === "removed" && word.itemId === "r")).toBe(true);
     expect(result[17]?.key).toBe("w17@b");
   });
 });

@@ -9,6 +9,7 @@ import {
   THAI_OVERLAP_WORDS,
   THAI_WORDS,
 } from "./fixtures/thai";
+import { apply } from "./apply";
 import { project } from "./project";
 import {
   boundaryAfter,
@@ -16,12 +17,13 @@ import {
   gapPointAfterWord,
   resolveCut,
   resolveMove,
-  resolveRestore,
   resolveRestoreKeys,
 } from "./select";
 import type {
+  Clip,
   Point,
   Refusal,
+  Removed,
   SequenceItem,
   SequenceState,
   SourceWord,
@@ -30,8 +32,12 @@ import type {
 
 const DURATION = ENGLISH_DURATION_SECONDS;
 
-function clip(id: string, inSeconds: number, outSeconds: number): SequenceItem {
+function clip(id: string, inSeconds: number, outSeconds: number): Clip {
   return { kind: "clip", id, inSeconds, outSeconds };
+}
+
+function removed(id: string, inSeconds: number, outSeconds: number): Removed {
+  return { kind: "removed", id, inSeconds, outSeconds };
 }
 
 function gapItem(id: string, seconds: number): SequenceItem {
@@ -55,15 +61,6 @@ function expectRefusal(result: unknown): void {
 function asTargets(result: Target[] | Refusal): Target[] {
   if (Array.isArray(result)) return result;
   throw new Error(`expected targets, got ${result.code}: ${result.message}`);
-}
-
-type Range = { inSeconds: number; outSeconds: number };
-
-/** The one range of a restore that resolved to a single run. */
-function asRange(result: { ranges: Range[] } | Refusal): Range {
-  if ("ok" in result) throw new Error(`expected a range, got ${result.code}: ${result.message}`);
-  expect(result.ranges).toHaveLength(1);
-  return result.ranges[0]!;
 }
 
 const NEIGHBOURS: SourceWord[] = [
@@ -146,7 +143,49 @@ describe("boundaryBefore walks back to the previous word", () => {
   });
 });
 
-describe("word boundaries for overlapping words", () => {
+describe("word boundaries for overlapping words (S2-03)", () => {
+  it("clamps the boundary into (midpoint, next midpoint] in whole microseconds", () => {
+    const words: SourceWord[] = [
+      { id: "a", text: "one", start: 1, end: 1.000001 },
+      { id: "b", text: "two", start: 1.000001, end: 1.000002 },
+    ];
+    expect(boundaryAfter(words, 0, 10)).toBe(1.000001);
+  });
+
+  it("uses one microsecond past the floored maximum when midpoints cross", () => {
+    const words: SourceWord[] = [
+      { id: "a", text: "one", start: 1, end: 2 },
+      { id: "b", text: "two", start: 1.2, end: 1.7 },
+    ];
+    expect(boundaryAfter(words, 0, 10)).toBe(1.500001);
+  });
+
+  it("uses one microsecond past the midpoint when midpoints are equal", () => {
+    const words: SourceWord[] = [
+      { id: "a", text: "one", start: 1, end: 2 },
+      { id: "b", text: "two", start: 1, end: 2 },
+    ];
+    expect(boundaryAfter(words, 0, 10)).toBe(1.500001);
+  });
+
+  it("cuts and restores crossed words together", () => {
+    const words: SourceWord[] = [
+      { id: "a", text: "one", start: 1, end: 2 },
+      { id: "b", text: "two", start: 1.2, end: 1.7 },
+    ];
+    const state = makeState([clip("a", 0.95, 12.5)]);
+    const view = project(state, words);
+    const target = asTargets(resolveCut(state, view, words, ["a@a"]))[0];
+    expect(target).toEqual({ itemId: "a", inSeconds: 0.95, outSeconds: 1.500001 });
+    const cut = apply(state, { kind: "cut", targets: [target!] }, "cut");
+    if (!cut.ok) throw new Error(cut.message);
+    const removedId = cut.state.items.find((item) => item.kind === "removed")!.id;
+    const after = project(cut.state, words);
+    expect(after.filter((word) => word.state === "removed").map((word) => word.wordId)).toEqual(["a", "b"]);
+    const restore = resolveRestoreKeys(cut.state, after, words, [`a@${removedId}`, `b@${removedId}`]);
+    expect("targets" in restore).toBe(true);
+  });
+
   it("places the English boundary after the first midpoint", () => {
     const boundary = boundaryAfter(ENGLISH_OVERLAP_WORDS, 0, ENGLISH_DURATION_SECONDS);
     expect(boundary).toBeGreaterThan(1.5);
@@ -159,7 +198,7 @@ describe("word boundaries for overlapping words", () => {
     const view = project(state, ENGLISH_OVERLAP_WORDS);
     const target = asTargets(resolveCut(state, view, ENGLISH_OVERLAP_WORDS, ["o0@a"]))[0];
     expect(target).toEqual({ itemId: "a", inSeconds: 0.95, outSeconds: 1.500001 });
-    const after = makeState([clip("a", 0, 0.95), clip("b", 1.500001, 12.5)]);
+    const after = makeState([clip("a", 0, 0.95), removed("r", 0.95, 1.500001), clip("b", 1.500001, 12.5)]);
     const afterView = project(after, ENGLISH_OVERLAP_WORDS);
     expect(afterView.find((word) => word.wordId === "o0")?.state).toBe("removed");
     expect(afterView.find((word) => word.wordId === "o1")?.state).toBe("kept");
@@ -171,7 +210,7 @@ describe("word boundaries for overlapping words", () => {
     const view = project(state, ENGLISH_OVERLAP_WORDS);
     const target = asTargets(resolveCut(state, view, ENGLISH_OVERLAP_WORDS, ["o1@a"]))[0];
     expect(target).toEqual({ itemId: "a", inSeconds: 1.500001, outSeconds: 2.35 });
-    const after = makeState([clip("a", 0, 1.500001), clip("b", 2.35, 12.5)]);
+    const after = makeState([clip("a", 0, 1.500001), removed("r", 1.500001, 2.35), clip("b", 2.35, 12.5)]);
     const afterView = project(after, ENGLISH_OVERLAP_WORDS);
     expect(afterView.find((word) => word.wordId === "o0")?.state).toBe("kept");
     expect(afterView.find((word) => word.wordId === "o1")?.state).toBe("removed");
@@ -190,7 +229,7 @@ describe("word boundaries for overlapping words", () => {
     const view = project(state, THAI_OVERLAP_WORDS);
     const target = asTargets(resolveCut(state, view, THAI_OVERLAP_WORDS, ["o0@a"]))[0];
     expect(target).toEqual({ itemId: "a", inSeconds: 0.95, outSeconds: 1.500001 });
-    const after = makeState([clip("a", 0, 0.95), clip("b", 1.500001, 12)]);
+    const after = makeState([clip("a", 0, 0.95), removed("r", 0.95, 1.500001), clip("b", 1.500001, 12)]);
     const afterView = project(after, THAI_OVERLAP_WORDS);
     expect(afterView.find((word) => word.wordId === "o0")?.state).toBe("removed");
     expect(afterView.find((word) => word.wordId === "o1")?.state).toBe("kept");
@@ -202,7 +241,7 @@ describe("word boundaries for overlapping words", () => {
     const view = project(state, THAI_OVERLAP_WORDS);
     const target = asTargets(resolveCut(state, view, THAI_OVERLAP_WORDS, ["o1@a"]))[0];
     expect(target).toEqual({ itemId: "a", inSeconds: 1.500001, outSeconds: 2.35 });
-    const after = makeState([clip("a", 0, 1.500001), clip("b", 2.35, 12)]);
+    const after = makeState([clip("a", 0, 1.500001), removed("r", 1.500001, 2.35), clip("b", 2.35, 12)]);
     const afterView = project(after, THAI_OVERLAP_WORDS);
     expect(afterView.find((word) => word.wordId === "o0")?.state).toBe("kept");
     expect(afterView.find((word) => word.wordId === "o1")?.state).toBe("removed");
@@ -223,9 +262,10 @@ describe("resolveCut turns kept keys into clip targets", () => {
   });
 
   it("refuses a removed key", () => {
-    const partial = makeState([clip("a", 0, 3)]);
-    const partialView = project(partial, ENGLISH_WORDS);
-    expectRefusal(resolveCut(partial, partialView, ENGLISH_WORDS, ["w8@removed"]));
+    const marked = makeState([clip("a", 0, 3), removed("r", 3, 12.5)]);
+    const markedView = project(marked, ENGLISH_WORDS);
+    const removedKey = markedView.find((word) => word.state === "removed")!.key;
+    expectRefusal(resolveCut(marked, markedView, ENGLISH_WORDS, [removedKey]));
   });
 
   it("cuts one word between its source neighbours", () => {
@@ -315,10 +355,11 @@ describe("resolveMove builds one contiguous span", () => {
   });
 
   it("moves across removed words with no kept hole", () => {
-    const state = makeState([clip("a", 0, 3), clip("b", 6, 12.5)]);
+    const state = makeState([clip("a", 0, 3), removed("r", 3, 6), clip("b", 6, 12.5)]);
     const view = project(state, ENGLISH_WORDS);
     expect(asTargets(resolveMove(state, view, ENGLISH_WORDS, ["w7@a", "w16@b"]))).toEqual([
       { itemId: "a", inSeconds: 2.67, outSeconds: 3 },
+      { itemId: "r" },
       { itemId: "b", inSeconds: 6, outSeconds: 6.6 },
     ]);
   });
@@ -357,6 +398,22 @@ describe("resolveMove builds one contiguous span", () => {
     ]);
   });
 
+  it("moves a whole removed range between the selected words", () => {
+    const state = makeState([clip("a", 0, 1), removed("r", 1, 2), clip("b", 2, 3)]);
+    const words: SourceWord[] = [
+      { id: "x", text: "one", start: 0.05, end: 0.95 },
+      { id: "z", text: "gone", start: 1.05, end: 1.95 },
+      { id: "y", text: "two", start: 2.05, end: 2.95 },
+    ];
+    const view = project(state, words);
+    expect(view.find((word) => word.wordId === "z")?.state).toBe("removed");
+    expect(asTargets(resolveMove(state, view, words, ["x@a", "y@b"]))).toEqual([
+      { itemId: "a", inSeconds: 0, outSeconds: 1 },
+      { itemId: "r" },
+      { itemId: "b", inSeconds: 2, outSeconds: 3 },
+    ]);
+  });
+
   it("extends the first clip of a move to its end", () => {
     const state = makeState([clip("a", 0, 5), clip("b", 5, 10)]);
     const words: SourceWord[] = [
@@ -371,99 +428,112 @@ describe("resolveMove builds one contiguous span", () => {
   });
 });
 
-describe("resolveRestore uses the same source range as a cut", () => {
-  const whole = makeState([clip("a", 0, 12.5)]);
-  const wholeView = project(whole, ENGLISH_WORDS);
+describe("resolveRestoreKeys turns removed keys into restore targets", () => {
+  /** Cuts words from one clip and returns the state, the removed id and the view. */
+  function cutWords(keys: readonly string[]) {
+    const state = makeState([clip("a", 0, 12.5)]);
+    const targets = asTargets(resolveCut(state, project(state, ENGLISH_WORDS), ENGLISH_WORDS, keys));
+    const cut = apply(state, { kind: "cut", targets }, "cut");
+    if (!cut.ok) throw new Error(cut.message);
+    return cut.state;
+  }
 
-  it("gives the same range for English words", () => {
-    const target = asTargets(
-      resolveCut(whole, wholeView, ENGLISH_WORDS, ["w7@a", "w8@a"]),
-    )[0];
-    const range = asRange(
-      resolveRestore(ENGLISH_WORDS, ["w7", "w8"], ENGLISH_DURATION_SECONDS),
-    );
-    expect(target).toEqual({ itemId: "a", ...range });
-    expect(range).toEqual({ inSeconds: 2.67, outSeconds: 3.29 });
-  });
-
-  it("orders the selection in source time", () => {
-    const range = asRange(resolveRestore(ENGLISH_WORDS, ["w8", "w7"], ENGLISH_DURATION_SECONDS));
-    expect(range).toEqual({ inSeconds: 2.67, outSeconds: 3.29 });
-  });
-
-  it("gives the same range for Thai words", () => {
-    const thaiState = makeState([clip("a", 0, 12)]);
-    const thaiView = project(thaiState, THAI_WORDS);
-    const target = asTargets(resolveCut(thaiState, thaiView, THAI_WORDS, ["w5@a", "w6@a"]))[0];
-    const range = asRange(resolveRestore(THAI_WORDS, ["w6", "w5"], THAI_DURATION_SECONDS));
-    expect(target).toEqual({ itemId: "a", ...range });
-    expect(range).toEqual({ inSeconds: 1.48, outSeconds: 1.8 });
-  });
-
-  it("caps a wide Thai gap at the word handles", () => {
-    expect(asRange(resolveRestore(THAI_WORDS, ["w19"], THAI_DURATION_SECONDS))).toEqual({
-      inSeconds: 5.89,
-      outSeconds: 6.21,
+  it("gives the same range as the cut for removed keys", () => {
+    const state = cutWords(["w7@a", "w8@a"]);
+    const view = project(state, ENGLISH_WORDS);
+    const removedId = view.find((word) => word.state === "removed")!.itemId!;
+    const keys = view.filter((word) => word.state === "removed").map((word) => word.key);
+    expect(keys).toEqual([`w7@${removedId}`, `w8@${removedId}`]);
+    expect(resolveRestoreKeys(state, view, ENGLISH_WORDS, keys)).toEqual({
+      targets: [{ itemId: removedId, inSeconds: 2.67, outSeconds: 3.29 }],
     });
   });
 
-  it("refuses an empty selection", () => {
-    expectRefusal(resolveRestore(ENGLISH_WORDS, [], ENGLISH_DURATION_SECONDS));
+  it("orders the selection in source time", () => {
+    const state = cutWords(["w7@a", "w8@a"]);
+    const view = project(state, ENGLISH_WORDS);
+    const removedId = view.find((word) => word.state === "removed")!.itemId!;
+    expect(resolveRestoreKeys(state, view, ENGLISH_WORDS, [`w8@${removedId}`, `w7@${removedId}`])).toEqual({
+      targets: [{ itemId: removedId, inSeconds: 2.67, outSeconds: 3.29 }],
+    });
   });
 
-  it("refuses an unknown word id", () => {
-    expectRefusal(resolveRestore(ENGLISH_WORDS, ["w7", "zz"], ENGLISH_DURATION_SECONDS));
+  it("gives the same range for Thai words", () => {
+    const thai = makeState([clip("a", 0, 12)]);
+    const targets = asTargets(resolveCut(thai, project(thai, THAI_WORDS), THAI_WORDS, ["w5@a", "w6@a"]));
+    const cut = apply(thai, { kind: "cut", targets }, "cut");
+    if (!cut.ok) throw new Error(cut.message);
+    const view = project(cut.state, THAI_WORDS);
+    const removedId = view.find((word) => word.state === "removed")!.itemId!;
+    const keys = view.filter((word) => word.state === "removed").map((word) => word.key);
+    expect(resolveRestoreKeys(cut.state, view, THAI_WORDS, keys)).toEqual({
+      targets: [{ itemId: removedId, inSeconds: 1.48, outSeconds: 1.8 }],
+    });
   });
 
-  it("gives one range per run, so an unselected word between two words stays removed", () => {
-    const result = resolveRestore(ENGLISH_WORDS, ["w7", "w9"], ENGLISH_DURATION_SECONDS);
-    expect(result).toEqual({
-      ranges: [
-        asRange(resolveRestore(ENGLISH_WORDS, ["w7"], ENGLISH_DURATION_SECONDS)),
-        asRange(resolveRestore(ENGLISH_WORDS, ["w9"], ENGLISH_DURATION_SECONDS)),
+  it("gives one target per run, so an unselected word between two words stays removed", () => {
+    const state = cutWords(["w7@a", "w8@a", "w9@a"]);
+    const view = project(state, ENGLISH_WORDS);
+    const removedId = view.find((word) => word.state === "removed")!.itemId!;
+    expect(resolveRestoreKeys(state, view, ENGLISH_WORDS, [`w7@${removedId}`, `w9@${removedId}`])).toEqual({
+      targets: [
+        { itemId: removedId, inSeconds: 2.67, outSeconds: 3.03 },
+        { itemId: removedId, inSeconds: 3.29, outSeconds: 3.61 },
       ],
     });
   });
 
-  it("gives one range for a run of neighbours in source order", () => {
-    const result = resolveRestore(ENGLISH_WORDS, ["w7", "w8", "w9"], ENGLISH_DURATION_SECONDS);
-    const first = asRange(resolveRestore(ENGLISH_WORDS, ["w7"], ENGLISH_DURATION_SECONDS));
-    const last = asRange(resolveRestore(ENGLISH_WORDS, ["w9"], ENGLISH_DURATION_SECONDS));
-    expect(result).toEqual({ ranges: [{ inSeconds: first.inSeconds, outSeconds: last.outSeconds }] });
+  it("clamps the target to the removed range", () => {
+    const state = makeState([clip("a", 0, 2.8), removed("r", 2.8, 3.5), clip("b", 3.5, 12.5)]);
+    const view = project(state, ENGLISH_WORDS);
+    const keys = view.filter((word) => word.wordId === "w7" || word.wordId === "w8").map((word) => word.key);
+    expect(keys).toEqual(["w7@r", "w8@r"]);
+    expect(resolveRestoreKeys(state, view, ENGLISH_WORDS, keys)).toEqual({
+      targets: [{ itemId: "r", inSeconds: 2.8, outSeconds: 3.29 }],
+    });
   });
-});
 
-describe("resolveRestoreKeys reads removed keys from the view", () => {
-  const partial = makeState([clip("a", 0, 3)]);
-  const partialView = project(partial, ENGLISH_WORDS);
+  it("groups the targets by removed range", () => {
+    const state = cutWords(["w7@a", "w9@a"]);
+    const view = project(state, ENGLISH_WORDS);
+    const ids = [...new Set(view.filter((word) => word.state === "removed").map((word) => word.itemId))];
+    expect(ids).toHaveLength(2);
+    const keys = view.filter((word) => word.state === "removed").map((word) => word.key);
+    const result = resolveRestoreKeys(state, view, ENGLISH_WORDS, keys);
+    if (!("targets" in result)) throw new Error(result.message);
+    expect(result.targets).toHaveLength(2);
+    expect(new Set(result.targets.map((target) => target.itemId))).toEqual(new Set(ids));
+  });
 
-  it("gives the same range as resolveRestore for removed keys", () => {
-    const range = asRange(
-      resolveRestoreKeys(
-        partialView,
-        ENGLISH_WORDS,
-        ["w9@removed", "w8@removed"],
-        ENGLISH_DURATION_SECONDS,
-      ),
-    );
-    expect(range).toEqual({ inSeconds: 3.03, outSeconds: 3.61 });
-    expect(range).toEqual(asRange(resolveRestore(ENGLISH_WORDS, ["w8", "w9"], ENGLISH_DURATION_SECONDS)));
+  it("refuses an empty selection", () => {
+    const state = makeState([clip("a", 0, 12.5)]);
+    expectRefusal(resolveRestoreKeys(state, project(state, ENGLISH_WORDS), ENGLISH_WORDS, []));
   });
 
   it("refuses a stale key by name", () => {
-    const result = resolveRestoreKeys([], ENGLISH_WORDS, ["w8@removed"], ENGLISH_DURATION_SECONDS);
+    const state = makeState([clip("a", 0, 12.5)]);
+    const result = resolveRestoreKeys(state, project(state, ENGLISH_WORDS), ENGLISH_WORDS, ["w8@r"]);
     expectRefusal(result);
-    expect(result).toMatchObject({ message: expect.stringContaining("w8@removed") });
+    expect(result).toMatchObject({ message: expect.stringContaining("w8@r") });
   });
 
   it("refuses a kept key by name", () => {
-    const result = resolveRestoreKeys(partialView, ENGLISH_WORDS, ["w7@a"], ENGLISH_DURATION_SECONDS);
+    const state = makeState([clip("a", 0, 12.5)]);
+    const result = resolveRestoreKeys(state, project(state, ENGLISH_WORDS), ENGLISH_WORDS, ["w7@a"]);
     expectRefusal(result);
     expect(result).toMatchObject({ message: expect.stringContaining("w7@a") });
   });
 
-  it("refuses an empty selection", () => {
-    expectRefusal(resolveRestoreKeys(partialView, ENGLISH_WORDS, [], ENGLISH_DURATION_SECONDS));
+  it("refuses a key whose range now plays again", () => {
+    const state = cutWords(["w7@a"]);
+    const view = project(state, ENGLISH_WORDS);
+    const removedId = view.find((word) => word.state === "removed")!.itemId!;
+    const restored = apply(state, { kind: "restore", targets: [{ itemId: removedId }] }, "rs");
+    if (!restored.ok) throw new Error(restored.message);
+    const staleView = project(restored.state, ENGLISH_WORDS);
+    expect(staleView.find((word) => word.wordId === "w7")?.state).toBe("kept");
+    const result = resolveRestoreKeys(restored.state, view, ENGLISH_WORDS, [`w7@${removedId}`]);
+    expectRefusal(result);
   });
 });
 
@@ -505,8 +575,9 @@ describe("gapPointAfterWord finds the point after a kept word", () => {
   });
 
   it("refuses a removed key", () => {
-    const partial = makeState([clip("a", 0, 3)]);
-    const view = project(partial, ENGLISH_WORDS);
-    expectRefusal(gapPointAfterWord(partial, view, "w8@removed"));
+    const marked = makeState([clip("a", 0, 3), removed("r", 3, 12.5)]);
+    const view = project(marked, ENGLISH_WORDS);
+    const removedKey = view.find((word) => word.state === "removed")!.key;
+    expectRefusal(gapPointAfterWord(marked, view, removedKey));
   });
 });

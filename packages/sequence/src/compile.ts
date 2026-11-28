@@ -20,16 +20,21 @@ function itemMicroseconds(item: CompiledItem): number {
  * Compiles a sequence state into the ordered export timeline.
  *
  * Each clip becomes a video item with its source range; each gap becomes a
- * silence item. The output infers nothing from word times. Two consecutive
- * video items merge when the second starts where the first ends; consecutive
- * silences merge into one. All compares and sums run in whole microseconds,
- * so two distinct microsecond values never touch. Only zero-length items
- * (zero after rounding) drop out; a 1 µs clip is valid.
+ * silence item; each removed range compiles to nothing. The output infers
+ * nothing from word times. Two consecutive video items merge when the second
+ * starts where the first ends, even across a skipped removed range, when the
+ * two clips' source ranges touch. Consecutive silences merge into one. All
+ * compares and sums run in whole microseconds, so two distinct microsecond
+ * values never touch. Only zero-length items (zero after rounding) drop out;
+ * a 1 µs clip is valid.
  */
 export function compileSequence(state: SequenceState): CompiledItem[] {
   const items: CompiledItem[] = [];
   let lastEndUs = 0;
   for (const entry of state.items) {
+    if (entry.kind === "removed") {
+      continue;
+    }
     if (entry.kind === "clip") {
       const startUs = toMicroseconds(entry.inSeconds);
       const endUs = toMicroseconds(entry.outSeconds);
