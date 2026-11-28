@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, promises as fsPromises, rmSync, type Stats } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  promises as fsPromises,
+  rmSync,
+  statSync,
+  type Stats,
+} from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
@@ -25,7 +32,15 @@ import type { TranscriptDocument } from "./transcript";
 export const PROJECT_DB_FILE = "project.db";
 
 /** The database schema version written by this build. */
-export const PROJECT_DB_VERSION = 1;
+export const PROJECT_DB_VERSION = 2;
+
+/** The message for a project.db this build cannot read (spec "Database schema"). */
+export const UNSUPPORTED_VERSION_MESSAGE =
+  "This project database was made by a different build of Verbal and cannot be opened.";
+
+/** The message shown when project.db is damaged or is not a database. */
+export const UNREADABLE_DATABASE_MESSAGE =
+  "This project database is damaged and cannot be opened.";
 
 /** The message shown for a folder that holds an old project.json project. */
 export const OLD_PROJECT_MESSAGE =
@@ -278,8 +293,16 @@ function removeDatabaseFiles(file: string): void {
   rmSync(`${file}-shm`, { force: true });
 }
 
-/** True when the file is a SQLite database with no schema version: the mark of a half-made create. */
+/**
+ * True when the file can only be a half-made create: a zero-byte file, or a
+ * SQLite database with no table in `sqlite_master`. Anything else — another
+ * program's database with tables and data, a damaged file, a project of
+ * another build — is refused by `create` and never deleted.
+ */
 function isHalfMadeDatabase(file: string): boolean {
+  if (statSync(file).size === 0) {
+    return true;
+  }
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(file);
@@ -287,7 +310,12 @@ function isHalfMadeDatabase(file: string): boolean {
     return false;
   }
   try {
-    return readUserVersion(db) === 0;
+    const row = db
+      .prepare("SELECT COUNT(*) AS tables FROM sqlite_master WHERE type = 'table'")
+      .get();
+    return row !== undefined && readNumber(row, "tables") === 0;
+  } catch {
+    return false;
   } finally {
     db.close();
   }
@@ -315,8 +343,8 @@ export class ProjectDb {
     const paths = projectPaths(root);
     const file = path.join(root, PROJECT_DB_FILE);
     if (existsSync(file) || existsSync(paths.project)) {
-      // A database without a schema version is the half-made result of a
-      // crashed create: remove it and try again. Anything else is a project.
+      // Only a half-made create is removed: a zero-byte file or a database
+      // with no tables. Anything else is never deleted (spec "Database schema").
       const halfMade = existsSync(file) && !existsSync(paths.project) && isHalfMadeDatabase(file);
       if (!halfMade) {
         throw new ProjectError("already-exists", `a project already exists at ${root}`);
@@ -366,25 +394,24 @@ export class ProjectDb {
       throw new ProjectError("not-found", `no project at ${root}`);
     }
 
-    const db = new DatabaseSync(file);
+    let db: DatabaseSync;
+    try {
+      db = new DatabaseSync(file);
+    } catch {
+      throw new ProjectError("invalid-document", UNREADABLE_DATABASE_MESSAGE);
+    }
     try {
       configure(db);
       const version = readUserVersion(db);
-      if (version > PROJECT_DB_VERSION) {
-        throw new ProjectError(
-          "invalid-document",
-          `project.db version ${version} is newer than supported version ${PROJECT_DB_VERSION}`,
-        );
-      }
-      if (version < PROJECT_DB_VERSION) {
-        throw new ProjectError(
-          "invalid-document",
-          `project.db version ${version} is not supported`,
-        );
+      if (version !== PROJECT_DB_VERSION) {
+        throw new ProjectError("invalid-document", UNSUPPORTED_VERSION_MESSAGE);
       }
     } catch (error) {
       db.close();
-      throw error;
+      // A file that is not a database fails inside SQLite; name it plainly
+      // instead of passing the raw driver error to the API.
+      if (error instanceof ProjectError) throw error;
+      throw new ProjectError("invalid-document", UNREADABLE_DATABASE_MESSAGE);
     }
 
     return new ProjectDb(db);

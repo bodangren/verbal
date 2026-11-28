@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -192,9 +192,9 @@ describe("createProject", () => {
     expect(existsSync(path.join(root, "project.db"))).toBe(false);
   });
 
-  it("re-creates a database that a crashed create left without a version", async () => {
+  it("re-creates over a database without tables (a crashed create)", async () => {
     const root = path.join(tempRoot(), "demo");
-    ProjectDb.create(root, { name: "Stuck" }).close();
+    mkdirSync(root, { recursive: true });
     const raw = new DatabaseSync(path.join(root, "project.db"));
     raw.exec("PRAGMA user_version = 0");
     raw.close();
@@ -208,6 +208,76 @@ describe("createProject", () => {
       expect(db.project()).toMatchObject({ id: "p-2", name: "Fresh" });
     } finally {
       db.close();
+    }
+  });
+
+  it("refuses a folder whose project.db belongs to another program", async () => {
+    const root = path.join(tempRoot(), "demo");
+    mkdirSync(root, { recursive: true });
+    const file = path.join(root, "project.db");
+    const foreign = new DatabaseSync(file);
+    foreign.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
+    foreign.prepare("INSERT INTO notes (body) VALUES (?)").run("my only copy of this text");
+    foreign.close();
+    const before = readFileSync(file);
+
+    await expect(
+      createProject(nodeFileSystem, root, { name: "Fresh" }),
+    ).rejects.toMatchObject({ code: "already-exists" });
+
+    expect(readFileSync(file).equals(before)).toBe(true);
+    const check = new DatabaseSync(file);
+    try {
+      expect(check.prepare("SELECT body FROM notes").get()).toMatchObject({
+        body: "my only copy of this text",
+      });
+    } finally {
+      check.close();
+    }
+  });
+
+  it("refuses a project.db that is not a database and keeps its bytes", async () => {
+    const root = path.join(tempRoot(), "demo");
+    mkdirSync(root, { recursive: true });
+    const file = path.join(root, "project.db");
+    writeFileSync(file, "not a database at all");
+    const before = readFileSync(file);
+
+    await expect(
+      createProject(nodeFileSystem, root, { name: "Fresh" }),
+    ).rejects.toMatchObject({ code: "already-exists" });
+
+    expect(readFileSync(file).equals(before)).toBe(true);
+  });
+
+  it("opens a project.db that is not a database with a plain damaged error", async () => {
+    const root = path.join(tempRoot(), "demo");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(path.join(root, "project.db"), "not a database at all");
+
+    await expect(openProject(nodeFileSystem, root)).rejects.toMatchObject({
+      code: "invalid-document",
+      message: "This project database is damaged and cannot be opened.",
+    });
+  });
+
+  it("refuses a database made before the state_json column", async () => {
+    const root = path.join(tempRoot(), "demo");
+    await createProject(nodeFileSystem, root, { name: "Earlier build" });
+    const raw = new DatabaseSync(path.join(root, "project.db"));
+    raw.exec("ALTER TABLE operations DROP COLUMN state_json");
+    raw.exec("PRAGMA user_version = 1");
+    raw.close();
+
+    try {
+      ProjectDb.open(root);
+      throw new Error("open must refuse a version-1 database");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ProjectError);
+      expect((error as ProjectError).code).toBe("invalid-document");
+      expect((error as ProjectError).message).toBe(
+        "This project database was made by a different build of Verbal and cannot be opened.",
+      );
     }
   });
 

@@ -201,13 +201,20 @@ describe("ProjectDb.open", () => {
     expect(ProjectDb.isOldProject(root)).toBe(false);
   });
 
-  it("refuses a newer database version", () => {
+  it("refuses a database of any other version with the foreign-build message", () => {
     const root = tempRoot();
     ProjectDb.create(root, { name: "Demo" }).close();
     const handle = raw(root);
     handle.exec(`PRAGMA user_version = ${PROJECT_DB_VERSION + 1}`);
     handle.close();
     expect(errorCode(() => ProjectDb.open(root))).toBe("invalid-document");
+    try {
+      ProjectDb.open(root);
+    } catch (error) {
+      expect(error instanceof ProjectError ? error.message : "").toBe(
+        "This project database was made by a different build of Verbal and cannot be opened.",
+      );
+    }
   });
 
   it("reopens a closed database", () => {

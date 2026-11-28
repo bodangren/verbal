@@ -128,7 +128,7 @@ export function createSequenceApi() {
         const db = ProjectDb.open(root);
         try {
           const view = db.view();
-          const source = db.activeSource();
+          const source = view.sourceId === null ? null : db.source(view.sourceId);
           const check =
             source === null ? { ok: true as const } : await checkLinkedSource(root, source);
           return {
