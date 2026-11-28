@@ -17,6 +17,8 @@ export type StepScene = {
   assetPath?: string;
   /** Image assets loop for the scene duration; video assets are trimmed. */
   assetKind?: "image" | "video";
+  /** Layout of this scene's composite. Falls back to the deps layout. */
+  layout?: "speaker-inset" | "side-by-side" | "full-frame";
   /** Cut this source range full-frame with its own audio (talk scenes). */
   videoRange?: { input: string; startSeconds: number; durationSeconds: number };
   /** Render a black frame with silent audio (inserted air). */
@@ -222,7 +224,7 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
         height: deps.geometry.height,
         fps: deps.geometry.fps,
         durationSeconds: step.durationSeconds,
-        layout: deps.sceneLayout ?? "speaker-inset",
+        layout: scene.layout ?? deps.sceneLayout ?? "speaker-inset",
         slide:
           scene.assetKind === "video"
             ? { input: scene.assetPath }
@@ -267,7 +269,8 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
       fps: deps.geometry.fps,
       durationSeconds: step.durationSeconds,
       mute: step.kind === "brand",
-      layout: step.kind === "brand" ? "full-frame" : (deps.sceneLayout ?? "speaker-inset"),
+      layout:
+        step.kind === "brand" ? "full-frame" : (scene?.layout ?? deps.sceneLayout ?? "speaker-inset"),
       slide: {
         input: path.join(outcome.directory, outcome.manifest.pattern),
         frameRate: outcome.manifest.fps,

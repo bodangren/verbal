@@ -225,3 +225,21 @@ describe("createPreviewVersionTracker", () => {
     expect(createPreviewVersionTracker(41).next()).toBe(42);
   });
 });
+
+describe("planPreview play seconds", () => {
+  it("renders a slide for its play time when the caller gives one", async () => {
+    const plan = await planPreview({
+      ...input("full"),
+      playSeconds: new Map([["s1", 0.9]]),
+    });
+
+    expect(plan.scenes[0]).toMatchObject({ playSeconds: 0.9, request: { durationSeconds: 0.9 } });
+  });
+
+  it("falls back to the anchor span when the caller gives no play time", async () => {
+    const plan = await planPreview(input("full"));
+
+    expect(plan.scenes[0]?.playSeconds).toBeUndefined();
+    expect(plan.scenes[0]?.request?.durationSeconds).toBe(1);
+  });
+});

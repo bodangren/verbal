@@ -384,6 +384,41 @@ describe("createStepRenderer", () => {
     expect(run).toHaveBeenCalledWith("ffmpeg", expect.any(Array), { signal: controller.signal });
   });
 
+  it("composites a slide in its own layout, ahead of the deps layout", async () => {
+    const { deps, run } = makeDeps({
+      sceneLayout: "speaker-inset",
+      scenes: new Map([["s1", { template: "bullets", props: { title: "Point" }, layout: "full-frame" }]]),
+    });
+    const render = createStepRenderer(deps);
+
+    await render({ kind: "scene", sceneId: "s1", durationSeconds: 1 }, 0);
+
+    expect(filterOf(run)).not.toContain("overlay");
+  });
+
+  it("keeps the inset layout for a slide that names it, over a full-frame deps layout", async () => {
+    const { deps, run } = makeDeps({
+      sceneLayout: "full-frame",
+      scenes: new Map([["s1", { template: "bullets", props: { title: "Point" }, layout: "speaker-inset" }]]),
+    });
+    const render = createStepRenderer(deps);
+
+    await render({ kind: "scene", sceneId: "s1", durationSeconds: 1 }, 0);
+
+    expect(filterOf(run)).toContain("overlay=");
+  });
+
+  it("composites an asset in its own layout", async () => {
+    const { deps, run } = makeDeps({
+      scenes: new Map([["img", { assetPath: "/project/assets/generated/abc", layout: "full-frame" }]]),
+    });
+    const render = createStepRenderer(deps);
+
+    await render({ kind: "scene", sceneId: "img", durationSeconds: 1 }, 0);
+
+    expect(filterOf(run)).not.toContain("overlay");
+  });
+
   it("passes the abort signal to the video-range run", async () => {
     const controller = new AbortController();
     const { deps, renderer, run } = makeDeps({

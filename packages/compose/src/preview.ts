@@ -53,6 +53,12 @@ export type PlanPreviewInput = {
   tier: PreviewTier;
   version: number;
   geometry: PreviewGeometry;
+  /**
+   * Play seconds per scene id, from the compiled sequence the export uses.
+   * A scene without an entry plays its anchor span. The export and the preview
+   * then render the same frame count for every slide (spec S6-18).
+   */
+  playSeconds?: ReadonlyMap<string, number>;
 };
 
 /** Identifies the storyboard a preview was derived from, independent of tier. */
@@ -86,11 +92,14 @@ export async function planPreview(input: PlanPreviewInput): Promise<PreviewPlan>
 
   for (const scene of input.storyboard.scenes) {
     const { startSeconds, endSeconds } = resolveScene(scene, input.anchors);
+    const play = input.playSeconds?.get(scene.id);
+    const playDuration = play ?? endSeconds - startSeconds;
     const base = {
       sceneId: scene.id,
       visual: scene.visual,
       startSeconds,
       endSeconds,
+      ...(play === undefined ? {} : { playSeconds: play }),
     };
 
     if (scene.visual === "talk") {
@@ -116,7 +125,7 @@ export async function planPreview(input: PlanPreviewInput): Promise<PreviewPlan>
       sceneId: scene.id,
       template: scene.template,
       props: scene.props ?? {},
-      durationSeconds: endSeconds - startSeconds,
+      durationSeconds: playDuration,
       fps: input.geometry.fps,
       width: input.geometry.width,
       height: input.geometry.height,

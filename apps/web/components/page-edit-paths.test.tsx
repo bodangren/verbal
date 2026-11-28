@@ -300,8 +300,13 @@ describe("Home edit paths", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Move Forward" }));
     await waitFor(() => expect(wordIds()).toEqual(["w0", "w3", "w4", "w1", "w2", "w5"]));
-    expect(word("w1").dataset.selected).toBe("true");
-    expect(word("w2").dataset.selected).toBe("true");
+    // The selection follows its word keys after the acknowledgement, in the
+    // render after the new order; wait for it before the next click, or the
+    // next move acts on a selection that has not followed yet.
+    await waitFor(() => {
+      expect(word("w1").dataset.selected).toBe("true");
+      expect(word("w2").dataset.selected).toBe("true");
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Move Back" }));
     await waitFor(() => expect(wordIds()).toEqual(["w0", "w1", "w2", "w3", "w4", "w5"]));

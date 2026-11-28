@@ -398,16 +398,16 @@ describe("storyboard preview API", () => {
     expect(scene?.playSeconds).toBeCloseTo(10 - 1 + 1.5, 3);
   });
 
-  it("leaves playSeconds off a slide scene", async () => {
+  it("reports the compiled play time of a slide scene, as the export plays it", async () => {
     const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
     await api.save({ root: root, document: STORYBOARD });
 
     const response = await api.preview({ root: root, tier: "fast" });
 
-    expect(
-      (response.body as { scenes: { playSeconds?: number }[] }).scenes[0]?.playSeconds,
-    ).toBeUndefined();
+    const playSeconds = (response.body as { scenes: { playSeconds?: number }[] }).scenes[0]
+      ?.playSeconds;
+    expect(playSeconds).toBeGreaterThan(0);
   });
 });
 
@@ -1350,6 +1350,57 @@ describe("storyboard export API", () => {
         "step-004.mp4",
         "step-005.mp4",
       ]);
+    });
+
+    it("composites each slide in the layout its layer names", async () => {
+      const { fs, root, registry, renderer, run } = await setup({
+        media: true,
+        words: FOUR_WORDS,
+        storyboard: {
+          schemaVersion: 1,
+          scenes: [
+            scene("talk", "talk", { anchor: { startWordId: "w0", endWordId: "w0" } }),
+            scene("full", "slide", {
+              template: "title",
+              props: { title: "Full" },
+              layer: "full-frame",
+              anchor: { startWordId: "w1", endWordId: "w1" },
+            }),
+            scene("inset", "slide", {
+              template: "title",
+              props: { title: "Inset" },
+              layer: "speaker-inset",
+              anchor: { startWordId: "w2", endWordId: "w2" },
+            }),
+          ],
+        },
+      });
+
+      const response = await startExport(
+        { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND, includeBrand: false },
+      );
+
+      expect(response.status).toBe(202);
+      const jobId = (response.body as { id: string }).id;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const status = registry.get(jobId)?.status;
+        if (status === "done" || status === "failed") {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(registry.get(jobId)).toMatchObject({ status: "done" });
+
+      const calls = run.mock.calls as unknown as [string, string[]][];
+      const filterFor = (step: string) => {
+        const call = calls.find(([, args]) => args.at(-1)?.endsWith(step));
+        const args = call?.[1] ?? [];
+        return args[args.indexOf("-filter_complex") + 1] ?? "";
+      };
+
+      expect(filterFor("step-001.mp4")).not.toContain("overlay");
+      expect(filterFor("step-002.mp4")).toContain("overlay");
     });
 
     it("keeps a document scene id equal to an old derived talk piece id apart", async () => {

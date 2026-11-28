@@ -23,7 +23,7 @@ import type { SlideManifest, SlideRenderer } from "@verbal/compose";
 import exportHandler from "../pages/api/export";
 import { frameRoundItems } from "./export-job";
 import { registerProjectMedia } from "./project-sources";
-import { startStoryboardExport } from "./storyboard-api";
+import { createStoryboardApi, startStoryboardExport } from "./storyboard-api";
 import { setJobRegistry } from "./registry";
 
 /** The frame rate of the fixture source and of every export here. */
@@ -1109,6 +1109,142 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     const durations = await streamDurations(output);
     expect(Math.abs(durations.video - durations.audio)).toBeLessThan(1 / 30);
     expect(Math.abs(durations.video - 6)).toBeLessThan(1 / 30);
+  }, 300_000);
+
+  it("exports brand cards, talk, full-frame and inset slides at the preview plan frame count", async () => {
+    const brandRoot = path.join(directory, "project-brand");
+    await createProject(nodeFileSystem, brandRoot, { name: "Brand frames" });
+    const registered = await registerProjectMedia(brandRoot, source, { mode: "copy" });
+    const db = ProjectDb.open(brandRoot);
+    let sequenceId: string;
+    let revision: number;
+    try {
+      db.addTranscriptVersion(registered.source.id, { engine: "test", language: "en", words });
+      const view = db.view();
+      if (view.sequenceId === null) throw new Error("no sequence");
+      sequenceId = view.sequenceId;
+      revision = view.revision;
+    } finally {
+      db.close();
+    }
+
+    const assetId = "e".repeat(64);
+    const assetPath = path.join(brandRoot, "assets", "generated", assetId);
+    await mkdir(path.dirname(assetPath), { recursive: true });
+    await runCommand("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=red:s=160x120",
+      "-frames:v",
+      "1",
+      "-f",
+      "image2",
+      "-c:v",
+      "png",
+      assetPath,
+    ]);
+    await writeFile(
+      path.join(brandRoot, "storyboard.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        scenes: [
+          { id: "talk", anchor: { startWordId: "w0", endWordId: "w1" }, visual: "talk", layer: "full-frame" },
+          {
+            id: "full",
+            anchor: { startWordId: "w2", endWordId: "w2" },
+            visual: "slide",
+            layer: "full-frame",
+            template: "title",
+            props: { title: "Full" },
+          },
+          {
+            id: "inset",
+            anchor: { startWordId: "w3", endWordId: "w3" },
+            visual: "slide",
+            layer: "speaker-inset",
+            template: "bullets",
+            props: { title: "Inset", bullets: ["One", "Two"] },
+          },
+          {
+            id: "hero",
+            anchor: { startWordId: "w4", endWordId: "w4" },
+            visual: "generated-image",
+            layer: "speaker-inset",
+            assetId,
+          },
+          { id: "talk-tail", anchor: { startWordId: "w5", endWordId: "w5" }, visual: "talk", layer: "full-frame" },
+        ],
+      }),
+    );
+
+    const renderer: SlideRenderer = {
+      async render(request, options): Promise<SlideManifest> {
+        const frames = Math.max(1, Math.round(request.durationSeconds * request.fps));
+        await mkdir(options.outputDirectory, { recursive: true });
+        await runCommand("ffmpeg", [
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          `color=c=0x3366FF:s=${request.width}x${request.height}:r=${request.fps}`,
+          "-frames:v",
+          String(frames),
+          path.join(options.outputDirectory, "frame-%04d.png"),
+        ]);
+        return {
+          frames,
+          fps: request.fps,
+          width: request.width,
+          height: request.height,
+          hasAlpha: false,
+          pattern: "frame-%04d.png",
+        };
+      },
+    };
+
+    const geometry = { fps: 30, width: 160, height: 120 };
+    const brand = {
+      title: { text: "Verbal" },
+      outro: { text: "End" },
+      contact: { name: "" },
+      lowerThird: { name: "" },
+      loudnessLufs: -16,
+    };
+    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const output = path.join(brandRoot, "exports", "brand.mp4");
+    const response = await startStoryboardExport(
+      {
+        fs: nodeFileSystem,
+        registry,
+        renderer,
+        run: async (file, args) => runCommand(file, args),
+        now,
+        rendererReady: () => true,
+      },
+      { root: brandRoot, outputPath: output, brand, sequenceId, revision, geometry },
+    );
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
+      timeout: 180_000,
+      interval: 50,
+    });
+
+    // The plan is what the Edit preview shows: each scene's play time, plus
+    // the two brand cards of three seconds each. The export must match it.
+    const preview = await createStoryboardApi().preview({ root: brandRoot, tier: "full", geometry });
+    const plan = preview.body as { scenes: { sceneId: string; startSeconds: number; endSeconds: number; playSeconds?: number }[] };
+    const brandFrames = 2 * Math.round(3 * geometry.fps);
+    const plannedFrames = plan.scenes.reduce((sum, scene) => {
+      if (scene.playSeconds === undefined) {
+        throw new Error(`scene ${scene.sceneId} has no play time in the preview plan`);
+      }
+      return sum + Math.round(scene.playSeconds * geometry.fps);
+    }, brandFrames);
+
+    expect(await videoFrameCount(output)).toBe(plannedFrames);
   }, 300_000);
 });
 

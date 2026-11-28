@@ -277,6 +277,22 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
         const storyboard = await readStoryboard(fs, root);
         const cache = createFileSlideCache(fs, path.join(root, "cache", "slides"));
 
+        // Each scene plays its compiled slice, the same length the export uses,
+        // so the preview timeline and the exported frame count agree. A scene
+        // with no slice is dropped by the export, so it plays for zero seconds.
+        const slices = computeSceneSlices({
+          state,
+          words,
+          scenes: sceneAnchors(storyboard),
+          fps: geometry.fps,
+        });
+        const playSeconds = new Map(
+          storyboard.scenes.map((scene) => {
+            const slice = slices.find((candidate) => candidate.id === scene.id);
+            return [scene.id, slice === undefined ? 0 : sliceDurationSeconds(slice.items)] as const;
+          }),
+        );
+
         const plan = await planPreview({
           storyboard,
           anchors: anchorIndexFromTranscript(transcript),
@@ -284,36 +300,10 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           tier,
           version,
           geometry,
+          playSeconds,
         });
 
-        // A talk scene plays its kept words plus inserted silence, so the
-        // list shows what the export will contain, not the source span.
-        const sceneSlices = new Map(
-          computeSceneSlices({
-            state,
-            words,
-            scenes: sceneAnchors(storyboard),
-            fps: geometry.fps,
-          }).map((slice) => [slice.id, slice.items] as const),
-        );
-        const scenes = plan.scenes.map((entry) => {
-          const scene = storyboard.scenes.find((candidate) => candidate.id === entry.sceneId);
-          if (scene === undefined || scene.visual !== "talk") {
-            return entry;
-          }
-          const items = sceneSlices.get(scene.id) ?? [];
-          const playSeconds = items.reduce(
-            (sum, item) =>
-              sum +
-              (item.kind === "silence"
-                ? item.durationSeconds
-                : item.endSeconds - item.startSeconds),
-            0,
-          );
-          return { ...entry, playSeconds: Math.round(playSeconds * 1000) / 1000 };
-        });
-
-        return { status: 200, body: { ...plan, scenes } };
+        return { status: 200, body: plan };
       } catch (error) {
         return failure(error);
       }
@@ -577,6 +567,7 @@ export async function startStoryboardExport(
         scenes.set(scene.id, {
           template: scene.template,
           props: scene.props ?? {},
+          layout: scene.layer,
           sliceMedia: { input: mediaPath, items: slice.items, hasAudio },
         });
         resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });
@@ -595,6 +586,7 @@ export async function startStoryboardExport(
         scenes.set(scene.id, {
           assetPath,
           assetKind: scene.visual === "generated-video" ? "video" : "image",
+          layout: scene.layer,
           sliceMedia: { input: mediaPath, items: slice.items, hasAudio },
         });
         otherInputs.push(assetPath);
