@@ -21,4 +21,11 @@ describe("contrastRatio", () => {
     expect(contrastRatio("#fff", "#000")).toBeCloseTo(21, 1);
     expect(() => contrastRatio("not-a-colour", "#000000")).toThrow(/colour/i);
   });
+
+  it("accepts the error token on the top bar background", () => {
+    const ratio = contrastRatio("#f87171", "#2a2a2a");
+
+    expect(meetsAA("#f87171", "#2a2a2a")).toBe(true);
+    expect(ratio).toBeGreaterThan(5);
+  });
 });

@@ -25,6 +25,8 @@ describe("runStoryboardExport", () => {
       registry,
       jobId: job.id,
       plan,
+      sequenceId: "seq_test",
+      revision: 3,
       outputPath: "/out/final.mp4",
       assemble,
       writeProvenance,
@@ -40,6 +42,8 @@ describe("runStoryboardExport", () => {
         outputPath: "/out/final.mp4",
         manifestPath: "/out/manifest.json",
         files: 2,
+        sequenceId: "seq_test",
+        revision: 3,
       },
     });
   });
@@ -54,6 +58,8 @@ describe("runStoryboardExport", () => {
       registry,
       jobId: job.id,
       plan,
+      sequenceId: "seq_test",
+      revision: 3,
       outputPath: "/out/final.mp4",
       assemble,
       writeProvenance,
@@ -80,6 +86,8 @@ describe("runStoryboardExport", () => {
       registry,
       jobId: job.id,
       plan,
+      sequenceId: "seq_test",
+      revision: 3,
       outputPath: "/out/final.mp4",
       assemble: vi.fn(async () => ({ files: [] })),
       writeProvenance,
@@ -98,6 +106,8 @@ describe("runStoryboardExport", () => {
       registry,
       jobId: job.id,
       plan,
+      sequenceId: "seq_test",
+      revision: 3,
       outputPath: "/out/final.mp4",
       assemble: async () => {
         throw new Error("concat failed");
@@ -122,6 +132,8 @@ describe("runStoryboardExport", () => {
       registry,
       jobId: job.id,
       plan,
+      sequenceId: "seq_test",
+      revision: 3,
       outputPath: "/out/final.mp4",
       assemble: async () => {
         throw new Error("nope");
@@ -152,6 +164,8 @@ describe("runStoryboardExport", () => {
       registry,
       jobId: job.id,
       plan,
+      sequenceId: "seq_test",
+      revision: 3,
       outputPath: "/out/final.mp4",
       assemble,
       writeProvenance: vi.fn(async () => "/out/manifest.json"),
@@ -180,6 +194,8 @@ describe("runStoryboardExport", () => {
       registry,
       jobId: job.id,
       plan,
+      sequenceId: "seq_test",
+      revision: 3,
       outputPath: "/out/final.mp4",
       assemble: vi.fn(async () => ({ files: [] })),
       writeProvenance: vi.fn(async () => "/out/manifest.json"),

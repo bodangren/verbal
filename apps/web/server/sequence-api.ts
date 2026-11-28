@@ -52,9 +52,19 @@ function restoreWords(view: SequenceView, targets: readonly Target[]): string[] 
   );
 }
 
+function joinWordTexts(texts: readonly string[]): string {
+  const thai = /\p{Script=Thai}/u;
+  return texts.reduce((joined, text, index) => {
+    if (index === 0) return text;
+    const previous = texts[index - 1] ?? "";
+    const separator = thai.test(previous.slice(-1)) && thai.test(text.slice(0, 1)) ? "" : " ";
+    return `${joined}${separator}${text}`;
+  }, "");
+}
+
 /** `alpha beta …` when more words follow, `alpha beta` otherwise. */
 function quotedWords(texts: readonly string[]): string {
-  const shown = texts.slice(0, LABEL_WORD_LIMIT).join(" ");
+  const shown = joinWordTexts(texts.slice(0, LABEL_WORD_LIMIT));
   return texts.length > LABEL_WORD_LIMIT ? `${shown} …` : shown;
 }
 
@@ -103,9 +113,12 @@ function openFailure(error: unknown): ApiResponse | null {
 }
 
 /** Maps one ApplyOutcome to its HTTP answer (spec "HTTP contract"). */
-function applyResponse(outcome: ApplyOutcome): ApiResponse {
+function applyResponse(outcome: ApplyOutcome, sourceWarning: string | null): ApiResponse {
   if (outcome.status === 200) {
-    const body = outcome.replayed === true ? { ...outcome.view, replayed: true } : outcome.view;
+    const body =
+      outcome.replayed === true
+        ? { ...outcome.view, sourceWarning, replayed: true }
+        : { ...outcome.view, sourceWarning };
     return { status: 200, body };
   }
   if (outcome.status === 409) {
@@ -151,16 +164,22 @@ export function createSequenceApi() {
         if (!checked.ok) {
           return { status: 422, body: { code: checked.code, message: checked.message } };
         }
-        const outcome = await withProjectLock(root, () => {
+        const { outcome, sourceWarning } = await withProjectLock(root, async () => {
           const db = ProjectDb.open(root);
           try {
             const label = describeOperation(db.view(), checked.request.op);
-            return db.applyOperation(checked.request, label);
+            const outcome = db.applyOperation(checked.request, label);
+            if (outcome.status !== 200) return { outcome, sourceWarning: null };
+            const source =
+              outcome.view.sourceId === null ? null : db.source(outcome.view.sourceId);
+            const check =
+              source === null ? { ok: true as const } : await checkLinkedSource(root, source);
+            return { outcome, sourceWarning: check.ok ? null : check.message };
           } finally {
             db.close();
           }
         });
-        return applyResponse(outcome);
+        return applyResponse(outcome, sourceWarning);
       } catch (error) {
         return openFailure(error) ?? failure(error);
       }

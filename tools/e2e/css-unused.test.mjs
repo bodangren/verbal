@@ -78,4 +78,12 @@ describe("globals.css hygiene", () => {
     const rules = css.match(/^:focus-visible\s*\{/gm) ?? [];
     expect(rules, `Found ${rules.length} bare :focus-visible rules`).toHaveLength(1);
   });
+
+  it("styles the error save state and drops the unused unsaved rule", () => {
+    expect(css).toMatch(/\.bar__save\[data-state="error"\]\s*\{\s*color:\s*var\(--error\);/s);
+    expect(css).toMatch(
+      /\.bar__save\[data-state="error"\]\s+\.bar__save-dot\s*\{\s*background:\s*var\(--error\);/s,
+    );
+    expect(css).not.toMatch(/data-state="unsaved"/);
+  });
 });

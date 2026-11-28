@@ -107,6 +107,7 @@ function parseGeometry(value: unknown): PreviewGeometry {
 /** The sequence state, source words and adapter view of one revision. */
 export type SequenceSnapshot = {
   state: SequenceState;
+  revision: number;
   words: SourceWord[];
   transcript: TranscriptDocument;
 };
@@ -158,6 +159,7 @@ export function readSequenceSnapshot(
       ok: true,
       snapshot: {
         state,
+        revision,
         words: transcript.words,
         transcript: toTranscriptDocument(state, projection).document,
       },
@@ -605,6 +607,8 @@ export async function startStoryboardExport(
       jobId: job.id,
       plan,
       outputPath,
+      sequenceId: state.sequenceId,
+      revision: loaded.snapshot.revision,
       rename: (from, to) => deps.fs.rename(from, to),
       unlink: (path) => deps.fs.unlink(path),
       assemble: async (steps, target, report, signal) => {

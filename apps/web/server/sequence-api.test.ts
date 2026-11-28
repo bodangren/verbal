@@ -59,12 +59,18 @@ function clipIdOf(view: SequenceView): string {
 }
 
 function opBody(
-  overrides: { op?: Operation; opId?: string; expectedRevision?: number; root?: string } = {},
+  overrides: {
+    op?: Operation;
+    opId?: string;
+    expectedRevision?: number;
+    root?: string;
+    sequenceId?: string;
+  } = {},
 ): Record<string, unknown> {
   return {
     root: overrides.root ?? project.root,
     opId: overrides.opId ?? randomUUID(),
-    sequenceId: project.sequenceId,
+    sequenceId: overrides.sequenceId ?? project.sequenceId,
     expectedRevision: overrides.expectedRevision ?? 0,
     op: overrides.op ?? { kind: "undo" },
   };
@@ -207,6 +213,52 @@ describe("POST /api/sequence/ops", () => {
     ).toEqual(["w2", "w3", "w4"]);
     expect(next.projection.find((word) => word.wordId === "w0")?.state).toBe("removed");
     expect(next.projection.find((word) => word.wordId === "w1")?.state).toBe("removed");
+  });
+
+  it("includes a null sourceWarning in a successful POST answer", async () => {
+    const view = await currentView();
+    const result = await api.post(
+      opBody({
+        op: { kind: "cut", targets: [{ itemId: clipIdOf(view), inSeconds: 0, outSeconds: 0.45 }] },
+      }),
+    );
+
+    expect(result.status).toBe(200);
+    expect((result.body as { sourceWarning?: unknown }).sourceWarning).toBeNull();
+  });
+
+  it("reports the D3 message in POST answers when the linked file changed", async () => {
+    const { file } = addLinkedSource(project);
+    const linked = await currentView();
+    const linkedClip = linked.items[0];
+    if (linked.sequenceId === null || linkedClip === undefined || linkedClip.kind !== "clip") {
+      throw new Error("no linked sequence or clip");
+    }
+    utimesSync(file, new Date(), new Date(1_700_000_100_000));
+    const opId = randomUUID();
+    const op: Operation = {
+      kind: "cut",
+      targets: [{ itemId: linkedClip.id, inSeconds: 0, outSeconds: 0.45 }],
+    };
+    const body = opBody({
+      opId,
+      sequenceId: linked.sequenceId,
+      expectedRevision: linked.revision,
+      op,
+    });
+
+    const first = await api.post(body);
+    expect(first.status).toBe(200);
+    expect((first.body as { sourceWarning?: unknown }).sourceWarning).toBe(
+      LINKED_SOURCE_CHANGED_MESSAGE,
+    );
+
+    const replayed = await api.post(body);
+    expect(replayed.status).toBe(200);
+    expect((replayed.body as { replayed?: unknown }).replayed).toBe(true);
+    expect((replayed.body as { sourceWarning?: unknown }).sourceWarning).toBe(
+      LINKED_SOURCE_CHANGED_MESSAGE,
+    );
   });
 
   it("answers 409 with the current revision when expectedRevision is stale", async () => {
@@ -424,13 +476,39 @@ describe("describeOperation", () => {
     });
   });
 
-  it("labels a Thai cut", () => {
+  it("labels a Thai cut without a space between Thai words", () => {
     withView(["สวัสดี", "ครับ"], (view, clipId) => {
       const label = describeOperation(view, {
         kind: "cut",
         targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 0.95 }],
       });
-      expect(label).toBe('cut "สวัสดี ครับ"');
+      expect(label).toBe('cut "สวัสดีครับ"');
+    });
+  });
+
+  it("keeps a space between Latin words and between mixed-script words", () => {
+    withView(["alpha", "สวัสดี", "beta"], (view, clipId) => {
+      const firstTwo = describeOperation(view, {
+        kind: "cut",
+        targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 0.95 }],
+      });
+      expect(firstTwo).toBe('cut "alpha สวัสดี"');
+
+      const secondAndThird = describeOperation(view, {
+        kind: "cut",
+        targets: [{ itemId: clipId, inSeconds: 0.5, outSeconds: 1.45 }],
+      });
+      expect(secondAndThird).toBe('cut "สวัสดี beta"');
+    });
+  });
+
+  it("joins three Thai words without spaces", () => {
+    withView(["สวัสดี", "ครับ", "ผม"], (view, clipId) => {
+      const label = describeOperation(view, {
+        kind: "cut",
+        targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 1.45 }],
+      });
+      expect(label).toBe('cut "สวัสดีครับผม"');
     });
   });
 

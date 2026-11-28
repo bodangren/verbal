@@ -15,6 +15,8 @@ export type StoryboardExportInput = {
   jobId: string;
   plan: readonly AssemblyStep[];
   outputPath: string;
+  sequenceId: string;
+  revision: number;
   assemble: StoryboardExportAssemble;
   writeProvenance: (outputPath: string) => Promise<string>;
   rename?: (from: string, to: string) => Promise<void>;
@@ -53,6 +55,8 @@ export async function runStoryboardExport(input: StoryboardExportInput): Promise
       outputPath: input.outputPath,
       manifestPath,
       files: files.length,
+      sequenceId: input.sequenceId,
+      revision: input.revision,
     };
   });
 }

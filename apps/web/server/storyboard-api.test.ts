@@ -562,6 +562,10 @@ describe("storyboard export API", () => {
       .filter(([, args]) => args.includes("-ss"))
       .map(([, args]) => args[args.indexOf("-ss") + 1]);
     expect(starts).toEqual(["0.000", "2.000"]);
+    expect(registry.get(jobId)?.result).toMatchObject({
+      sequenceId: project.sequenceId,
+      revision: 1,
+    });
   });
 
   it("exports the revision that the request names", async () => {
@@ -620,7 +624,11 @@ describe("storyboard export API", () => {
       .filter(([, args]) => args.includes("-ss"))
       .map(([, args]) => args[args.indexOf("-ss") + 1]);
     expect(starts).toEqual(["0.000"]);
-    expect(registry.get(jobId)?.result).toMatchObject({ outputPath: out(root, "final.mp4") });
+    expect(registry.get(jobId)?.result).toMatchObject({
+      outputPath: out(root, "final.mp4"),
+      sequenceId,
+      revision: 0,
+    });
   });
 
   it("answers 422 unknown-revision for a revision that does not exist", async () => {

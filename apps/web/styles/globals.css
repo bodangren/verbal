@@ -853,7 +853,11 @@ h2 {
   background: var(--primary);
 }
 
-.bar__save[data-state="unsaved"] .bar__save-dot {
+.bar__save[data-state="error"] {
+  color: var(--error);
+}
+
+.bar__save[data-state="error"] .bar__save-dot {
   background: var(--error);
 }
 
