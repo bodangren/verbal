@@ -220,23 +220,27 @@ The migration window closes at the end of this phase.
     - [x] A frame-number and tone source made with FFmpeg `lavfi`; a cut, a move and a gap; check the order and the duration within one frame; an edit during the export leaves the export on its revision.
       Evidence: deepseek flash; full suite 1,913/1,913; real-FFmpeg integration 3/3 (colour order after cut, move and gap; duration within one frame; an edit during an export keeps the start revision; 500-item frame error < 1 frame). Gap: the storyboard job result does not name the revision (hy4 fixing). Sol S6 acceptance running.
 - [x] Task: S6 round-2 fixes ca542c7 (Sol round 2: S6-01 to S6-11 FIXED; new S6-12 Blocker scene order, S6-13 end-of-source short clip, S6-14 mixed storyboards duplicate speech, S6-15 validation order, S6-16 reversed anchors refuse export). Spec storyboard rule extended: every scene owns the slice from its first anchor's sequence time to the next scene, in sequence order (deepseek flash).
-- [x] Task: S6 acceptance fixes 7209940 (Sol review: REJECT, S6-01/S6-02 Blockers — storyboard scenes duplicate or drop material; S6-03/04/06–10 Majors; S6-11 Minor; S6-05 fixed d53e813). Spec "Adapter limits" storyboard row decided: one compiled timeline split into scenes, each path rounds once at its own output fps (deepseek flash).
+- [x] Task: S6 acceptance fixes (Sol review: REJECT, S6-01/S6-02 Blockers — storyboard scenes duplicate or drop material; S6-03/04/06–10 Majors; S6-11 Minor; S6-05 fixed d53e813). Spec "Adapter limits" storyboard row decided: one compiled timeline split into scenes, each path rounds once at its own output fps (deepseek flash) 7209940
 - [x] Task: Close the migration window 7209940
     - [x] Orchestrator: `npm run check`, the UX gate and `npm run e2e` pass through the heavy lock.
       Evidence: at 7209940, `npm run check` exit 0 (198 test files, 1,942 tests), `npm run e2e` walkthrough PASS with no console or page errors, `node tools/e2e/ux-gates.mjs` PASS (logs in `/home/daniebo/.cache/verbal-gate-out/s6-*.log`). Opus S5 round 2 and Sol S6 round 2 running.
 - [~] Task: Measure - User Manual Verification 'Phase S6: Export the sequence' (Protocol in workflow.md)
-    - [~] Sol S6 acceptance, round 3.
+    - [x] Sol S6 acceptance, round 3: S6-12, S6-15, S6-16 FIXED; S6-13 open (a line missing from ca542c7, committed separately; the last-frame rule must use the source fps); S6-14 Blocker (slide/generated scene composite needs the slice video, not audio only); S6-17 Minor (preview anchors) → tech debt for the preview track.
+    - [~] Fix S6-13 and S6-14 (deepseek flash).
 
 ## Phase S7: Retire the old edit model and correct the product definition
 _Story ref: spec.md#story-s7-retire-the-old-edit-model-and-correct-the-product-definition_
 
-- [ ] Task: Define acceptance criteria
-    - [ ] Orchestrator: list each symbol of spec S7 and its remaining callers with `grep`.
-- [ ] Task: Delete the replaced code
-    - [ ] Files: `packages/core/src/transcript.ts`, `packages/core/src/transcript*.test.ts`, `packages/core/src/history.ts`, `packages/core/src/history.test.ts`, `packages/core/src/transcript-save.ts`, `packages/media/src/timeline.ts`, `packages/media/src/timeline.test.ts`, `apps/web/hooks/use-auto-save.ts`, `apps/web/hooks/use-auto-save.test.tsx`, `apps/web/hooks/use-transcript-document.ts`, `apps/web/hooks/use-transcript-document.test.tsx`, `packages/core/src/index.ts`.
-    - [ ] Delete each symbol with no caller. Orchestrator: record each remaining caller and its owner track in `measure/tech-debt.md`.
-- [ ] Task: Correct the product definition
-    - [ ] Orchestrator: rewrite `measure/product.md` (spec S7).
+- [x] Task: Define acceptance criteria
+    - [x] Orchestrator: list each symbol of spec S7 and its remaining callers with `grep`.
+      Evidence (2026-11-28, at 922a123): the six transcript edit functions are called only by `use-transcript-document.ts` (to be deleted; `use-sequence.ts` and `EditWorkspace.tsx` only reuse the method names); `buildTimeline`, `isReordered`, `hasWordInside` only inside `packages/media/src/timeline.ts`; `useAutoSave`, `useTranscriptDocument`, `createHistory` (history.ts), `saveTranscript` (transcript-save.ts) have no production caller; `parseTranscript`, `serializeTranscript`, `keptWords` have no caller outside transcript.ts.
+- [x] Task: Delete the replaced code (hy4 flash free; muse spark contributor is at 53% of worker tokens and gets no new task) 39a7584
+    - [x] Files: `packages/core/src/transcript.ts`, `packages/core/src/transcript*.test.ts`, `packages/core/src/history.ts`, `packages/core/src/history.test.ts`, `packages/core/src/transcript-save.ts`, `packages/media/src/timeline.ts`, `packages/media/src/timeline.test.ts`, `apps/web/hooks/use-auto-save.ts`, `apps/web/hooks/use-auto-save.test.tsx`, `apps/web/hooks/use-transcript-document.ts`, `apps/web/hooks/use-transcript-document.test.tsx`, `packages/core/src/index.ts`.
+    - [x] Delete each symbol with no caller. Orchestrator: record each remaining caller and its owner track in `measure/tech-debt.md`.
+      Evidence: 39a7584 removes 2,547 lines in 25 files (old edit functions, buildTimeline and its inference, cut-list builder, history, transcript save, useAutoSave, useTranscriptDocument); `npm run check` exit 0 (1,864 tests). Kept with named callers: TranscriptDocument types, createTranscript, validateTranscript, CutRange/CutList types, TimelineItem types (moved to export.ts). `measure/tech-debt.md` records the open items of this track (7 entries) and drops the retired Go/GTK entries (50-line limit).
+- [x] Task: Correct the product definition 1ffe5e3
+    - [x] Orchestrator: rewrite `measure/product.md` (spec S7).
+      Evidence: `measure/product.md` rewritten (local web app, scripted Thai and English creators, the sequence model, Typhoon for Thai); `grep -i 'gtk|gstreamer|v4l2|libadwaita'` finds only the rewrite note.
 - [ ] Task: Verify
     - [ ] `npm run check`, the UX gate and `npm run e2e` pass through the heavy lock.
     - [ ] The real Thai take run of the track-level criteria passes.
