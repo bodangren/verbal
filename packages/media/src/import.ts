@@ -1,13 +1,9 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { createReadStream, promises as nodeFs } from "node:fs";
+import { constants, createReadStream, promises as nodeFs } from "node:fs";
 import { projectPaths } from "@verbal/core";
 
-export type MediaErrorCode =
-  | "invalid-filename"
-  | "invalid-source"
-  | "invalid-option"
-  | "already-exists";
+export type MediaErrorCode = "invalid-filename" | "invalid-source" | "invalid-option";
 
 /** Error raised by media import operations. */
 export class MediaError extends Error {
@@ -23,10 +19,11 @@ export class MediaError extends Error {
 /** File operations needed to bring a file into a project. */
 export interface ImportFileSystem {
   mkdir(path: string): Promise<void>;
-  copyFile(from: string, to: string): Promise<void>;
-  exists(path: string): Promise<boolean>;
-  /** Size of a file in bytes, so an existing destination can be compared cheaply. */
-  size(path: string): Promise<number>;
+  /**
+   * Copies a file. With `exclusive`, an existing destination rejects with
+   * `EEXIST` and leaves both files unchanged.
+   */
+  copyFile(from: string, to: string, exclusive?: boolean): Promise<void>;
   /** SHA-256 of a file, read as a stream so a large video never sits in memory. */
   sha256(path: string): Promise<string>;
 }
@@ -39,21 +36,8 @@ export const nodeImportFileSystem: ImportFileSystem = {
     await nodeFs.mkdir(path, { recursive: true });
   },
 
-  async copyFile(from: string, to: string): Promise<void> {
-    await nodeFs.copyFile(from, to);
-  },
-
-  async exists(path: string): Promise<boolean> {
-    try {
-      await nodeFs.access(path);
-      return true;
-    } catch {
-      return false;
-    }
-  },
-
-  async size(path: string): Promise<number> {
-    return (await nodeFs.stat(path)).size;
+  async copyFile(from: string, to: string, exclusive = false): Promise<void> {
+    await nodeFs.copyFile(from, to, exclusive ? constants.COPYFILE_EXCL : 0);
   },
 
   sha256(path: string): Promise<string> {
@@ -76,7 +60,7 @@ export type ImportRequest = {
 };
 
 export type ImportResult =
-  | { mode: "copy"; assetPath: string; absolutePath: string }
+  | { mode: "copy"; assetPath: string; absolutePath: string; hash: string }
   | { mode: "reference"; externalPath: string };
 
 function safeFileName(candidate: string): string {
@@ -92,13 +76,25 @@ function safeFileName(candidate: string): string {
   return base;
 }
 
+function isErrno(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
 /**
- * Brings a media file into a project.
+ * Brings a media file into a project (spec D2a).
  *
- * `copy` places the file under `assets/` and returns a project-relative path.
- * `reference` leaves the file where it is and returns an absolute external
- * path, so large footage does not get duplicated. An existing destination with
- * the same bytes is a reuse; different bytes stay an error.
+ * `copy` hashes the original file first, then places it once at
+ * `assets/sources/<hash><ext>` with an exclusive copy. The name is the hash,
+ * so an existing destination already holds these bytes and is reused: a
+ * repeated import copies nothing, and two different files with the same name
+ * become two sources. No hard link is made, so the stored bytes never share
+ * an inode with the user's file. `reference` leaves the file where it is and
+ * returns an absolute external path, so large footage does not get duplicated.
  */
 export async function importMedia(
   fs: ImportFileSystem,
@@ -114,44 +110,23 @@ export async function importMedia(
     return { mode: "reference", externalPath: path.resolve(request.sourcePath) };
   }
 
+  const fileName = safeFileName(request.fileName ?? path.basename(request.sourcePath));
   const source = path.resolve(request.sourcePath);
-  const fileName = safeFileName(request.fileName ?? path.basename(source));
+  const hash = await fs.sha256(source);
+  const stored = `${hash}${path.extname(fileName)}`;
   const paths = projectPaths(request.projectRoot);
-  const destination = path.join(paths.assets, fileName);
-  const assetPath = path.posix.join("assets", fileName);
+  const destination = path.join(paths.assets, "sources", stored);
+  const assetPath = path.posix.join("assets", "sources", stored);
 
-  await fs.mkdir(paths.assets);
+  await fs.mkdir(path.join(paths.assets, "sources"));
 
-  if (await fs.exists(destination)) {
-    if (await hasSameContent(fs, source, destination)) {
-      return { mode: "copy", assetPath, absolutePath: destination };
+  try {
+    await fs.copyFile(source, destination, true);
+  } catch (error) {
+    if (!isErrno(error, "EEXIST")) {
+      throw error;
     }
-    throw new MediaError("already-exists", `asset already exists: ${fileName}`);
   }
 
-  await fs.copyFile(source, destination);
-
-  return {
-    mode: "copy",
-    assetPath,
-    absolutePath: destination,
-  };
-}
-
-/**
- * True when two files hold the same bytes: equal size first, then equal
- * SHA-256. Both hashes stream, so a repeated import of a large video costs
- * reads, not memory.
- */
-async function hasSameContent(
-  fs: ImportFileSystem,
-  source: string,
-  destination: string,
-): Promise<boolean> {
-  const [sourceSize, destinationSize] = await Promise.all([fs.size(source), fs.size(destination)]);
-  if (sourceSize !== destinationSize) {
-    return false;
-  }
-  const [left, right] = await Promise.all([fs.sha256(source), fs.sha256(destination)]);
-  return left === right;
+  return { mode: "copy", assetPath, absolutePath: destination, hash };
 }

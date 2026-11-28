@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -138,6 +139,46 @@ describe("media API", () => {
     const opened = await openProject(nodeFileSystem, project.root);
     expect(opened.media).toEqual({ externalPath: path.resolve(external) });
     expect(readdirSync(path.join(project.root, "assets", "sources"))).toEqual([]);
+  });
+
+  it("imports two different files with the same name as two sources", async () => {
+    const project = setupProject();
+    const dirA = tempParent();
+    const dirB = tempParent();
+    const first = writeMedia(dirA, "clip.mp4", "first recording");
+    const second = writeMedia(dirB, "clip.mp4", "second recording");
+    const api = makeApi();
+
+    const firstResponse = await api.import({
+      projectRoot: project.root,
+      sourcePath: first,
+      mode: "copy",
+    });
+    const secondResponse = await api.import({
+      projectRoot: project.root,
+      sourcePath: second,
+      mode: "copy",
+    });
+
+    expect(firstResponse.status).toBe(200);
+    expect(secondResponse.status).toBe(200);
+    const body = secondResponse.body as { import: { hash?: string } };
+    expect(body.import.hash).toBe(
+      createHash("sha256").update("second recording").digest("hex"),
+    );
+
+    // One content-addressed file per source, and no assets/<name> step.
+    expect(readdirSync(path.join(project.root, "assets"))).toEqual(["sources"]);
+    expect(readdirSync(path.join(project.root, "assets", "sources"))).toHaveLength(2);
+
+    const db = project.open();
+    try {
+      expect(db.activeSource()?.contentHash).toBe(
+        createHash("sha256").update("second recording").digest("hex"),
+      );
+    } finally {
+      db.close();
+    }
   });
 
   it("returns 404 when the project does not exist", async () => {

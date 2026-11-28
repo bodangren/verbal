@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
 import {
+  appendFileSync,
   existsSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -165,5 +168,57 @@ describe("registerProjectMedia", () => {
       hasVideo: false,
       hasAudio: true,
     });
+  });
+
+  it("keeps only assets/sources and stores a real copy of the user's file", async () => {
+    const project = setup();
+    const source = writeMedia(project.root, "in.mp4", "original bytes");
+    const hash = createHash("sha256").update("original bytes").digest("hex");
+
+    const result = await registerProjectMedia(project.root, source, {
+      mode: "copy",
+      probe: async () => probeResult(),
+    });
+
+    expect(result.source.path).toBe(`assets/sources/${hash}.mp4`);
+    expect(readdirSync(path.join(project.root, "assets"))).toEqual(["sources"]);
+
+    const stored = path.join(sourcesDirectory(project.root), `${hash}.mp4`);
+    expect(statSync(stored).nlink).toBe(1);
+
+    // A write to the user's file changes nothing in the stored source (spec D2).
+    appendFileSync(source, " more");
+    const after = createHash("sha256").update(readFileSync(stored)).digest("hex");
+    expect(after).toBe(hash);
+  });
+
+  it("places no file for a hash the store already knows as external", async () => {
+    const project = setup();
+    const source = writeMedia(project.root, "linked.mp4", "linked bytes");
+    const probe = vi.fn(async () => probeResult());
+
+    const linked = await registerProjectMedia(project.root, source, {
+      mode: "external",
+      probe,
+    });
+    const copied = await registerProjectMedia(project.root, source, {
+      mode: "copy",
+      probe,
+    });
+
+    expect(copied.reused).toBe(true);
+    expect(copied.sequenceId).toBe(linked.sequenceId);
+    // The result is the stored row: the reused source stays a linked file.
+    expect(copied.source.mode).toBe("external");
+    expect(copied.source.path).toBe(linked.source.path);
+    expect(readdirSync(sourcesDirectory(project.root))).toEqual([]);
+
+    const db = project.open();
+    try {
+      expect(db.source(linked.source.id)?.mode).toBe("external");
+      expect(db.project().activeSourceId).toBe(linked.source.id);
+    } finally {
+      db.close();
+    }
   });
 });

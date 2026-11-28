@@ -64,6 +64,8 @@ export function createMediaApi(overrides: Partial<MediaApiDeps> = {}) {
         await registerProjectMedia(projectRoot, mediaPath, {
           mode: result.mode === "copy" ? "copy" : "external",
           probe: async (file) => summariseMediaInfo(await deps.probe(file)),
+          // The import hashed the original; the store must not hash it again.
+          contentHash: result.mode === "copy" ? result.hash : undefined,
         });
 
         const project = await openProject(deps.fs, projectRoot);
