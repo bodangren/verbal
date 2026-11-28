@@ -115,10 +115,12 @@ function JobStatusBar({
   mediaLabel,
   message,
   error,
+  onDismissError,
 }: {
   mediaLabel: string;
   message: string | null;
   error: ErrorCopy | null;
+  onDismissError?: () => void;
 }) {
   const { job } = useJob();
   return (
@@ -127,6 +129,7 @@ function JobStatusBar({
       mediaLabel={mediaLabel}
       message={message}
       error={error}
+      onDismissError={onDismissError}
     />
   );
 }
@@ -788,6 +791,11 @@ function HomePage() {
           mediaLabel={hasMedia ? "Media loaded" : "No media"}
           message={message}
           error={error ?? saveNotice}
+          onDismissError={
+            error === null && editing.saveMessage !== null
+              ? editing.dismissSaveMessage
+              : undefined
+          }
         />
       </main>
     </>
