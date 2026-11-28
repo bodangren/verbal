@@ -6,7 +6,17 @@
  * and scaled with `unit(width)`, so the same scene renders at 720p and 1080p.
  */
 import type React from "react";
-import { AbsoluteFill, interpolate, random, useCurrentFrame } from "remotion";
+import { useEffect, useState } from "react";
+import {
+  AbsoluteFill,
+  cancelRender,
+  continueRender,
+  delayRender,
+  interpolate,
+  random,
+  staticFile,
+  useCurrentFrame,
+} from "remotion";
 
 export const CRIME = {
   ink: "#0B0D10",
@@ -25,6 +35,48 @@ export const CRIME = {
   sans: 'Inter, "Helvetica Neue", system-ui, sans-serif',
   condensed: '"Bebas Neue", "Oswald", Impact, "Arial Narrow", sans-serif',
 } as const;
+
+/** Bundled faces in public/fonts. Each face has its OFL.txt beside it. */
+const FONT_FACES = [
+  { family: "Bebas Neue", file: "fonts/bebas-neue/BebasNeue-Regular.ttf", weight: "400" },
+  { family: "Courier Prime", file: "fonts/courier-prime/CourierPrime-Regular.ttf", weight: "400" },
+  { family: "Courier Prime", file: "fonts/courier-prime/CourierPrime-Bold.ttf", weight: "700" },
+  { family: "Inter", file: "fonts/inter/Inter-Variable.ttf", weight: "100 900" },
+] as const;
+
+/** Each face and weight the templates use. document.fonts.load resolves each one. */
+const FONT_CHECKS = ['400 40px "Bebas Neue"', '400 40px "Courier Prime"', '700 40px "Courier Prime"', "400 40px Inter", "600 40px Inter"];
+
+let fontsReady: Promise<void> | null = null;
+
+/** Declares the bundled faces once per page and waits until the browser has them. */
+function loadCrimeFonts(): Promise<void> {
+  if (fontsReady === null) {
+    const style = document.createElement("style");
+    style.textContent = FONT_FACES.map(
+      (face) =>
+        `@font-face { font-family: "${face.family}"; src: url("${staticFile(face.file)}") format("truetype"); font-weight: ${face.weight}; font-style: normal; }`,
+    ).join("\n");
+    document.head.appendChild(style);
+    fontsReady = Promise.all(FONT_CHECKS.map((check) => document.fonts.load(check))).then((loaded) => {
+      if (loaded.some((faces) => faces.length === 0)) {
+        throw new Error("A crime story font did not load from public/fonts.");
+      }
+    });
+  }
+  return fontsReady;
+}
+
+/** Holds the frame until the crime story fonts load. Each story template calls it once. */
+export function useCrimeFonts(): void {
+  const [handle] = useState(() => delayRender("Loading the crime story fonts"));
+  useEffect(() => {
+    loadCrimeFonts().then(
+      () => continueRender(handle),
+      (error: unknown) => cancelRender(error),
+    );
+  }, [handle]);
+}
 
 /** Pixels per design pixel: the templates are designed at 1920 px wide. */
 export function unit(width: number): number {

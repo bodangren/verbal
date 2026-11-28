@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   blinkOn,
+  caseFieldLayout,
   cameraIndexAt,
   channelOffset,
   condensedFontSize,
@@ -9,16 +10,28 @@ import {
   flickerAlpha,
   formatThousands,
   glowPulse,
+  normalizeCaseFileProps,
+  normalizeCrimeTitleProps,
+  normalizeStatCounterProps,
+  normalizeTimelineProps,
+  numberOr,
+  objectItems,
+  optionalText,
   revealWindows,
   shareWindow,
   sliceJitter,
+  textOr,
   timelineCameraOffset,
+  timelineColumns,
+  timelineLabelLines,
   timelineSlot,
   typedCharCount,
   windowProgress,
+  wrapLineCount,
 } from "./crime-a-logic.mjs";
 
 const SCENE_FRAMES = [40, 60, 120, 150];
+const VIEW = 1651;
 
 describe("shareWindow", () => {
   it("never ends past the reveal end share", () => {
@@ -207,15 +220,15 @@ describe("sliceJitter", () => {
 
 describe("condensedFontSize", () => {
   it("keeps the base size for a short run", () => {
-    expect(condensedFontSize("UNSOLVED", 1651, 230)).toBe(230);
+    expect(condensedFontSize("UNSOLVED", VIEW, 230)).toBe(230);
   });
 
   it("fits a run just above the floor inside the usable width on one line", () => {
     const text = "MIRIAM VANCE";
-    const size = condensedFontSize(text, 1651, 340, 1);
+    const size = condensedFontSize(text, VIEW, 340, 1);
 
     expect(size).toBeLessThan(340);
-    expect(size * 0.46 * text.length).toBeLessThanOrEqual(1651 + 1);
+    expect(size * 0.46 * text.length).toBeLessThanOrEqual(VIEW + 1);
   });
 
   it("never goes below 40 percent of the base size", () => {
@@ -223,38 +236,71 @@ describe("condensedFontSize", () => {
   });
 });
 
-describe("timelineSlot and timelineCameraOffset", () => {
-  const view = 1651;
-
-  it("shares the width between at most three events", () => {
-    expect(timelineSlot(2, view)).toBeCloseTo(view / 2);
-    expect(timelineSlot(4, view)).toBeCloseTo(view / 3);
-    expect(timelineSlot(0, view)).toBe(view);
+describe("wrapLineCount", () => {
+  it("counts one line for an empty or short text", () => {
+    expect(wrapLineCount("", 10)).toBe(1);
+    expect(wrapLineCount("short", 10)).toBe(1);
   });
 
+  it("wraps at whole words", () => {
+    expect(wrapLineCount("The vault is empty", 10)).toBe(2);
+    expect(wrapLineCount("The vault is empty", 18)).toBe(1);
+  });
+
+  it("splits a word longer than the line across lines", () => {
+    expect(wrapLineCount("abcdefghijklmnopqrstuvwxy", 10)).toBe(3);
+  });
+
+  it("treats a limit under 1 as 1", () => {
+    expect(wrapLineCount("ab cd", 0)).toBe(4);
+  });
+});
+
+describe("timelineColumns, timelineSlot and timelineLabelLines", () => {
+  it("shows every event of a timeline with up to five events", () => {
+    for (let count = 1; count <= 5; count += 1) {
+      expect(timelineColumns(count)).toBe(count);
+      expect(timelineSlot(count, VIEW)).toBeCloseTo(VIEW / count);
+    }
+  });
+
+  it("pans three events at a time from six events on", () => {
+    expect(timelineColumns(6)).toBe(3);
+    expect(timelineSlot(6, VIEW)).toBeCloseTo(VIEW / 3);
+    expect(timelineColumns(0)).toBe(1);
+  });
+
+  it("takes the most lines of any label", () => {
+    expect(timelineLabelLines(["Short", "A longer label that wraps"], 200, 34)).toBeGreaterThan(1);
+    expect(timelineLabelLines(["Short"], 200, 34)).toBe(1);
+    expect(timelineLabelLines([], 200, 34)).toBe(1);
+  });
+});
+
+describe("timelineCameraOffset", () => {
   it("does not pan when every event fits", () => {
-    const slot = timelineSlot(3, view);
-    for (let index = 0; index < 3; index += 1) {
-      expect(timelineCameraOffset(index, 3, slot, view)).toBe(0);
+    const slot = timelineSlot(5, VIEW);
+    for (let index = 0; index < 5; index += 1) {
+      expect(timelineCameraOffset(index, 5, slot, VIEW)).toBe(0);
     }
   });
 
   it("keeps every event in view while it pans", () => {
-    for (let count = 4; count <= 8; count += 1) {
-      const slot = timelineSlot(count, view);
+    for (let count = 6; count <= 9; count += 1) {
+      const slot = timelineSlot(count, VIEW);
       for (let index = 0; index < count; index += 1) {
-        const offset = timelineCameraOffset(index, count, slot, view);
+        const offset = timelineCameraOffset(index, count, slot, VIEW);
         const x = slot * (index + 0.5) - offset;
         expect(offset).toBeGreaterThanOrEqual(0);
         expect(x).toBeGreaterThanOrEqual(0);
-        expect(x).toBeLessThanOrEqual(view);
+        expect(x).toBeLessThanOrEqual(VIEW);
       }
     }
   });
 
   it("never pans past the end of the timeline", () => {
-    const slot = timelineSlot(4, view);
-    expect(timelineCameraOffset(3, 4, slot, view)).toBeCloseTo(4 * slot - view);
+    const slot = timelineSlot(6, VIEW);
+    expect(timelineCameraOffset(5, 6, slot, VIEW)).toBeCloseTo(6 * slot - VIEW);
   });
 });
 
@@ -279,5 +325,157 @@ describe("cameraIndexAt", () => {
 
   it("returns 0 with no windows", () => {
     expect(cameraIndexAt(50, [])).toBe(0);
+  });
+});
+
+describe("caseFieldLayout", () => {
+  const field = (value) => ({ label: "Label", value });
+  const heightOf = (fields, columnWidth, sizes) => {
+    const perLine = columnWidth / (sizes.valueSize * 0.6);
+    return fields.reduce((sum, item, index) => {
+      const lines = wrapLineCount(item.value, perLine);
+      const block = sizes.labelSize * 1.25 + lines * sizes.valueSize * 1.25;
+      return sum + block + (index < fields.length - 1 ? sizes.gap : 0);
+    }, 0);
+  };
+
+  it("keeps the base value size when four short fields fit", () => {
+    const fields = [field("41"), field("Head bookkeeper"), field("Never late"), field("Missing")];
+    const sizes = caseFieldLayout(fields, 700, 600, 40);
+
+    expect(sizes.valueSize).toBe(40);
+    expect(sizes.labelSize).toBe(24);
+    expect(sizes.gap).toBe(26);
+  });
+
+  it("steps the value size down until six fields fit the height", () => {
+    const fields = Array.from({ length: 6 }, (_, index) => field(`Value number ${index} with words`));
+    const sizes = caseFieldLayout(fields, 700, 330, 40);
+
+    expect(sizes.valueSize).toBeLessThan(40);
+    expect(heightOf(fields, 700, sizes)).toBeLessThanOrEqual(330);
+  });
+
+  it("makes a long value wrap inside the column and still fit", () => {
+    const fields = [field("Never late. Never a sick day in nineteen years of service at the company.")];
+    const sizes = caseFieldLayout(fields, 400, 260, 40);
+
+    expect(sizes.valueSize).toBeLessThan(40);
+    expect(heightOf(fields, 400, sizes)).toBeLessThanOrEqual(260);
+  });
+
+  it("never goes below half the base value size", () => {
+    const fields = Array.from({ length: 6 }, () => field("x".repeat(200)));
+    expect(caseFieldLayout(fields, 300, 10, 40).valueSize).toBe(20);
+  });
+});
+
+describe("prop helpers", () => {
+  it("reads text, and gives the fallback for a missing, null or object value", () => {
+    expect(textOr("Age", "x")).toBe("Age");
+    expect(textOr(42, "x")).toBe("42");
+    expect(textOr(null, "x")).toBe("x");
+    expect(textOr({}, "x")).toBe("x");
+    expect(textOr(Number.NaN, "x")).toBe("x");
+  });
+
+  it("returns undefined for a blank or missing optional text", () => {
+    expect(optionalText(null)).toBeUndefined();
+    expect(optionalText("  ")).toBeUndefined();
+    expect(optionalText("UNSOLVED")).toBe("UNSOLVED");
+  });
+
+  it("reads a finite number, a numeric string, or the fallback", () => {
+    expect(numberOr(5, 0)).toBe(5);
+    expect(numberOr("2400000", 0)).toBe(2400000);
+    expect(numberOr("2,400,000", 0)).toBe(2400000);
+    expect(numberOr("abc", 0)).toBe(0);
+    expect(numberOr(Number.NaN, 7)).toBe(7);
+    expect(numberOr("  ", 7)).toBe(7);
+    expect(numberOr(null, 7)).toBe(7);
+  });
+
+  it("keeps only plain object items from a list", () => {
+    expect(objectItems([null, 5, "x", [], { a: 1 }])).toEqual([{ a: 1 }]);
+    expect(objectItems("nope")).toEqual([]);
+    expect(objectItems(undefined)).toEqual([]);
+  });
+});
+
+describe("normalizeCrimeTitleProps", () => {
+  it("gives the defaults for missing props", () => {
+    expect(normalizeCrimeTitleProps(undefined)).toEqual({ title: "UNTITLED CASE" });
+    expect(normalizeCrimeTitleProps(null)).toEqual({ title: "UNTITLED CASE" });
+  });
+
+  it("drops a null kicker and a null stamp", () => {
+    expect(normalizeCrimeTitleProps({ title: "X", kicker: null, stamp: null })).toEqual({ title: "X" });
+  });
+
+  it("reads a numeric title as text", () => {
+    expect(normalizeCrimeTitleProps({ title: 42 }).title).toBe("42");
+  });
+});
+
+describe("normalizeStatCounterProps", () => {
+  it("reads a numeric string value", () => {
+    expect(normalizeStatCounterProps({ value: "2400000" }).value).toBe(2400000);
+  });
+
+  it("gives 0 for a value that is not a number", () => {
+    expect(normalizeStatCounterProps({ value: "abc" }).value).toBe(0);
+    expect(normalizeStatCounterProps({ value: Number.NaN }).value).toBe(0);
+  });
+
+  it("gives empty text for a null label and drops a blank sublabel", () => {
+    const normalized = normalizeStatCounterProps({ label: null, sublabel: "  " });
+
+    expect(normalized.label).toBe("");
+    expect(normalized.sublabel).toBeUndefined();
+    expect(normalized.prefix).toBe("");
+    expect(normalized.suffix).toBe("");
+  });
+
+  it("gives the defaults for missing props", () => {
+    expect(normalizeStatCounterProps(undefined)).toEqual({ value: 0, prefix: "", suffix: "", label: "" });
+  });
+});
+
+describe("normalizeCaseFileProps", () => {
+  it("fills a missing value on a field", () => {
+    expect(normalizeCaseFileProps({ fields: [{ label: "Age" }] }).fields).toEqual([{ label: "Age", value: "" }]);
+  });
+
+  it("drops non-object fields", () => {
+    expect(normalizeCaseFileProps({ fields: [null, 5, "x", { label: "A", value: "B" }] }).fields).toEqual([
+      { label: "A", value: "B" },
+    ]);
+  });
+
+  it("gives the defaults for null and missing props", () => {
+    expect(normalizeCaseFileProps({ title: null, fields: null, stamp: null })).toEqual({ title: "UNKNOWN", fields: [] });
+    expect(normalizeCaseFileProps(null)).toEqual({ title: "UNKNOWN", fields: [] });
+  });
+
+  it("keeps the stamp and photo label when they are text", () => {
+    const normalized = normalizeCaseFileProps({ title: "V", stamp: "MISSING", photoLabel: "M. V · 1997" });
+
+    expect(normalized.stamp).toBe("MISSING");
+    expect(normalized.photoLabel).toBe("M. V · 1997");
+  });
+});
+
+describe("normalizeTimelineProps", () => {
+  it("fills a missing label on an event", () => {
+    expect(normalizeTimelineProps({ events: [{ time: "1:00" }] }).events).toEqual([{ time: "1:00", label: "" }]);
+  });
+
+  it("drops non-object events and events with no text", () => {
+    expect(normalizeTimelineProps({ events: [{ time: "1:00" }, null, {}] }).events).toEqual([{ time: "1:00", label: "" }]);
+  });
+
+  it("gives no events and no title for a list that is not a list", () => {
+    expect(normalizeTimelineProps({ events: "nope", title: null })).toEqual({ title: undefined, events: [] });
+    expect(normalizeTimelineProps(undefined)).toEqual({ title: undefined, events: [] });
   });
 });

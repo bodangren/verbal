@@ -10,10 +10,19 @@ import {
 import { CRIME, progress, Stamp, StoryBackground, unit } from "./crime-theme";
 import type { SceneProps } from "./templates";
 import {
+  cueLines,
+  cueSchedule,
+  fitRows,
+  fitWrappedText,
+  normalizeEvidenceBoardProps,
+  normalizeMapPinProps,
+  normalizeRedactedDocumentProps,
+  normalizeTypewriterLetterProps,
   parseRedactions,
   revealEndFrame,
-  revealSchedule,
+  toPositive,
   typedCharactersAt,
+  typingSchedule,
   wrapLine,
 } from "./crime-b-logic.mjs";
 
@@ -31,10 +40,10 @@ type Scene = {
 function useScene(props: SceneProps): Scene {
   const frame = useCurrentFrame();
   const config = useVideoConfig();
-  const fps = props.fps ?? config.fps;
-  const width = props.width ?? config.width;
-  const height = props.height ?? config.height;
-  const seconds = props.durationSeconds ?? config.durationInFrames / fps;
+  const fps = toPositive(props.fps, config.fps);
+  const width = toPositive(props.width, config.width);
+  const height = toPositive(props.height, config.height);
+  const seconds = toPositive(props.durationSeconds, config.durationInFrames / fps);
   const frames = Math.max(1, Math.round(seconds * fps));
   return {
     frame,
@@ -196,14 +205,14 @@ const EvidenceIcon: React.FC<{ icon: EvidenceIconName; index: number }> = ({ ico
       <g transform={`rotate(${tilt} 60 46)`}>{art}</g>
       <rect width="120" height="92" fill={`url(#crime-b-vig-${index})`} />
       <g>
-        <rect x="5" y="5" width="57" height="15" rx="2" fill="rgba(9,12,16,0.84)" />
+        <rect x="5" y="72" width="57" height="15" rx="2" fill="rgba(9,12,16,0.84)" />
         <text
           fill="#E9E1CF"
           fontFamily={CRIME.serif}
           fontSize="9"
           letterSpacing="0.5"
           x="10"
-          y="15.5"
+          y="82.5"
         >
           EXHIBIT {String.fromCharCode(65 + (index % 26))}
         </text>
@@ -215,25 +224,50 @@ const EvidenceIcon: React.FC<{ icon: EvidenceIconName; index: number }> = ({ ico
 /** Cork board with polaroids that drop in and a red string drawn between pins. */
 export const EvidenceBoard: React.FC<EvidenceBoardProps> = (props) => {
   const s = useScene(props);
-  const cards = props.cards?.length ? props.cards : DEFAULT_CARDS;
-  const title = props.title ?? "EVIDENCE BOARD";
+  const view = normalizeEvidenceBoardProps(props);
+  const cards = view.cards.length
+    ? view.cards
+    : DEFAULT_CARDS.map((card) => ({
+        label: card.label ?? "",
+        caption: card.caption ?? "",
+        icon: card.icon ?? "person",
+        cueSeconds: null,
+      }));
+  const title = view.title || "EVIDENCE BOARD";
   const count = cards.length;
   const gap = (count > 4 ? 48 : 84) * s.u;
   const usable = s.width - 2 * s.pad;
   const cardW = Math.min(430 * s.u, (usable - gap * (count - 1)) / count);
-  const cardH = cardW * 1.24;
+  const photoH = cardW * 0.56;
+  const textW = Math.max(30 * s.u, cardW - 26 * s.u);
+  const labels = cards.map((card, index) => card.label || `ITEM ${index + 1}`);
+  const labelFit = labels.map((label) => fitWrappedText(label, textW, 38 * s.u, 18, 2, 0.62));
+  const captionFit = cards.map((card) => fitWrappedText(card.caption, textW, 22 * s.u, 36, 3, 0.58));
+  const cardHeights = cards.map(
+    (_, index) =>
+      photoH +
+      41 * s.u +
+      labelFit[index].rows.length * labelFit[index].size * 1.1 +
+      captionFit[index].rows.length * captionFit[index].size * 1.25,
+  );
   const rowX = (s.width - (count * cardW + (count - 1) * gap)) / 2;
   const rowY = s.height * 0.56;
   const positions = cards.map((_, index) => ({
     x: rowX + index * (cardW + gap),
-    y: rowY - cardH / 2 + (random(`crime-b-card-y-${index}`) - 0.5) * cardH * 0.06,
+    y: rowY - cardHeights[index] / 2 + (random(`crime-b-card-y-${index}`) - 0.5) * cardHeights[index] * 0.06,
     rotation: (random(`crime-b-card-rot-${index}`) - 0.5) * 9,
   }));
   const pins = positions.map((position) => ({
     x: position.x + cardW / 2,
     y: position.y + 22 * s.u,
   }));
-  const cardFrames = revealSchedule(count, s.frames / s.fps, s.fps, 0.05, 0.45);
+  const cardFrames = cueSchedule(
+    cards.map((card) => card.cueSeconds),
+    s.frames / s.fps,
+    s.fps,
+    0.05,
+    0.45,
+  );
   const stringEnd = revealEndFrame(s.frames / s.fps, s.fps, 0.68);
   const settle = Math.max(5, Math.round(s.fps * 0.6));
   const draw = Math.max(3, Math.round(s.fps * 0.5));
@@ -259,32 +293,6 @@ export const EvidenceBoard: React.FC<EvidenceBoardProps> = (props) => {
             bottom: s.height * 0.035,
           }}
         />
-        {titleIn > 0 && (
-          <div
-            style={{
-              alignItems: "center",
-              background: "rgba(217,185,122,0.86)",
-              boxShadow: `0 ${5 * s.u}px ${14 * s.u}px rgba(0,0,0,0.45)`,
-              clipPath: "polygon(1% 4%, 99% 0%, 100% 92%, 96% 100%, 3% 96%, 0% 88%)",
-              color: "#2A2116",
-              display: "flex",
-              fontFamily: CRIME.condensed,
-              fontSize: fit(title, 52 * s.u, 28),
-              justifyContent: "center",
-              letterSpacing: 5 * s.u,
-              left: "50%",
-              minWidth: Math.min(760 * s.u, usable * 0.8),
-              opacity: titleIn,
-              padding: `${10 * s.u}px ${36 * s.u}px`,
-              position: "absolute",
-              textTransform: "uppercase",
-              top: 28 * s.u,
-              transform: `translate(-50%, ${interpolate(titleIn, [0, 1], [-40 * s.u, 0])}px) rotate(-1.2deg)`,
-            }}
-          >
-            {title}
-          </div>
-        )}
         {cards.map((card, index) => {
           const at = cardFrames[index] ?? 0;
           const entered = progress(s.frame, at, at + settle);
@@ -296,8 +304,6 @@ export const EvidenceBoard: React.FC<EvidenceBoardProps> = (props) => {
             fps: s.fps,
             config: { damping: 14, mass: 0.85, stiffness: 120 },
           });
-          const label = card.label ?? `ITEM ${index + 1}`;
-          const caption = card.caption ?? "";
           const icon = iconOrPerson(card.icon);
           return (
             <div
@@ -306,7 +312,7 @@ export const EvidenceBoard: React.FC<EvidenceBoardProps> = (props) => {
                 background: CRIME.paper,
                 boxShadow: `0 ${14 * s.u}px ${34 * s.u}px rgba(0,0,0,0.62)`,
                 boxSizing: "border-box",
-                height: cardH,
+                height: cardHeights[index],
                 left: positions[index].x,
                 opacity: entered,
                 padding: `${13 * s.u}px ${13 * s.u}px ${10 * s.u}px`,
@@ -320,7 +326,7 @@ export const EvidenceBoard: React.FC<EvidenceBoardProps> = (props) => {
               <div
                 style={{
                   background: `radial-gradient(circle at 30% 24%, rgba(242,177,52,0.18), rgba(0,0,0,0) 62%), linear-gradient(155deg, #323A40, #0D1216 78%)`,
-                  height: cardH * 0.56,
+                  height: photoH,
                   overflow: "hidden",
                   position: "relative",
                   width: "100%",
@@ -328,32 +334,40 @@ export const EvidenceBoard: React.FC<EvidenceBoardProps> = (props) => {
               >
                 <EvidenceIcon icon={icon} index={index} />
               </div>
-              <div
-                style={{
-                  color: CRIME.ink,
-                  fontFamily: CRIME.serif,
-                  fontSize: fit(label, 38 * s.u, 18),
-                  fontWeight: 700,
-                  letterSpacing: 1.5 * s.u,
-                  lineHeight: 1.1,
-                  marginTop: 12 * s.u,
-                  overflowWrap: "anywhere",
-                  textTransform: "uppercase",
-                }}
-              >
-                {label}
+              <div style={{ marginTop: 12 * s.u }}>
+                {labelFit[index].rows.map((row, rowIndex) => (
+                  <div
+                    key={rowIndex}
+                    style={{
+                      color: CRIME.ink,
+                      fontFamily: CRIME.serif,
+                      fontSize: labelFit[index].size,
+                      fontWeight: 700,
+                      letterSpacing: 1.5 * s.u,
+                      lineHeight: 1.1,
+                      overflowWrap: "anywhere",
+                      textTransform: "uppercase",
+                    }}
+                  >
+                    {row}
+                  </div>
+                ))}
               </div>
-              <div
-                style={{
-                  color: "#625745",
-                  fontFamily: CRIME.sans,
-                  fontSize: fit(caption || " ", 22 * s.u, 36),
-                  lineHeight: 1.25,
-                  marginTop: 6 * s.u,
-                  overflowWrap: "anywhere",
-                }}
-              >
-                {caption}
+              <div style={{ marginTop: 6 * s.u }}>
+                {captionFit[index].rows.map((row, rowIndex) => (
+                  <div
+                    key={rowIndex}
+                    style={{
+                      color: "#625745",
+                      fontFamily: CRIME.sans,
+                      fontSize: captionFit[index].size,
+                      lineHeight: 1.25,
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {row}
+                  </div>
+                ))}
               </div>
             </div>
           );
@@ -404,6 +418,32 @@ export const EvidenceBoard: React.FC<EvidenceBoardProps> = (props) => {
           })}
         </svg>
       </AbsoluteFill>
+      {titleIn > 0 && (
+        <div
+          style={{
+            alignItems: "center",
+            background: "rgba(217,185,122,0.86)",
+            boxShadow: `0 ${5 * s.u}px ${14 * s.u}px rgba(0,0,0,0.45)`,
+            clipPath: "polygon(1% 4%, 99% 0%, 100% 92%, 96% 100%, 3% 96%, 0% 88%)",
+            color: "#2A2116",
+            display: "flex",
+            fontFamily: CRIME.condensed,
+            fontSize: fit(title, 52 * s.u, 28),
+            justifyContent: "center",
+            letterSpacing: 5 * s.u,
+            left: "50%",
+            minWidth: Math.min(760 * s.u, usable * 0.8),
+            opacity: titleIn,
+            padding: `${10 * s.u}px ${36 * s.u}px`,
+            position: "absolute",
+            textTransform: "uppercase",
+            top: s.height * 0.06,
+            transform: `translate(-50%, ${interpolate(titleIn, [0, 1], [-40 * s.u, 0])}px) rotate(-1.2deg)`,
+          }}
+        >
+          {title}
+        </div>
+      )}
     </StoryBackground>
   );
 };
@@ -420,32 +460,59 @@ const DEFAULT_LINES = [
 /** Aged case document with redaction bars that swipe over hidden names. */
 export const RedactedDocument: React.FC<RedactedDocumentProps> = (props) => {
   const s = useScene(props);
-  const lines = props.lines?.length ? props.lines : DEFAULT_LINES;
-  const title = props.title ?? "CASE FILE · 98-1019";
-  const segmentsByLine = lines.map((line) => parseRedactions(line));
-  const redactionCount = segmentsByLine.reduce(
-    (sum, segments) => sum + segments.filter((segment) => segment.redacted).length,
-    0,
-  );
+  const view = normalizeRedactedDocumentProps(props);
+  const lineViews = view.lines.length ? view.lines : cueLines(DEFAULT_LINES);
+  const lines = lineViews.map((line) => line.text);
+  const title = view.title || "CASE FILE · 98-1019";
   const seconds = s.frames / s.fps;
-  const lineFrames = revealSchedule(lines.length, seconds, s.fps, 0.05, 0.34);
-  const barFrames = revealSchedule(redactionCount, seconds, s.fps, 0.36, 0.56);
-  const barFramesByLine = segmentsByLine.map((segments, lineIndex) => {
-    const earlier = segmentsByLine
-      .slice(0, lineIndex)
-      .reduce((sum, prior) => sum + prior.filter((item) => item.redacted).length, 0);
-    return segments.map((segment, index) => {
-      if (!segment.redacted) {
-        return -1;
-      }
-      const order = earlier + segments.slice(0, index).filter((item) => item.redacted).length;
-      return barFrames[order] ?? s.frames;
-    });
-  });
+  const segmentsByLine = lines.map((line) => parseRedactions(line));
+  const lineFrames = cueSchedule(
+    lineViews.map((line) => line.cueSeconds),
+    seconds,
+    s.fps,
+    0.05,
+    0.34,
+  );
   const lineFade = Math.max(3, Math.round(s.fps * 0.4));
   const swipe = Math.max(4, Math.round(s.fps * 0.6));
-  const longest = lines.reduce((max, line) => Math.max(max, line.length), 1);
-  const bodySize = fit("x".repeat(longest), 42 * s.u, 70);
+  const paperW = Math.min(1410 * s.u, s.width - 2 * s.pad);
+  const padX = 76 * s.u;
+  const padTop = 64 * s.u;
+  const padBottom = 58 * s.u;
+  const textWidth = Math.max(40 * s.u, paperW - 2 * padX);
+  const headerSize = fit(title, 30 * s.u, 60);
+  const headerRows = wrapLine(
+    title.toUpperCase(),
+    Math.max(8, Math.floor((textWidth * 0.58) / (headerSize * 0.62))),
+  );
+  const headerH = headerRows.length * headerSize * 1.2 + 56 * s.u;
+  const footerH = 32 * s.u;
+  const bodyMax = Math.max(40 * s.u, s.height * 0.84 - (padTop + padBottom + headerH + footerH));
+  const fitted = fitRows(lines, textWidth, bodyMax, 42 * s.u, 26 * s.u, 0.64, 1.62);
+  const bodySize = fitted.size;
+  const barChars = Math.max(6, Math.floor(textWidth / (bodySize * 0.64)));
+  const barViews = segmentsByLine.flatMap((segments, lineIndex) =>
+    segments.flatMap((segment, segmentIndex) =>
+      segment.redacted
+        ? wrapLine(segment.text, barChars).map((text, partIndex) => ({
+            lineIndex,
+            segmentIndex,
+            partIndex,
+            text,
+          }))
+        : [],
+    ),
+  );
+  const maxFrame = Math.floor(s.frames * 0.92);
+  const barFrames = barViews.map((part) => {
+    const target = (lineFrames[part.lineIndex] ?? 0) + Math.round(s.fps * 0.6) + part.partIndex * 2;
+    return Math.max(0, Math.min(maxFrame - swipe, target));
+  });
+  const bodyH = fitted.rows.reduce(
+    (sum, rows) => sum + rows.length * bodySize * 1.62 + 26 * s.u,
+    0,
+  );
+  const paperH = Math.min(s.height * 0.92, padTop + headerH + bodyH + footerH + padBottom + 24 * s.u);
 
   return (
     <StoryBackground tint="#0A0C0F">
@@ -457,12 +524,14 @@ export const RedactedDocument: React.FC<RedactedDocumentProps> = (props) => {
             boxSizing: "border-box",
             color: "#25221D",
             fontFamily: CRIME.serif,
+            height: paperH,
+            maxHeight: s.height * 0.92,
             maxWidth: s.width - 2 * s.pad,
-            minHeight: Math.min(790 * s.u, s.height * 0.8),
-            padding: `${64 * s.u}px ${76 * s.u}px ${58 * s.u}px`,
+            overflow: "hidden",
+            padding: `${padTop}px ${padX}px ${padBottom}px`,
             position: "relative",
             transform: `rotate(-1.4deg) scale(${1 + 0.05 * s.drift})`,
-            width: 1410 * s.u,
+            width: paperW,
           }}
         >
           <div
@@ -473,17 +542,21 @@ export const RedactedDocument: React.FC<RedactedDocumentProps> = (props) => {
               opacity: progress(s.frame, 0, Math.max(2, s.fps * 0.3)),
             }}
           >
-            <div
-              style={{
-                fontSize: 30 * s.u,
-                letterSpacing: 2 * s.u,
-                lineHeight: 1.2,
-                maxWidth: "58%",
-                overflowWrap: "anywhere",
-                textTransform: "uppercase",
-              }}
-            >
-              {title}
+            <div style={{ maxWidth: "58%" }}>
+              {headerRows.map((row, rowIndex) => (
+                <div
+                  key={rowIndex}
+                  style={{
+                    fontSize: headerSize,
+                    letterSpacing: 2 * s.u,
+                    lineHeight: 1.2,
+                    overflowWrap: "anywhere",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  {row}
+                </div>
+              ))}
             </div>
             <div style={{ marginRight: 14 * s.u, marginTop: -8 * s.u }}>
               <Stamp text="Confidential" atFrame={Math.round(s.fps * 0.5)} size={52 * s.u} />
@@ -516,38 +589,48 @@ export const RedactedDocument: React.FC<RedactedDocumentProps> = (props) => {
                   if (!segment.redacted) {
                     return <span key={segmentIndex}>{segment.text}</span>;
                   }
-                  const barAt = barFramesByLine[lineIndex][segmentIndex];
-                  const bar = progress(s.frame, barAt, barAt + swipe);
+                  const parts = barViews.filter(
+                    (part) => part.lineIndex === lineIndex && part.segmentIndex === segmentIndex,
+                  );
                   return (
-                    <span
-                      key={segmentIndex}
-                      style={{ display: "inline-block", position: "relative", whiteSpace: "pre" }}
-                    >
-                      <span style={{ opacity: bar >= 1 ? 0 : 1 }}>{segment.text}</span>
-                      {bar > 0 && (
-                        <span
-                          style={{
-                            background: CRIME.ink,
-                            clipPath: "polygon(0 0, 100% 5%, 94% 52%, 100% 96%, 0 100%)",
-                            inset: 0,
-                            position: "absolute",
-                            transform: `scaleX(${bar})`,
-                            transformOrigin: "left center",
-                          }}
-                        />
-                      )}
-                      {bar > 0 && bar < 1 && (
-                        <span
-                          style={{
-                            background: `linear-gradient(90deg, rgba(155,29,32,0), rgba(155,29,32,0.6))`,
-                            bottom: 0,
-                            left: `${bar * 100}%`,
-                            position: "absolute",
-                            top: 0,
-                            width: 6 * s.u,
-                          }}
-                        />
-                      )}
+                    <span key={segmentIndex}>
+                      {parts.flatMap((part, partIndex) => {
+                        const barAt = barFrames[barViews.indexOf(part)] ?? s.frames;
+                        const bar = progress(s.frame, barAt, barAt + swipe);
+                        const box = (
+                          <span
+                            key={`bar-${partIndex}`}
+                            style={{ display: "inline-block", position: "relative" }}
+                          >
+                            <span style={{ opacity: bar >= 1 ? 0 : 1 }}>{part.text}</span>
+                            {bar > 0 && (
+                              <span
+                                style={{
+                                  background: CRIME.ink,
+                                  clipPath: "polygon(0 0, 100% 5%, 94% 52%, 100% 96%, 0 100%)",
+                                  inset: 0,
+                                  position: "absolute",
+                                  transform: `scaleX(${bar})`,
+                                  transformOrigin: "left center",
+                                }}
+                              />
+                            )}
+                            {bar > 0 && bar < 1 && (
+                              <span
+                                style={{
+                                  background: "linear-gradient(90deg, rgba(155,29,32,0), rgba(155,29,32,0.6))",
+                                  bottom: 0,
+                                  left: `${bar * 100}%`,
+                                  position: "absolute",
+                                  top: 0,
+                                  width: 6 * s.u,
+                                }}
+                              />
+                            )}
+                          </span>
+                        );
+                        return partIndex < parts.length - 1 ? [box, " "] : [box];
+                      })}
                     </span>
                   );
                 })}
@@ -584,11 +667,18 @@ const PIN_Y = 470;
 /** Night map that pushes into a red pin, with pulses and a typed coordinate ticker. */
 export const MapPin: React.FC<MapPinProps> = (props) => {
   const s = useScene(props);
-  const location = props.location ?? "PORT ELLERY";
-  const label = props.label ?? "Location";
-  const sublabel = props.sublabel ?? "";
-  const coords = props.coords ?? "41°29′N 71°19′W";
-  const zoom = progress(s.frame, 0, s.frames * 0.5);
+  const view = normalizeMapPinProps(props);
+  const location = view.location || "PORT ELLERY";
+  const label = view.label || "Location";
+  const sublabel = view.sublabel;
+  const coords = view.coords || "41°29′N 71°19′W";
+  const defaultDrop = Math.round(s.frames * 0.2);
+  const dropAt =
+    view.pinCueSeconds === null
+      ? defaultDrop
+      : Math.max(1, Math.min(Math.floor(s.frames * 0.92), Math.round(view.pinCueSeconds * s.fps)));
+  const zoomEnd = Math.max(2, dropAt - Math.max(2, Math.round(s.fps * 0.2)));
+  const zoom = progress(s.frame, 0, zoomEnd);
   const scale = 1 + 0.75 * zoom;
   const targetX = s.width * 0.43;
   const targetY = s.height * 0.52;
@@ -596,7 +686,6 @@ export const MapPin: React.FC<MapPinProps> = (props) => {
   const pinFrameY = (PIN_Y / 1080) * s.height;
   const dx = zoom * (targetX - s.width / 2 - scale * (pinFrameX - s.width / 2));
   const dy = zoom * (targetY - s.height / 2 - scale * (pinFrameY - s.height / 2));
-  const dropAt = Math.round(s.frames * 0.42);
   const bounce = spring({
     frame: Math.max(0, s.frame - dropAt),
     fps: s.fps,
@@ -604,7 +693,7 @@ export const MapPin: React.FC<MapPinProps> = (props) => {
   });
   const drop = interpolate(bounce, [0, 1], [-330, 0]);
   const pinShown = progress(s.frame, dropAt, dropAt + Math.max(2, Math.round(s.fps * 0.3)));
-  const labelAt = dropAt + Math.max(6, Math.round(s.fps * 0.7));
+  const labelAt = dropAt + Math.max(4, Math.round(s.fps * 0.5));
   const labelIn = progress(s.frame, labelAt, labelAt + Math.max(4, Math.round(s.fps * 0.6)));
   const typeStart = Math.round(s.frames * 0.54);
   const typeEnd = Math.round(s.frames * 0.68);
@@ -657,10 +746,10 @@ export const MapPin: React.FC<MapPinProps> = (props) => {
             strokeWidth="3"
             opacity="0.8"
           />
-          <g fill="#50626E" fontFamily={CRIME.condensed} fontSize="21" letterSpacing="5" opacity="0.75">
+          <g fill="#50626E" fontFamily={CRIME.condensed} fontSize="28" letterSpacing="5" opacity="0.75">
             <text x="150" y="240">NORTH QUAY</text>
             <text x="920" y="300">HARBOR ST</text>
-            <text x="1420" y="520">PIER 6</text>
+            <text x="1620" y="300">PIER 6</text>
             <text x="360" y="900" opacity="0.6">EAST BASIN</text>
             <text x="1500" y="930" opacity="0.6">PORT ELLERY</text>
           </g>
@@ -718,7 +807,7 @@ export const MapPin: React.FC<MapPinProps> = (props) => {
             style={{
               color: CRIME.red,
               fontFamily: CRIME.condensed,
-              fontSize: 18 * s.u,
+              fontSize: 24 * s.u,
               letterSpacing: 4 * s.u,
             }}
           >
@@ -742,7 +831,7 @@ export const MapPin: React.FC<MapPinProps> = (props) => {
             style={{
               color: CRIME.text,
               fontFamily: CRIME.serif,
-              fontSize: fit(label, 30 * s.u, 26),
+              fontSize: fit(label, 34 * s.u, 26),
               marginTop: 8 * s.u,
               overflowWrap: "anywhere",
             }}
@@ -750,13 +839,13 @@ export const MapPin: React.FC<MapPinProps> = (props) => {
             {label}
           </div>
           {sublabel !== "" && (
-            <div style={{ color: CRIME.muted, fontFamily: CRIME.sans, fontSize: 23 * s.u, marginTop: 4 * s.u }}>
+            <div style={{ color: CRIME.muted, fontFamily: CRIME.sans, fontSize: 28 * s.u, marginTop: 4 * s.u }}>
               {sublabel}
             </div>
           )}
         </div>
       )}
-      {props.title !== undefined && (
+      {view.title !== "" && (
         <div
           style={{
             color: CRIME.muted,
@@ -768,7 +857,7 @@ export const MapPin: React.FC<MapPinProps> = (props) => {
             top: 44 * s.u,
           }}
         >
-          {props.title}
+          {view.title}
         </div>
       )}
       {typed > 0 && (
@@ -831,13 +920,23 @@ function typedGlyphs(text: string, key: string, u: number): React.ReactNode[] {
 /** Letter on a desk under a warm lamp, typed one character at a time. */
 export const TypewriterLetter: React.FC<TypewriterLetterProps> = (props) => {
   const s = useScene(props);
-  const lines = props.lines?.length ? props.lines : DEFAULT_LETTER;
-  const signature = props.signature ?? "";
-  const header = props.header ?? "";
-  const fullText = lines.join("\n") + (signature ? `\n${signature}` : "");
-  const typeStart = Math.round(s.frames * 0.07);
-  const typeEnd = Math.round(s.frames * 0.66);
-  const visible = typedCharactersAt(s.frame, fullText, typeStart, typeEnd);
+  const view = normalizeTypewriterLetterProps(props);
+  const lineViews = view.lines.length
+    ? view.lines
+    : DEFAULT_LETTER.map((text) => ({ text, cueSeconds: null }));
+  const lines = lineViews.map((line) => line.text);
+  const signature = view.signature;
+  const header = view.header;
+  const windows = typingSchedule(lineViews, s.frames / s.fps, s.fps);
+  const lastWindow = windows.at(-1) ?? { startFrame: 0, endFrame: Math.round(s.frames * 0.66) };
+  const lastFrame = Math.max(2, Math.floor(s.frames * 0.88));
+  const signatureShown = typedCharactersAt(
+    s.frame,
+    signature,
+    Math.min(lastFrame, lastWindow.endFrame + 1),
+    lastFrame,
+  );
+  const typeEnd = signature === "" ? lastWindow.endFrame : lastFrame;
   const emphasis = progress(s.frame, typeEnd, Math.min(s.frames, typeEnd + s.frames * 0.22));
   const longest = lines.reduce((max, line) => Math.max(max, line.length), 1);
   const totalChars = lines.reduce((sum, line) => sum + line.length, 0) + signature.length;
@@ -847,34 +946,32 @@ export const TypewriterLetter: React.FC<TypewriterLetterProps> = (props) => {
   const paddingY = (short ? 66 : 72) * s.u;
   const paperW = short ? maxPaperW : Math.min(1340 * s.u, maxPaperW);
   const textWidth = Math.max(1, paperW - 2 * paddingX);
-  const bodySize = short
+  const baseSize = short
     ? // Two spare cells keep the cursor and the per-character jitter on the paper.
       Math.min(76 * s.u, textWidth / ((longest + 2) * 0.66))
     : fit("x".repeat(longest), 44 * s.u, 66);
-  const maxChars = Math.max(8, Math.floor(textWidth / (bodySize * 0.6)) - 1);
-  const rowsByLine = lines.map((line) => wrapLine(line, maxChars));
-  const lineOffsets = lines.map((line, index) =>
-    lines.slice(0, index).reduce((sum, prior) => sum + prior.length + 1, 0),
-  );
-  const rowViews = rowsByLine.flatMap((parts, lineIndex) =>
+  const headerSize = (short ? 26 : 24) * s.u;
+  const headerH = header !== "" ? headerSize + 46 * s.u : 0;
+  const signatureH = signature !== "" ? 82 * s.u : 0;
+  const bodyMax = Math.max(40 * s.u, s.height * 0.86 - 2 * paddingY - headerH - signatureH - 13 * s.u);
+  const fitted = fitRows(lines, textWidth, bodyMax, baseSize, 24 * s.u, 0.62, 1.55);
+  const bodySize = fitted.size;
+  const rowViews = fitted.rows.flatMap((parts, lineIndex) =>
     parts.map((text, rowIndex) => ({
       text,
       lineIndex,
       lastInLine: rowIndex === parts.length - 1,
-      offset:
-        lineOffsets[lineIndex] +
-        parts.slice(0, rowIndex).reduce((sum, prior) => sum + prior.length + 1, 0),
+      offset: parts.slice(0, rowIndex).reduce((sum, prior) => sum + prior.length + 1, 0),
     })),
   );
+  const lineShown = lines.map((line, index) => {
+    const window = windows[index] ?? { startFrame: 0, endFrame: Math.round(s.frames * 0.66) };
+    return typedCharactersAt(s.frame, line, window.startFrame, window.endFrame);
+  });
   const rowShown = rowViews.map((row) =>
-    Math.max(0, Math.min(row.text.length, visible - row.offset)),
+    Math.max(0, Math.min(row.text.length, lineShown[row.lineIndex] - row.offset)),
   );
   const activeRow = rowShown.findIndex((count, index) => count < rowViews[index].text.length);
-  const consumed = lines.reduce((sum, line) => sum + line.length + 1, 0);
-  const signatureShown = Math.max(0, Math.min(signature.length, visible - consumed));
-  const headerSize = (short ? 26 : 24) * s.u;
-  const headerH = header !== "" ? headerSize + 46 * s.u : 0;
-  const signatureH = signature !== "" ? 82 * s.u : 0;
   const rowGaps = rowViews.reduce(
     (sum, row) => sum + (row.lastInLine ? 24 : 10) * s.u,
     0,
@@ -882,7 +979,7 @@ export const TypewriterLetter: React.FC<TypewriterLetterProps> = (props) => {
   const contentH =
     rowViews.length * bodySize * 1.55 + rowGaps + headerH + signatureH + 13 * s.u;
   const paperH = Math.min(
-    s.height * 0.86,
+    s.height * 0.88,
     Math.max((short ? 420 : 620) * s.u, contentH + 2 * paddingY),
   );
 

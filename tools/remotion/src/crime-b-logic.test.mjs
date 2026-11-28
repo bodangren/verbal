@@ -1,11 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
   HOLD_RATIO,
+  cueLine,
+  cueLines,
+  cueSchedule,
+  fitRows,
+  fitWrappedText,
+  normalizeEvidenceBoardProps,
+  normalizeMapPinProps,
+  normalizeRedactedDocumentProps,
+  normalizeTypewriterLetterProps,
   parseRedactions,
   revealEndFrame,
   revealSchedule,
   sceneLengthFrames,
+  toCueSeconds,
+  toPositive,
+  toText,
   typedCharactersAt,
+  typingSchedule,
   wrapLine,
 } from "./crime-b-logic.mjs";
 
@@ -89,6 +102,101 @@ describe("wrapLine", () => {
 
   it("keeps an empty line as one row", () => {
     expect(wrapLine("", 10)).toEqual([""]);
+  });
+});
+
+describe("prop normalisers", () => {
+  it("converts text and numeric props safely", () => {
+    expect(toText(null)).toBe("");
+    expect(toText(3)).toBe("3");
+    expect(toPositive("abc", 30)).toBe(30);
+    expect(toPositive(0, 30)).toBe(30);
+    expect(toPositive("24", 30)).toBe(24);
+  });
+
+  it("drops null cards and fills missing card fields", () => {
+    expect(normalizeEvidenceBoardProps({ cards: [null, { icon: "nope" }] })).toEqual({
+      title: "",
+      cards: [{ label: "", caption: "", icon: "nope", cueSeconds: null }],
+    });
+    expect(normalizeEvidenceBoardProps(null).cards).toEqual([]);
+  });
+
+  it("converts mixed redacted lines", () => {
+    expect(normalizeRedactedDocumentProps({ title: null, lines: [null, 5, "a [[b"] })).toEqual({
+      title: "",
+      lines: [
+        { text: "", cueSeconds: null },
+        { text: "5", cueSeconds: null },
+        { text: "a [[b", cueSeconds: null },
+      ],
+    });
+  });
+
+  it("converts cued and uncued text lines", () => {
+    expect(cueLine("plain")).toEqual({ text: "plain", cueSeconds: null });
+    expect(cueLine({ text: 5, cueSeconds: 2.5 })).toEqual({ text: "5", cueSeconds: 2.5 });
+    expect(cueLines(null)).toEqual([]);
+  });
+
+  it("normalises map and letter props with cues", () => {
+    expect(normalizeMapPinProps({ location: null, pinCue: { cueSeconds: 2 } })).toMatchObject({
+      location: "",
+      pinCueSeconds: 2,
+    });
+    expect(normalizeTypewriterLetterProps({ lines: [null, 5] }).lines.map((line) => line.text)).toEqual([
+      "",
+      "5",
+    ]);
+    expect(normalizeTypewriterLetterProps({ lines: null }).lines).toEqual([]);
+  });
+});
+
+describe("cue timing", () => {
+  it("clamps a cue into the first 92 percent of the scene", () => {
+    expect(toCueSeconds(14, 20)).toBe(14);
+    expect(toCueSeconds(30, 20)).toBe(18.4);
+    expect(toCueSeconds(-4, 20)).toBe(0);
+    expect(toCueSeconds(null, 20)).toBeNull();
+  });
+
+  it("places cued items on their cue frames in a twenty second scene", () => {
+    expect(cueSchedule([2, 8, 14], 20, 2)).toEqual([4, 16, 28]);
+  });
+
+  it("places uncued items halfway between neighbours and keeps order", () => {
+    const frames = cueSchedule([2, null, 14, null], 20, 2);
+    expect(frames[1]).toBe(16);
+    expect(frames[3]).toBeGreaterThan(frames[2]);
+    expect(frames.every((frame, index) => index === 0 || frame >= frames[index - 1])).toBe(true);
+  });
+
+  it("falls back to the even schedule without cues", () => {
+    expect(cueSchedule([null, null, null], 20, 2)).toEqual(revealSchedule(3, 20, 2));
+  });
+
+  it("fits cued typing before the next cue", () => {
+    const lines = cueLines([{ text: "first", cueSeconds: 2 }, { text: "second", cueSeconds: 8 }]);
+    const windows = typingSchedule(lines, 20, 2);
+    expect(windows[0].startFrame).toBe(4);
+    expect(windows[0].endFrame).toBeLessThan(windows[1].startFrame);
+    expect(windows[1].endFrame).toBeLessThanOrEqual(Math.floor(20 * 2 * 0.88));
+  });
+});
+
+describe("fit helpers", () => {
+  it("fits wrapped text into the row limit", () => {
+    const result = fitWrappedText("word ".repeat(8), 240, 40, 30, 2);
+    expect(result.rows.length).toBeLessThanOrEqual(2);
+    expect(result.size).toBeLessThan(40);
+  });
+
+  it("shrinks a long block until it fits the height", () => {
+    const lines = Array.from({ length: 4 }, () => "A long line of evidence text about the harbor.");
+    const result = fitRows(lines, 400, 260, 42, 20);
+    expect(result.height).toBeLessThanOrEqual(260);
+    expect(result.size).toBeLessThan(42);
+    expect(result.rows).toHaveLength(4);
   });
 });
 

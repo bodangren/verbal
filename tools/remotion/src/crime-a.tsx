@@ -6,22 +6,35 @@
 import type React from "react";
 import { AbsoluteFill, interpolate, useCurrentFrame, useVideoConfig } from "remotion";
 import type { SceneProps } from "./templates";
-import { CRIME, Stamp, StoryBackground, unit } from "./crime-theme";
+import { CRIME, Stamp, StoryBackground, unit, useCrimeFonts } from "./crime-theme";
 import {
   blinkOn,
   cameraIndexAt,
+  cameraWindows,
+  caseFieldLayout,
   channelOffset,
   condensedFontSize,
   countUpValue,
+  cueFrame,
+  cuedWindows,
   easeOutCubic,
+  fitTitle,
   flickerAlpha,
   formatThousands,
   glowPulse,
+  interpolateKeys,
+  normalizeCaseFileProps,
+  normalizeCrimeTitleProps,
+  normalizeStatCounterProps,
+  normalizeTimelineProps,
   revealWindows,
   safeInset,
   shareWindow,
   sliceJitter,
+  statWindows,
   timelineCameraOffset,
+  timelineLabelLines,
+  timelineLineKeys,
   timelineSlot,
   typedCharCount,
   windowProgress,
@@ -65,7 +78,8 @@ const Cursor: React.FC<{ on: boolean; size: number; color: string }> = ({ on, si
 
 /** Cold-open title: RGB split and slice jitter settle in the first half second, then a slow push-in. */
 export const CrimeTitle: React.FC<SceneProps & { title?: string; kicker?: string; stamp?: string }> = (props) => {
-  const { title = "UNTITLED CASE", kicker, stamp } = props;
+  useCrimeFonts();
+  const { title, kicker, stamp, stampCueSeconds } = normalizeCrimeTitleProps(props);
   const { frame, fps, width, total, u } = useScene(props);
   const safe = safeInset(width);
   const usable = width - 2 * safe;
@@ -73,7 +87,7 @@ export const CrimeTitle: React.FC<SceneProps & { title?: string; kicker?: string
   const titleSize = condensedFontSize(title, usable, 230 * u, 2);
   const kickerWindow = shareWindow(total, 0.12, 0.3);
   const ruleWindow = shareWindow(total, 0.35, 0.55);
-  const stampAt = Math.round(total * 0.55);
+  const stampAt = cueFrame(stampCueSeconds, fps, total) ?? Math.round(total * 0.55);
   const push = interpolate(frame, [0, Math.max(1, total - 1)], [1, 1.06], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
@@ -166,8 +180,22 @@ export const CrimeTitle: React.FC<SceneProps & { title?: string; kicker?: string
             }}
           />
           {stamp !== undefined && (
-            <div style={{ isolation: "isolate", marginTop: 34 * u }}>
-              <Stamp text={stamp} atFrame={stampAt} size={96 * u} rotate={-8} />
+            <div style={{ display: "flex", justifyContent: "center", marginTop: 34 * u, position: "relative" }}>
+              {/* The hidden copy reserves the stamp box from frame 0, so the title never moves when the stamp lands. */}
+              <div style={{ visibility: "hidden" }}>
+                <Stamp text={stamp} atFrame={0} size={96 * u} rotate={-8} />
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  inset: 0,
+                  isolation: "isolate",
+                  justifyContent: "center",
+                  position: "absolute",
+                }}
+              >
+                <Stamp text={stamp} atFrame={stampAt} size={96 * u} rotate={-8} />
+              </div>
             </div>
           )}
         </div>
@@ -180,14 +208,17 @@ export const CrimeTitle: React.FC<SceneProps & { title?: string; kicker?: string
 export const StatCounter: React.FC<
   SceneProps & { value?: number; prefix?: string; suffix?: string; label?: string; sublabel?: string }
 > = (props) => {
-  const { value = 0, prefix = "", suffix = "", label = "", sublabel } = props;
+  useCrimeFonts();
+  const { value, prefix, suffix, label, sublabel, countCueSeconds } = normalizeStatCounterProps(props);
   const { frame, fps, width, total, u } = useScene(props);
   const safe = safeInset(width);
   const usable = width - 2 * safe;
   const finalText = `${prefix}${formatThousands(value)}${suffix}`;
-  const countWindow = shareWindow(total, 0.08, 0.55);
-  const labelWindow = shareWindow(total, 0.5, 0.66);
-  const subWindow = shareWindow(total, 0.6, 0.7);
+  const { count: countWindow, label: labelWindow, sub: subWindow } = statWindows(
+    total,
+    fps,
+    cueFrame(countCueSeconds, fps, total),
+  );
   const shown = `${prefix}${formatThousands(countUpValue(frame, countWindow, value))}${suffix}`;
   const fill = easeOutCubic(windowProgress(frame, countWindow));
   const glow = glowPulse(frame, countWindow.end, fps);
@@ -268,27 +299,37 @@ export const StatCounter: React.FC<
   );
 };
 
-type CaseField = { label: string; value: string };
-
 /** Manila dossier that slides in, a paper-clipped photo, fields typed one by one, then a stamp. */
 export const CaseFile: React.FC<
-  SceneProps & { title?: string; fields?: CaseField[]; stamp?: string; photoLabel?: string }
+  SceneProps & { title?: string; fields?: { label: string; value: string }[]; stamp?: string; photoLabel?: string }
 > = (props) => {
-  const { title = "UNKNOWN", fields = [], stamp, photoLabel } = props;
+  useCrimeFonts();
+  const { title, fields, stamp, photoLabel, stampCueSeconds } = normalizeCaseFileProps(props);
   const { frame, fps, width, height, total, u } = useScene(props);
   const safe = safeInset(width);
+  const padding = 56 * u;
   const dossierWidth = Math.min(width - 2 * safe, 1240 * u);
-  const dossierHeight = Math.min(height * 0.86, 800 * u);
+  const dossierHeight = Math.min(height * 0.92, 820 * u);
+  const innerWidth = dossierWidth - 2 * padding;
+  const columnWidth = innerWidth * 0.62 - padding;
   const enter = easeOutCubic(windowProgress(frame, shareWindow(total, 0, 0.2)));
   const titleWindow = shareWindow(total, 0.14, 0.26);
   const photoWindow = shareWindow(total, 0.06, 0.2);
   const captionWindow = shareWindow(total, 0.22, 0.3);
-  const fieldWindows = revealWindows(fields.length, total, 0.3, 0.6);
-  const stampAt = Math.round(total * 0.64);
+  const fieldWindows = cuedWindows(
+    fields.map((field) => field.cueSeconds),
+    total,
+    fps,
+    revealWindows(fields.length, total, 0.3, 0.6),
+  );
+  const stampAt = cueFrame(stampCueSeconds, fps, total) ?? Math.round(total * 0.64);
   const ink = "#0B0D10";
   const inkMuted = "#5A4A2F";
-  const padding = 56 * u;
-  const titleSize = condensedFontSize(title, dossierWidth * 0.58, 150 * u, 1);
+  const titleFit = fitTitle(title, columnWidth, 150 * u, 2);
+  const titleSize = titleFit.size;
+  const ruleSpace = 51 * u;
+  const available = dossierHeight - 2 * padding - titleFit.lines * titleSize - ruleSpace;
+  const sizes = caseFieldLayout(fields, columnWidth, available, 40 * u);
 
   return (
     <StoryBackground>
@@ -392,13 +433,17 @@ export const CaseFile: React.FC<
               const isLast = index === fields.length - 1;
               const started = frame >= window.start;
               return (
-                <div key={`${field.label}-${index}`} style={{ marginBottom: 26 * u, opacity: started ? 1 : 0 }}>
+                <div
+                  key={`${field.label}-${index}`}
+                  style={{ marginBottom: isLast ? 0 : sizes.gap, opacity: started ? 1 : 0 }}
+                >
                   <div
                     style={{
                       color: inkMuted,
                       fontFamily: CRIME.serif,
-                      fontSize: 24 * u,
+                      fontSize: sizes.labelSize,
                       letterSpacing: "0.18em",
+                      lineHeight: 1.25,
                       textTransform: "uppercase",
                     }}
                   >
@@ -408,7 +453,7 @@ export const CaseFile: React.FC<
                     style={{
                       color: ink,
                       fontFamily: CRIME.serif,
-                      fontSize: 40 * u,
+                      fontSize: sizes.valueSize,
                       fontWeight: 700,
                       lineHeight: 1.25,
                       overflowWrap: "break-word",
@@ -417,7 +462,7 @@ export const CaseFile: React.FC<
                     {field.value.slice(0, typedCharCount(frame, window, field.value.length))}
                     <Cursor
                       on={started && (frame < window.end || (isLast && blinkOn(frame, fps, 1)))}
-                      size={40 * u}
+                      size={sizes.valueSize}
                       color={ink}
                     />
                   </div>
@@ -444,24 +489,37 @@ export const CaseFile: React.FC<
   );
 };
 
-type TimelineEvent = { time: string; label: string };
-
 /** Timeline that draws left to right. Each event pops, names its time, and types its label. The camera follows the newest event. */
-export const Timeline: React.FC<SceneProps & { title?: string; events?: TimelineEvent[] }> = (props) => {
-  const { title, events = [] } = props;
+export const Timeline: React.FC<SceneProps & { title?: string; events?: { time: string; label: string }[] }> = (props) => {
+  useCrimeFonts();
+  const { title, events } = normalizeTimelineProps(props);
   const { frame, fps, width, height, total, u } = useScene(props);
   const safe = safeInset(width);
   const view = width - 2 * safe;
   const count = events.length;
   const slot = timelineSlot(count, view);
   const lineY = height * 0.54;
-  const eventWindows = revealWindows(count, total, 0.2, 0.6);
-  const lineWindow = shareWindow(total, 0.04, 0.2);
-  const camera = timelineCameraOffset(cameraIndexAt(frame, eventWindows), count, slot, view);
-  const line = easeOutCubic(windowProgress(frame, lineWindow));
+  const eventWindows = cuedWindows(
+    events.map((event) => event.cueSeconds),
+    total,
+    fps,
+    revealWindows(count, total, 0.2, 0.6),
+  );
+  const camera = timelineCameraOffset(cameraIndexAt(frame, cameraWindows(eventWindows, fps)), count, slot, view);
+  const line = interpolateKeys(frame, timelineLineKeys(eventWindows, fps));
   const dot = 36 * u;
   const ringFrames = Math.max(3, Math.round(0.6 * fps));
   const groupGap = 56 * u;
+  const timeSize = 104 * u;
+  const timeGap = 12 * u;
+  const labelSize = 34 * u;
+  const labelLines = timelineLabelLines(
+    events.map((event) => event.label),
+    slot * 0.9,
+    labelSize,
+  );
+  const labelBoxHeight = labelLines * labelSize * 1.3;
+  const groupHeight = timeSize + timeGap + labelBoxHeight;
 
   return (
     <StoryBackground>
@@ -485,8 +543,28 @@ export const Timeline: React.FC<SceneProps & { title?: string; events?: Timeline
           {title}
         </div>
       )}
-      <div style={{ height, left: safe, overflow: "hidden", position: "absolute", top: 0, width: view }}>
-        <div style={{ height, left: 0, position: "absolute", top: 0, transform: `translateX(${-camera}px)`, width: count * slot }}>
+      <div
+        style={{
+          height,
+          left: 0,
+          maskImage: `linear-gradient(90deg, transparent 0px, #000 ${safe}px, #000 ${width - safe}px, transparent ${width}px)`,
+          overflow: "hidden",
+          position: "absolute",
+          top: 0,
+          WebkitMaskImage: `linear-gradient(90deg, transparent 0px, #000 ${safe}px, #000 ${width - safe}px, transparent ${width}px)`,
+          width,
+        }}
+      >
+        <div
+          style={{
+            height,
+            left: safe,
+            position: "absolute",
+            top: 0,
+            transform: `translateX(${-camera}px)`,
+            width: count * slot,
+          }}
+        >
           <div
             style={{
               background: `linear-gradient(90deg, ${CRIME.muted}, ${CRIME.text})`,
@@ -511,7 +589,7 @@ export const Timeline: React.FC<SceneProps & { title?: string; events?: Timeline
             const glow = isLast ? glowPulse(frame, window.end, fps) : 0;
             const above = index % 2 === 1;
             const groupWidth = slot * 0.9;
-            const groupPlacement = above ? { bottom: height - lineY + groupGap } : { top: lineY + groupGap };
+            const groupTop = above ? lineY - groupGap - groupHeight : lineY + groupGap;
 
             return (
               <div key={`${event.time}-${index}`}>
@@ -546,18 +624,21 @@ export const Timeline: React.FC<SceneProps & { title?: string; events?: Timeline
                 />
                 <div
                   style={{
-                    position: "absolute",
+                    display: "flex",
+                    flexDirection: "column",
+                    height: groupHeight,
                     left: x - groupWidth / 2,
+                    position: "absolute",
                     textAlign: "center",
+                    top: groupTop,
                     width: groupWidth,
-                    ...groupPlacement,
                   }}
                 >
                   <div
                     style={{
                       color: CRIME.red,
                       fontFamily: CRIME.condensed,
-                      fontSize: 104 * u,
+                      fontSize: timeSize,
                       lineHeight: 1,
                       opacity: windowProgress(frame, timeWindow),
                       textShadow: isLast ? `0 0 ${36 * u}px rgba(229, 56, 59, ${0.4 + 0.6 * glow})` : undefined,
@@ -567,16 +648,25 @@ export const Timeline: React.FC<SceneProps & { title?: string; events?: Timeline
                   </div>
                   <div
                     style={{
-                      color: CRIME.text,
-                      fontFamily: CRIME.serif,
-                      fontSize: 34 * u,
-                      lineHeight: 1.3,
-                      marginTop: 12 * u,
-                      overflowWrap: "break-word",
+                      display: "flex",
+                      flexDirection: "column",
+                      height: labelBoxHeight,
+                      justifyContent: above ? "flex-end" : "flex-start",
+                      marginTop: timeGap,
                     }}
                   >
-                    {event.label.slice(0, typedCharCount(frame, labelWindow, event.label.length))}
-                    <Cursor on={cursorOn(frame, fps, labelWindow, false)} size={34 * u} color={CRIME.text} />
+                    <div
+                      style={{
+                        color: CRIME.text,
+                        fontFamily: CRIME.serif,
+                        fontSize: labelSize,
+                        lineHeight: 1.3,
+                        overflowWrap: "break-word",
+                      }}
+                    >
+                      {event.label.slice(0, typedCharCount(frame, labelWindow, event.label.length))}
+                      <Cursor on={cursorOn(frame, fps, labelWindow, false)} size={labelSize} color={CRIME.text} />
+                    </div>
                   </div>
                 </div>
               </div>
