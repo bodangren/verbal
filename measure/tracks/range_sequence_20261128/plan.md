@@ -38,7 +38,7 @@
 
 ---
 
-## Phase S1: Measure the three risks first
+## Phase S1: Measure the three risks first [checkpoint: 2af444b]
 _Story ref: spec.md#story-s1-measure-the-three-risks-first_
 
 Report-only phase. Results go to `measure/tracks/range_sequence_20261128/findings.md` (orchestrator). Scratch scripts live in `/home/daniebo/.cache/verbal-s1/`, outside the repository. No product file changes.
@@ -56,17 +56,18 @@ Report-only phase. Results go to `measure/tracks/range_sequence_20261128/finding
     - [x] Project 20 cuts at fixed source times onto each transcript; count the half words under the midpoint rule.
     - [x] Propose the final projection rules (partial words, equal distance, a new transcript version).
       Evidence: gap-midpoint rule 2/20 half words, raw edges 4/20; rules kept (`findings.md` Test 2).
-- [x] Task: Render speed test
+- [x] Task: Render speed test 41d4826
     - [x] Render a 10-minute 1080p source with one overlay through `renderMedia` under the heavy lock.
     - [x] Record the time, the peak memory and pass or fail (two times real time, 1,500 MB).
       Evidence: FAIL: smoke 4.1× real time and 4,522 MB; full run stopped by a frame timeout at 6,025 MB, second run stalled (`findings.md` Test 3).
-- [x] Task: Decide the next two tracks
+- [x] Task: Decide the next two tracks 41d4826
     - [x] Write "go as written", "go with a change" or "stop" for script-first and for the live renderer, with the reason.
       Evidence: both "go with a change" (`findings.md` "Decision for the next tracks").
 - [x] Task: Contract approval (Daniel) a5348dc
     - [x] Show Daniel the proposed projection rules and the operation table. Daniel said "complete the track autonomously" (2026-11-28), so the orchestrator approved the measured rules; Daniel can reverse them.
     - [x] Write the approved rules into spec.md "Projection rules". Evidence: spec.md "Approved after S1 (2026-11-28)".
-- [ ] Task: Measure - User Manual Verification 'Phase S1: Measure the three risks first' (Protocol in workflow.md)
+- [x] Task: Measure - User Manual Verification 'Phase S1: Measure the three risks first' (Protocol in workflow.md) 2af444b
+      Evidence: checkpoint 2af444b with a git note; manual check by the orchestrator under "complete autonomously".
 
 ## Phase S2: Edit a sequence of source ranges
 _Story ref: spec.md#story-s2-edit-a-sequence-of-source-ranges_
