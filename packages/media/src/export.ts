@@ -78,6 +78,21 @@ function seconds(value: number): string {
   return value.toFixed(6);
 }
 
+/**
+ * A source start floored to microseconds.
+ *
+ * A trim start that rounds up can land past the frame it targets, so FFmpeg
+ * drops that frame and a tail clip encodes no picture (spec S6-13).
+ */
+function floorSeconds(value: number): string {
+  return (Math.floor(value * 1_000_000) / 1_000_000).toFixed(6);
+}
+
+/** A source end rounded up to microseconds, so its frame is never dropped. */
+function ceilSeconds(value: number): string {
+  return (Math.ceil(value * 1_000_000) / 1_000_000).toFixed(6);
+}
+
 /** Normalises the legacy `kept` field and the new `items` field into one list. */
 function resolveItems(input: BuildExportArgsInput): TimelineItem[] {
   if (input.items !== undefined) {
@@ -173,7 +188,7 @@ export function buildExportArgs(input: BuildExportArgsInput): string[] {
           ? `,scale=${size.width}:${size.height},setsar=1,fps=${seconds(size.fps)}`
           : "";
         filters.push(
-          `[0:v]trim=start=${seconds(item.startSeconds)}:end=${seconds(item.endSeconds)},setpts=PTS-STARTPTS${normalise}[v${index}]`,
+          `[0:v]trim=start=${floorSeconds(item.startSeconds)}:end=${ceilSeconds(item.endSeconds)},setpts=PTS-STARTPTS${normalise}[v${index}]`,
         );
       } else {
         const size = geometry as ExportVideoGeometry;
@@ -187,7 +202,7 @@ export function buildExportArgs(input: BuildExportArgsInput): string[] {
       if (item.kind === "video") {
         if (input.hasAudio) {
           filters.push(
-            `[0:a]atrim=start=${seconds(item.startSeconds)}:end=${seconds(item.endSeconds)},asetpts=PTS-STARTPTS[a${index}]`,
+            `[0:a]atrim=start=${floorSeconds(item.startSeconds)}:end=${ceilSeconds(item.endSeconds)},asetpts=PTS-STARTPTS[a${index}]`,
           );
         } else {
           filters.push(

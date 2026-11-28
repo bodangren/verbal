@@ -104,6 +104,24 @@ describe("buildCompositeArgs", () => {
     expect(buildCompositeArgs(request())).toEqual(buildCompositeArgs(request()));
   });
 
+  it("bounds the picture and the sound to the planned frame count", () => {
+    const args = buildCompositeArgs(request({ durationSeconds: 5.5, fps: 30 }));
+    const graph = graphOf(args);
+
+    expect(args[args.indexOf("-frames:v") + 1]).toBe("165");
+    expect(args[args.indexOf("-t") + 1]).toBe("5.500000");
+    expect(graph).toContain("[vout]tpad=stop_mode=clone:stop_duration=0.033333[vpad]");
+    expect(graph).toContain("[aout]apad=pad_dur=5.500000,atrim=duration=5.500000[aoutpad]");
+    expect(args[args.indexOf("-map") + 1]).toBe("[vpad]");
+  });
+
+  it("rounds a step to the nearest planned frame", () => {
+    const args = buildCompositeArgs(request({ durationSeconds: 5.4666667, fps: 30 }));
+
+    expect(args[args.indexOf("-frames:v") + 1]).toBe("164");
+    expect(args[args.indexOf("-t") + 1]).toBe("5.466667");
+  });
+
   it("rejects a non-positive duration", () => {
     expect(() => buildCompositeArgs(request({ durationSeconds: 0 }))).toThrow(CompositeError);
   });
@@ -127,7 +145,7 @@ describe("buildCompositeArgs", () => {
     const speakerIndex = args.indexOf("/media/speaker.mp4");
 
     expect(seek).toBeGreaterThanOrEqual(0);
-    expect(args[seek + 1]).toBe("30.000");
+    expect(args[seek + 1]).toBe("30.000000");
     expect(args[seek + 2]).toBe("-i");
     expect(speakerIndex).toBe(seek + 3);
     expect(args.indexOf("/cache/abc/frame-%04d.png")).toBeLessThan(seek);
@@ -151,7 +169,7 @@ describe("buildCompositeArgs", () => {
 
     expect(graph).toContain("anullsrc=r=48000:cl=mono");
     expect(graph).not.toContain("[1:a]");
-    expect(args).toContain("[aout]");
+    expect(graph).toContain("[aout]");
   });
 
   it("keeps the music bed when the speaker input has no audio", () => {

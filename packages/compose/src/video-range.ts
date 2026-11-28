@@ -1,3 +1,5 @@
+import { floorSeconds, plannedFrames, preciseSeconds } from "./time";
+
 export type VideoRangeRequest = {
   /** Source media file. */
   input: string;
@@ -34,7 +36,10 @@ export class VideoRangeError extends Error {
  *
  * Talk scenes are the source video itself, so they must be re-encoded to the
  * export geometry and codecs before they can be concatenated with rendered
- * slides. `-ss` seeks the input; `-t` bounds the output.
+ * slides. `-ss` seeks the input and is floored to microseconds, so it never
+ * lands past the frame it targets (spec S6-13). The segment carries exactly
+ * the planned frame count: the last frame is cloned when the source ends one
+ * frame early (spec S6-18).
  */
 export function buildVideoRangeArgs(request: VideoRangeRequest): string[] {
   if (request.input.trim() === "" || request.outputPath.trim() === "") {
@@ -58,19 +63,25 @@ export function buildVideoRangeArgs(request: VideoRangeRequest): string[] {
 
   const { width: W, height: H } = request;
   const silentAudio = request.hasAudio === false;
+  const frames = plannedFrames(request.durationSeconds, request.fps);
+  const duration = frames / request.fps;
 
   return [
     "-y",
     "-ss",
-    request.startSeconds.toFixed(3),
+    floorSeconds(request.startSeconds),
     "-i",
     request.input,
     ...(silentAudio ? ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono"] : []),
     "-t",
-    request.durationSeconds.toFixed(3),
+    preciseSeconds(duration),
     ...(silentAudio ? ["-map", "0:v:0", "-map", "1:a:0"] : []),
     "-vf",
-    `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1`,
+    `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration=${preciseSeconds(1 / request.fps)}`,
+    "-af",
+    `apad=pad_dur=${preciseSeconds(duration)},atrim=duration=${preciseSeconds(duration)}`,
+    "-frames:v",
+    String(frames),
     "-r",
     String(request.fps),
     "-c:v",
@@ -123,7 +134,8 @@ export function buildSilenceArgs(request: SilenceRequest): string[] {
     throw new VideoRangeError("fps must be positive");
   }
 
-  const duration = request.durationSeconds.toFixed(3);
+  const frames = plannedFrames(request.durationSeconds, request.fps);
+  const duration = preciseSeconds(frames / request.fps);
   const { width: W, height: H } = request;
 
   return [
@@ -140,6 +152,8 @@ export function buildSilenceArgs(request: SilenceRequest): string[] {
     duration,
     "-vf",
     "setsar=1",
+    "-frames:v",
+    String(frames),
     "-r",
     String(request.fps),
     "-c:v",

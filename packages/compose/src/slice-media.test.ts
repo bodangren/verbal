@@ -29,8 +29,8 @@ describe("buildSliceMediaArgs", () => {
     expect(filter).toContain("anullsrc=r=48000:cl=stereo:d=0.500000[a1]");
     expect(filter).toContain("[0:a]atrim=start=5.000000:end=6.250000,asetpts=PTS-STARTPTS[a2]");
     expect(filter).toContain("[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vout][aout]");
-    expect(args).toContain("[vout]");
-    expect(args).toContain("[aout]");
+    expect(filter).toContain("[vout]tpad=stop_mode=clone");
+    expect(filter).toContain("[aout]apad=");
     expect(args[args.length - 1]).toBe("/work/slice-media-000.mp4");
   });
 

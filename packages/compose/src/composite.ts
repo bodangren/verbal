@@ -34,6 +34,8 @@ export type CompositeCodecs = {
   audioArgs?: string[];
 };
 
+import { floorSeconds, plannedFrames, preciseSeconds } from "./time";
+
 export type CompositeRequest = {
   outputPath: string;
   width: number;
@@ -75,7 +77,8 @@ function sourceArgs(source: CompositeSource): string[] {
     args.push("-framerate", String(source.frameRate));
   }
   if (source.seekSeconds !== undefined && source.seekSeconds > 0) {
-    args.push("-ss", source.seekSeconds.toFixed(3));
+    // A seek never rounds up past the source frame it targets (spec S6-13).
+    args.push("-ss", floorSeconds(source.seekSeconds));
   }
 
   args.push("-i", source.input);
@@ -124,7 +127,11 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
   validate(request);
 
   const { width: W, height: H } = request;
-  const duration = request.durationSeconds.toFixed(3);
+  // One planned frame count bounds the picture and the sound of every step
+  // (spec S6-18), so the concat and its audio never drift apart.
+  const frames = plannedFrames(request.durationSeconds, request.fps);
+  const duration = preciseSeconds(frames / request.fps);
+  const pad = preciseSeconds(1 / request.fps);
   const key = request.key ?? {};
   const color = key.color ?? "0x00FF00";
   const similarity = key.similarity ?? 0.1;
@@ -194,6 +201,10 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
     );
   }
 
+  // Pad the last picture frame and bound both streams to the planned count.
+  filters.push(`[vout]tpad=stop_mode=clone:stop_duration=${pad}[vpad]`);
+  filters.push(`[aout]apad=pad_dur=${duration},atrim=duration=${duration}[aoutpad]`);
+
   const codecs = request.codecs ?? {};
 
   const args = [
@@ -204,9 +215,11 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
     "-filter_complex",
     filters.join(";"),
     "-map",
-    "[vout]",
+    "[vpad]",
     "-map",
-    "[aout]",
+    "[aoutpad]",
+    "-frames:v",
+    String(frames),
     "-r",
     String(request.fps),
     "-t",

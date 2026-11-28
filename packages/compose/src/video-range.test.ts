@@ -14,9 +14,11 @@ describe("buildVideoRangeArgs", () => {
     });
 
     expect(args).toContain("-ss");
-    expect(args[args.indexOf("-ss") + 1]).toBe("7.500");
-    expect(args[args.indexOf("-t") + 1]).toBe("4.000");
+    expect(args[args.indexOf("-ss") + 1]).toBe("7.500000");
+    expect(args[args.indexOf("-t") + 1]).toBe("4.000000");
     expect(args.join(" ")).toContain("scale=1280:720");
+    expect(args.join(" ")).toContain("tpad=stop_mode=clone");
+    expect(args[args.indexOf("-frames:v") + 1]).toBe("120");
     expect(args).toContain("libx264");
     expect(args[args.indexOf("-r") + 1]).toBe("30");
     expect(args[args.indexOf("-ar") + 1]).toBe("48000");
@@ -70,13 +72,17 @@ describe("buildVideoRangeArgs audio", () => {
     const expected = [
       "-y",
       "-ss",
-      "0.000",
+      "0.000000",
       "-i",
       "/media/take.mp4",
       "-t",
-      "1.500",
+      "1.500000",
       "-vf",
-      "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2,setsar=1",
+      "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration=0.100000",
+      "-af",
+      "apad=pad_dur=1.500000,atrim=duration=1.500000",
+      "-frames:v",
+      "15",
       "-r",
       "10",
       "-c:v",
@@ -112,7 +118,7 @@ describe("buildVideoRangeArgs audio", () => {
     expect(args[silentIndex - 2]).toBe("lavfi");
     expect(args[silentIndex - 3]).toBe("-f");
     expect(args.indexOf("-t")).toBeGreaterThan(silentIndex);
-    expect(args[args.indexOf("-t") + 1]).toBe("1.500");
+    expect(args[args.indexOf("-t") + 1]).toBe("1.500000");
 
     const mapIndex = args.indexOf("1:a:0");
     expect(args[mapIndex - 1]).toBe("-map");
@@ -134,7 +140,8 @@ describe("buildSilenceArgs", () => {
     const joined = args.join(" ");
     expect(joined).toContain("color=c=black:s=320x180");
     expect(joined).toContain("anullsrc=r=48000:cl=mono");
-    expect(args[args.indexOf("-t") + 1]).toBe("1.500");
+    expect(args[args.indexOf("-t") + 1]).toBe("1.500000");
+    expect(args[args.indexOf("-frames:v") + 1]).toBe("15");
     expect(args).toContain("libx264");
     expect(args).toContain("yuv420p");
     expect(args.at(-1)).toBe("/out/step-002.mp4");

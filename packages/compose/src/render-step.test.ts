@@ -152,7 +152,7 @@ describe("createStepRenderer", () => {
     expect(renderer.render).not.toHaveBeenCalled();
     const args = argsOf(run);
     expect(args).toContain("-ss");
-    expect(args[args.indexOf("-ss") + 1]).toBe("2.000");
+    expect(args[args.indexOf("-ss") + 1]).toBe("2.000000");
     expect(args).toContain("/media/take.mp4");
   });
 
@@ -223,7 +223,7 @@ describe("createStepRenderer", () => {
     const speakerIndex = args.indexOf("/media/speaker.mp4");
 
     expect(seek).toBeGreaterThanOrEqual(0);
-    expect(args[seek + 1]).toBe("30.000");
+    expect(args[seek + 1]).toBe("30.000000");
     expect(speakerIndex).toBeGreaterThan(seek);
   });
 
@@ -241,7 +241,7 @@ describe("createStepRenderer", () => {
     const speakerIndex = args.indexOf("/media/speaker.mp4");
 
     expect(seek).toBeGreaterThanOrEqual(0);
-    expect(args[seek + 1]).toBe("30.000");
+    expect(args[seek + 1]).toBe("30.000000");
     expect(speakerIndex).toBeGreaterThan(seek);
   });
 
@@ -263,7 +263,7 @@ describe("createStepRenderer", () => {
     const args = argsOf(run);
     expect(filterOf(run)).not.toContain("[1:a]");
     expect(filterOf(run)).toContain("anullsrc");
-    expect(args[args.indexOf("-ss") + 1]).toBe("30.000");
+    expect(args[args.indexOf("-ss") + 1]).toBe("30.000000");
   });
 
   it("opens the speaker without a seek when the step has no start", async () => {

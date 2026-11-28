@@ -181,6 +181,25 @@ async function streamDurations(file: string): Promise<{ video: number; audio: nu
   };
 }
 
+/** Counts the decoded video frames of a file. */
+async function videoFrameCount(file: string): Promise<number> {
+  const { stdout } = await runCommand("ffprobe", [
+    "-v",
+    "error",
+    "-count_frames",
+    "-select_streams",
+    "v:0",
+    "-show_entries",
+    "stream=nb_read_frames",
+    "-print_format",
+    "json",
+    "-i",
+    file,
+  ]);
+  const parsed = JSON.parse(stdout) as { streams?: { nb_read_frames?: string }[] };
+  return Number(parsed.streams?.[0]?.nb_read_frames ?? Number.NaN);
+}
+
 function request(body: unknown): IncomingMessage {
   const message = new EventEmitter() as IncomingMessage;
   message.method = "POST";
@@ -702,6 +721,111 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     expect(Math.abs((storyInfo.durationSeconds ?? 0) - planned)).toBeLessThan(1 / 30);
   }, 180_000);
 
+  it("keeps a video stream for a 20 ms tail clip on a 60 s source at 30 fps", async () => {
+    const longSource = await ensureLongSource();
+    const projectRoot60 = path.join(directory, "project-60");
+    await createProject(nodeFileSystem, projectRoot60, { name: "S6 60 fps tail" });
+    const registered = await registerProjectMedia(projectRoot60, longSource, { mode: "copy" });
+    const db = ProjectDb.open(projectRoot60);
+    let sequenceId: string;
+    let revision: number;
+    try {
+      db.addTranscriptVersion(registered.source.id, {
+        engine: "test",
+        language: "en",
+        words: [{ id: "w0", text: "all", start: 0.1, end: 0.9 }],
+      });
+      const view = db.view();
+      if (view.sequenceId === null) throw new Error("no sequence");
+      sequenceId = view.sequenceId;
+      const clip = view.items[0];
+      if (clip === undefined || clip.kind !== "clip") throw new Error("no clip");
+      const outcome = db.applyOperation(
+        {
+          opId: randomUUID(),
+          sequenceId,
+          expectedRevision: view.revision,
+          op: {
+            kind: "cut",
+            targets: [{ itemId: clip.id, inSeconds: 59.9, outSeconds: 59.98 }],
+          },
+        },
+        "cut tail",
+      );
+      if (outcome.status !== 200) throw new Error("cut refused");
+      revision = outcome.view.revision;
+    } finally {
+      db.close();
+    }
+    await writeFile(
+      path.join(projectRoot60, "storyboard.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "talk",
+            anchor: { startWordId: "w0", endWordId: "w0" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      }),
+    );
+
+    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const output = path.join(projectRoot60, "exports", "tail-60.mp4");
+    const response = await startStoryboardExport(
+      {
+        fs: nodeFileSystem,
+        registry,
+        renderer: {
+          render: async () => {
+            throw new Error("a talk-only storyboard needs no slide renderer");
+          },
+        },
+        run: async (file, args) => runCommand(file, args),
+        now,
+        rendererReady: () => true,
+      },
+      {
+        root: projectRoot60,
+        outputPath: output,
+        brand: {
+          title: { text: "T" },
+          outro: { text: "" },
+          contact: { name: "" },
+          lowerThird: { name: "" },
+          loudnessLufs: -16,
+        },
+        includeBrand: false,
+        sequenceId,
+        revision,
+        geometry: { fps: 30, width: 160, height: 120 },
+      },
+    );
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
+      timeout: 300_000,
+      interval: 100,
+    });
+
+    const info = await probeMedia(runCommand, output);
+    expect(info.streams.some((stream) => stream.kind === "video")).toBe(true);
+    expect(info.streams.some((stream) => stream.kind === "audio")).toBe(true);
+    const planned = compiledDuration(
+      frameRoundItems(
+        [
+          { kind: "video", startSeconds: 0, endSeconds: 59.9 },
+          { kind: "video", startSeconds: 59.98, endSeconds: 60 },
+        ],
+        30,
+        { durationSeconds: 60, fps: 30 },
+      ),
+    );
+    expect(Math.abs((info.durationSeconds ?? 0) - planned)).toBeLessThan(1 / 30);
+  }, 600_000);
+
   it("renders a talk, slide and generated scene with video and audio", async () => {
     const mixedRoot = path.join(directory, "project-mixed");
     await createProject(nodeFileSystem, mixedRoot, { name: "S6 mixed" });
@@ -833,6 +957,12 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     expect(info.streams.some((stream) => stream.kind === "video")).toBe(true);
     expect(info.streams.some((stream) => stream.kind === "audio")).toBe(true);
     expect(Math.abs((info.durationSeconds ?? 0) - 6)).toBeLessThan(1 / 30);
+
+    // The plan is 180 frames at 30 fps; picture and sound must not drift.
+    expect(await videoFrameCount(output)).toBe(180);
+    const durations = await streamDurations(output);
+    expect(Math.abs(durations.video - durations.audio)).toBeLessThan(1 / 30);
+    expect(Math.abs(durations.video - 6)).toBeLessThan(1 / 30);
   }, 300_000);
 });
 

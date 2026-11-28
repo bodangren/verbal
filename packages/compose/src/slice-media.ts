@@ -1,3 +1,5 @@
+import { ceilSeconds, floorSeconds, plannedFrames, preciseSeconds } from "./time";
+
 /** One piece of a scene's compiled slice, as the slice media needs it. */
 export type SliceMediaItem =
   | { kind: "video"; startSeconds: number; endSeconds: number }
@@ -33,10 +35,6 @@ export class SliceMediaError extends Error {
   }
 }
 
-function seconds(value: number): string {
-  return value.toFixed(6);
-}
-
 function positive(value: number): boolean {
   return Number.isFinite(value) && value > 0;
 }
@@ -49,7 +47,10 @@ function positive(value: number): boolean {
  * Each video piece is trimmed from the source picture and sound; a silence
  * piece, and a source without audio, become black picture and silence. Every
  * piece is scaled and rate-converted to the export geometry, then concatenated
- * in sequence order: the segment is as long as the slice.
+ * in sequence order: the segment is as long as the slice. Each source start is
+ * floored to microseconds, so a tail piece keeps its frame (spec S6-13), and
+ * the segment carries the slice's planned frame count with audio bounded to
+ * the same duration (spec S6-18).
  */
 export function buildSliceMediaArgs(request: SliceMediaRequest): string[] {
   if (request.input.trim() === "" || request.outputPath.trim() === "") {
@@ -70,7 +71,18 @@ export function buildSliceMediaArgs(request: SliceMediaRequest): string[] {
 
   const { width: W, height: H } = request;
   const hasAudio = request.hasAudio !== false;
-  const normalize = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${seconds(request.fps)}`;
+  const normalize = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${preciseSeconds(request.fps)}`;
+  const totalSeconds = request.items.reduce(
+    (sum, item) =>
+      sum +
+      (item.kind === "video"
+        ? item.endSeconds - item.startSeconds
+        : item.durationSeconds),
+    0,
+  );
+  const frames = plannedFrames(totalSeconds, request.fps);
+  const duration = preciseSeconds(frames / request.fps);
+  const pad = preciseSeconds(1 / request.fps);
   const filters: string[] = [];
   const labels: string[] = [];
 
@@ -84,15 +96,15 @@ export function buildSliceMediaArgs(request: SliceMediaRequest): string[] {
         throw new SliceMediaError(`slice item ${index} must be a finite, non-empty range`);
       }
       filters.push(
-        `[0:v]trim=start=${seconds(item.startSeconds)}:end=${seconds(item.endSeconds)},setpts=PTS-STARTPTS,${normalize}[v${index}]`,
+        `[0:v]trim=start=${floorSeconds(item.startSeconds)}:end=${ceilSeconds(item.endSeconds)},setpts=PTS-STARTPTS,${normalize}[v${index}]`,
       );
       if (hasAudio) {
         filters.push(
-          `[0:a]atrim=start=${seconds(item.startSeconds)}:end=${seconds(item.endSeconds)},asetpts=PTS-STARTPTS[a${index}]`,
+          `[0:a]atrim=start=${floorSeconds(item.startSeconds)}:end=${ceilSeconds(item.endSeconds)},asetpts=PTS-STARTPTS[a${index}]`,
         );
       } else {
         filters.push(
-          `anullsrc=r=48000:cl=stereo:d=${seconds(item.endSeconds - item.startSeconds)}[a${index}]`,
+          `anullsrc=r=48000:cl=stereo:d=${preciseSeconds(item.endSeconds - item.startSeconds)}[a${index}]`,
         );
       }
     } else {
@@ -100,16 +112,18 @@ export function buildSliceMediaArgs(request: SliceMediaRequest): string[] {
         throw new SliceMediaError(`slice item ${index} must have a positive duration`);
       }
       filters.push(
-        `color=c=black:s=${W}x${H}:r=${seconds(request.fps)}:d=${seconds(item.durationSeconds)},setpts=PTS-STARTPTS,setsar=1[v${index}]`,
+        `color=c=black:s=${W}x${H}:r=${preciseSeconds(request.fps)}:d=${preciseSeconds(item.durationSeconds)},setpts=PTS-STARTPTS,setsar=1[v${index}]`,
       );
       filters.push(
-        `anullsrc=r=48000:cl=stereo:d=${seconds(item.durationSeconds)}[a${index}]`,
+        `anullsrc=r=48000:cl=stereo:d=${preciseSeconds(item.durationSeconds)}[a${index}]`,
       );
     }
     labels.push(`[v${index}][a${index}]`);
   });
 
   filters.push(`${labels.join("")}concat=n=${request.items.length}:v=1:a=1[vout][aout]`);
+  filters.push(`[vout]tpad=stop_mode=clone:stop_duration=${pad}[vpad]`);
+  filters.push(`[aout]apad=pad_dur=${duration},atrim=duration=${duration}[aoutpad]`);
 
   return [
     "-y",
@@ -118,11 +132,15 @@ export function buildSliceMediaArgs(request: SliceMediaRequest): string[] {
     "-filter_complex",
     filters.join(";"),
     "-map",
-    "[vout]",
+    "[vpad]",
     "-map",
-    "[aout]",
+    "[aoutpad]",
+    "-frames:v",
+    String(frames),
     "-r",
     String(request.fps),
+    "-t",
+    duration,
     "-c:v",
     request.videoCodec ?? "libx264",
     ...(request.videoArgs ?? ["-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p"]),

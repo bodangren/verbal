@@ -594,7 +594,7 @@ describe("storyboard export API", () => {
     const starts = (run.mock.calls as unknown as [string, string[]][])
       .filter(([, args]) => args.includes("-ss"))
       .map(([, args]) => args[args.indexOf("-ss") + 1]);
-    expect(starts).toEqual(["0.000", "2.000"]);
+    expect(starts).toEqual(["0.000000", "2.000000"]);
     expect(registry.get(jobId)?.result).toMatchObject({
       sequenceId: project.sequenceId,
       revision: 1,
@@ -656,7 +656,7 @@ describe("storyboard export API", () => {
     const starts = (run.mock.calls as unknown as [string, string[]][])
       .filter(([, args]) => args.includes("-ss"))
       .map(([, args]) => args[args.indexOf("-ss") + 1]);
-    expect(starts).toEqual(["0.000"]);
+    expect(starts).toEqual(["0.000000"]);
     expect(registry.get(jobId)?.result).toMatchObject({
       outputPath: out(root, "final.mp4"),
       sequenceId,
@@ -789,7 +789,7 @@ describe("storyboard export API", () => {
     const starts = (run.mock.calls as unknown as [string, string[]][])
       .filter(([, args]) => args.includes("-ss"))
       .map(([, args]) => args[args.indexOf("-ss") + 1]);
-    expect(starts).toEqual(["0.000", "2.000", "1.000"]);
+    expect(starts).toEqual(["0.000000", "2.000000", "1.000000"]);
   });
 
   it("assembles scenes in sequence order, not document order", async () => {
@@ -834,7 +834,7 @@ describe("storyboard export API", () => {
     const starts = (run.mock.calls as unknown as [string, string[]][])
       .filter(([, args]) => args.includes("-ss"))
       .map(([, args]) => args[args.indexOf("-ss") + 1]);
-    expect(starts).toEqual(["0.000", "2.000"]);
+    expect(starts).toEqual(["0.000000", "2.000000"]);
   });
 
   it("plays each scene's slice once for talk, slide and talk", async () => {
@@ -968,7 +968,7 @@ describe("storyboard export API", () => {
     const starts = (run.mock.calls as unknown as [string, string[]][])
       .filter(([, args]) => args.includes("-ss"))
       .map(([, args]) => args[args.indexOf("-ss") + 1]);
-    expect(starts).toEqual(["0.000", "2.000", "1.000", "3.000"]);
+    expect(starts).toEqual(["0.000000", "2.000000", "1.000000", "3.000000"]);
   });
 
   it("answers 422 unknown-revision when the source has no transcript", async () => {
@@ -1032,14 +1032,14 @@ describe("storyboard export API", () => {
     const starts = (run.mock.calls as unknown as [string, string[]][])
       .filter(([, args]) => args.includes("-ss"))
       .map(([, args]) => args[args.indexOf("-ss") + 1]);
-    expect(starts).toEqual(["0.000", "1.000"]);
+    expect(starts).toEqual(["0.000000", "1.000000"]);
     const silenceArgs = (run.mock.calls as unknown as [string, string[]][]).find(([, args]) => {
       const joined = args.join(" ");
       return joined.includes("anullsrc") && joined.includes("color=c=black");
     });
     expect(silenceArgs).toBeDefined();
     const args = silenceArgs?.[1] ?? [];
-    expect(args[args.indexOf("-t") + 1]).toBe("1.500");
+    expect(args[args.indexOf("-t") + 1]).toBe("1.500000");
   });
 
   it("follows the preset's container and codecs", async () => {
@@ -1397,7 +1397,7 @@ describe("storyboard export API", () => {
       const secondPiece = calls.find(
         ([, args]) =>
           args.includes("-ss") &&
-          args[args.indexOf("-ss") + 1] === "2.000" &&
+          args[args.indexOf("-ss") + 1] === "2.000000" &&
           !args.some((arg) => arg.includes("/assets/generated/")),
       );
       expect(secondPiece).toBeDefined();
