@@ -3,27 +3,118 @@
 **Track:** `script_first_20261128`
 **Type:** feature (story-shaped)
 **Created:** 2026-11-28
+**Revised:** 2026-11-29 (Sol spec review round 1, findings SF-01 to SF-18; see `spec-review.md`)
 **Sources:** Fable 5.2 recommendation 2 ("script first: the app makes the first cut") and Astra recommendation 2 ("let the speaker replace one passage while recording"), 2026-11-27; `range_sequence_20261128/findings.md` (S1 Test 1: "go with a change"); the current-flow map of 2026-11-28 (below); Scarlet's review cards (PM, 2026-11-28).
 
 ## Overview
 
-**Sprint goal:** The creator records against a script, retries a bad beat on the spot, presses Stop, and a draft cut appears in the Edit view without manual steps: the best attempt of each beat, long pauses trimmed, and a review card for each judgment call. Thai and English.
+**Sprint goal:** The creator records against a script, retries a bad beat on the spot, and presses Stop. A draft cut then appears in the Edit view without manual steps: the best attempt of each beat, long pauses trimmed, and a review card for each judgment call. Thai and English.
 
-**Today (map of 2026-11-28):** after Stop, every step is a manual click (open Takes, Review, optional paid LLM review, Build Cut, Render Cut, find the new source). One Record/Stop makes one take; nothing marks a beat or a retry during a recording, and Reread only moves the prompter. The cut uses one take and ignores the review choices, which stay in browser state. `normalizeToken` (`packages/takes/src/align.ts:30-36`) drops every Thai character, `countWords` splits Thai on spaces, and the speech language is a global environment setting.
+**Today (map of 2026-11-28):** after Stop, every step is a manual click (open Takes, Review, optional paid LLM review, Build Cut, Render Cut, find the new source). One Record/Stop makes one take. Nothing marks a beat or a retry during a recording, and Reread only moves the prompter. The cut uses one take and ignores the review choices, which stay in browser state. `normalizeToken` (`packages/takes/src/align.ts:30-36`) drops every Thai character, `countWords` splits Thai on spaces, and the speech language is a global environment setting. Takes live in `takes.json` (`apps/web/server/take-store.ts`) and take transcripts in separate files (`take-transcript.ts`); `project.db` has no take table.
 
 **Main user (Daniel, 2026-11-28):** a scripted Thai and English creator.
 
 ## Decisions
 
-- **D1. One continuous recording per session.** A retry happens inside the same recording. The recording is one source (`range_sequence` D2), so the draft is a list of operations on that source's sequence. No new render is needed to see or play the draft.
-- **D2. Beat markers.** While recording, the creator presses **Next** (the next beat starts) or **Retry** (the current beat starts again). Each press records `{beatId, attempt, atSeconds}` against the recording's media time. The marker list is stored with the take.
-- **D3. Thai-aware tokens.** Script and take tokens come from `Intl.Segmenter` with the language of the project (word granularity), lower case, letters, marks and digits only; the Thai repeat mark `ๆ` repeats the previous token; a take word that is a concatenation of consecutive script tokens, or the reverse, matches as one unit. English behavior stays as today.
-- **D4. Language per project.** The project stores its spoken language (`th`, `en` or `auto`). Transcription and tokenizing use it. The environment variable stays as a fallback only.
-- **D5. Best attempt rule (deterministic, no LLM).** For each beat, the draft keeps the LAST attempt whose status is `good`; when no attempt is good, it keeps the attempt with the highest coverage and raises a review card. A beat with no attempt is skipped and raises a card.
-- **D6. Number and name check.** A script token that is a number (digits or a number word in Thai or English) or a capitalised name, and that the attempt says differently, marks the attempt `bungled` even when the coverage rule says `good`, and raises a review card.
-- **D7. Pause trimming.** Inside a kept attempt, a gap between two words longer than 0.6 s is cut to 0.3 s (one `cut` per gap, centred, with the boundary rule). The values are constants.
-- **D8. The draft is operations.** The draft pipeline sends ordinary `cut` operations through the store, so Undo, reload and export work as for any edit. The draft is exactly two operations: first one `cut` whose targets are every rejected attempt and every stretch outside an attempt, then one `cut` whose targets are every trimmed pause. Undo therefore removes the pause trimming alone first.
-- **D9. Review cards.** A card names a beat, the reason (no good attempt, wrong number or name, two good attempts, skipped), and its choices: **Keep** (accept the draft), **Swap** (use another attempt), **Cut** (remove the beat). Swap is one new sequence operation, `swap {restore: Target[], cut: Target[]}`, applied as one undo step; its inverse swaps the two lists. Keep is stored as a decision row in `project.db` (no media change), so the card stays closed after a reload. Cards are derived from the take's markers, its alignment, the sequence and the decision rows, so nothing lives only in browser state.
+- **D1. One continuous recording per session.** A retry happens inside the same recording. The recording is one source (`range_sequence` D2), so the draft is a list of operations on the sequence of that source. The draft needs no new render before it plays.
+- **D2. Beat markers and attempt intervals.**
+  - At Record, the Studio fixes the script snapshot, its script revision (a hash of the snapshot) and the language for the take. Beat IDs are stable only within one script revision.
+  - The first marker starts beat zero, attempt one, at recording time zero. While recording, **Next** starts the next beat and **Retry** starts the current beat again. Each accepted press records `{kind, beatId, attempt, recordedSeconds}`.
+  - Each marker starts a half-open attempt interval `[start, next start)`. Stop ends the final interval. Next on the final beat creates no interval.
+  - The server maps recording times to source times. The map is linear from `[0, recordedDuration]` onto `[0, probedDuration]` of the normalized source; results are clamped to the source. The server validates marker order and bounds against the probed duration. The take stores the original recording times; a new normalization recalculates the map.
+- **D3. Thai-aware tokens.** Script and take tokens come from `Intl.Segmenter` with the take language (word granularity). Each token keeps its original text and a normalized text: lower case, letters, marks and digits only. The Thai repeat mark `ๆ` repeats the previous token. A take word that is a concatenation of consecutive script tokens, or the reverse, matches as one unit. English results stay as today.
+- **D4. Language per project, and the engine policy.**
+  - The project stores its spoken language: `th`, `en` or `auto`. A new project starts as `auto`.
+  - Explicit `th` and `en` override the environment. `th` uses Typhoon when it is installed, else local whisper with language `th`. `en` uses local whisper with language `en`.
+  - `auto` is a separate policy: local whisper with language detection. When whisper is not installed and Typhoon is, `auto` uses Typhoon and records `th`.
+  - Each job fixes its resolved language and engine when it starts. Alignment uses the language that the transcript records (the detected language for `auto`).
+  - `VERBAL_ASR_LANGUAGE` stays as a fallback only for a project without a stored language (legacy). Both `providerFor()` and `startingSource()` in `transcribe-service.ts` take the project language through one resolver.
+- **D5. Attempt boundaries and the best attempt rule (deterministic, no LLM).**
+  - **With markers:** each transcript word belongs to the interval that contains its midpoint. A word exactly on a boundary belongs to the later interval. An interval without speech is not a usable attempt.
+  - **Without markers:** the pipeline aligns the complete transcript to the script and makes disjoint attempt ranges from that alignment: one attempt per beat that the alignment finds.
+  - **Kept extent:** a kept attempt keeps its aligned speech, from its first word start minus 0.15 s to its last word end plus 0.15 s, clamped to its interval. The rest of the interval (the marker press, a reaction, silence) is removed.
+  - **Choice:** for each beat, the draft keeps the last usable attempt whose status is `good`. When no attempt is `good`, it keeps the usable attempt with the highest coverage and raises a card. Equal coverage selects the latest usable attempt. A beat without a usable attempt is skipped and raises a card.
+- **D6. Number and name check.**
+  - The number check finds complete number expressions across token boundaries and compares their numeric values.
+  - A script number that is missing or different in the passage that the attempt aligns to marks the attempt `bungled` with a `number` reason, even when coverage says `good`. The attempt raises a card.
+  - The name check uses the original text. A script token with a capital first letter that is not the first token of its sentence is a name. A name that the attempt does not say marks the attempt `bungled` with a `name` reason. Sentence-initial capitals alone never mark a name. Thai has no name check in this release.
+  - Supported number forms in this release: Arabic digits with optional thousands separators and one decimal point; Thai digits `๐`–`๙`; Thai number words from `ศูนย์` to `ล้าน` in standard composition (for example `สามพันห้าร้อย`); English number words from `zero` to `million` in standard composition (for example `five thousand two hundred`). A clock form such as `2:14` or "two fourteen" is outside this release; the check ignores a script expression that it cannot parse, and coverage alone judges it.
+  - Contract table (tests use these rows):
+
+    | Script | Spoken | Result |
+    |---|---|---|
+    | `ห้าพัน` | `สามพัน` | number mismatch |
+    | `ห้าพัน` | `5,000` | match |
+    | `๕๐๐๐` | `5000` | match |
+    | `five thousand` | `three thousand` | number mismatch |
+    | `five thousand` | `5000` | match |
+    | `5,000` | (no number in the passage) | number mismatch |
+    | `in Bangkok today` | `in Chiang Mai today` | name mismatch |
+    | `Today we start` | `today we start` | match (sentence-initial capital) |
+    | `at 2:14` | `at two fourteen` | no number reason (unsupported form) |
+
+- **D7. Pause trimming.** Pause trimming uses explicit source times inside a word gap. The word-selection boundary rule (50 ms from a word edge) does not apply to these cuts. For a gap longer than 0.6 s inside a kept extent, the pipeline keeps 0.15 s at each edge and removes the middle. The remaining gap is 0.3 s within the time precision of the sequence. A pause cut never intersects a word. The values are constants.
+- **D8. The draft is operations.**
+  - The pipeline calculates the draft ranges in source seconds. It applies up to two ordinary `cut` operations, in this order: first the attempt cut (every rejected attempt and every stretch outside a kept extent), then the pause cut (every trimmed pause). It omits an operation with no targets.
+  - The pipeline resolves the pause targets against the state after the attempt cut, because that cut can split clips and change their item IDs.
+  - It commits both operations under the project lock in one database transaction. Each operation gets its own revision and history entry. Each Undo reverses one applied operation; when both exist, the first Undo reverses the pause cut.
+  - The operation IDs are deterministic (`draft:<takeId>:attempts`, `draft:<takeId>:pauses`), so a repeated draft request never applies the cuts again. The pipeline applies the draft only when the sequence of the source is still at its initial revision. It never overwrites manual edits; a source with edits gets no draft, and the job says so.
+  - The draft records its input transcript version and its first and last revisions on the take.
+- **D9. Review cards.**
+  - A card has a stable identity: take ID, script revision and beat ID. It shows every reason that applies: `no-good-attempt`, `number`, `name`, `two-good-attempts`, `skipped`.
+  - Choices: **Keep** (accept the draft), **Swap** (use another attempt), **Cut** (remove the beat). A skipped beat without recorded material offers Keep only.
+  - **Keep** stores a decision row in `project.db` and changes no sequence history. **Swap** and **Cut** are sequence operations that carry the card identity in their payload; they close the card through the effective history. Undo of that operation reopens the card, and Redo closes it again.
+  - **Swap** is one new sequence operation, `swap {restore: Target[], cut: Target[]}`. It validates both target lists against the same input state, changes the removed and kept ranges in one step, and normalizes the result once. It keeps the sequence order and the source coverage invariant. The restored attempt gets the D7 pause trimming in the same operation (its pauses are in the cut list). Undo and Redo use the existing saved-state history; nobody builds an inverse by exchanging the lists.
+  - A decision row also stores a fingerprint of the kept ranges of the beat when the creator decided. A later manual edit that changes those ranges invalidates the decision, and the card opens again.
+  - Cards come from the draft input transcript version, the saved script snapshot, the markers, the sequence history and the decision rows. A later transcription does not change them. Nothing lives only in browser state.
+
+## Data: `project.db` schema version 3
+
+One migration from version 2, in place, in one transaction. Other versions are refused as today. The migration never deletes or changes legacy files (`takes.json`, take media, take transcripts).
+
+```sql
+ALTER TABLE project ADD COLUMN language TEXT NOT NULL DEFAULT 'auto'
+  CHECK (language IN ('th', 'en', 'auto'));
+
+CREATE TABLE takes (
+  id TEXT PRIMARY KEY,
+  source_id TEXT UNIQUE REFERENCES sources(id),      -- NULL until normalization registers the source
+  upload_path TEXT NOT NULL,                         -- the raw upload, kept for retry
+  script_json TEXT NOT NULL,                         -- the script snapshot: [{beatId, text}]
+  script_revision TEXT NOT NULL,                     -- sha256 of script_json
+  language TEXT NOT NULL CHECK (language IN ('th', 'en', 'auto')),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds > 0),
+  draft_step TEXT NOT NULL CHECK (draft_step IN
+    ('uploaded', 'normalized', 'registered', 'transcribed', 'drafted', 'skipped')),
+  draft_error TEXT,                                  -- the failed step's sentence, NULL when none
+  draft_transcript_version INTEGER,
+  draft_first_revision INTEGER,
+  draft_last_revision INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE take_markers (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('start', 'next', 'retry')),
+  beat_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt >= 1),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds >= 0),
+  PRIMARY KEY (take_id, seq)
+);
+
+CREATE TABLE review_decisions (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  script_revision TEXT NOT NULL,
+  beat_id TEXT NOT NULL,
+  choice TEXT NOT NULL CHECK (choice IN ('keep')),   -- Swap and Cut live in the operations table
+  ranges_fingerprint TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (take_id, script_revision, beat_id)
+);
+```
+
+Legacy take entries in `takes.json` without a verified source association stay legacy entries: readable, listed, never given a guessed `source_id`. Opening a migrated project creates no draft and does not change its sequence.
 
 ## Stories
 
@@ -33,24 +124,28 @@
 **So that** beat statuses are right for Thai takes
 
 **Acceptance Criteria:**
-- Given the S1 Thai takes of `range_sequence_20261128` (`/home/daniebo/.cache/verbal-s1/thai/`), When the aligner runs with the project language `th`, Then all 18 beat statuses match the expected statuses (Test 1 table).
+- Given the S1 Thai takes of `range_sequence_20261128` (`/home/daniebo/.cache/verbal-s1/thai/`) and the baseline fixture, When the aligner runs with language `th` and without the D6 check, Then all 18 beat statuses match the original Test 1 table.
+- Given the same takes and the final fixture, When the aligner runs with the D6 check, Then Take A beat 5 is `bungled` with a `number` reason, and the other 17 statuses do not change.
 - Given Take B beat 3 (Typhoon wrote "เชียง ใหม่" and "เล็ก เล็ก"), When it aligns, Then its coverage is at least 0.95.
-- Given a Thai beat with a wrong number word, When it aligns, Then the attempt is `bungled` and a number reason is recorded (D6); the same for an English number and a capitalised name.
+- Given every row of the D6 contract table, When the check runs, Then it gives the result in the table.
 - Given English fixtures, When they align, Then every existing English alignment test still passes.
-- Given a Thai script line, When beats are split and words counted, Then word counts use Thai segmentation and the prompter jump lands on the beat's first word.
+- Given a Thai script line, When beats are split and words counted, Then word counts use Thai segmentation, and the prompter jump lands on the first word of the beat.
 
 **Estimate:** M
 **Priority:** Must
 
 ### Story S2: Store the spoken language per project
 **As a** creator
-**I want** to set my project's language once
+**I want** to set the language of my project once
 **So that** transcription and alignment use it without environment settings
 
 **Acceptance Criteria:**
-- Given a new project, When it is created, Then its language is `auto`; the Studio and the Ingest view let the creator choose Thai, English or automatic.
-- Given a project language `th`, When a take or the project media is transcribed, Then the request uses Thai (Typhoon when installed) without `VERBAL_ASR_LANGUAGE`.
-- Given the project database, When the language is saved, Then it persists. `project.db` schema version 3 adds the project language, the take markers and the card decision rows in one migration; a version 2 file upgrades in place on open, and other versions are refused as today.
+- Given a new project, When it is created, Then its language is `auto`, and the Studio and the Ingest view let the creator choose Thai, English or automatic.
+- Given a project language `th`, When a take or the project media is transcribed, Then the request uses Thai (Typhoon when installed) without `VERBAL_ASR_LANGUAGE`; `en` and `auto` follow D4.
+- Given a populated version 2 database, When it opens, Then it migrates to version 3 in place, and its source IDs, transcript versions, sequence revisions and operation history do not change. A second open does not migrate again.
+- Given a migration that fails part way, When it fails, Then the transaction rolls back and the file stays a valid version 2 database.
+- Given a database of another version, When it opens, Then it is refused as today.
+- Given legacy take files, When the project migrates, Then they stay on disk unchanged and stay readable.
 
 **Estimate:** S
 **Priority:** Must
@@ -61,10 +156,14 @@
 **So that** I fix mistakes on the spot instead of recording a new take
 
 **Acceptance Criteria:**
-- Given a recording, When the creator presses Next or Retry (button or keyboard: `N` / `R`, and the space bar is not used), Then a marker `{beatId, attempt, atSeconds}` is recorded at the media time and the prompter moves to the next beat or back to the start of the current beat.
-- Given Stop, When the take uploads, Then its markers are stored with the take and the take's source carries them for the draft.
-- Given a recording without any marker press, When it is processed, Then the draft treats the whole take as one attempt of every beat (today's behavior).
-- Given the keyboard, When the Studio is open, Then Next and Retry are reachable, announced in a live region, and do not steal focus from Stop.
+- Given a recording, When the creator presses Next or Retry (button, or the keys `N` and `R`), Then one marker is recorded and the prompter moves to the next beat or back to the start of the current beat. The marker list and the prompter clock change together, so the next clock tick does not reverse a Retry jump.
+- Given key repeat, a modified key (Ctrl, Alt, Meta), or a key press in an editable control, When it arrives, Then no marker is recorded.
+- Given a press that would make a zero-length attempt (rapid duplicate input), When it arrives, Then it is ignored.
+- Given the countdown, the upload, or the moment after Stop, When the creator presses Next or Retry, Then no marker is recorded.
+- Given Stop, When the take uploads, Then the take, its script snapshot, its language and its markers are stored in `project.db` (schema version 3).
+- Given a recording whose reported duration differs from its probed duration, When the server maps the markers, Then the source times follow the D2 map and stay inside the source.
+- Given a recording without any marker press, When it is processed, Then the attempts come from the alignment of the complete transcript (D5), and no two attempts overlap.
+- Given the keyboard, When the Studio is open, Then Next and Retry are reachable, a live region announces each press, and focus stays on Stop.
 
 **Estimate:** M
 **Priority:** Must
@@ -75,11 +174,20 @@
 **So that** I start editing from a draft, not from raw footage
 
 **Acceptance Criteria:**
-- Given Stop, When the take is uploaded, Then one job runs without clicks: normalize → register source → transcribe (project language) → align each attempt → choose attempts (D5, D6) → trim pauses (D7) → send the draft operations (D8) → open the take's source in the Edit view at the draft revision.
+- Given Stop, When the take is uploaded, Then one job runs without clicks: normalize → register source → transcribe (project language, local engine) → align each attempt → choose attempts (D5, D6) → trim pauses (D7) → apply the draft operations (D8). The Studio then opens the source of the take in the Edit view at the draft revision.
+- Given the job, When it starts, Then it records its project, take and source identities, and it applies operations only to that source, never to whichever source is active.
+- Given a completed job, When the creator has changed project or source meanwhile, Then the Studio does not open Edit; the take list shows the draft as ready.
 - Given a Thai recording with one retried beat and one wrong number, When the draft is ready, Then the retried beat plays only its good attempt, the spoiled attempt is a removed range, long pauses are 0.3 s, and the wrong-number beat has a review card.
-- Given the draft, When the creator presses Undo once, Then only the pause trimming is reversed; a second Undo reverses the attempt choices.
-- Given a 2-minute recording on this machine, When Stop is pressed, Then the draft is ready within 30 s after the upload ends (Typhoon or whisper-small).
-- Given the job, When a step fails, Then the job reports which step failed in one sentence with a next step, and the take and its source stay usable for manual editing.
+- Given a draft with both operations, When the creator presses Undo once, Then only the pause trimming is reversed; a second Undo reverses the attempt choices. Given a draft with one operation, Then one Undo reverses it.
+- Given a recording with no rejected attempt and no long pause, When the draft runs, Then it applies no operation, and the job reports that the take needs no cuts.
+- Given a repeated draft request for the same take, When it runs, Then it applies nothing again.
+- Given a source with manual edits, When a draft request arrives, Then the draft is not applied and the job says why.
+- Given another transcription after the draft, When it finishes, Then the draft, its review decisions and the sequence revision do not change; the Edit view shows the new words through the existing projection rules.
+- Given a recording longer than one transcription window, When it is transcribed, Then the pipeline aligns the merged words in absolute source time, and an attempt that crosses a window boundary stays one attempt (tests cover a retry on each side of a boundary).
+- Given a normalization failure, When it happens, Then the uploaded recording stays on disk for retry. Given a failure after source registration, Then the registered source and the last valid sequence stay usable for manual editing.
+- Given a retry of a failed job, When it runs, Then it resumes from the last completed step, without duplicate sources or operations.
+- Given a failed step, When the job reports it, Then the report names the step in one sentence and gives the next step.
+- Given no local engine for the take language, When the job reaches transcription, Then it reports the problem and leaves the source available for editing. The automatic draft never makes a paid cloud call.
 
 **Estimate:** L
 **Priority:** Must
@@ -90,42 +198,48 @@
 **So that** I check only the doubtful beats
 
 **Acceptance Criteria:**
-- Given a draft, When the Edit view opens, Then a card list shows one card per beat with a reason (D9), in beat order, and no card for a beat with one clear good attempt.
-- Given a card, When the creator chooses Keep, Swap or Cut (buttons or keys `K`, `S`, `X`), Then the choice is applied as operations, the card closes, and the choice survives a reload (cards are derived from the sequence).
-- Given Swap with two or more other attempts, When it is chosen, Then the creator picks the attempt; each attempt can be played from the card.
+- Given a draft, When the Edit view opens, Then a card list shows one card per beat that has a reason (D9), in beat order, with every reason that applies. A beat with one clear good attempt has no card.
+- Given a card, When the creator chooses Keep, Swap or Cut (buttons, or the keys `K`, `S` and `X` while focus is in the card list), Then the choice is applied (D9), the card closes, and it stays closed after a reload.
+- Given a Swap or Cut, When the creator presses Undo, Then the card opens again; Redo closes it.
+- Given a Keep decision, When a manual edit later changes the kept ranges of that beat, Then the card opens again.
+- Given Swap with two or more other attempts, When it is chosen, Then the creator picks the attempt; each attempt plays from the card.
+- Given a skipped beat without recorded material, When its card shows, Then it offers Keep only.
+- Given the card shortcuts, When focus is in the transcript, a text field or a modal, Then `K`, `S` and `X` do nothing in the card list.
 - Given no cards, When the draft opens, Then the list says the draft needs no decisions.
+- Given `swap` tests, When they run, Then they cover neighbouring clips, partial removed ranges, invalid targets, and exact state restoration by Undo and Redo.
 
 **Estimate:** M
 **Priority:** Must
 
 ### Story S6: Retire the manual take path
 **As a** developer
-**I want** the manual Build Cut, Render Cut and browser-only review removed
+**I want** the manual Build Cut, Render Cut, browser-only review and paid LLM review removed
 **So that** one path makes the cut
 
 **Acceptance Criteria:**
-- Given the draft pipeline, When the track closes, Then Build Cut, Render Cut, the take-review status menu that lives only in browser state, and the assembly route and job (`apps/web/pages/api/assembly.ts`, `apps/web/server/assembly*.ts`) are deleted or have no caller; `packages/takes/src/edl.ts` is deleted if unused.
-- Given the paid LLM review, When the track closes, Then it is either removed or adds review cards behind its existing cost preview and confirmation; it never changes the sequence without a card choice.
+- Given the draft pipeline, When the track closes, Then Build Cut, Render Cut, the browser-only take-review status menu and proposal handlers, the assembly route and job (`apps/web/pages/api/assembly.ts`, `apps/web/server/assembly*.ts`), and the paid LLM take review (`take-review-api.ts`, its routes) are deleted, together with their UI, state, imports and tests. `packages/takes/src/edl.ts` and other unused exports are deleted.
+- Given the deletions, When `npm run check` runs, Then no remaining code imports a deleted module.
 
 **Estimate:** S
 **Priority:** Should
 
 ## Non-Functional Requirements
 
-- **NFR1.** Draft ready within 30 s after upload for a 2-minute recording (S4).
-- **NFR2.** All attempt, token, number and pause logic is pure and lives in `packages/takes`; it imports no Node module.
-- **NFR3.** Thai and English fixtures in every test of S1, S3, S4, S5. Fixtures come from the `range_sequence` S1 Thai takes and FFmpeg splices of them (no new paid speech generation).
-- **NFR4.** No paid cloud call without the existing cost preview and confirmation.
+- **NFR1. Draft time.** Measure wall time from completed upload storage until the final draft revision is available, including normalization, transcription, alignment and database writes. Use a fixed 120-second fixture with recorded resolution, frame rate and encoding, and record the engine and model. Run three cold jobs under the heavy lock; each finishes within 30 s. Record each step time. Prerequisite: local whisper (`ggml-small.bin`) for English and Typhoon for Thai are installed; a skipped benchmark is not a pass.
+- **NFR2.** All attempt, token, number, pause and card logic is pure and lives in `packages/takes`; it imports no Node module.
+- **NFR3.** Thai and English fixtures in every test of S1, S3, S4 and S5. Fixtures come from the `range_sequence` S1 Thai takes and FFmpeg splices of them, plus a local English clip. No new paid speech generation.
+- **NFR4.** No paid cloud call in this track's paths. The automatic draft uses local engines only (D4).
 
 ## Acceptance Criteria (track level)
 
 - The five Must stories meet their criteria; `npm run check`, the UX gate and `npm run e2e` pass.
-- A Thai recording and an English recording, each with one retry and one wrong number, go from Record to an exported draft with at most 5 user actions after Stop (counted in the e2e run).
-- Sol accepts the server and pipeline; Opus accepts the Studio and the cards.
+- A Thai recording and an English recording, each with one retry and one wrong number, go from Record to an exported draft with at most 5 user actions after Stop. An action is each intentional click, key press or control selection after Stop. Automatic transitions, background jobs and waiting do not count. The test starts with configured output settings, resolves the required review card, and completes the export. Thai and English are separate e2e runs.
+- Sol accepts the store, the server and the pipeline; Opus accepts the Studio and the cards.
 
 ## Out of Scope
 
 - Separate recordings combined into one cut (multi-source sequences).
-- LLM-chosen attempts.
+- LLM-chosen attempts and LLM review cards.
 - A one-screen redesign of Ingest, Edit and Deliver.
 - The live renderer and captions.
+- A Thai name check and clock-form numbers.
