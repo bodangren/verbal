@@ -20,6 +20,11 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
   *Status: Complete. Every export step writes 48 kHz stereo in one codec; the export checks each step before the join. Sol accepted (round 2). The fixed recut went to the PM.*
   *Link: [./tracks/export_audio_format_20261128](./tracks/export_audio_format_20261128/)*
 
+- [~] **Track: verbal-video Skill (light card)** [created: 2026-11-28]
+  *Focus: A skill with the best practices and scripts for making a video with Verbal (narration, score, storyboard with word cues, export, checks, handoff); updated after each video (Daniel, 2026-11-28).*
+  *Status: In progress.*
+  *Link: [./tracks/verbal_video_skill_20261128](./tracks/verbal_video_skill_20261128/)*
+
 - [~] **Track: Script-First Recording** [created: 2026-11-28]
   *Focus: Record against a script, retry a beat on the spot, and get a draft cut (best attempt per beat, long pauses trimmed) with review cards after Stop. Thai and English.*
   *Status: In progress — Phase S0 spec review.*
