@@ -7,11 +7,11 @@
 
 ## Phase 1
 
-- [ ] Task: Check the motion graphics path end to end, and build the smallest missing piece
+- [~] Task: Check the motion graphics path end to end, and build the smallest missing piece (claude haiku, with the next two tasks)
     - [ ] Trace one storyboard from slide scene to export: Remotion slide render (`tools/remotion`), composite over the footage slice (`packages/compose`, speaker-inset and full-frame), brand cards, export.
     - [ ] If a piece needed for an honest demo is not built, build its smallest working version first (with tests), and record what was built.
 - [ ] Task: Build the demo project
-    - [ ] Real talking-head footage (local test clip), transcribed, with three or more motion slides, one generated or uploaded image scene, and an opening and closing brand card, placed on the sequence.
+    - [ ] Real talking-head footage (the first 40 s of the card-2 YouTube video, downloaded to `~/.cache/verbal-e2e-media/`; local test only), transcribed, with three or more motion slides, one uploaded image scene (no paid generation: Daniel's money gate), and an opening and closing brand card, placed on the sequence.
 - [ ] Task: Export the demo mp4 and hand it to the PM
     - [ ] Export through the app; check video and audio streams and the planned duration within one frame.
     - [ ] Send the PM the file path for the Drive upload and Daniel's Task.
