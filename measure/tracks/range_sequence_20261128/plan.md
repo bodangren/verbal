@@ -1,6 +1,6 @@
 # Plan: Range Sequence Foundation
 
-**Status:** NOT STARTED
+**Status:** COMPLETE (2026-11-28)
 **Created:** 2026-11-28 (revised the same day after spec review round 1)
 **Spec:** [spec.md](./spec.md)
 **Check command:** targeted `npx vitest run <files>` per task; then `npm run check`, the UX gate and `npm run e2e` through the heavy lock (orchestrator).
@@ -165,7 +165,7 @@ _Story ref: spec.md#story-s4-transcribe-again-and-change-media-without-losing-th
     - [x] A test changes the active source during a job: the version goes to the job's source, the active view does not change, and the result has the spec message.
       Evidence: landed with Switch group C (hy4 flash free) in 3b26955; `transcribe-service.test.ts` covers both cases.
 - [x] Task: Media changes create sources (moved into S3 as Switch group E; this task keeps only the S4 tests below) 3b26955
-    - [ ] Files: `apps/web/server/media-api.ts`, `apps/web/server/media-api.test.ts`, `apps/web/server/capture-api.ts`, `apps/web/server/capture-api.test.ts`, `apps/web/server/take-api.ts`, `apps/web/server/take-api.test.ts`, `apps/web/server/take-store.ts`, `apps/web/server/take-store.test.ts`, `apps/web/pages/api/assembly.ts`, `apps/web/server/assembly-route.test.ts`, `packages/media/src/import.ts`, `packages/media/src/import.test.ts`.
+    - [x] Files: `apps/web/server/media-api.ts`, `apps/web/server/media-api.test.ts`, `apps/web/server/capture-api.ts`, `apps/web/server/capture-api.test.ts`, `apps/web/server/take-api.ts`, `apps/web/server/take-api.test.ts`, `apps/web/server/take-store.ts`, `apps/web/server/take-store.test.ts`, `apps/web/pages/api/assembly.ts`, `apps/web/server/assembly-route.test.ts`, `packages/media/src/import.ts`, `packages/media/src/import.test.ts`.
     - [x] Each media change calls `addSource` (spec D2a: hash first, reuse or copy, never replace); `activeSourceId` moves. A repeated import reuses its source. Take files stay in the take store.
       Evidence: 3b26955 (group E), f7d0324 and ddfdbb6 (copy once to the hashed path through a `.part` file, hash lookup first); media, capture, take, assembly and import tests pass (98/98 at ddfdbb6).
 - [x] Task: Linked-source check and media revision removal (GLM 5.3 Flash) 0fe730a
@@ -204,7 +204,7 @@ _Story ref: spec.md#story-s5-edit-the-transcript-through-operations_
     - [x] Fix S5-20 to S5-23 (claude haiku) e16d97e; also a read that raced an acknowledgement is discarded. Gates at ca542c7: check 1,963 PASS, e2e PASS, UX gate PASS. Checkpoint ed023fa.
     - [x] Fix S5-01 to S5-19 (caa2dd9, d53e813, dcb5e5a): client queue, selection, messages, announcements, cleanup, reload, shortcuts, sourceWarning display, GET /api/transcript removal (claude haiku); error-state CSS, sourceWarning in the POST answer, Thai label join (hy4 flash free).
 
-## Phase S6: Export the sequence
+## Phase S6: Export the sequence [checkpoint: bff93f9]
 _Story ref: spec.md#story-s6-export-the-sequence_
 
 The migration window closes at the end of this phase.
@@ -224,13 +224,16 @@ The migration window closes at the end of this phase.
 - [x] Task: Close the migration window 7209940
     - [x] Orchestrator: `npm run check`, the UX gate and `npm run e2e` pass through the heavy lock.
       Evidence: at 7209940, `npm run check` exit 0 (198 test files, 1,942 tests), `npm run e2e` walkthrough PASS with no console or page errors, `node tools/e2e/ux-gates.mjs` PASS (logs in `/home/daniebo/.cache/verbal-gate-out/s6-*.log`). Opus S5 round 2 and Sol S6 round 2 running.
-- [~] Task: Measure - User Manual Verification 'Phase S6: Export the sequence' (Protocol in workflow.md)
+- [x] Task: Measure - User Manual Verification 'Phase S6: Export the sequence' (Protocol in workflow.md) bff93f9
     - [x] Sol S6 acceptance, round 3: S6-12, S6-15, S6-16 FIXED; S6-13 open (a line missing from ca542c7, committed separately; the last-frame rule must use the source fps); S6-14 Blocker (slide/generated scene composite needs the slice video, not audio only); S6-17 Minor (preview anchors) → tech debt for the preview track.
     - [x] Fix S6-13 and S6-14 (deepseek flash) b20afa4.
     - [x] Sol S6 acceptance, round 4: S6-14 FIXED; S6-13 open (a millisecond seek lands past the last source frame); new S6-18 (a composite drops one frame).
-    - [~] Fix S6-13 and S6-18 (deepseek flash).
+    - [x] Fix S6-13 and S6-18 (deepseek flash) 57a6bec; gates at 57a6bec: check 1,876 PASS, e2e PASS, UX gate PASS.
+    - [x] Sol S6 acceptance, round 5: S6-13, S6-18 FIXED; new S6-19 (a short generated video asset is not padded to its slice) and S6-20 (last-frame rule uses the container, not the video stream, duration).
+    - [x] Fix S6-19 and S6-20 (deepseek flash) b8d0203; gates at b8d0203: check 1,881 PASS, e2e PASS, UX gate PASS.
+    - [x] Sol S6 acceptance, round 6: S6-19, S6-20 FIXED, no regression; ACCEPT WITH FIXES; Minor S6-21 (Matroska stream length) fixed 8fc112c. Final gates at 8fc112c: check 1,882 PASS, e2e PASS, UX gate PASS. Checkpoint bff93f9.
 
-## Phase S7: Retire the old edit model and correct the product definition
+## Phase S7: Retire the old edit model and correct the product definition [checkpoint: bf6e8f6]
 _Story ref: spec.md#story-s7-retire-the-old-edit-model-and-correct-the-product-definition_
 
 - [x] Task: Define acceptance criteria 1a6ded7
@@ -243,7 +246,7 @@ _Story ref: spec.md#story-s7-retire-the-old-edit-model-and-correct-the-product-d
 - [x] Task: Correct the product definition 1ffe5e3
     - [x] Orchestrator: rewrite `measure/product.md` (spec S7).
       Evidence: `measure/product.md` rewritten (local web app, scripted Thai and English creators, the sequence model, Typhoon for Thai); `grep -i 'gtk|gstreamer|v4l2|libadwaita'` finds only the rewrite note.
-- [~] Task: Verify
+- [x] Task: Verify 8fc112c
     - [x] `npm run check`, the UX gate and `npm run e2e` pass through the heavy lock.
       Evidence: at b20afa4, `npm run check` exit 0 (193 test files, 1,868 tests), `npm run e2e` walkthrough PASS with no console or page errors, UX gate PASS (`/home/daniebo/.cache/verbal-gate-out/s7-*.log`).
     - [x] The real Thai take run of the track-level criteria passes.
@@ -251,4 +254,4 @@ _Story ref: spec.md#story-s7-retire-the-old-edit-model-and-correct-the-product-d
     - [x] Upload the smoke-test video to Google Drive and send Daniel the link on a Google Task (Daniel, 2026-11-28). Done by the Orchestrator session: https://drive.google.com/file/d/13Fs6BwKCuKjjQXk4IfoDXUrDIThw6utd/view, Google Task "Watch: Verbal Thai smoke test (2026-11-28)".
     - [x] Record each worker model's token share for the track.
       Evidence (worker sessions since 2026-11-27 23:50 UTC, 520.2M tokens incl. cache): muse spark contributor 262.1M (50%, over the 25% cap: the S2 redesign and the S5 editor), deepseek flash 103.8M (20%, $0.64), GLM 5.3 Flash 46.0M (9%), claude haiku 42.5M (8%), hy4 flash free 35.5M (7%), mimo 2.6 flash 28.4M (5%), codex luna 2.0M (0%, two incomplete tasks). Reviewers 38.2M: GLM 5.4 16.0M, Sol 15.4M (plus the two spec-review sessions), Opus 6.8M.
-- [ ] Task: Measure - User Manual Verification 'Phase S7: Retire the old edit model and correct the product definition' (Protocol in workflow.md)
+- [x] Task: Measure - User Manual Verification 'Phase S7: Retire the old edit model and correct the product definition' (Protocol in workflow.md) bf6e8f6

@@ -10,9 +10,9 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
 
 > The Fable 5.2 and Astra radical-rethink reports (2026-11-27) both chose the same first move: replace the removed-word-id edit model with a sequence of source ranges. Script-first recording and one live renderer follow as separate tracks after this track's Phase S1 results.
 
-- [~] **Track: Range Sequence Foundation** [created: 2026-11-28]
+- [x] **Track: Range Sequence Foundation** [created: 2026-11-28] [completed: 2026-11-28]
   *Focus: An edit is an ordered sequence of source ranges in one SQLite operation log per project; the transcript is a view of it; plain export compiles it. Phase S1 measures Thai alignment, half words and render speed first.*
-  *Status: In progress — Phase S1. Thai takes come from `mmx` speech with the standard voices (voice IDs asked of the PR session, 2026-11-28). Main user: scripted Thai and English creator. No importer for old projects.*
+  *Status: Complete — S1–S7. An edit is an ordered sequence of source ranges (clips, gaps, removed-range markers) in one `project.db` operation log; the transcript is a view; export compiles the revision on screen. Typhoon Thai alignment test 18/18 (script-first: go with a change); Remotion full-length export fails (live renderer: preview only). Sol, GLM 5.4 and Opus accepted every phase. Final gates at 8fc112c: 1,882 tests, e2e PASS, UX gate PASS; a real Thai take passed import → transcription → cut/move/gap/split → reload → undo → second transcription → export.*
   *Link: [./tracks/range_sequence_20261128](./tracks/range_sequence_20261128/)*
 
 - [ ] **Light card: Motion Graphics Demo** [created: 2026-11-28] — a short exported mp4 of Remotion motion slides composited over footage; builds the smallest missing piece first if needed (Daniel via the PM, Task bjByejBVNm5DQ3M3NHdQRA). *Link: [./tracks/motion_graphics_demo_20261128](./tracks/motion_graphics_demo_20261128/)*
