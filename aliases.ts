@@ -16,6 +16,7 @@ export const workspaceAliases: Record<string, string> = {
   "@verbal/media/key-quality": fromRoot("./packages/media/src/key-quality.ts"),
   "@verbal/media/presets": fromRoot("./packages/media/src/presets.ts"),
   "@verbal/media": fromRoot("./packages/media/src/index.ts"),
+  "@verbal/sequence": fromRoot("./packages/sequence/src/index.ts"),
   "@verbal/slides": fromRoot("./packages/slides/src/index.ts"),
   "@verbal/storyboard/hash": fromRoot("./packages/storyboard/src/hash.ts"),
   "@verbal/storyboard": fromRoot("./packages/storyboard/src/index.ts"),

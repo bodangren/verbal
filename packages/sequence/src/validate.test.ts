@@ -1,0 +1,303 @@
+import { describe, expect, it } from "vitest";
+import { MAX_GAP_SECONDS } from "./types";
+import { validateOperation, validateRequest } from "./validate";
+
+function expectRefusal(result: unknown, field: string): void {
+  expect(result).toEqual({
+    ok: false,
+    code: "invalid-operation",
+    message: expect.stringContaining(field),
+  });
+}
+
+function validRequest(op: unknown): unknown {
+  return { opId: "a1b2", sequenceId: "seq-1", expectedRevision: 0, op };
+}
+
+describe("validateOperation accepts each kind", () => {
+  it("accepts cut with a clip part and a whole gap", () => {
+    const result = validateOperation({
+      kind: "cut",
+      targets: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }, { itemId: "g1" }],
+    });
+    expect(result).toEqual({
+      ok: true,
+      op: {
+        kind: "cut",
+        targets: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }, { itemId: "g1" }],
+      },
+    });
+  });
+
+  it("accepts restore", () => {
+    expect(validateOperation({ kind: "restore", inSeconds: 0, outSeconds: 4.5 })).toEqual({
+      ok: true,
+      op: { kind: "restore", inSeconds: 0, outSeconds: 4.5 },
+    });
+  });
+
+  it("accepts move to the end, to a whole item, and to a point inside a clip", () => {
+    const targets = [{ itemId: "c1" }];
+    expect(validateOperation({ kind: "move", targets, to: null })).toEqual({
+      ok: true,
+      op: { kind: "move", targets, to: null },
+    });
+    expect(validateOperation({ kind: "move", targets, to: { itemId: "c2" } })).toEqual({
+      ok: true,
+      op: { kind: "move", targets, to: { itemId: "c2" } },
+    });
+    expect(
+      validateOperation({ kind: "move", targets, to: { itemId: "c2", atSeconds: 3 } }),
+    ).toEqual({
+      ok: true,
+      op: { kind: "move", targets, to: { itemId: "c2", atSeconds: 3 } },
+    });
+  });
+
+  it("accepts insertGap at the end and at an item", () => {
+    expect(validateOperation({ kind: "insertGap", at: null, seconds: MAX_GAP_SECONDS })).toEqual({
+      ok: true,
+      op: { kind: "insertGap", at: null, seconds: MAX_GAP_SECONDS },
+    });
+    expect(validateOperation({ kind: "insertGap", at: { itemId: "c1" }, seconds: 0.5 })).toEqual({
+      ok: true,
+      op: { kind: "insertGap", at: { itemId: "c1" }, seconds: 0.5 },
+    });
+  });
+
+  it("accepts setParagraphBreak in both states", () => {
+    expect(validateOperation({ kind: "setParagraphBreak", atSeconds: 2, on: true })).toEqual({
+      ok: true,
+      op: { kind: "setParagraphBreak", atSeconds: 2, on: true },
+    });
+    expect(validateOperation({ kind: "setParagraphBreak", atSeconds: 0, on: false })).toEqual({
+      ok: true,
+      op: { kind: "setParagraphBreak", atSeconds: 0, on: false },
+    });
+  });
+
+  it("accepts undo and redo with no fields", () => {
+    expect(validateOperation({ kind: "undo" })).toEqual({ ok: true, op: { kind: "undo" } });
+    expect(validateOperation({ kind: "redo" })).toEqual({ ok: true, op: { kind: "redo" } });
+  });
+});
+
+describe("validateOperation refusals", () => {
+  it("refuses a value that is not an object", () => {
+    expectRefusal(validateOperation(null), "op");
+    expectRefusal(validateOperation([]), "op");
+    expectRefusal(validateOperation("cut"), "op");
+  });
+
+  it("refuses an unknown or missing kind", () => {
+    expectRefusal(validateOperation({ kind: "delete" }), "kind");
+    expectRefusal(validateOperation({}), "kind");
+  });
+
+  it("refuses an empty targets list", () => {
+    expectRefusal(validateOperation({ kind: "cut", targets: [] }), "targets must not be empty");
+  });
+
+  it("refuses targets that are not an array", () => {
+    expectRefusal(validateOperation({ kind: "cut", targets: { itemId: "c1" } }), "targets");
+    expectRefusal(validateOperation({ kind: "move", targets: "c1", to: null }), "targets");
+  });
+
+  it("refuses a target with an empty or missing itemId", () => {
+    expectRefusal(validateOperation({ kind: "cut", targets: [{ itemId: "" }] }), "itemId");
+    expectRefusal(validateOperation({ kind: "cut", targets: [{}] }), "itemId");
+    expectRefusal(validateOperation({ kind: "cut", targets: [{ itemId: 4 }] }), "itemId");
+  });
+
+  it("refuses a target with only one of inSeconds and outSeconds", () => {
+    expectRefusal(
+      validateOperation({ kind: "cut", targets: [{ itemId: "c1", inSeconds: 1 }] }),
+      "outSeconds",
+    );
+    expectRefusal(
+      validateOperation({ kind: "cut", targets: [{ itemId: "c1", outSeconds: 2 }] }),
+      "inSeconds",
+    );
+  });
+
+  it("refuses a target where inSeconds is not less than outSeconds", () => {
+    expectRefusal(
+      validateOperation({ kind: "cut", targets: [{ itemId: "c1", inSeconds: 2, outSeconds: 2 }] }),
+      "inSeconds",
+    );
+  });
+
+  it("refuses a non-finite or negative target time", () => {
+    expectRefusal(
+      validateOperation({ kind: "cut", targets: [{ itemId: "c1", inSeconds: -1, outSeconds: 2 }] }),
+      "inSeconds",
+    );
+    expectRefusal(
+      validateOperation({
+        kind: "cut",
+        targets: [{ itemId: "c1", inSeconds: 0, outSeconds: Number.POSITIVE_INFINITY }],
+      }),
+      "outSeconds",
+    );
+  });
+
+  it("refuses a restore with inSeconds not less than outSeconds", () => {
+    expectRefusal(validateOperation({ kind: "restore", inSeconds: 3, outSeconds: 3 }), "inSeconds");
+  });
+
+  it("refuses a restore with a missing or non-number time", () => {
+    expectRefusal(validateOperation({ kind: "restore", inSeconds: 0 }), "outSeconds");
+    expectRefusal(validateOperation({ kind: "restore", inSeconds: "0", outSeconds: 1 }), "inSeconds");
+  });
+
+  it("refuses a restore with a NaN time", () => {
+    expectRefusal(validateOperation({ kind: "restore", inSeconds: Number.NaN, outSeconds: 1 }), "inSeconds");
+  });
+
+  it("refuses a move with a missing to field", () => {
+    expectRefusal(validateOperation({ kind: "move", targets: [{ itemId: "c1" }] }), "to");
+  });
+
+  it("refuses a move whose to point is malformed", () => {
+    expectRefusal(
+      validateOperation({ kind: "move", targets: [{ itemId: "c1" }], to: "c2" }),
+      "to",
+    );
+    expectRefusal(
+      validateOperation({ kind: "move", targets: [{ itemId: "c1" }], to: { itemId: "" } }),
+      "itemId",
+    );
+    expectRefusal(
+      validateOperation({ kind: "move", targets: [{ itemId: "c1" }], to: { itemId: "c2", atSeconds: -1 } }),
+      "atSeconds",
+    );
+    expectRefusal(
+      validateOperation({
+        kind: "move",
+        targets: [{ itemId: "c1" }],
+        to: { itemId: "c2", atSeconds: Number.NaN },
+      }),
+      "atSeconds",
+    );
+  });
+
+  it("refuses a move with invalid targets", () => {
+    expectRefusal(validateOperation({ kind: "move", targets: [], to: null }), "targets must not be empty");
+  });
+
+  it("refuses an insertGap with seconds of zero or less", () => {
+    expectRefusal(validateOperation({ kind: "insertGap", at: null, seconds: 0 }), "seconds");
+    expectRefusal(validateOperation({ kind: "insertGap", at: null, seconds: -1 }), "seconds");
+  });
+
+  it("refuses an insertGap with seconds above the gap maximum", () => {
+    expectRefusal(
+      validateOperation({ kind: "insertGap", at: null, seconds: MAX_GAP_SECONDS + 0.001 }),
+      "seconds",
+    );
+  });
+
+  it("refuses an insertGap with a non-finite seconds value", () => {
+    expectRefusal(validateOperation({ kind: "insertGap", at: null, seconds: Number.NaN }), "seconds");
+  });
+
+  it("refuses an insertGap without an at field", () => {
+    expectRefusal(validateOperation({ kind: "insertGap", seconds: 1 }), "at");
+  });
+
+  it("refuses a setParagraphBreak with a negative or non-finite time", () => {
+    expectRefusal(validateOperation({ kind: "setParagraphBreak", atSeconds: -0.5, on: true }), "atSeconds");
+    expectRefusal(
+      validateOperation({ kind: "setParagraphBreak", atSeconds: Number.POSITIVE_INFINITY, on: true }),
+      "atSeconds",
+    );
+  });
+
+  it("refuses a setParagraphBreak whose on field is not a boolean", () => {
+    expectRefusal(validateOperation({ kind: "setParagraphBreak", atSeconds: 1, on: "yes" }), "on");
+    expectRefusal(validateOperation({ kind: "setParagraphBreak", atSeconds: 1 }), "on");
+  });
+});
+
+describe("validateOperation drops extra keys", () => {
+  it("returns a clean object without unknown keys at any level", () => {
+    const result = validateOperation({
+      kind: "cut",
+      extra: "x",
+      targets: [{ itemId: "c1", inSeconds: 1, outSeconds: 2, note: "y" }],
+    });
+    expect(result).toEqual({
+      ok: true,
+      op: { kind: "cut", targets: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }] },
+    });
+    if (!result.ok) throw new Error("expected ok");
+    if (result.op.kind !== "cut") throw new Error("expected cut");
+    expect(Object.keys(result.op)).toEqual(["kind", "targets"]);
+    expect(Object.keys(result.op.targets[0] ?? {})).toEqual(["itemId", "inSeconds", "outSeconds"]);
+  });
+
+  it("drops unknown keys from a point and from undo", () => {
+    expect(
+      validateOperation({ kind: "move", targets: [{ itemId: "c1" }], to: { itemId: "c2", z: 1 }, q: 2 }),
+    ).toEqual({ ok: true, op: { kind: "move", targets: [{ itemId: "c1" }], to: { itemId: "c2" } } });
+    expect(validateOperation({ kind: "undo", extra: true })).toEqual({ ok: true, op: { kind: "undo" } });
+  });
+});
+
+describe("validateRequest", () => {
+  it("accepts a valid request and returns a clean object", () => {
+    const result = validateRequest({
+      opId: "a1b2",
+      sequenceId: "seq-1",
+      expectedRevision: 3,
+      op: { kind: "redo", junk: 1 },
+      extra: "dropped",
+    });
+    expect(result).toEqual({
+      ok: true,
+      request: { opId: "a1b2", sequenceId: "seq-1", expectedRevision: 3, op: { kind: "redo" } },
+    });
+    if (!result.ok) throw new Error("expected ok");
+    expect(Object.keys(result.request)).toEqual(["opId", "sequenceId", "expectedRevision", "op"]);
+  });
+
+  it("refuses a request that is not an object", () => {
+    expectRefusal(validateRequest(null), "request");
+    expectRefusal(validateRequest(["x"]), "request");
+  });
+
+  it("refuses an empty or missing opId", () => {
+    expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), opId: "" }), "opId");
+    expectRefusal(validateRequest({ sequenceId: "s", expectedRevision: 0, op: { kind: "undo" } }), "opId");
+  });
+
+  it("refuses an opId longer than 100 characters", () => {
+    expectRefusal(
+      validateRequest({ ...(validRequest({ kind: "undo" }) as object), opId: "x".repeat(101) }),
+      "opId",
+    );
+  });
+
+  it("accepts an opId of exactly 100 characters", () => {
+    expect(
+      validateRequest({ ...(validRequest({ kind: "undo" }) as object), opId: "x".repeat(100) }),
+    ).toMatchObject({ ok: true });
+  });
+
+  it("refuses an empty or missing sequenceId", () => {
+    expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), sequenceId: "" }), "sequenceId");
+    expectRefusal(validateRequest({ opId: "a", expectedRevision: 0, op: { kind: "undo" } }), "sequenceId");
+  });
+
+  it("refuses an expectedRevision that is negative, fractional or not a number", () => {
+    expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), expectedRevision: -1 }), "expectedRevision");
+    expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), expectedRevision: 1.5 }), "expectedRevision");
+    expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), expectedRevision: "1" }), "expectedRevision");
+    expectRefusal(validateRequest({ opId: "a", sequenceId: "s", op: { kind: "undo" } }), "expectedRevision");
+  });
+
+  it("refuses a request whose op is invalid", () => {
+    expectRefusal(validateRequest(validRequest({ kind: "cut", targets: [] })), "targets must not be empty");
+    expectRefusal(validateRequest({ opId: "a", sequenceId: "s", expectedRevision: 0 }), "op");
+  });
+});
