@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { ENGLISH_DURATION_SECONDS, ENGLISH_WORDS } from "./fixtures/english";
-import { THAI_DURATION_SECONDS, THAI_WORDS } from "./fixtures/thai";
+import {
+  ENGLISH_DURATION_SECONDS,
+  ENGLISH_OVERLAP_WORDS,
+  ENGLISH_WORDS,
+} from "./fixtures/english";
+import {
+  THAI_DURATION_SECONDS,
+  THAI_OVERLAP_WORDS,
+  THAI_WORDS,
+} from "./fixtures/thai";
 import { project } from "./project";
 import {
   boundaryAfter,
@@ -9,6 +17,7 @@ import {
   resolveCut,
   resolveMove,
   resolveRestore,
+  resolveRestoreKeys,
 } from "./select";
 import type {
   Point,
@@ -23,6 +32,10 @@ const DURATION = ENGLISH_DURATION_SECONDS;
 
 function clip(id: string, inSeconds: number, outSeconds: number): SequenceItem {
   return { kind: "clip", id, inSeconds, outSeconds };
+}
+
+function gapItem(id: string, seconds: number): SequenceItem {
+  return { kind: "gap", id, seconds };
 }
 
 function makeState(items: SequenceItem[], paragraphBreaks: number[] = []): SequenceState {
@@ -131,6 +144,70 @@ describe("boundaryBefore walks back to the previous word", () => {
   });
 });
 
+describe("word boundaries for overlapping words", () => {
+  it("places the English boundary after the first midpoint", () => {
+    const boundary = boundaryAfter(ENGLISH_OVERLAP_WORDS, 0, ENGLISH_DURATION_SECONDS);
+    expect(boundary).toBeGreaterThan(1.5);
+    expect(boundary).toBeLessThanOrEqual(1.75);
+    expect(boundary).toBe(1.500001);
+  });
+
+  it("cuts the earlier English word away and keeps the neighbour", () => {
+    const state = makeState([clip("a", 0, 12.5)]);
+    const view = project(state, ENGLISH_OVERLAP_WORDS);
+    const target = asTargets(resolveCut(state, view, ENGLISH_OVERLAP_WORDS, ["o0@a"]))[0];
+    expect(target).toEqual({ itemId: "a", inSeconds: 0.95, outSeconds: 1.500001 });
+    const after = makeState([clip("a", 0, 0.95), clip("b", 1.500001, 12.5)]);
+    const afterView = project(after, ENGLISH_OVERLAP_WORDS);
+    expect(afterView.find((word) => word.wordId === "o0")?.state).toBe("removed");
+    expect(afterView.find((word) => word.wordId === "o1")?.state).toBe("kept");
+    expect(afterView.find((word) => word.wordId === "o2")?.state).toBe("kept");
+  });
+
+  it("cuts the later English word and keeps the earlier one", () => {
+    const state = makeState([clip("a", 0, 12.5)]);
+    const view = project(state, ENGLISH_OVERLAP_WORDS);
+    const target = asTargets(resolveCut(state, view, ENGLISH_OVERLAP_WORDS, ["o1@a"]))[0];
+    expect(target).toEqual({ itemId: "a", inSeconds: 1.500001, outSeconds: 2.35 });
+    const after = makeState([clip("a", 0, 1.500001), clip("b", 2.35, 12.5)]);
+    const afterView = project(after, ENGLISH_OVERLAP_WORDS);
+    expect(afterView.find((word) => word.wordId === "o0")?.state).toBe("kept");
+    expect(afterView.find((word) => word.wordId === "o1")?.state).toBe("removed");
+    expect(afterView.find((word) => word.wordId === "o2")?.state).toBe("kept");
+  });
+
+  it("places the Thai boundary after the first midpoint", () => {
+    const boundary = boundaryAfter(THAI_OVERLAP_WORDS, 0, THAI_DURATION_SECONDS);
+    expect(boundary).toBeGreaterThan(1.5);
+    expect(boundary).toBeLessThanOrEqual(1.75);
+    expect(boundary).toBe(1.500001);
+  });
+
+  it("cuts the earlier Thai word away and keeps the neighbour", () => {
+    const state = makeState([clip("a", 0, 12)]);
+    const view = project(state, THAI_OVERLAP_WORDS);
+    const target = asTargets(resolveCut(state, view, THAI_OVERLAP_WORDS, ["o0@a"]))[0];
+    expect(target).toEqual({ itemId: "a", inSeconds: 0.95, outSeconds: 1.500001 });
+    const after = makeState([clip("a", 0, 0.95), clip("b", 1.500001, 12)]);
+    const afterView = project(after, THAI_OVERLAP_WORDS);
+    expect(afterView.find((word) => word.wordId === "o0")?.state).toBe("removed");
+    expect(afterView.find((word) => word.wordId === "o1")?.state).toBe("kept");
+    expect(afterView.find((word) => word.wordId === "o2")?.state).toBe("kept");
+  });
+
+  it("cuts the later Thai word and keeps the earlier one", () => {
+    const state = makeState([clip("a", 0, 12)]);
+    const view = project(state, THAI_OVERLAP_WORDS);
+    const target = asTargets(resolveCut(state, view, THAI_OVERLAP_WORDS, ["o1@a"]))[0];
+    expect(target).toEqual({ itemId: "a", inSeconds: 1.500001, outSeconds: 2.35 });
+    const after = makeState([clip("a", 0, 1.500001), clip("b", 2.35, 12)]);
+    const afterView = project(after, THAI_OVERLAP_WORDS);
+    expect(afterView.find((word) => word.wordId === "o0")?.state).toBe("kept");
+    expect(afterView.find((word) => word.wordId === "o1")?.state).toBe("removed");
+    expect(afterView.find((word) => word.wordId === "o2")?.state).toBe("kept");
+  });
+});
+
 describe("resolveCut turns kept keys into clip targets", () => {
   const whole = makeState([clip("a", 0, 12.5)]);
   const wholeView = project(whole, ENGLISH_WORDS);
@@ -205,12 +282,90 @@ describe("resolveCut turns kept keys into clip targets", () => {
       { itemId: "c", inSeconds: 0.5, outSeconds: 1.03 },
     ]);
   });
+});
 
-  it("resolves a move to the same targets as a cut", () => {
-    const keys = ["w7@a", "w9@a"];
-    expect(resolveMove(whole, wholeView, ENGLISH_WORDS, keys)).toEqual(
-      resolveCut(whole, wholeView, ENGLISH_WORDS, keys),
+describe("resolveMove builds one contiguous span", () => {
+  const whole = makeState([clip("a", 0, 12.5)]);
+
+  it("moves one clip like a cut", () => {
+    const view = project(whole, ENGLISH_WORDS);
+    const keys = ["w7@a", "w8@a"];
+    expect(resolveMove(whole, view, ENGLISH_WORDS, keys)).toEqual(
+      resolveCut(whole, view, ENGLISH_WORDS, keys),
     );
+  });
+
+  it("refuses an empty selection", () => {
+    expectRefusal(resolveMove(whole, project(whole, ENGLISH_WORDS), ENGLISH_WORDS, []));
+  });
+
+  it("refuses a hole of unselected kept words", () => {
+    const view = project(whole, ENGLISH_WORDS);
+    const result = resolveMove(whole, view, ENGLISH_WORDS, ["w7@a", "w9@a"]);
+    expectRefusal(result);
+    expect(result).toMatchObject({ message: expect.stringContaining("continuous") });
+  });
+
+  it("refuses a hole across two clips", () => {
+    const state = makeState([clip("a", 0, 3), clip("b", 6, 12.5)]);
+    const view = project(state, ENGLISH_WORDS);
+    expectRefusal(resolveMove(state, view, ENGLISH_WORDS, ["w7@a", "w17@b"]));
+  });
+
+  it("moves across removed words with no kept hole", () => {
+    const state = makeState([clip("a", 0, 3), clip("b", 6, 12.5)]);
+    const view = project(state, ENGLISH_WORDS);
+    expect(asTargets(resolveMove(state, view, ENGLISH_WORDS, ["w7@a", "w16@b"]))).toEqual([
+      { itemId: "a", inSeconds: 2.67, outSeconds: 3 },
+      { itemId: "b", inSeconds: 6, outSeconds: 6.6 },
+    ]);
+  });
+
+  it("includes the gap and both clips between the selected words", () => {
+    const state = makeState([
+      clip("a", 0, 1),
+      gapItem("g", 1),
+      clip("b", 1, 2),
+      clip("c", 2, 3),
+    ]);
+    const words: SourceWord[] = [
+      { id: "a", text: "one", start: 0.05, end: 0.95 },
+      { id: "b", text: "two", start: 1.05, end: 1.95 },
+      { id: "c", text: "three", start: 2.05, end: 2.95 },
+    ];
+    const view = project(state, words);
+    expect(asTargets(resolveMove(state, view, words, ["a@a", "b@b"]))).toEqual([
+      { itemId: "a", inSeconds: 0, outSeconds: 1 },
+      { itemId: "g" },
+      { itemId: "b", inSeconds: 1, outSeconds: 2 },
+    ]);
+  });
+
+  it("moves a silent clip between the selected words as a whole", () => {
+    const state = makeState([clip("a", 0, 1), clip("quiet", 1, 2), clip("b", 2, 3)]);
+    const words: SourceWord[] = [
+      { id: "x", text: "one", start: 0.05, end: 0.95 },
+      { id: "y", text: "two", start: 2.05, end: 2.95 },
+    ];
+    const view = project(state, words);
+    expect(asTargets(resolveMove(state, view, words, ["x@a", "y@b"]))).toEqual([
+      { itemId: "a", inSeconds: 0, outSeconds: 1 },
+      { itemId: "quiet", inSeconds: 1, outSeconds: 2 },
+      { itemId: "b", inSeconds: 2, outSeconds: 3 },
+    ]);
+  });
+
+  it("extends the first clip of a move to its end", () => {
+    const state = makeState([clip("a", 0, 5), clip("b", 5, 10)]);
+    const words: SourceWord[] = [
+      { id: "x", text: "one", start: 0.1, end: 0.5 },
+      { id: "y", text: "two", start: 6, end: 6.5 },
+    ];
+    const view = project(state, words);
+    expect(asTargets(resolveMove(state, view, words, ["x@a", "y@b"]))).toEqual([
+      { itemId: "a", inSeconds: 0.05, outSeconds: 5 },
+      { itemId: "b", inSeconds: 5, outSeconds: 6.55 },
+    ]);
   });
 });
 
@@ -256,6 +411,40 @@ describe("resolveRestore uses the same source range as a cut", () => {
 
   it("refuses an unknown word id", () => {
     expectRefusal(resolveRestore(ENGLISH_WORDS, ["w7", "zz"], ENGLISH_DURATION_SECONDS));
+  });
+});
+
+describe("resolveRestoreKeys reads removed keys from the view", () => {
+  const partial = makeState([clip("a", 0, 3)]);
+  const partialView = project(partial, ENGLISH_WORDS);
+
+  it("gives the same range as resolveRestore for removed keys", () => {
+    const range = asRange(
+      resolveRestoreKeys(
+        partialView,
+        ENGLISH_WORDS,
+        ["w9@removed", "w8@removed"],
+        ENGLISH_DURATION_SECONDS,
+      ),
+    );
+    expect(range).toEqual({ inSeconds: 3.03, outSeconds: 3.61 });
+    expect(range).toEqual(asRange(resolveRestore(ENGLISH_WORDS, ["w8", "w9"], ENGLISH_DURATION_SECONDS)));
+  });
+
+  it("refuses a stale key by name", () => {
+    const result = resolveRestoreKeys([], ENGLISH_WORDS, ["w8@removed"], ENGLISH_DURATION_SECONDS);
+    expectRefusal(result);
+    expect(result).toMatchObject({ message: expect.stringContaining("w8@removed") });
+  });
+
+  it("refuses a kept key by name", () => {
+    const result = resolveRestoreKeys(partialView, ENGLISH_WORDS, ["w7@a"], ENGLISH_DURATION_SECONDS);
+    expectRefusal(result);
+    expect(result).toMatchObject({ message: expect.stringContaining("w7@a") });
+  });
+
+  it("refuses an empty selection", () => {
+    expectRefusal(resolveRestoreKeys(partialView, ENGLISH_WORDS, [], ENGLISH_DURATION_SECONDS));
   });
 });
 

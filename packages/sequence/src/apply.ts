@@ -1,4 +1,4 @@
-import { EPSILON, roundSeconds } from "./time";
+import { roundSeconds } from "./time";
 import { MAX_GAP_SECONDS } from "./types";
 import type {
   ApplyResult,
@@ -14,20 +14,29 @@ import type {
   Target,
 } from "./types";
 
+/** Microseconds per second. Every comparison in this file runs on whole microseconds. */
+const MICROS = 1_000_000;
+
+const toMicro = (seconds: number): number => Math.round(seconds * MICROS);
+const toSeconds = (micro: number): number => micro / MICROS;
+
+/** A range in whole microseconds, `[from, to]`. A whole gap has the span `[-Infinity, Infinity]`. */
+type Span = [number, number];
+
 /** An item under construction. A fresh item takes its `<opId>:<n>` id when the result is built. */
 type Node = { item: SequenceItem; fresh: boolean };
 
 /** A piece of a move: its origin item index, and whether the move takes it. */
 type MoveNode = Node & { origin: number; selected: boolean };
 
-/** A source range `[from, to]`. A whole gap has the span `[-Infinity, Infinity]`. */
-type Span = [number, number];
-
 const isClip = (item: SequenceItem): item is Clip => item.kind === "clip";
 const refuse = (message: string): ApplyResult => ({ ok: false, code: "invalid-operation", message });
-const close = (a: number, b: number) => Math.abs(a - b) <= EPSILON;
-const inside = (clip: Clip, at: number) => at > clip.inSeconds + EPSILON && at < clip.outSeconds - EPSILON;
 const toNodes = (items: SequenceItem[]): Node[] => items.map(item => ({ item: { ...item }, fresh: false }));
+const clipSpan = (clip: Clip): Span => [toMicro(clip.inSeconds), toMicro(clip.outSeconds)];
+const inside = (clip: Clip, at: number): boolean => {
+  const [from, to] = clipSpan(clip);
+  return from < at && at < to;
+};
 
 /** Creates a sequence with one clip that covers its source. */
 export function createSequence(sequenceId: string, sourceId: string, sourceDurationSeconds: number): SequenceState {
@@ -56,6 +65,17 @@ function result(state: SequenceState, items: SequenceItem[]): ApplyResult {
   return { ok: true, state: { ...state, items, paragraphBreaks: [...state.paragraphBreaks] } };
 }
 
+/** Sorts spans and joins the ones that touch or overlap. */
+function mergeSpans(spans: Span[]): Span[] {
+  const merged: Span[] = [];
+  for (const [from, to] of [...spans].sort((a, b) => a[0] - b[0])) {
+    const last = merged[merged.length - 1];
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+    else merged.push([from, to]);
+  }
+  return merged;
+}
+
 /** Checks cut or move targets and groups their spans by item id. Returns the refusal text on error. */
 function groupTargets(items: SequenceItem[], targets: Target[]): Map<string, Span[]> | string {
   if (targets.length === 0) return "The target list is empty.";
@@ -64,19 +84,19 @@ function groupTargets(items: SequenceItem[], targets: Target[]): Map<string, Spa
     const item = items.find(candidate => candidate.id === target.itemId);
     if (!item) return `Item ${target.itemId} does not exist.`;
     let span: Span = [-Infinity, Infinity];
-    if (item.kind === "clip") {
+    if (isClip(item)) {
       if (!("inSeconds" in target)) return `Clip ${item.id} needs a source range.`;
-      const from = roundSeconds(target.inSeconds);
-      const to = roundSeconds(target.outSeconds);
-      if (from >= to || from < item.inSeconds - EPSILON || to > item.outSeconds + EPSILON) {
-        return `The range is empty or outside clip ${item.id}.`;
-      }
+      if (!Number.isFinite(target.inSeconds) || !Number.isFinite(target.outSeconds)) return `The range of clip ${item.id} is not a number.`;
+      const [clipFrom, clipTo] = clipSpan(item);
+      const from = toMicro(target.inSeconds);
+      const to = toMicro(target.outSeconds);
+      if (from >= to || from < clipFrom || to > clipTo) return `The range is empty or outside clip ${item.id}.`;
       span = [from, to];
     } else if ("inSeconds" in target) {
       return `Gap ${item.id} has no source range.`;
     }
     const spans = groups.get(item.id) ?? [];
-    if (spans.some(([from, to]) => span[0] < to - EPSILON && from < span[1] - EPSILON)) return `Targets overlap on ${item.id}.`;
+    if (spans.some(([from, to]) => span[0] < to && from < span[1])) return `Targets overlap on ${item.id}.`;
     groups.set(item.id, [...spans, span]);
   }
   return groups;
@@ -84,13 +104,14 @@ function groupTargets(items: SequenceItem[], targets: Target[]): Map<string, Spa
 
 /** The parts of a clip that the spans leave, in source order. */
 function remainingParts(clip: Clip, spans: Span[]): Span[] {
+  const [clipFrom, clipTo] = clipSpan(clip);
   const parts: Span[] = [];
-  let from = clip.inSeconds;
+  let from = clipFrom;
   for (const [start, end] of [...spans].sort((a, b) => a[0] - b[0])) {
-    if (start - from >= EPSILON) parts.push([from, start]);
+    if (start > from) parts.push([from, start]);
     from = Math.max(from, end);
   }
-  if (clip.outSeconds - from >= EPSILON) parts.push([from, clip.outSeconds]);
+  if (clipTo > from) parts.push([from, clipTo]);
   return parts;
 }
 
@@ -102,25 +123,27 @@ function cutOp(state: SequenceState, targets: Target[], opId: string): ApplyResu
     const spans = groups.get(item.id);
     if (!spans) nodes.push({ item: { ...item }, fresh: false });
     else if (isClip(item)) {
-      remainingParts(item, spans).forEach(([from, to], index) => nodes.push({ item: { ...item, inSeconds: from, outSeconds: to }, fresh: index > 0 }));
+      remainingParts(item, spans).forEach(([from, to], index) =>
+        nodes.push({ item: { ...item, inSeconds: toSeconds(from), outSeconds: toSeconds(to) }, fresh: index > 0 }),
+      );
     }
   }
   return result(state, assignIds(nodes, opId));
 }
 
-/** The parts of `[from, to]` that no clip holds, in source order. */
+/** The parts of `[from, to]` that no clip holds, in source order. Values are microseconds. */
 function missingParts(items: SequenceItem[], from: number, to: number): Span[] {
-  const held = items.filter(isClip).sort((a, b) => a.inSeconds - b.inSeconds);
+  const held = items.filter(isClip).map(clipSpan).sort((a, b) => a[0] - b[0]);
   const parts: Span[] = [];
   let cursor = from;
-  for (const clip of held) {
-    if (cursor >= to - EPSILON) break;
-    if (clip.outSeconds <= cursor + EPSILON) continue;
-    if (clip.inSeconds > cursor + EPSILON) parts.push([cursor, Math.min(clip.inSeconds, to)]);
-    cursor = Math.max(cursor, clip.outSeconds);
+  for (const [start, end] of held) {
+    if (cursor >= to) break;
+    if (end <= cursor) continue;
+    if (start > cursor) parts.push([cursor, Math.min(start, to)]);
+    cursor = Math.max(cursor, end);
   }
-  if (cursor < to - EPSILON) parts.push([cursor, to]);
-  return parts.filter(([start, end]) => end - start >= EPSILON);
+  if (cursor < to) parts.push([cursor, to]);
+  return parts;
 }
 
 /**
@@ -129,40 +152,45 @@ function missingParts(items: SequenceItem[], from: number, to: number): Span[] {
  * Rules 1 to 3 keep the id of the existing clip. Rules 4 and 5 add a clip with a new id.
  */
 function insertPart(nodes: Node[], from: number, to: number): void {
-  const endIndex = nodes.findIndex(({ item }) => isClip(item) && close(item.outSeconds, from));
-  const startIndex = nodes.findIndex(({ item }) => isClip(item) && close(item.inSeconds, to));
-  const ending = nodes[endIndex];
-  const following = nodes[endIndex + 1];
-  if (ending && following && isClip(ending.item) && isClip(following.item) && close(following.item.inSeconds, to)) {
-    ending.item = { ...ending.item, outSeconds: following.item.outSeconds };
-    nodes.splice(endIndex + 1, 1);
-    return;
+  const endings = nodes.flatMap((node, index) => (isClip(node.item) && toMicro(node.item.outSeconds) === from ? [index] : []));
+  for (const index of endings) {
+    const ending = nodes[index]!;
+    const following = nodes[index + 1];
+    if (following && isClip(ending.item) && isClip(following.item) && toMicro(following.item.inSeconds) === to) {
+      ending.item = { ...ending.item, outSeconds: following.item.outSeconds };
+      nodes.splice(index + 1, 1);
+      return;
+    }
   }
-  const starting = nodes[startIndex];
+  const starting = nodes[nodes.findIndex(({ item }) => isClip(item) && toMicro(item.inSeconds) === to)];
   if (starting && isClip(starting.item)) {
-    starting.item = { ...starting.item, inSeconds: from };
+    starting.item = { ...starting.item, inSeconds: toSeconds(from) };
     return;
   }
+  const ending = nodes[endings[0] ?? -1];
   if (ending && isClip(ending.item)) {
-    ending.item = { ...ending.item, outSeconds: to };
+    ending.item = { ...ending.item, outSeconds: toSeconds(to) };
     return;
   }
   let before = -1;
   let latest = -Infinity;
   for (const [index, { item }] of nodes.entries()) {
-    if (item.kind === "clip" && item.outSeconds <= from + EPSILON && item.outSeconds >= latest - EPSILON) {
+    if (!isClip(item)) continue;
+    const end = toMicro(item.outSeconds);
+    if (end <= from && end >= latest) {
       before = index;
-      latest = item.outSeconds;
+      latest = end;
     }
   }
-  nodes.splice(before + 1, 0, { item: { kind: "clip", id: "", inSeconds: from, outSeconds: to }, fresh: true });
+  nodes.splice(before + 1, 0, { item: { kind: "clip", id: "", inSeconds: toSeconds(from), outSeconds: toSeconds(to) }, fresh: true });
 }
 
 function restoreOp(state: SequenceState, op: RestoreOperation, opId: string): ApplyResult {
-  const from = roundSeconds(op.inSeconds);
-  const to = roundSeconds(op.outSeconds);
+  if (!Number.isFinite(op.inSeconds) || !Number.isFinite(op.outSeconds)) return refuse("The restore range is not a number.");
+  const from = toMicro(op.inSeconds);
+  const to = toMicro(op.outSeconds);
   if (from >= to) return refuse("The restore range is empty.");
-  if (from < 0 || to > state.sourceDurationSeconds) return refuse("The restore range is outside the source.");
+  if (from < 0 || to > toMicro(state.sourceDurationSeconds)) return refuse("The restore range is outside the source.");
   const parts = missingParts(state.items, from, to);
   if (parts.length === 0) return refuse("The restore range is already in the sequence.");
   const nodes = toNodes(state.items);
@@ -176,27 +204,33 @@ function resolvePoint(nodes: Node[], point: Exclude<Point, null>): number | stri
   if (index < 0) return "The point names an item that does not exist.";
   if (!("atSeconds" in point)) return index;
   const { item, fresh } = nodes[index]!;
-  const at = roundSeconds(point.atSeconds);
-  if (item.kind !== "clip" || !inside(item, at)) return "The point time is not inside a clip.";
-  nodes.splice(index, 1, { item: { ...item, outSeconds: at }, fresh }, { item: { ...item, inSeconds: at }, fresh: true });
+  if (!Number.isFinite(point.atSeconds)) return "The point time is not inside a clip.";
+  const at = toMicro(point.atSeconds);
+  if (!isClip(item) || !inside(item, at)) return "The point time is not inside a clip.";
+  nodes.splice(index, 1, { item: { ...item, outSeconds: toSeconds(at) }, fresh }, { item: { ...item, inSeconds: toSeconds(at) }, fresh: true });
   return index + 1;
 }
 
 function insertGapOp(state: SequenceState, op: InsertGapOperation, opId: string): ApplyResult {
-  const seconds = roundSeconds(op.seconds);
-  if (!(seconds > 0 && seconds <= MAX_GAP_SECONDS)) return refuse("Gap seconds must be greater than zero and at most 60.");
+  const micro = toMicro(op.seconds);
+  if (!(micro > 0 && micro <= toMicro(MAX_GAP_SECONDS))) return refuse("Gap seconds must be greater than zero and at most 60.");
   const nodes = toNodes(state.items);
   const index = op.at === null ? nodes.length : resolvePoint(nodes, op.at);
   if (typeof index === "string") return refuse(index);
-  nodes.splice(index, 0, { item: { kind: "gap", id: "", seconds }, fresh: true });
+  nodes.splice(index, 0, { item: { kind: "gap", id: "", seconds: toSeconds(micro) }, fresh: true });
   return result(state, assignIds(nodes, opId));
 }
 
 function moveOp(state: SequenceState, op: MoveOperation, opId: string): ApplyResult {
   const { items } = state;
-  const groups = groupTargets(items, op.targets);
-  if (typeof groups === "string") return refuse(groups);
-  if (groups.size !== op.targets.length) return refuse("Each move target must name a different item.");
+  const grouped = groupTargets(items, op.targets);
+  if (typeof grouped === "string") return refuse(grouped);
+  const groups = new Map<string, Span>();
+  for (const [id, spans] of grouped) {
+    const merged = mergeSpans(spans);
+    if (merged.length > 1) return refuse("Move targets must be contiguous.");
+    groups.set(id, merged[0]!);
+  }
 
   const selected = items.flatMap((item, index) => (groups.has(item.id) ? [index] : []));
   const last = selected.length - 1;
@@ -205,54 +239,55 @@ function moveOp(state: SequenceState, op: MoveOperation, opId: string): ApplyRes
   }
   for (const [k, index] of selected.entries()) {
     const item = items[index]!;
-    const [span] = groups.get(item.id) ?? [];
-    if (!isClip(item) || !span) continue;
-    const [from, to] = span;
-    if ((from > item.inSeconds + EPSILON && k > 0) || (to < item.outSeconds - EPSILON && k < last)) {
-      return refuse("Move targets must be contiguous.");
-    }
+    if (!isClip(item)) continue;
+    const [from, to] = groups.get(item.id)!;
+    const [clipFrom, clipTo] = clipSpan(item);
+    if ((from > clipFrom && k > 0) || (to < clipTo && k < last)) return refuse("Move targets must be contiguous.");
   }
 
   const { to } = op;
-  const toTime = to !== null && "atSeconds" in to ? roundSeconds(to.atSeconds) : null;
   if (to !== null) {
-    const pointItem = items.find(item => item.id === to.itemId);
+    const pointIndex = items.findIndex(item => item.id === to.itemId);
+    const pointItem = items[pointIndex];
     if (!pointItem) return refuse("The move point does not exist.");
-    if (toTime === null) {
-      if (groups.has(to.itemId)) return refuse("The move point is inside the targets.");
+    const span = groups.get(pointItem.id);
+    if (!("atSeconds" in to)) {
+      if (span && (!isClip(pointItem) || span[0] === clipSpan(pointItem)[0])) return refuse("The move point is inside the targets.");
     } else {
-      if (!isClip(pointItem) || !inside(pointItem, toTime)) return refuse("The move point is not inside a clip.");
-      const spans = groups.get(to.itemId) ?? [];
-      if (spans.some(([from, end]) => toTime >= from - EPSILON && toTime <= end + EPSILON)) {
-        return refuse("The move point is inside the targets.");
-      }
+      if (!Number.isFinite(to.atSeconds)) return refuse("The move point is not inside a clip.");
+      const at = toMicro(to.atSeconds);
+      if (!isClip(pointItem) || !inside(pointItem, at)) return refuse("The move point is not inside a clip.");
+      if (span && at >= span[0] && at <= span[1]) return refuse("The move point is inside the targets.");
     }
   }
+  const toOrigin = to === null ? -1 : items.findIndex(item => item.id === to.itemId);
 
   const cuts = new Map<string, number[]>();
   for (const item of items) {
-    const [span] = groups.get(item.id) ?? [];
+    const span = groups.get(item.id);
     if (!span || !isClip(item)) continue;
+    const [clipFrom, clipTo] = clipSpan(item);
     const times: number[] = [];
-    if (span[0] > item.inSeconds + EPSILON) times.push(span[0]);
-    if (span[1] < item.outSeconds - EPSILON) times.push(span[1]);
+    if (span[0] > clipFrom) times.push(span[0]);
+    if (span[1] < clipTo) times.push(span[1]);
     cuts.set(item.id, times);
   }
-  if (toTime !== null && to !== null) cuts.set(to.itemId, [...(cuts.get(to.itemId) ?? []), toTime]);
+  if (to !== null && "atSeconds" in to) cuts.set(to.itemId, [...(cuts.get(to.itemId) ?? []), toMicro(to.atSeconds)]);
 
   const pieces: MoveNode[] = [];
   for (const [origin, item] of items.entries()) {
-    const [span] = groups.get(item.id) ?? [];
+    const span = groups.get(item.id);
     if (!isClip(item)) {
       pieces.push({ item: { ...item }, fresh: false, origin, selected: span !== undefined });
       continue;
     }
-    const bounds = [item.inSeconds, ...[...(cuts.get(item.id) ?? [])].sort((a, b) => a - b), item.outSeconds];
+    const [clipFrom, clipTo] = clipSpan(item);
+    const bounds = [clipFrom, ...[...(cuts.get(item.id) ?? [])].sort((a, b) => a - b), clipTo];
     for (let index = 0; index < bounds.length - 1; index++) {
       const from = bounds[index]!;
       const end = bounds[index + 1]!;
-      const selectedPiece = span !== undefined && from >= span[0] - EPSILON && end <= span[1] + EPSILON;
-      pieces.push({ item: { ...item, inSeconds: from, outSeconds: end }, fresh: index > 0, origin, selected: selectedPiece });
+      const selectedPiece = span !== undefined && from >= span[0] && end <= span[1];
+      pieces.push({ item: { ...item, inSeconds: toSeconds(from), outSeconds: toSeconds(end) }, fresh: index > 0, origin, selected: selectedPiece });
     }
   }
 
@@ -260,20 +295,23 @@ function moveOp(state: SequenceState, op: MoveOperation, opId: string): ApplyRes
   const moved = pieces.filter(piece => piece.selected);
   let at = rest.length;
   if (to !== null) {
-    const toOrigin = items.findIndex(item => item.id === to.itemId);
-    at = rest.findIndex(piece => piece.origin === toOrigin && (toTime === null || (piece.item.kind === "clip" && close(piece.item.inSeconds, toTime))));
+    const toTime = "atSeconds" in to ? toMicro(to.atSeconds) : null;
+    at = rest.findIndex(
+      piece => piece.origin === toOrigin && (toTime === null || (isClip(piece.item) && toMicro(piece.item.inSeconds) === toTime)),
+    );
   }
   rest.splice(at, 0, ...moved);
   return result(state, assignIds(rest, opId));
 }
 
 function paragraphOp(state: SequenceState, op: SetParagraphBreakOperation): ApplyResult {
-  const at = roundSeconds(op.atSeconds);
-  if (at < 0 || at > state.sourceDurationSeconds) return refuse("The paragraph time is outside the source.");
-  const index = state.paragraphBreaks.findIndex(time => close(time, at));
+  if (!Number.isFinite(op.atSeconds)) return refuse("The paragraph time is outside the source.");
+  const at = toMicro(op.atSeconds);
+  if (at < 0 || at > toMicro(state.sourceDurationSeconds)) return refuse("The paragraph time is outside the source.");
+  const index = state.paragraphBreaks.findIndex(time => toMicro(time) === at);
   if (op.on === (index >= 0)) return refuse("The paragraph break already has that state.");
   const paragraphBreaks = op.on
-    ? [...state.paragraphBreaks, at].sort((a, b) => a - b)
+    ? [...state.paragraphBreaks, toSeconds(at)].sort((a, b) => a - b)
     : state.paragraphBreaks.filter((_, position) => position !== index);
   return { ok: true, state: { ...state, items: state.items.map(item => ({ ...item })), paragraphBreaks } };
 }

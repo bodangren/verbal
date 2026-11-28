@@ -166,6 +166,21 @@ describe("project marks paragraph starts", () => {
       .map((word) => word.key);
     expect(marked).toEqual(["w0@a", "w16@a"]);
   });
+
+  it("keeps the break mark on its source word after a move", () => {
+    const state = makeState([clip("late", 5, 10), clip("early", 0, 4)], [2]);
+    const words: SourceWord[] = [
+      { id: "a", text: "one", start: 1, end: 1.5 },
+      { id: "b", text: "two", start: 2, end: 2.5 },
+      { id: "c", text: "three", start: 6, end: 7 },
+    ];
+    const result = view(state, words);
+    expect(result.map((word) => word.key)).toEqual(["c@late", "a@early", "b@early"]);
+    expect(result.filter((word) => word.paragraphStart).map((word) => word.key)).toEqual([
+      "c@late",
+      "b@early",
+    ]);
+  });
 });
 
 describe("project follows the same rules for Thai words", () => {

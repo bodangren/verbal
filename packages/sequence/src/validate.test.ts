@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { MAX_GAP_SECONDS } from "./types";
 import { validateOperation, validateRequest } from "./validate";
 
+const OP_ID = "3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c";
+
 function expectRefusal(result: unknown, field: string): void {
   expect(result).toEqual({
     ok: false,
@@ -11,7 +13,7 @@ function expectRefusal(result: unknown, field: string): void {
 }
 
 function validRequest(op: unknown): unknown {
-  return { opId: "a1b2", sequenceId: "seq-1", expectedRevision: 0, op };
+  return { opId: OP_ID, sequenceId: "seq-1", expectedRevision: 0, op };
 }
 
 describe("validateOperation accepts each kind", () => {
@@ -247,7 +249,7 @@ describe("validateOperation drops extra keys", () => {
 describe("validateRequest", () => {
   it("accepts a valid request and returns a clean object", () => {
     const result = validateRequest({
-      opId: "a1b2",
+      opId: OP_ID,
       sequenceId: "seq-1",
       expectedRevision: 3,
       op: { kind: "redo", junk: 1 },
@@ -255,7 +257,7 @@ describe("validateRequest", () => {
     });
     expect(result).toEqual({
       ok: true,
-      request: { opId: "a1b2", sequenceId: "seq-1", expectedRevision: 3, op: { kind: "redo" } },
+      request: { opId: OP_ID, sequenceId: "seq-1", expectedRevision: 3, op: { kind: "redo" } },
     });
     if (!result.ok) throw new Error("expected ok");
     expect(Object.keys(result.request)).toEqual(["opId", "sequenceId", "expectedRevision", "op"]);
@@ -271,33 +273,36 @@ describe("validateRequest", () => {
     expectRefusal(validateRequest({ sequenceId: "s", expectedRevision: 0, op: { kind: "undo" } }), "opId");
   });
 
-  it("refuses an opId longer than 100 characters", () => {
-    expectRefusal(
-      validateRequest({ ...(validRequest({ kind: "undo" }) as object), opId: "x".repeat(101) }),
-      "opId",
-    );
+  it.each([
+    ["a short word", "a"],
+    ["a hex string without dashes", "3f2c9a1e8b4d4e6a9c1f2d3e4f5a6b7c"],
+    ["a UUID with a short group", "3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7"],
+    ["a UUID with a letter that is not hex", "3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7z"],
+    ["a UUID with extra characters", "3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c-1"],
+  ])("refuses an opId that is not a UUID: %s", (_name, opId) => {
+    expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), opId }), "opId");
   });
 
-  it("accepts an opId of exactly 100 characters", () => {
+  it("accepts a UUID in upper and lower case", () => {
     expect(
-      validateRequest({ ...(validRequest({ kind: "undo" }) as object), opId: "x".repeat(100) }),
+      validateRequest({ ...(validRequest({ kind: "undo" }) as object), opId: "3F2C9A1E-8B4D-4E6A-9C1F-2D3E4F5A6B7C" }),
     ).toMatchObject({ ok: true });
   });
 
   it("refuses an empty or missing sequenceId", () => {
     expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), sequenceId: "" }), "sequenceId");
-    expectRefusal(validateRequest({ opId: "a", expectedRevision: 0, op: { kind: "undo" } }), "sequenceId");
+    expectRefusal(validateRequest({ opId: OP_ID, expectedRevision: 0, op: { kind: "undo" } }), "sequenceId");
   });
 
   it("refuses an expectedRevision that is negative, fractional or not a number", () => {
     expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), expectedRevision: -1 }), "expectedRevision");
     expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), expectedRevision: 1.5 }), "expectedRevision");
     expectRefusal(validateRequest({ ...(validRequest({ kind: "undo" }) as object), expectedRevision: "1" }), "expectedRevision");
-    expectRefusal(validateRequest({ opId: "a", sequenceId: "s", op: { kind: "undo" } }), "expectedRevision");
+    expectRefusal(validateRequest({ opId: OP_ID, sequenceId: "s", op: { kind: "undo" } }), "expectedRevision");
   });
 
   it("refuses a request whose op is invalid", () => {
     expectRefusal(validateRequest(validRequest({ kind: "cut", targets: [] })), "targets must not be empty");
-    expectRefusal(validateRequest({ opId: "a", sequenceId: "s", expectedRevision: 0 }), "op");
+    expectRefusal(validateRequest({ opId: OP_ID, sequenceId: "s", expectedRevision: 0 }), "op");
   });
 });

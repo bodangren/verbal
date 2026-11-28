@@ -45,15 +45,29 @@ describe("compileSequence", () => {
     ).toEqual([{ kind: "video", startSeconds: 5, endSeconds: 11 }]);
   });
 
-  it("merges video items that touch within EPSILON", () => {
+  it("merges video items that touch within half a microsecond", () => {
     expect(
       compileSequence(
         state([
           { kind: "clip", id: "a", inSeconds: 5, outSeconds: 8 },
-          { kind: "clip", id: "b", inSeconds: 8.0000005, outSeconds: 11 },
+          { kind: "clip", id: "b", inSeconds: 8.0000002, outSeconds: 11 },
         ]),
       ),
     ).toEqual([{ kind: "video", startSeconds: 5, endSeconds: 11 }]);
+  });
+
+  it("never merges two distinct microsecond values", () => {
+    expect(
+      compileSequence(
+        state([
+          { kind: "clip", id: "a", inSeconds: 5, outSeconds: 8 },
+          { kind: "clip", id: "b", inSeconds: 8.000001, outSeconds: 11 },
+        ]),
+      ),
+    ).toEqual([
+      { kind: "video", startSeconds: 5, endSeconds: 8 },
+      { kind: "video", startSeconds: 8.000001, endSeconds: 11 },
+    ]);
   });
 
   it("keeps video items apart when a real gap stays between them", () => {
@@ -97,16 +111,36 @@ describe("compileSequence", () => {
     ]);
   });
 
-  it("drops items shorter than EPSILON", () => {
+  it("drops only zero-length items and keeps a 1 µs clip", () => {
     expect(
       compileSequence(
         state([
-          { kind: "clip", id: "tiny", inSeconds: 3, outSeconds: 3.0000005 },
-          { kind: "gap", id: "zero", seconds: 0.0000005 },
-          { kind: "clip", id: "kept", inSeconds: 10, outSeconds: 12 },
+          { kind: "clip", id: "empty", inSeconds: 3, outSeconds: 3 },
+          { kind: "gap", id: "zero", seconds: 0 },
+          { kind: "clip", id: "one", inSeconds: 1, outSeconds: 1.000001 },
+          { kind: "gap", id: "micro", seconds: 0.000001 },
         ]),
       ),
-    ).toEqual([{ kind: "video", startSeconds: 10, endSeconds: 12 }]);
+    ).toEqual([
+      { kind: "video", startSeconds: 1, endSeconds: 1.000001 },
+      { kind: "silence", durationSeconds: 0.000001 },
+    ]);
+  });
+
+  it("keeps 40,000 clips of 1 µs with the exact total duration", () => {
+    const items: SequenceState["items"] = [];
+    for (let k = 0; k < 40000; k += 1) {
+      items.push({ kind: "clip", id: `c${k}`, inSeconds: k * 0.01, outSeconds: k * 0.01 + 0.000001 });
+    }
+    const compiled = compileSequence({
+      sequenceId: "seq",
+      sourceId: "src",
+      sourceDurationSeconds: 400,
+      items,
+      paragraphBreaks: [],
+    });
+    expect(compiled.length).toBe(40000);
+    expect(compiledDuration(compiled)).toBe(0.04);
   });
 });
 

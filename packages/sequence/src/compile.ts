@@ -1,9 +1,19 @@
-import { EPSILON, roundSeconds } from "./time";
+import { roundSeconds } from "./time";
 import type { CompiledItem, SequenceState } from "./types";
 
-/** Length of a compiled item in sequence seconds. */
-function itemDuration(item: CompiledItem): number {
-  return item.kind === "video" ? item.endSeconds - item.startSeconds : item.durationSeconds;
+/** One second holds this many integer microseconds (spec D10). */
+const MICROSECONDS = 1_000_000;
+
+/** Rounds seconds to whole microseconds, so sums lose no precision. */
+function toMicroseconds(value: number): number {
+  return Math.round(value * MICROSECONDS);
+}
+
+/** Length of a compiled item in whole microseconds. */
+function itemMicroseconds(item: CompiledItem): number {
+  return item.kind === "video"
+    ? toMicroseconds(item.endSeconds) - toMicroseconds(item.startSeconds)
+    : toMicroseconds(item.durationSeconds);
 }
 
 /**
@@ -11,56 +21,63 @@ function itemDuration(item: CompiledItem): number {
  *
  * Each clip becomes a video item with its source range; each gap becomes a
  * silence item. The output infers nothing from word times. Two consecutive
- * video items merge when the second starts where the first ends (within
- * `EPSILON`); consecutive silences merge into one. Items shorter than
- * `EPSILON` drop out.
+ * video items merge when the second starts where the first ends; consecutive
+ * silences merge into one. All compares and sums run in whole microseconds,
+ * so two distinct microsecond values never touch. Only zero-length items
+ * (zero after rounding) drop out; a 1 µs clip is valid.
  */
 export function compileSequence(state: SequenceState): CompiledItem[] {
   const items: CompiledItem[] = [];
+  let lastEndUs = 0;
   for (const entry of state.items) {
-    const next: CompiledItem | undefined =
-      entry.kind === "clip"
-        ? entry.outSeconds - entry.inSeconds < EPSILON
-          ? undefined
-          : { kind: "video", startSeconds: entry.inSeconds, endSeconds: entry.outSeconds }
-        : entry.seconds < EPSILON
-          ? undefined
-          : { kind: "silence", durationSeconds: entry.seconds };
-    if (next === undefined) {
+    if (entry.kind === "clip") {
+      const startUs = toMicroseconds(entry.inSeconds);
+      const endUs = toMicroseconds(entry.outSeconds);
+      if (endUs - startUs < 1) {
+        continue;
+      }
+      const last = items[items.length - 1];
+      if (last !== undefined && last.kind === "video" && startUs === lastEndUs) {
+        last.endSeconds = Math.max(last.endSeconds, endUs / MICROSECONDS);
+        lastEndUs = toMicroseconds(last.endSeconds);
+        continue;
+      }
+      items.push({ kind: "video", startSeconds: startUs / MICROSECONDS, endSeconds: endUs / MICROSECONDS });
+      lastEndUs = endUs;
+      continue;
+    }
+    const us = toMicroseconds(entry.seconds);
+    if (us < 1) {
       continue;
     }
     const last = items[items.length - 1];
-    if (last !== undefined && last.kind === "video" && next.kind === "video") {
-      if (Math.abs(next.startSeconds - last.endSeconds) <= EPSILON) {
-        last.endSeconds = Math.max(last.endSeconds, next.endSeconds);
-        continue;
-      }
-    }
-    if (last !== undefined && last.kind === "silence" && next.kind === "silence") {
-      last.durationSeconds = roundSeconds(last.durationSeconds + next.durationSeconds);
+    if (last !== undefined && last.kind === "silence") {
+      last.durationSeconds = (toMicroseconds(last.durationSeconds) + us) / MICROSECONDS;
       continue;
     }
-    items.push(next);
+    items.push({ kind: "silence", durationSeconds: us / MICROSECONDS });
   }
   return items;
 }
 
 /**
  * Sums the compiled timeline length in sequence seconds, rounded to
- * microseconds (spec D10).
+ * microseconds (spec D10). The sum runs in whole microseconds.
  */
 export function compiledDuration(items: readonly CompiledItem[]): number {
-  return roundSeconds(items.reduce((sum, item) => sum + itemDuration(item), 0));
+  const totalUs = items.reduce((sum, item) => sum + itemMicroseconds(item), 0);
+  return roundSeconds(totalUs / MICROSECONDS);
 }
 
 /**
  * Maps each compiled item to its frame range at the given fps.
  *
  * Each cumulative sequence-time boundary rounds to the nearest frame, so item
- * k covers `[rounded boundary k, rounded boundary k + 1)`. The total error
- * stays below one frame for any item count. An item whose two boundaries
- * round to the same frame keeps `startFrame === endFrame`; the caller drops
- * it. Throws when fps is not finite or not above zero.
+ * k covers `[rounded boundary k, rounded boundary k + 1)`. The boundaries
+ * accumulate in whole microseconds, so the total error stays below one frame
+ * for any item count. An item whose two boundaries round to the same frame
+ * keeps `startFrame === endFrame`; the caller drops it. Throws when fps is
+ * not finite or not above zero.
  */
 export function frameBoundaries(
   items: readonly CompiledItem[],
@@ -70,11 +87,11 @@ export function frameBoundaries(
     throw new Error("fps must be finite and above zero.");
   }
   const bounds: { startFrame: number; endFrame: number }[] = [];
-  let elapsed = 0;
+  let elapsedUs = 0;
   let startFrame = 0;
   for (const item of items) {
-    elapsed += itemDuration(item);
-    const endFrame = Math.round(elapsed * fps);
+    elapsedUs += itemMicroseconds(item);
+    const endFrame = Math.round((elapsedUs * fps) / MICROSECONDS);
     bounds.push({ startFrame, endFrame });
     startFrame = endFrame;
   }

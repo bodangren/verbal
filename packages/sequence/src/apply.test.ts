@@ -352,3 +352,77 @@ describe("round trip", () => {
     expect(accepted(apply(moved, restoreOf(3.2, 3.9), "rs")).items).toEqual([gap("g", 1), clip("s:c0", 0, 10)]);
   });
 });
+
+describe("review S2 findings", () => {
+  // S2-04: a duplicate source occurrence must not hide a valid bridge.
+  it("bridges through a later clip pair when an earlier pair does not bridge", () => {
+    const state = sequence([clip("a", 0, 1), clip("b", 8, 9), clip("c", 0, 1), clip("d", 2, 3)]);
+    expect(accepted(apply(state, restoreOf(1, 2), "rs")).items).toEqual([clip("a", 0, 1), clip("b", 8, 9), clip("c", 0, 3)]);
+  });
+
+  // S2-05: one microsecond is a valid clip, and distinct microseconds never compare equal.
+  it("restores a one-microsecond cut to the same state", () => {
+    const before = createSequence("s", "src", 10);
+    const cutState = accepted(apply(before, cutOf([{ itemId: "s:c0", inSeconds: 1, outSeconds: 1.000001 }]), "op"));
+    expect(accepted(apply(cutState, restoreOf(1, 1.000001), "rs"))).toEqual(before);
+  });
+
+  it("accepts two targets that touch at one microsecond", () => {
+    const targets: Target[] = [
+      { itemId: "s:c0", inSeconds: 1, outSeconds: 1.000001 },
+      { itemId: "s:c0", inSeconds: 1.000001, outSeconds: 1.000002 },
+    ];
+    expect(apply(base(), cutOf(targets), "op").ok).toBe(true);
+  });
+
+  it("refuses two targets that overlap by one microsecond", () => {
+    const targets: Target[] = [
+      { itemId: "s:c0", inSeconds: 0, outSeconds: 0.000002 },
+      { itemId: "s:c0", inSeconds: 0.000001, outSeconds: 0.000003 },
+    ];
+    expect(apply(base(), cutOf(targets), "op")).toMatchObject({ ok: false, code: "invalid-operation" });
+  });
+
+  it.each<[string, EditOperation]>([
+    ["a cut with a NaN time", cutOf([{ itemId: "s:c0", inSeconds: NaN, outSeconds: 2 }])],
+    ["a restore with a NaN time", restoreOf(NaN, 2)],
+    ["a paragraph break with a NaN time", { kind: "setParagraphBreak", atSeconds: NaN, on: true }],
+    ["an insert with a NaN point time", insertOf({ itemId: "s:c0", atSeconds: NaN }, 1)],
+  ])("refuses %s", (_name, op) => {
+    expect(apply(base(), op, "op")).toMatchObject({ ok: false, code: "invalid-operation" });
+  });
+
+  // S2-06: move ranges, not item ids, decide contiguity and the point.
+  it("moves a middle range to the start of its own clip", () => {
+    const moved = accepted(apply(base(), moveOf([{ itemId: "s:c0", inSeconds: 3, outSeconds: 5 }], { itemId: "s:c0" }), "mv"));
+    expect(moved.items).toEqual([clip("mv:1", 3, 5), clip("s:c0", 0, 3), clip("mv:2", 5, 10)]);
+  });
+
+  it("moves two touching targets of one clip together", () => {
+    const targets: Target[] = [
+      { itemId: "s:c0", inSeconds: 3, outSeconds: 4 },
+      { itemId: "s:c0", inSeconds: 4, outSeconds: 5 },
+    ];
+    const moved = accepted(apply(base(), moveOf(targets, null), "mv"));
+    expect(moved.items.map(item => (item.kind === "clip" ? [item.inSeconds, item.outSeconds] : []))).toEqual([
+      [0, 3],
+      [5, 10],
+      [3, 5],
+    ]);
+  });
+
+  it("refuses a point before the clip when the selection starts that clip", () => {
+    expect(apply(base(), moveOf([{ itemId: "s:c0", inSeconds: 0, outSeconds: 3 }], { itemId: "s:c0" }), "mv")).toMatchObject({
+      ok: false,
+      code: "invalid-operation",
+    });
+  });
+
+  it("refuses two targets on one clip that a gap separates", () => {
+    const targets: Target[] = [
+      { itemId: "s:c0", inSeconds: 1, outSeconds: 2 },
+      { itemId: "s:c0", inSeconds: 3, outSeconds: 4 },
+    ];
+    expect(apply(base(), moveOf(targets, null), "mv")).toMatchObject({ ok: false, code: "invalid-operation" });
+  });
+});

@@ -42,3 +42,15 @@ export const ENGLISH_WORDS: readonly SourceWord[] = [
 
 /** Source length of the English fixture. */
 export const ENGLISH_DURATION_SECONDS = 12.5;
+
+/**
+ * Overlapping English word times, as an aligner can give them: the second
+ * word starts before the first ends, and ends before the first does. The
+ * midpoint of `o0` lies after the midpoint of `o1`, which the boundary rule
+ * must handle (spec "Word boundaries for overlapping words").
+ */
+export const ENGLISH_OVERLAP_WORDS: readonly SourceWord[] = [
+  { id: "o0", text: "Good", start: 1, end: 2 },
+  { id: "o1", text: "morning", start: 1.2, end: 2.3 },
+  { id: "o2", text: "everyone", start: 2.4, end: 3 },
+];

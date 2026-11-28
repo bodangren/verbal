@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { validateTranscript } from "@verbal/core";
+import { searchTranscript, validateTranscript } from "@verbal/core";
 
 import { toTranscriptDocument } from "./adapter";
+import { THAI_DURATION_SECONDS, THAI_WORDS } from "./fixtures/thai";
+import { project } from "./project";
 import type { Clip, Gap, ProjectedWord, SequenceItem, SequenceState, SourceWord } from "./types";
 
 const word = (id: string, text: string, start: number, end: number): SourceWord => ({
@@ -164,6 +166,20 @@ describe("toTranscriptDocument", () => {
     expect(result.document.silences).toEqual([{ afterWordId: "w1", seconds: 0.2 }]);
   });
 
+  it("avoids generated ids that collide with real word ids", () => {
+    const projection = [
+      kept(word("w", "first", 0, 0.4), "c1", true),
+      kept(word("w", "second", 1, 1.4), "c1"),
+      kept(word("w", "third", 2, 2.4), "c1"),
+      kept(word("w#2", "real", 3, 3.4), "c1"),
+    ];
+
+    const { document } = toTranscriptDocument(state([clip("c1", 0, 4)]), projection);
+
+    expect(document.words.map((entry) => entry.id)).toEqual(["w", "w#3", "w#4", "w#2"]);
+    expect(() => validateTranscript(document)).not.toThrow();
+  });
+
   it("produces a document that validateTranscript accepts", () => {
     const projection = [
       kept(word("w1", "สวัสดี", 0, 0.5), "c1", true),
@@ -184,5 +200,15 @@ describe("toTranscriptDocument", () => {
     );
 
     expect(validateTranscript(document)).toEqual(document);
+  });
+});
+
+describe("Thai search on the adapter", () => {
+  it("finds two consecutive Thai words from the real projection and fixture", () => {
+    const sequence = state([clip("c1", 0, THAI_DURATION_SECONDS)]);
+    const projection = project(sequence, THAI_WORDS);
+    const { document } = toTranscriptDocument(sequence, projection);
+
+    expect(searchTranscript(document, "สวัสดีครับ")).toEqual([{ fromIndex: 0, toIndex: 1 }]);
   });
 });

@@ -7,8 +7,8 @@ import {
   type Target,
 } from "./types";
 
-/** The longest `opId` a client may send. */
-const MAX_OP_ID_LENGTH = 100;
+/** An `opId` is a UUID: 8-4-4-4-12 hexadecimal digits, in any case. */
+const OP_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type Checked<T> = { ok: true; value: T } | Refusal;
 
@@ -146,8 +146,8 @@ export function validateOperation(value: unknown): { ok: true; op: Operation } |
 export function validateRequest(value: unknown): { ok: true; request: OperationRequest } | Refusal {
   if (!isRecord(value)) return refuse("request must be an object");
   const opId = value.opId;
-  if (!isText(opId) || opId.length > MAX_OP_ID_LENGTH) {
-    return refuse(`opId must be a non-empty string of at most ${MAX_OP_ID_LENGTH} characters`);
+  if (typeof opId !== "string" || !OP_ID_PATTERN.test(opId)) {
+    return refuse("opId must be a UUID");
   }
   const sequenceId = value.sequenceId;
   if (!isText(sequenceId)) return refuse("sequenceId must be a non-empty string");

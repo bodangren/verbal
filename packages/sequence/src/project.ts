@@ -9,8 +9,9 @@ import type { ProjectedWord, SequenceState, SourceWord } from "./types";
  * `<wordId>@<clipId>`. A word that no clip keeps becomes one removed word
  * with the key `<wordId>@removed`, placed directly after the kept word that
  * precedes it in source time, or at the start of the view. The first word of
- * the view and the first kept word at or after each paragraph break start a
- * paragraph. The input array is not changed.
+ * the view and, for each paragraph break, the first view occurrence of the
+ * kept word with the smallest start at or after the break start a paragraph.
+ * The input array is not changed.
  */
 export function project(
   state: SequenceState,
@@ -65,7 +66,7 @@ export function project(
     }
   }
 
-  markParagraphs(result, state.paragraphBreaks);
+  markParagraphs(result, state.paragraphBreaks, keptInSource);
   return result;
 }
 
@@ -117,17 +118,24 @@ function removedEntry(word: SourceWord): ProjectedWord {
   };
 }
 
-/** Marks the first word of the view and the first kept word after each break. */
-function markParagraphs(view: ProjectedWord[], paragraphBreaks: readonly number[]): void {
+/**
+ * Marks the first word of the view. For each break it marks the first view
+ * occurrence of the kept word with the smallest start at or after the break,
+ * taken in source order, so a move does not move the mark to another word.
+ */
+function markParagraphs(
+  view: ProjectedWord[],
+  paragraphBreaks: readonly number[],
+  keptInSource: readonly SourceWord[],
+): void {
   const first = view[0];
   if (first) first.paragraphStart = true;
   for (const breakTime of paragraphBreaks) {
-    for (const entry of view) {
-      if (entry.state !== "kept") continue;
-      if (entry.start >= breakTime) {
-        entry.paragraphStart = true;
-        break;
-      }
-    }
+    const word = keptInSource.find((candidate) => candidate.start >= breakTime);
+    if (!word) continue;
+    const occurrence = view.find(
+      (entry) => entry.state === "kept" && entry.wordId === word.id,
+    );
+    if (occurrence) occurrence.paragraphStart = true;
   }
 }

@@ -41,3 +41,15 @@ export const THAI_WORDS: readonly SourceWord[] = [
 
 /** Source length of the Thai fixture. */
 export const THAI_DURATION_SECONDS = 12;
+
+/**
+ * Overlapping Thai word times, as an aligner can give them: the second word
+ * starts before the first ends, and ends before the first does. The midpoint
+ * of `o0` lies after the midpoint of `o1`, which the boundary rule must
+ * handle (spec "Word boundaries for overlapping words").
+ */
+export const THAI_OVERLAP_WORDS: readonly SourceWord[] = [
+  { id: "o0", text: "สวัสดี", start: 1, end: 2 },
+  { id: "o1", text: "ครับ", start: 1.2, end: 2.3 },
+  { id: "o2", text: "วัน", start: 2.4, end: 3 },
+];

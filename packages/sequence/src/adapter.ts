@@ -12,7 +12,8 @@ type KeptOccurrence = {
  * Converts a transcript view into the current `TranscriptDocument` shape.
  *
  * Every projected word becomes one document word in view order. A repeated kept
- * word gets the id `<wordId>#2`, then `#3`. Each gap attaches to the last kept
+ * word gets the id `<wordId>#<n>` with the smallest free `n` from 2. Generated
+ * ids never collide with a real word id. Each gap attaches to the last kept
  * word before it in view order. A gap with no kept word before it is dropped,
  * and its seconds are reported in `droppedLeadingGapSeconds`.
  */
@@ -25,6 +26,7 @@ export function toTranscriptDocument(
   const docIds: string[] = [];
   const keptOccurrences: KeptOccurrence[] = [];
   const keptCounts = new Map<string, number>();
+  const usedIds = new Set(projection.map((projected) => projected.wordId));
 
   projection.forEach((projected) => {
     let id = projected.wordId;
@@ -33,7 +35,12 @@ export function toTranscriptDocument(
       const count = (keptCounts.get(projected.wordId) ?? 0) + 1;
       keptCounts.set(projected.wordId, count);
       if (count > 1) {
-        id = `${projected.wordId}#${count}`;
+        let suffix = 2;
+        while (usedIds.has(`${projected.wordId}#${suffix}`)) {
+          suffix += 1;
+        }
+        id = `${projected.wordId}#${suffix}`;
+        usedIds.add(id);
       }
     } else {
       removedWordIds.push(id);

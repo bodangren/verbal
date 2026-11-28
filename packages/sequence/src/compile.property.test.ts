@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { apply, createSequence, sequenceDuration } from "./apply";
 import { compiledDuration, compileSequence, frameBoundaries } from "./compile";
 import { roundSeconds } from "./time";
-import type { SequenceItem, SequenceState } from "./types";
+import type { Clip, EditOperation, Point, SequenceItem, SequenceState, Target } from "./types";
 
 const SOURCE_SECONDS = 300;
+const OPS_SOURCE_SECONDS = 120;
 
 /** Deterministic generator; the run repeats on every machine. */
 function mulberry32(seed: number): () => number {
@@ -61,4 +63,75 @@ describe("compile properties", () => {
       expect(Math.abs(totalFrames - duration * fps)).toBeLessThan(1);
     }
   });
+
+  it("matches the sequence duration within one frame over 1,000 seeded operation lists", () => {
+    const rand = mulberry32(4451);
+    let accepted = 0;
+    for (let run = 0; run < 1000; run += 1) {
+      let current = createSequence(`o${run}`, "src", OPS_SOURCE_SECONDS);
+      const steps = 5 + Math.floor(rand() * 11);
+      for (let n = 0; n < steps; n += 1) {
+        const op = randomEdit(current, rand);
+        if (op === undefined) {
+          continue;
+        }
+        const result = apply(current, op, `o${run}:op${n}`);
+        if (!result.ok) {
+          continue;
+        }
+        current = result.state;
+        accepted += 1;
+      }
+      const compiled = compileSequence(current);
+      const duration = compiledDuration(compiled);
+      expect(Math.abs(duration - sequenceDuration(current))).toBeLessThan(1 / 30);
+      const bounds = frameBoundaries(compiled, 30);
+      const totalFrames = bounds.reduce((sum, bound) => sum + (bound.endFrame - bound.startFrame), 0);
+      expect(Math.abs(totalFrames - duration * 30)).toBeLessThan(1);
+    }
+    expect(accepted).toBeGreaterThan(5000);
+  });
 });
+
+/** One random cut, move, gap insert or restore. Refused picks return undefined. */
+function randomEdit(state: SequenceState, rand: () => number): EditOperation | undefined {
+  const items = state.items;
+  const clips = items.filter((item): item is Clip => item.kind === "clip");
+  const roll = rand();
+  if (roll < 0.35 && clips.length > 0) {
+    const clip = clips[Math.floor(rand() * clips.length)]!;
+    if (clip.outSeconds - clip.inSeconds < 0.05) {
+      return undefined;
+    }
+    const from = roundSeconds(clip.inSeconds + rand() * (clip.outSeconds - 0.02 - clip.inSeconds));
+    const to = roundSeconds(from + 0.01 + rand() * (clip.outSeconds - from - 0.01));
+    return { kind: "cut", targets: [{ itemId: clip.id, inSeconds: from, outSeconds: to }] };
+  }
+  if (roll < 0.6 && items.length > 0) {
+    const start = Math.floor(rand() * items.length);
+    const count = 1 + Math.floor(rand() * Math.min(3, items.length - start));
+    const selected = items.slice(start, start + count);
+    const ids = new Set(selected.map((item) => item.id));
+    const targets: Target[] = selected.map((item) =>
+      item.kind === "gap"
+        ? { itemId: item.id }
+        : { itemId: item.id, inSeconds: item.inSeconds, outSeconds: item.outSeconds },
+    );
+    const rest = items.filter((item) => !ids.has(item.id));
+    const to: Point = rest.length > 0 && rand() < 0.7 ? { itemId: rest[Math.floor(rand() * rest.length)]!.id } : null;
+    return { kind: "move", targets, to };
+  }
+  if (roll < 0.75 && items.length > 0) {
+    const at: Point = rand() < 0.7 ? { itemId: items[Math.floor(rand() * items.length)]!.id } : null;
+    return { kind: "insertGap", at, seconds: roundSeconds(0.5 + rand() * 4.5) };
+  }
+  if (roll < 0.75) {
+    return { kind: "insertGap", at: null, seconds: roundSeconds(0.5 + rand() * 4.5) };
+  }
+  const from = roundSeconds(rand() * OPS_SOURCE_SECONDS);
+  const to = roundSeconds(Math.min(from + 0.01 + rand() * 10, OPS_SOURCE_SECONDS));
+  if (to <= from || from >= OPS_SOURCE_SECONDS) {
+    return undefined;
+  }
+  return { kind: "restore", inSeconds: from, outSeconds: to };
+}
