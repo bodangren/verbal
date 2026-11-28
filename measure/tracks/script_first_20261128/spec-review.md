@@ -29,6 +29,26 @@ The orchestrator applied every finding on 2026-11-29. The table gives the place 
 
 **Choices the orchestrator made where Sol left one open:** Swap restores the alternative attempt with its pauses already trimmed. A kept attempt keeps its aligned speech plus 0.15 s on each side, not its full marker interval. S6 removes the paid LLM review. `auto` means local whisper with language detection.
 
-## Round 2
+## Round 2 — Sol, 2026-11-29
 
-Pending: Sol confirms the fixes (report-only).
+**Verdict:** ACCEPT WITH FIXES. Round 1: 8 resolved, 10 partial, 0 open. New: 11 Major, 2 Minor. The new findings cover the partial items. The orchestrator applied every finding on 2026-11-29.
+
+| Finding | Severity | Fix |
+|---|---|---|
+| SF2-01 Swap target contradiction (SF-03, SF-10) | Major | D9: restore targets are the alternative's kept extent without its pause ranges; cut targets are the beat's kept material. |
+| SF2-02 Source identity vs deduplication (SF-05) | Major | Schema: `takes.source_id` not unique; "Deduplicated sources" rule; S4 test with identical media. |
+| SF2-03 Legacy language fallback unreachable (SF-11) | Major | Schema: nullable `language`, `ProjectDb.create` stores `auto`; D4 NULL rule; S2 test. |
+| SF2-04 Resume state and artifacts (SF-13) | Major | Schema `normalized_path`; transcript version set at transcription; "Step commits" rule; D8 commits `drafted` with the operations; crash tests. |
+| SF2-05 Draft on inactive sources (SF-02) | Major | D8: explicit sequence ID, no source selection, active source unchanged; S4 source-change tests. |
+| SF2-06 Decision precedence (SF-04) | Major | D9: a new choice supersedes earlier ones; Swap and Cut delete the Keep row in the same transaction; S5 sequence test. |
+| SF2-07 Zero-operation criterion (SF-01) | Major | S4: no operation only when kept extents cover the source and no long gap exists. |
+| SF2-08 Marker validation domains (SF-06) | Major | D2: validate against the recorded duration, map, then validate against the source; S3 invalid-marker tests. |
+| SF2-09 No retry action | Major | S4: Studio returns to idle, take list Retry, resume without upload; plan adds the retry route, client and control. |
+| SF2-10 Detection failure | Major | D4: alignment language rules; stop before alignment on no or unsupported detected language; S4 criterion. |
+| SF2-11 Benchmark per language (SF-16) | Minor | NFR1: one Thai and one English fixture, three runs each, six within 30 s. |
+| SF2-12 S6 direct callers (SF-18) | Major | Plan S6 adds `use-studio.ts`, its test, `StudioOverlay.tsx`, `StudioHost.tsx`. |
+| SF2-13 S6 priority | Minor | S6 is Must; track acceptance requires all six stories. |
+
+## Round 3
+
+Pending: Sol confirms the round 2 fixes (report-only).

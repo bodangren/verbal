@@ -38,7 +38,8 @@
 
 - [~] Task: Independent spec review, fix every finding (Sol)
     - [x] Round 1: Sol, ACCEPT WITH FIXES (14 Major, 4 Minor: SF-01 to SF-18). Every finding applied to `spec.md` and this plan; record in `spec-review.md`.
-    - [ ] Round 2: Sol confirms the fixes (report-only).
+    - [x] Round 2: Sol, ACCEPT WITH FIXES (8 resolved, 10 partial, 0 open; new SF2-01 to SF2-13, 11 Major, 2 Minor). Every finding applied; record in `spec-review.md`.
+    - [ ] Round 3: Sol confirms the round 2 fixes (report-only).
 
 ## Phase S1: Align Thai and English scripts correctly
 _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
@@ -61,8 +62,8 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
 
 - [ ] Task: Schema version 3 (spec "Data")
     - [ ] Files: `packages/core/src/project-db.ts`, `packages/core/src/project-db.test.ts`, `packages/core/src/project-db.crash.test.ts`, `packages/core/src/fixtures/project-db-writer.ts`, `packages/core/src/index.ts`.
-    - [ ] Migration tests: open a populated version 2 database; source IDs, transcript versions, sequence revisions and operation history unchanged; reopen without a second migration; roll back a failed migration; refuse unsupported versions; legacy take files untouched.
-    - [ ] Store API: project language, takes, markers, decision rows, and one-transaction apply of several operations (D8).
+    - [ ] Migration tests: a migrated project has NULL language and a new project stores `auto`; open a populated version 2 database; source IDs, transcript versions, sequence revisions and operation history unchanged; reopen without a second migration; roll back a failed migration; refuse unsupported versions; legacy take files untouched.
+    - [ ] Store API: project language, takes, markers, decision rows (Keep superseded by Swap and Cut in one transaction), step commits with their artifacts, and one-transaction apply of several operations on an explicit sequence ID without selecting its source (D8).
 - [ ] Task: The language reaches transcription (D4)
     - [ ] Files: `apps/web/server/asr-resolve.ts`, `apps/web/server/asr-resolve.test.ts`, `apps/web/server/transcribe-service.ts` and its test (`providerFor()` and `startingSource()` through one resolver), `apps/web/server/take-transcript.ts` and its test, `apps/web/pages/api/projects.ts` and the project route test, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
     - [ ] `th`, `en`, `auto` policies; the job fixes its language and engine at start; no cloud fallback for the draft path.
@@ -79,7 +80,7 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
     - [ ] Tests: rapid Retry presses, presses during the countdown, a jump while the clock runs, Stop focus.
 - [ ] Task: Store the take, its script snapshot and its markers
     - [ ] Files: `apps/web/server/take-api.ts`, `apps/web/server/take-api.test.ts`, `apps/web/server/take-store.ts`, `apps/web/server/take-store.test.ts`, `apps/web/pages/api/takes.ts`, `apps/web/server/takes-route-config.test.ts`, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
-    - [ ] The D2 time map; validation against the probed duration; a test where the reported and probed durations differ.
+    - [ ] Validation of original times against the recorded duration, then the D2 map, then validation of mapped intervals against the source. Tests: reported and probed durations differ; unknown beat ID; wrong attempt number; markers at Stop.
 - [ ] Task: Measure - User Manual Verification 'Phase S3: Retry a beat while recording' (Protocol in workflow.md)
 
 ## Phase S4: A draft cut appears after Stop
@@ -90,11 +91,11 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
     - [ ] D5 midpoint and boundary rules, unmarked alignment into disjoint attempts, kept extent, tie rule; D6; D7 explicit pause times; D8 ranges in source seconds, up to two operations, empty operations omitted, pause targets resolved after the attempt cut.
     - [ ] Tests: an attempt across a transcription window boundary; a retry on each side of a boundary.
 - [ ] Task: The draft job after Stop
-    - [ ] Files: `apps/web/server/draft-job.ts` (new), `apps/web/server/draft-job.test.ts` (new), `apps/web/server/take-api.ts`, `apps/web/server/take-transcript.ts`, `apps/web/server/transcribe-service.ts`, `apps/web/server/normalize-job.ts`, `apps/web/server/project-sources.ts`, their tests, `packages/core/src/project-db.ts`, `apps/web/hooks/use-studio.ts`, `apps/web/components/StudioHost.tsx`, `apps/web/pages/index.tsx`.
-    - [ ] Steps recorded in `takes.draft_step`; resume from the last completed step; deterministic op IDs; draft only at the initial revision; one transaction for both operations; job identities (project, take, source); open Edit only when the originating project and source are still active; one-sentence failure per step; local engines only.
+    - [ ] Files: `apps/web/server/draft-job.ts` (new), `apps/web/server/draft-job.test.ts` (new), the draft retry route (`apps/web/pages/api/takes.ts` or a new route named at dispatch) and its route test, `apps/web/lib/api-client.ts` and its test, the take list control and its test, `apps/web/server/take-api.ts`, `apps/web/server/take-transcript.ts`, `apps/web/server/transcribe-service.ts`, `apps/web/server/normalize-job.ts`, `apps/web/server/project-sources.ts`, their tests, `packages/core/src/project-db.ts`, `apps/web/hooks/use-studio.ts`, `apps/web/components/StudioHost.tsx`, `apps/web/pages/index.tsx`.
+    - [ ] Each step commits its artifact and `takes.draft_step` together; resume verifies artifacts; deduplicated source gives `skipped`; explicit sequence ID for the draft store API, active source unchanged; failed draft returns the Studio to idle; crash tests between every pair of steps; source-change tests during normalization, transcription and commit; `auto` detection failure stops before alignment; deterministic op IDs; draft only at the initial revision; one transaction for both operations; job identities (project, take, source); open Edit only when the originating project and source are still active; one-sentence failure per step; local engines only.
 - [ ] Task: Real Thai and English draft test
-    - [ ] Files: `apps/web/server/draft-job.integration.test.ts` (new); fixtures are FFmpeg splices of the S1 Thai takes and of an English local clip; a fixed 120-second fixture for NFR1.
-    - [ ] Retried beat plays only its good attempt; pauses 0.3 s; two Undos; a second transcription changes nothing; NFR1: three cold runs under the heavy lock, each within 30 s, step times recorded.
+    - [ ] Files: `apps/web/server/draft-job.integration.test.ts` (new); fixtures are FFmpeg splices of the S1 Thai takes and of an English local clip; one fixed 120-second Thai fixture and one fixed 120-second English fixture for NFR1.
+    - [ ] Retried beat plays only its good attempt; pauses 0.3 s; two Undos; a second transcription changes nothing; NFR1: three cold runs per fixture (six in total) under the heavy lock, each within 30 s; hardware, encoding, engine, model and step times recorded.
 - [ ] Task: Measure - User Manual Verification 'Phase S4: A draft cut appears after Stop' (Protocol in workflow.md)
 
 ## Phase S5: Review cards for judgment calls
@@ -102,10 +103,10 @@ _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
 
 - [ ] Task: The `swap` operation
     - [ ] Files: `packages/sequence/src/types.ts`, `apply.ts`, `history.ts`, `validate.ts` and their tests; `apps/web/server/sequence-api.ts`, `apps/web/server/sequence-api.test.ts`, `apps/web/hooks/use-sequence.ts` and its test (if its operation contract changes), `apps/web/lib/api-client.ts` and its test.
-    - [ ] One validation of both lists against one state; one normalization; the restored attempt's pauses cut in the same operation; the card identity in the payload. Tests: neighbouring clips, partial removed ranges, invalid targets, exact restoration by Undo and Redo.
+    - [ ] Restore targets are the alternative's kept extent without its pause ranges; cut targets are the beat's kept material; both against one input state; one validation before any change; one normalization; the card identity in the payload; the Keep row deleted in the same transaction. Tests: neighbouring clips, partial removed ranges, invalid targets, exact restoration by Undo and Redo.
 - [ ] Task: Cards derived from the take and the sequence
     - [ ] Files: `packages/takes/src/cards.ts` (new), `packages/takes/src/cards.test.ts` (new), `packages/takes/src/index.ts`, the card route and decision rows in `apps/web/server/sequence-api.ts` and its test, `packages/core/src/project-db.ts` and its test.
-    - [ ] Stable identity; all reasons; Keep rows with the ranges fingerprint; Swap and Cut through the effective history; Undo reopens; a manual edit invalidates Keep; skipped beat offers Keep only; derived from the draft transcript version.
+    - [ ] Test Keep → manual edit → Swap → Undo → Redo. Stable identity; all reasons; Keep rows with the ranges fingerprint; Swap and Cut through the effective history; Undo reopens; a manual edit invalidates Keep; skipped beat offers Keep only; derived from the draft transcript version.
 - [ ] Task: The card list in the Edit view
     - [ ] Files: `apps/web/components/ReviewCards.tsx` (new), its test, the Edit view and its test (named by `grep` at dispatch), `apps/web/lib/api-client.ts`.
     - [ ] Keep, Swap, Cut by button and by `K`, `S`, `X` only while focus is in the card list; play each attempt; the empty state.
@@ -115,6 +116,6 @@ _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
 _Story ref: spec.md#story-s6-retire-the-manual-take-path_
 
 - [ ] Task: Delete Build Cut, Render Cut, the browser-only review, the paid LLM take review, the assembly route and job, and `edl.ts`
-    - [ ] Files: `apps/web/components/TakeReview.tsx` and its test, `apps/web/server/take-review-api.ts` and its test, `apps/web/pages/api/take-review.ts`, `apps/web/pages/api/assembly.ts`, `apps/web/server/assembly*.ts` and their tests, `packages/takes/src/edl.ts` and its test, `packages/takes/src/index.ts`, `apps/web/lib/api-client.ts` and its test, `apps/web/pages/index.tsx`, the e2e runner. UI, state, imports, routes and tests go together.
+    - [ ] Files: `apps/web/hooks/use-studio.ts`, `apps/web/hooks/use-studio.test.tsx`, `apps/web/components/StudioOverlay.tsx`, `apps/web/components/StudioHost.tsx` and their affected tests, `apps/web/components/TakeReview.tsx` and its test, `apps/web/server/take-review-api.ts` and its test, `apps/web/pages/api/take-review.ts`, `apps/web/pages/api/assembly.ts`, `apps/web/server/assembly*.ts` and their tests, `packages/takes/src/edl.ts` and its test, `packages/takes/src/index.ts`, `apps/web/lib/api-client.ts` and its test, `apps/web/pages/index.tsx`, the e2e runner. UI, state, imports, routes and tests go together.
 - [ ] Task: The e2e walkthrough records against a script and counts the actions after Stop (at most 5; Thai and English as separate runs)
 - [ ] Task: Measure - User Manual Verification 'Phase S6: Retire the manual take path' (Protocol in workflow.md)
