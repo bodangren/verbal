@@ -95,7 +95,8 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
     - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (store, server); Opus acceptance (control).
     - [x] Opus round 1: REJECT (U01 no visible selected state, U02 save lands on the wrong project; U03–U06 Major; U07–U12 Minor). Fixes: codex luna.
     - [x] Sol round 1: REJECT (A01 cloud precedence, A02 replay ownership, A03 transcript version, A04 step transitions; A05–A07 Minor). D4 now defines the operator-mode precedence. Fixes: deepseek flash (store; resolver and route).
-    - [~] Fixes for both reviews, then the gate and round 2.
+    - [x] Sol fixes: resolver operator mode and route body errors `dae6110`; store ownership, transcript version, step order, legacy transcript and Undo content tests `e5cac44` (deepseek flash). Evidence: 721 tests in `packages/core` and `apps/web/server`; tsc and eslint exit 0.
+    - [~] Opus fixes (codex luna), then the gate and round 2.
 
 ## Phase S3: Retry a beat while recording
 _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
