@@ -371,6 +371,20 @@ describe("alignTake number and name checks", () => {
     expect(alignment.beats[0]?.reasons).toEqual(["number"]);
   });
 
+  it("marks an implicit-ten Thai number bungled when the take says another ten", () => {
+    const alignment = alignTake(splitBeats("หนึ่งร้อยสิบ", "th"), words("หนึ่งร้อยยี่สิบ"), { language: "th" });
+
+    expect(alignment.beats[0]?.status).toBe("bungled");
+    expect(alignment.beats[0]?.reasons).toEqual(["number"]);
+  });
+
+  it("marks exchanged values in a number-only beat bungled", () => {
+    const alignment = alignTake(splitBeats("5000 3000."), words("3000", "5000"), { language: "en" });
+
+    expect(alignment.beats[0]?.status).toBe("bungled");
+    expect(alignment.beats[0]?.reasons).toEqual(["number"]);
+  });
+
   it("leaves a number-only beat with no speech skipped", () => {
     const alignment = alignTake(splitBeats("5000"), [], { language: "en" });
 

@@ -85,16 +85,21 @@ type Step = {
   kind: StepKind;
 };
 
-/** True when one script number has no equal spoken number left to pair with it. */
+/**
+ * True when the script numbers do not appear in the spoken numbers, in order.
+ *
+ * Extra spoken numbers are allowed. Each script number takes the first equal
+ * spoken number after the previous one, so exchanged values fail.
+ */
 function hasUnspokenNumber(scriptValues: readonly number[], spokenValues: readonly number[]): boolean {
-  const remaining = [...spokenValues];
+  let next = 0;
 
   for (const value of scriptValues) {
-    const index = remaining.indexOf(value);
-    if (index === -1) {
+    const found = spokenValues.indexOf(value, next);
+    if (found === -1) {
       return true;
     }
-    remaining.splice(index, 1);
+    next = found + 1;
   }
 
   return false;

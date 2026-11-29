@@ -150,7 +150,15 @@ function parseThaiGroup(morphemes: readonly string[], leadingAllowed: boolean): 
 
     if (digit === undefined) {
       const scale = THAI_MULTIPLIERS.get(morpheme);
-      if (scale === undefined || index > 0 || !leadingAllowed) {
+      if (scale === undefined) {
+        return null;
+      }
+      const impliedTen =
+        scale === 10 &&
+        index > 0 &&
+        lastScale > 10 &&
+        THAI_MULTIPLIERS.has(morphemes[index - 1]!);
+      if (!impliedTen && (index > 0 || !leadingAllowed)) {
         return null;
       }
       total += scale;

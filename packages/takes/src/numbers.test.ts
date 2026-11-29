@@ -173,6 +173,22 @@ describe("extractNumbers Thai tens digit", () => {
   it("gives no value for หนึ่งสิบ", () => {
     expect(numbers("หนึ่งสิบ", "th")).toEqual([]);
   });
+
+  it("gives no value for หนึ่งสิบเอ็ด", () => {
+    expect(numbers("หนึ่งสิบเอ็ด", "th")).toEqual([]);
+  });
+});
+
+describe("extractNumbers Thai implicit ten", () => {
+  it("reads สิบ after a higher place as ten", () => {
+    expect(numbers("หนึ่งร้อยสิบ", "th")).toEqual([110]);
+    expect(numbers("สองพันสิบ", "th")).toEqual([2010]);
+  });
+
+  it("reads สิบ with a units digit after a higher place", () => {
+    expect(numbers("หนึ่งร้อยสิบเอ็ด", "th")).toEqual([111]);
+    expect(numbers("หนึ่งพันสิบห้า", "th")).toEqual([1015]);
+  });
 });
 
 describe("extractNames", () => {
