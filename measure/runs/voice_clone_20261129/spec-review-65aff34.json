@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "role": "spec-review",
+  "track": "voice_clone_20261129",
+  "phase": "track setup",
+  "baseline_sha": "65aff34e362cf3c6c99812a86547653d52021521",
+  "audited_head_sha": "65aff34e362cf3c6c99812a86547653d52021521",
+  "status": "pass",
+  "summary": "ACCEPT. All three residual findings are resolved. The spec and plan agree on the confirmed cost bounds, preview frame count and Hear/Insert preconditions.",
+  "blocking_findings": [],
+  "nonblocking_findings": [],
+  "evidence": [
+    "HEAD matches the supplied 65aff34e362cf3c6c99812a86547653d52021521.",
+    "F1 withdrawn: D2 stores confirmed per-part and batch amounts and compares actual costs against both. The schema persists both amounts; V1, NFR1 and V1-3 require the job to stop before the next paid call.",
+    "F6 withdrawn: Story V2 and plan V3-3 require the export frame count to equal the complete preview plan, including the card once. V2-4 compares the same output frame for preview, resolver and export.",
+    "F11 withdrawn: The Hear request requires transcriptVersion and checks it before target resolution or job creation. Hear returns heardSettingsHash. D9 and the HTTP contract require both fields on Insert and check them in the decision transaction. V4-3 includes the stale transcript and changed hash cases.",
+    "All other finding IDs were closed in preceding rounds. This review covers only the three residual findings. No tests or live calls ran."
+  ],
+  "commands": ["git rev-parse HEAD", "git diff f88e3d0..65aff34 -- measure/tracks/voice_clone_20261129/spec.md measure/tracks/voice_clone_20261129/plan.md"],
+  "changed_files": [],
+  "test_strategy_violations": [],
+  "live_contract_violations": [],
+  "prod_wiring_violations": [],
+  "route_parity_violations": [],
+  "retry_recommendation": "none",
+  "confidence": "high",
+  "paraphrase": {
+    "proposes": "The track adds cost-confirmed speech generation. It builds synthetic previews and inserts short speech replacements with an automatic cover. The offline gate uses fake speech and leaves live work to the owner.",
+    "current_system": "Script-First stores the take snapshot and attempt ranges. The editor stores recorded range operations and projects the transcript from sequence state. The storyboard uses frame-rounded timing, and speech generation runs outside the application."
+  }
+}

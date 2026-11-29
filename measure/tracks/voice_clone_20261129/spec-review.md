@@ -75,10 +75,8 @@ The orchestrator applied every remaining finding on 2026-11-30. The table gives 
 - F6: V2 and V3-3 now count the PREVIEW card once in the complete plan. V2-4 compares the same output frame in preview, resolve and export.
 - F11: Hear requires the current `transcriptVersion` before target resolution or job creation. Insert requires `op.transcriptVersion` and `op.heardSettingsHash` and compares both with the prepared context. V4 tests cover both failures.
 
-## Round 4 — Sol, pending
+## Round 4 — Sol, 2026-11-30
 
-Review the three remaining corrections before implementation.
-
-The revised spec and plan await Sol round 4. No implementation starts before that acceptance.
+**Verdict:** ACCEPT on `65aff34`. F1, F6 and F11 are resolved. All 14 findings are closed. Evidence: `measure/runs/voice_clone_20261129/spec-review-65aff34.json`. Offline implementation can start. Live work remains deferred.
 
 **Provider documentation evidence (2026-11-30):** The parent read [MiniMax's synchronous speech API documentation](https://platform.minimax.io/docs/api-reference/speech-t2a-http.md). It documents `speech-2.8-hd`, streaming word subtitles, millisecond timestamps and the final `data.subtitles` aggregate. It also documents the final aggregate audio and usage fields. This is evidence of the documented contract, not a measured Thai or English response. No synthesis request was sent.

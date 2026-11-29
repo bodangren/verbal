@@ -1,6 +1,6 @@
 # Plan: Voice Clone Preview and Punch-In
 
-**Status:** IN PROGRESS (Phase V0)
+**Status:** IN PROGRESS (Phase V1)
 **Created:** 2026-11-29
 **Revised:** 2026-11-30 (Sol rounds 1 and 2 applied; see `spec-review.md`)
 **Spec:** [spec.md](./spec.md)
@@ -44,13 +44,13 @@ The worker and model rules of `script_first_20261128/plan.md` apply. In addition
 
 ## Phase V0: Spec review
 
-- [~] Task: Independent spec review, fix every finding (Sol)
+- [x] Task: Independent spec review, fix every finding (Sol). Evidence: Sol ACCEPT on `65aff34`; all 14 findings closed.
     - [x] Sol round 1 (baseline `290fb0a`, `runs/voice_clone_20261129/spec-review-290fb0a.json`) rejected the spec with F1–F14. Report-only; no files changed by Sol.
     - [x] Orchestrator applied every F1–F14 finding to `spec.md` and this plan on 2026-11-30; the mapping is in `spec-review.md`.
     - [x] Second pass on 2026-11-30 removed the quote/provider/preview/anchor/generated/card contradictions. The corrections table is in `spec-review.md`.
     - [x] Sol round 2 (baseline `001d995`) rejected the spec with F1, F3–F7 and F9–F11; F2, F8 and F12–F14 closed. The orchestrator applied the nine fixes; the mapping is in `spec-review.md`.
     - [x] Sol round 3 on `f88e3d0`: REJECT. F3–F5, F7, F9 and F10 resolved. F1, F6 and F11 partial; the parent corrected the remaining contract details (confirmed amounts, frame count and Hear/Insert preconditions).
-    - [ ] Sol round 4 reviews these three corrections. Acceptance of V0 is the gate for V1.
+    - [x] Sol round 4 on `65aff34`: ACCEPT. F1, F6 and F11 resolved. Evidence: `measure/runs/voice_clone_20261129/spec-review-65aff34.json`.
     - Gate: V1-1 runs before V1-2, V1-3 and V1-4. If the documented-shape parser cannot produce valid words and times for both languages, the track stops and records a new decision before any storage work.
 
 ---
@@ -58,7 +58,7 @@ The worker and model rules of `script_first_20261128/plan.md` apply. In addition
 ## Phase V1: Speech provider, schema 5 and the paid-call gate
 _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
 
-- [ ] Task V1-1: `SpeechProvider` contract, MiniMax adapter and offline timing proof
+- [~] Task V1-1: `SpeechProvider` contract, MiniMax adapter and offline timing proof
     - Files: `packages/ai/src/speech.ts` (contract, adapter, parser), `packages/ai/src/speech.test.ts`, `packages/ai/src/speech/__fixtures__/th-final.json`, `en-final.json`, `th.wav`, `en.wav`, `packages/ai/src/index.ts`.
     - Callers: `packages/ai/src/index.ts` (exports), `apps/web/server/speech-store.ts` (V1-3), `apps/web/server/speech-job.ts` (V1-4).
     - Tests: documented request body with valid JSON and the under-10,000 text rule; final-aggregate parse for th and en; MP3 hex aggregate decoded to WAV PCM 44.1 kHz mono; numeric milliseconds converted with microsecond precision; duration cross-check; missing final packet, missing `subtitles`, missing `audio`, non-zero `base_resp`, decreasing times, duplicate words; `language_boost` mapping; `auto` refusal; defaults; abort before send; no network in tests (injected `fetch`); fake provider id `fake`; a fake row is not a live cache hit.
