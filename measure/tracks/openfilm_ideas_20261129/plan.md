@@ -24,7 +24,8 @@
 ## Phase 2: Fast look
 
 - [x] Task: `verify.sh`: `blackdetect`, `freezedetect`, loudness gap to -16 LUFS, `--json`, one exit code; the handoff section of the skill lists these lines. Evidence: `~/.agents/skills/verbal-video/scripts/{verify.sh,verify-report.py,verify.test.mjs}`, `SKILL.md`, `references/sound.md`. 12 tests pass (including real healthy, black and frozen clips); syntax check passes. Exit 0 pass, 1 review, 2 failure. Fresh per-run evidence preserves earlier files; freeze to end of video reports the full duration.
-- [~] Task: `look scene <id> [cueWordId|seconds]`: one Remotion frame for that scene through the slide cache, prints the PNG path; time to first picture recorded
+- [x] Task: `look scene <id> [cueWordId|seconds]`: one Remotion frame for that scene through the slide cache, prints the PNG path; time to first picture recorded. `4b49099`. Evidence: 261 related tests pass, 3 skipped, typecheck and lint pass; CLI and skill updated. A real 1280 × 720 frame at cue 1 s rendered in 1,838 ms; cache hit 0 ms. PNG viewed by the parent. The still key hashes current renderer source, and publication uses a complete temporary PNG. Non-slide scenes return an explicit unsupported result.
+- [~] Task: Phase 2 gate — `npm run check` through the heavy lock.
 
 ## Phase 3: Human layer
 
