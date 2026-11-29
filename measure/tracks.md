@@ -27,8 +27,13 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
 
 - [~] **Track: Script-First Recording** [created: 2026-11-28]
   *Focus: Record against a script, retry a beat on the spot, and get a draft cut (best attempt per beat, long pauses trimmed) with review cards after Stop. Thai and English.*
-  *Status: In progress — Phase S0 spec review.*
+  *Status: In progress — Phase S1 (Thai aligner): Thai tokens and fixtures done (`1bf34e3`); number and name check running.*
   *Link: [./tracks/script_first_20261128](./tracks/script_first_20261128/)*
+
+- [ ] **Track: Voice Clone Preview and Punch-In** [created: 2026-11-29]
+  *Focus: Before recording, an animatic of the planned video in the creator's cloned voice (slides and templates on their cues, camera placeholders); after recording, punch-in fixes of words and short phrases with an automatic cutaway (Daniel, 2026-11-29).*
+  *Status: Queued after Script-First. Spec and plan written; Sol spec review first.*
+  *Link: [./tracks/voice_clone_20261129](./tracks/voice_clone_20261129/)*
 
 - [x] **Track: Range Sequence Foundation** [created: 2026-11-28] [completed: 2026-11-28]
   *Focus: An edit is an ordered sequence of source ranges in one SQLite operation log per project; the transcript is a view of it; plain export compiles it. Phase S1 measures Thai alignment, half words and render speed first.*
