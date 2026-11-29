@@ -10,6 +10,7 @@ import { buildAttempts, type Attempt, type MarkedInterval } from "./attempts";
 import { splitBeats } from "./beats";
 import { chooseAttempts, keptExtent, type BeatDecision } from "./choose";
 import { attemptCutStep, pauseCutStep, planDraft, type DraftPlan } from "./draft";
+import { pauseRanges } from "./pauses";
 import {
   beatRanges,
   deriveCards,
@@ -595,6 +596,132 @@ describe("deriveCards", () => {
     ).toBe(false);
   });
 
+  it("never offers an alternative without a kept extent", () => {
+    const chosen = attemptOf({
+      text: "Hello",
+      start: 12,
+      end: 12.4,
+      usable: true,
+      attempt: 2,
+      bounds: { start: 10, end: 20 },
+    });
+    const validAlt = attemptOf({
+      text: "Hello",
+      start: 1,
+      end: 1.4,
+      usable: true,
+      attempt: 1,
+      bounds: { start: 0, end: 10 },
+    });
+    const nullAlt = attemptOf({
+      text: "Hello",
+      start: 5,
+      end: 5.4,
+      usable: true,
+      attempt: 3,
+      bounds: { start: 5, end: 5 },
+    });
+    const decision: BeatDecision = {
+      beatId: "b0",
+      beatIndex: 0,
+      attempt: chosen,
+      kept: { start: 11.85, end: 12.55 },
+      reasons: ["two-good-attempts"],
+    };
+    const state: SequenceState = {
+      sequenceId: "s",
+      sourceId: "src",
+      sourceDurationSeconds: 20,
+      items: [
+        { kind: "removed", id: "r1", inSeconds: 0, outSeconds: 11.85 },
+        { kind: "clip", id: "c1", inSeconds: 11.85, outSeconds: 12.55 },
+        { kind: "removed", id: "r2", inSeconds: 12.55, outSeconds: 20 },
+      ],
+      paragraphBreaks: [],
+    };
+
+    const card = deriveCards({
+      plan: {
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beats: [decision],
+        attempts: [validAlt, chosen, nullAlt],
+      },
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    })[0]!;
+
+    expect(card.options.swap.map((option) => option.attemptIndex)).toEqual([1]);
+    for (const option of card.options.swap) {
+      expect(option.restore.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("cuts a manually restored pause inside the alternative's extent on swap", () => {
+    const beats = splitBeats("Hello there.");
+    const words: TakeWord[] = [
+      { text: "Hello", start: 1.0, end: 1.4 },
+      { text: "there", start: 2.2, end: 2.6 },
+      { text: "Hello", start: 12.0, end: 12.4 },
+      { text: "there", start: 12.5, end: 12.9 },
+    ];
+    const intervals: MarkedInterval[] = [
+      { beatId: "b0", attempt: 1, start: 0, end: 10 },
+      { beatId: "b0", attempt: 2, start: 10, end: 20 },
+    ];
+    const input = { beats, words, sourceSeconds: 20, intervals, language: "en" };
+    const attempts = buildAttempts(input);
+    const plan = planDraft(input);
+    const draftedState = drafted(plan, 20);
+
+    const alternative = attempts.find((attempt) => attempt.attempt === 1)!;
+    const extent = keptExtent(alternative)!;
+    const [pause] = pauseRanges(alternative.words, [extent]);
+    expect(pause).toBeDefined();
+    const removed = draftedState.items.find(
+      (item) =>
+        item.kind === "removed" &&
+        item.inSeconds <= pause!.start &&
+        item.outSeconds >= pause!.end,
+    );
+    if (removed === undefined) throw new Error("no removed range for the pause");
+
+    const restored = accepted(
+      apply(draftedState, {
+        kind: "restore",
+        targets: [{ itemId: removed.id, inSeconds: pause!.start, outSeconds: pause!.end }],
+      }, "manual"),
+    );
+    const card = deriveCards({
+      plan: {
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beats: plan.beats,
+        attempts,
+      },
+      state: restored,
+      effectiveCardOps: [],
+      keepRows: [],
+    })[0]!;
+    const option = card.options.swap.find((candidate) => candidate.attemptIndex === 1)!;
+
+    expect(option.cut.some((target) => overlapsTarget(target, pause!))).toBe(true);
+
+    const swapped = apply(
+      restored,
+      { kind: "swap", restore: option.restore, cut: option.cut },
+      "swap",
+    );
+    expect(swapped.ok).toBe(true);
+    if (!swapped.ok) return;
+    const pauseStillKept = swapped.state.items.some(
+      (item) =>
+        item.kind === "clip" && item.inSeconds < pause!.end && pause!.start < item.outSeconds,
+    );
+    expect(pauseStillKept).toBe(false);
+  });
+
   it("offers Keep only to a skipped beat without recorded material", () => {
     const decision: BeatDecision = {
       beatId: "b0",
@@ -690,15 +817,17 @@ function attemptOf(input: {
   start: number;
   end: number;
   usable: boolean;
+  attempt?: number;
+  bounds?: { start: number; end: number };
 }): Attempt {
   const words = input.text === "" ? [] : [{ text: input.text, start: input.start, end: input.end }];
   return {
     beatId: "b0",
     beatIndex: 0,
-    attempt: 1,
+    attempt: input.attempt ?? 1,
     start: input.start,
     end: input.end,
-    bounds: { start: 0, end: 4 },
+    bounds: input.bounds ?? { start: 0, end: 4 },
     words,
     usable: input.usable,
     alignment: {

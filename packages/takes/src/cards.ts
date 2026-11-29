@@ -198,13 +198,14 @@ function reasonsFor(
 }
 
 /**
- * The current removed ranges that cover an alternative attempt's kept extent,
- * without its D7 pause ranges, as restore targets.
+ * The current removed ranges that cover the selected material, as restore
+ * targets. The selected material is an alternative's kept extent without its
+ * D7 pause ranges.
  */
-function restoreTargets(attempt: Attempt, state: SequenceState): Target[] {
-  const extent = keptExtent(attempt);
-  if (extent === null) return [];
-  const pieces = subtractRanges(extent, pauseRanges(attempt.words, [extent]));
+function restoreTargets(
+  pieces: readonly SourceRange[],
+  state: SequenceState,
+): Target[] {
   const targets: Target[] = [];
   for (const piece of pieces) {
     for (const item of state.items) {
@@ -285,11 +286,16 @@ export function deriveCards(input: {
       )
       .flatMap((attempt): SwapOption[] => {
         const extent = keptExtent(attempt);
-        const restore = restoreTargets(attempt, state);
-        const cut = keptTargets(
-          extent === null ? material : subtractMany(material, [extent]),
-          state,
-        );
+        // An alternative without a kept extent would restore nothing and cut
+        // every kept range of the beat, so it is not a Swap (S5-B01).
+        if (extent === null) return [];
+        // The selected material is the extent without its D7 pauses. The cut
+        // removes the rest of the beat's material, including a pause inside
+        // the extent that a manual edit restored (S5-B02).
+        const selected = subtractRanges(extent, pauseRanges(attempt.words, [extent]));
+        if (selected.length === 0) return [];
+        const restore = restoreTargets(selected, state);
+        const cut = keptTargets(subtractMany(material, selected), state);
         if (restore.length === 0 && cut.length === 0) return [];
         return [{
           attemptIndex: attempt.attempt,
