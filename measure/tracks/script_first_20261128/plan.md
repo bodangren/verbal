@@ -110,10 +110,12 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
     - [ ] Files: `apps/web/hooks/use-studio.ts`, `apps/web/hooks/use-studio.test.tsx`, `apps/web/components/StudioOverlay.tsx`, `apps/web/components/StudioHost.tsx`, `apps/web/components/Teleprompter.tsx`, `apps/web/components/teleprompter.test.tsx`, `apps/web/lib/capture-recorder.ts` and its test (only if media timing changes).
     - [ ] Buttons and keys `N` and `R`; marker list and prompter clock change together; ignore repeat, modified keys, editable targets, zero-length duplicates, countdown, upload and Stop; the live region; focus stays on Stop.
     - [ ] Tests: rapid Retry presses, presses during the countdown, a jump while the clock runs, Stop focus.
-- [~] Task: Store the take, its script snapshot and its markers
+- [x] Task: Store the take, its script snapshot and its markers `469d5a3`
+    Evidence: deepseek flash; pure `packages/takes/src/markers.ts` (validation before mapping, linear map, attempt intervals, 1 ms precision; 22 tests); upload carries markers, script, language, recorded seconds; server stores the take and markers in `project.db` (legacy `takes.json` kept until S6); NULL language stores `VERBAL_ASR_LANGUAGE` (`th`/`en`) or `auto`; invalid markers keep the upload, store the reason, answer 422; 985 tests, tsc and eslint exit 0. S4 note: keep the `.upload` file after a failed normalize.
     - [ ] Files: `apps/web/server/take-api.ts`, `apps/web/server/take-api.test.ts`, `apps/web/server/take-store.ts`, `apps/web/server/take-store.test.ts`, `apps/web/pages/api/takes.ts`, `apps/web/server/takes-route-config.test.ts`, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
     - [ ] Validation of original times against the recorded duration, then the D2 map, then validation of mapped intervals against the source. Tests: reported and probed durations differ; unknown beat ID; wrong attempt number; markers at Stop.
-- [ ] Task: Measure - User Manual Verification 'Phase S3: Retry a beat while recording' (Protocol in workflow.md)
+- [~] Task: Measure - User Manual Verification 'Phase S3: Retry a beat while recording' (Protocol in workflow.md)
+    - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (markers module, server); Opus acceptance (Studio).
 
 ## Phase S4: A draft cut appears after Stop
 _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
