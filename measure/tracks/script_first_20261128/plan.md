@@ -183,13 +183,15 @@ _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
     Evidence: hy4 flash free; `ReviewCards.tsx` and `use-review-cards.ts` in the Edit inspector (open cards first in beat order, plain reasons, Keep/Swap/Cut by button and `K`/`S`/`X` only with focus in the list, attempt picker with Play, a Decided group, the empty state, a polite live region, wraps at narrow widths); card Swap/Cut through `use-sequence.applyPrepared` (queue, save state, retry once on a stale revision, failure reloads the cards); attempt playback stops on a timer and on `timeupdate`; 483 tests, tsc, eslint, e2e PASS.
     - [ ] Files: `apps/web/components/ReviewCards.tsx` (new), its test, the Edit view and its test (named by `grep` at dispatch), `apps/web/lib/api-client.ts`.
     - [ ] Keep, Swap, Cut by button and by `K`, `S`, `X` only while focus is in the card list; play each attempt; the empty state.
-- [~] Task: Measure - User Manual Verification 'Phase S5: Review cards for judgment calls' (Protocol in workflow.md)
-    - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (only reviewer).
+- [x] Task: Measure - User Manual Verification 'Phase S5: Review cards for judgment calls' (Protocol in workflow.md)
+    Evidence: Sol accepted (round 3); gate below; report in the git note of the checkpoint; manual steps offered to Daniel (no gate waits on them).
+    - [x] Gate: `npm run check`, `npm run e2e`; Sol acceptance (only reviewer).
     - [x] Sol round 1: REJECT (A01 Critical: queued card ops keep stale targets; A02–A06 High: cards for the wrong source, no server card ownership check, Keep outside the queue and revision check, Swap/Cut miss restored material, Play covers part of an attempt; A07–A11 Medium). D9 now binds decisions to the reviewed revision and states the reason rule. Fixes: deepseek flash (server and pure), hy4 flash free (client).
     - [x] Round 1 fixes: server and pure (deepseek flash) `59d334b`: card ownership, script revision, drafted take, open card and the offered targets checked in the decision transaction; Keep with `sequenceId`/`expectedRevision` (409); beat material across all attempts; playback ranges; `selectedAttempt` from the history; the reason rule; a real-planner skipped beat. Client (hy4 flash free) `5757a93`: `applyPrepared` bound to the reviewed revision without retry, stale sources dropped, Keep after the queue is idle, Play over `playback`, radios keyed by the full identity, Shift rejected, the endpoint kept with the stop timer, the Decided line from `selectedAttempt`. Evidence: 1,943 server and 488 client tests, tsc, eslint, e2e PASS.
     - [x] Sol round 2: REJECT (A01, A03–A11 resolved; A02 partial: no sequence identity in the card list; B01 Swap offered with an empty restore removes the beat; B02 Swap keeps a manually restored pause). Fixes: deepseek flash (B01, B02), hy4 flash free (A02).
     - [x] Round 2 fixes: B01 and B02 (deepseek flash) `17131c0`: no Swap for an alternative without kept material; selected material excludes its pause ranges, so a restored pause is cut; 1,945 tests. A02 (hy4 flash free) `a39d5d0`: the card list depends on `sequenceId` and drops answers for another sequence; 489 tests, e2e PASS.
-    - [~] Gate and Sol round 3.
+    - [x] Sol round 3: ACCEPT (A02, B01, B02 resolved; all 13 findings closed). Minor point added to the S6 walkthrough (rendered 360 px check).
+    - [x] Gate: `npm run check` 2,603 passed, 6 skipped; `npm run e2e` PASS.
 
 ## Phase S6: Retire the manual take path
 _Story ref: spec.md#story-s6-retire-the-manual-take-path_
