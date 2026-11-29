@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createFakeFileSystem } from "./test-support";
 import {
   addTake,
+  isTakeUploadPath,
   parseTakes,
   readTakes,
   removeTake,
@@ -134,5 +135,27 @@ describe("take store", () => {
 
   it("resolves a take file inside takes/", () => {
     expect(takeFilePath("/p", take)).toBe("/p/takes/take-1.mp4");
+  });
+});
+
+describe("isTakeUploadPath", () => {
+  const uploadId = "0b9e6c1e-7f2a-4c3d-9e8f-1a2b3c4d5e6f";
+
+  it("accepts the path the take route writes", () => {
+    expect(isTakeUploadPath(`takes/take-1.${uploadId}.upload`, "take-1")).toBe(true);
+  });
+
+  it("refuses another folder, take or name shape", () => {
+    expect(isTakeUploadPath(`assets/sources/take-1.${uploadId}.upload`, "take-1")).toBe(false);
+    expect(isTakeUploadPath(`takes/other.${uploadId}.upload`, "take-1")).toBe(false);
+    expect(isTakeUploadPath("takes/take-1.upload", "take-1")).toBe(false);
+    expect(isTakeUploadPath("takes/take-1.not-a-uuid.upload", "take-1")).toBe(false);
+    expect(isTakeUploadPath("takes/take-1.mp4", "take-1")).toBe(false);
+  });
+
+  it("refuses a path outside the project takes folder", () => {
+    expect(isTakeUploadPath("../victim.txt", "take-1")).toBe(false);
+    expect(isTakeUploadPath(`/etc/take-1.${uploadId}.upload`, "take-1")).toBe(false);
+    expect(isTakeUploadPath(`takes/../victim.txt`, "take-1")).toBe(false);
   });
 });

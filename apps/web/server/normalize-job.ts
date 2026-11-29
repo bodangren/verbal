@@ -53,8 +53,11 @@ export type NormalizeJobInput = {
   outputPath: string;
   durationSeconds: number;
   /** Runs after FFmpeg succeeds and before the job is marked done. */
-  onOutput?: (outputPath: string) => Promise<void>;
+  onOutput?: (outputPath: string) => Promise<NormalizeJobOutcome | void>;
 };
+
+/** What the caller's publish step did with the normalized output. */
+export type NormalizeJobOutcome = { status: "published" } | { status: "superseded" };
 
 /**
  * Normalizes one uploaded take and tracks it as a job.
@@ -75,6 +78,7 @@ export async function runNormalizeJob(
   }
 
   let pending: Promise<unknown> = Promise.resolve();
+  const publish: { outcome: NormalizeJobOutcome | void } = { outcome: undefined };
   const feed = createProgressParser(input.durationSeconds, (progress) => {
     pending = pending
       .then(() =>
@@ -100,13 +104,18 @@ export async function runNormalizeJob(
       unlink: deps.unlink,
       beforeRename: () => deps.registry.beginPublish(input.jobId),
       afterRename: async () => {
-        await input.onOutput?.(input.outputPath);
+        publish.outcome = await input.onOutput?.(input.outputPath);
       },
     });
 
     await pending;
     if (signal.aborted) return;
-    await deps.registry.complete(input.jobId, { outputPath: input.outputPath });
+    await deps.registry.complete(
+      input.jobId,
+      publish.outcome?.status === "superseded"
+        ? { superseded: true }
+        : { outputPath: input.outputPath },
+    );
   } catch (error) {
     await pending;
     if (signal.aborted) {

@@ -531,6 +531,76 @@ describe("take api", () => {
     } finally {
       db.close();
     }
+
+    // The second upload published first; the first job must now publish nothing.
+    await pending[0]!.run();
+    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("normalized 2");
+    expect((await readTakes(nodeFileSystem, root)).takes).toEqual(takes);
+    await expect(readFile(pending[0]!.outputPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps the latest media when the earlier job renames after the later one", async () => {
+    const root = await freshProject();
+    const pending: Array<() => Promise<void>> = [];
+    let jobCount = 0;
+    let mediaRenames = 0;
+    const slowRenameFs: FileSystem = {
+      ...nodeFileSystem,
+      async rename(from: string, to: string) {
+        if (to.endsWith("take-1.mp4")) {
+          mediaRenames += 1;
+          if (mediaRenames === 1) {
+            // The first publication's media rename is slow; a later upload lands first.
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+        }
+        return nodeFileSystem.rename(from, to);
+      },
+    };
+    const api = createTakeApi({
+      registry: {
+        create: async (kind: JobKind) => jobRecord(`job-${++jobCount}`, kind),
+      } as unknown as JobRegistry,
+      now: NOW,
+      probe,
+      fs: slowRenameFs,
+      runNormalize: async (input) => {
+        const index = pending.length + 1;
+        pending.push(async () => {
+          await writeFile(input.outputPath, `normalized ${index}`);
+          await input.onOutput?.(input.outputPath);
+        });
+      },
+    });
+    const markersA = [
+      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 3 },
+    ];
+    const markersB = [
+      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 4 },
+    ];
+
+    const first = await api.upload({
+      root,
+      ...uploadBody("take-1", { script: "One.\nTwo.", markers: markersA }),
+      dataBase64: Buffer.from("bytes A").toString("base64"),
+    });
+    expect(first.status).toBe(202);
+
+    // The first job starts publishing; its rename holds for 100 ms.
+    const firstRun = pending[0]!();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const second = await api.upload({
+      root,
+      ...uploadBody("take-1", { script: "One.\nTwo.", markers: markersB }),
+      dataBase64: Buffer.from("bytes B").toString("base64"),
+    });
+    expect(second.status).toBe(202);
+    await pending[1]!();
+    await firstRun;
+
+    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("normalized 2");
   });
 
   it("leaves the earlier take and upload when a re-upload cannot commit", async () => {
@@ -585,6 +655,65 @@ describe("take api", () => {
     const files = await uploadFiles(root, "take-1");
     expect(files).toHaveLength(1);
     expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("first bytes");
+  });
+
+  it("removes the new upload when the project database cannot open", async () => {
+    const root = await freshProject();
+    const api = createTakeApi({
+      registry: {
+        create: async (kind: JobKind) => jobRecord(`job-${kind}`, kind),
+      } as unknown as JobRegistry,
+      now: NOW,
+      probe,
+      runNormalize: async () => undefined,
+      openDb: () => {
+        throw new Error("database unavailable");
+      },
+    });
+
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1"),
+      dataBase64: Buffer.from("orphan bytes").toString("base64"),
+    });
+
+    expect(response.status).toBe(500);
+    expect(await uploadFiles(root, "take-1")).toEqual([]);
+  });
+
+  it("never deletes a replaced upload path outside takes", async () => {
+    const { api, root } = await setup({ runNormalize: async () => undefined });
+    await api.upload({
+      root,
+      ...uploadBody("take-1"),
+      dataBase64: Buffer.from("first bytes").toString("base64"),
+    });
+
+    const victim = path.join(path.dirname(root), "victim.txt");
+    await writeFile(victim, "do not delete");
+    const raw = new DatabaseSync(path.join(root, "project.db"));
+    try {
+      raw.exec("UPDATE takes SET upload_path = '../victim.txt' WHERE id = 'take-1'");
+    } finally {
+      raw.close();
+    }
+
+    const second = await api.upload({
+      root,
+      ...uploadBody("take-1"),
+      dataBase64: Buffer.from("second bytes").toString("base64"),
+    });
+
+    expect(second.status).toBe(202);
+    expect(await readFile(victim, "utf8")).toBe("do not delete");
+    const db = ProjectDb.open(root);
+    let stored: string | null = null;
+    try {
+      stored = db.take("take-1")?.uploadPath ?? null;
+    } finally {
+      db.close();
+    }
+    expect(stored).toMatch(/^takes\/take-1\.[0-9a-f-]{36}\.upload$/);
   });
 
   it("refuses a wrong attempt number and keeps the upload", async () => {

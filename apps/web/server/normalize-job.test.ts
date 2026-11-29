@@ -100,6 +100,26 @@ describe("runNormalizeJob", () => {
     expect(registry.get(job.id)?.status).toBe("done");
   });
 
+  it("reports a superseded run without an output path", async () => {
+    const { registry, job } = await makeJob();
+    const spawn: CaptureSpawner = async () => undefined;
+
+    await runNormalizeJob(
+      { registry, spawn, unlink: vi.fn(async () => undefined), rename: vi.fn(async () => undefined) },
+      {
+        jobId: job.id,
+        inputPath: "/in.webm",
+        outputPath: "/out.mp4",
+        durationSeconds: 2,
+        onOutput: async () => ({ status: "superseded" }),
+      },
+    );
+
+    const done = registry.get(job.id);
+    expect(done).toMatchObject({ status: "done", result: { superseded: true } });
+    expect(done?.result).not.toHaveProperty("outputPath");
+  });
+
   it("leaves an existing take byte-identical and removes only the partial on failure", async () => {
     const { registry, job } = await makeJob();
     const root = await makeDir();

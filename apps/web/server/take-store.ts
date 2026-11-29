@@ -30,6 +30,25 @@ export function takeUploadRelativePath(takeId: string, uploadId: string): string
   return path.join(TAKES_DIR, `${takeId}.${uploadId}.upload`);
 }
 
+/**
+ * True for a stored upload path in the shape this store writes:
+ * `takes/<takeId>.<uuid>.upload`. A malformed stored path is never deleted.
+ */
+export function isTakeUploadPath(value: string, takeId: string): boolean {
+  const normalized = path.normalize(value);
+  if (path.dirname(normalized) !== TAKES_DIR) {
+    return false;
+  }
+  const prefix = `${takeId}.`;
+  const suffix = ".upload";
+  const name = path.basename(normalized);
+  if (!name.startsWith(prefix) || !name.endsWith(suffix)) {
+    return false;
+  }
+  const uploadId = name.slice(prefix.length, name.length - suffix.length);
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uploadId);
+}
+
 /** The word-timestamped transcript for a take id. */
 export function takeTranscriptPath(root: string, takeId: string): string {
   return path.join(root, TAKES_DIR, `${takeId}.transcript.json`);

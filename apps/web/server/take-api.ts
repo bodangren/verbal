@@ -24,7 +24,7 @@ import {
   type RegisterProjectMediaOptions,
   type RegisterProjectMediaResult,
 } from "./project-sources";
-import { addTakeUnlocked, readTakes, TAKES_DIR, takeUploadRelativePath } from "./take-store";
+import { addTakeUnlocked, isTakeUploadPath, readTakes, TAKES_DIR, takeUploadRelativePath } from "./take-store";
 import { asRecord, requireAbsolutePath } from "./validation";
 
 /** A 30-minute 1080p WebM is well under this; it is a guard, not a target. */
@@ -94,8 +94,13 @@ export function normalizeTakeId(value: unknown): string {
  *
  * The check runs under the project lock, before the job publishes anything.
  */
-function uploadIsCurrent(root: string, takeId: string, uploadPath: string): boolean {
-  const db = ProjectDb.open(root);
+function uploadIsCurrent(
+  openDb: (root: string) => ProjectDb,
+  root: string,
+  takeId: string,
+  uploadPath: string,
+): boolean {
+  const db = openDb(root);
   try {
     const take = db.take(takeId);
     return take !== null && take.uploadPath === uploadPath;
@@ -237,6 +242,8 @@ export type TakeApiDeps = {
   /** The environment the take language resolves from; tests inject one. */
   env?: Readonly<Record<string, string | undefined>>;
   maxUploadBytes?: number;
+  /** Overrides the project database opener; tests inject a failure. */
+  openDb?: (root: string) => ProjectDb;
   /** Overrides the source registration; tests inject a stub. */
   register?: (
     root: string,
@@ -260,6 +267,7 @@ export function createTakeApi(overrides: TakeApiDeps) {
   const fs = overrides.fs ?? nodeFileSystem;
   const now = overrides.now ?? (() => new Date());
   const env = overrides.env ?? process.env;
+  const openDb = overrides.openDb ?? ((root: string) => ProjectDb.open(root));
   const maxUploadBytes = overrides.maxUploadBytes ?? MAX_UPLOAD_BYTES;
   const register = overrides.register ?? registerProjectMedia;
 
@@ -345,30 +353,37 @@ export function createTakeApi(overrides: TakeApiDeps) {
         // removes the new file, so the earlier take and its file stay intact.
         await withProjectLock(root, async () => {
           await writeRecording(input.dataBase64, uploadPath);
-          const db = ProjectDb.open(root);
           let previousUploadPath: string | null = null;
           try {
-            previousUploadPath = db.take(takeId)?.uploadPath ?? null;
-            const take = {
-              id: takeId,
-              uploadPath: uploadRelativePath,
-              scriptJson: snapshot,
-              language,
-              recordedSeconds,
-            };
-            const record: TakeUpload =
-              refusal === null
-                ? { take, markers: parsedMarkers.ok ? parsedMarkers.markers : [] }
-                : { take, error: refusal };
-            db.recordTakeUpload(record, now);
+            const db = openDb(root);
+            try {
+              previousUploadPath = db.take(takeId)?.uploadPath ?? null;
+              const take = {
+                id: takeId,
+                uploadPath: uploadRelativePath,
+                scriptJson: snapshot,
+                language,
+                recordedSeconds,
+              };
+              const record: TakeUpload =
+                refusal === null
+                  ? { take, markers: parsedMarkers.ok ? parsedMarkers.markers : [] }
+                  : { take, error: refusal };
+              db.recordTakeUpload(record, now);
+            } finally {
+              db.close();
+            }
           } catch (error) {
             await nodeFs.unlink(uploadPath).catch(() => undefined);
             throw error;
-          } finally {
-            db.close();
           }
-          // Only after the commit may the replaced upload go.
-          if (previousUploadPath !== null && previousUploadPath !== uploadRelativePath) {
+          // Only after the commit may the replaced upload go, and only when the
+          // stored path is a shape this route writes.
+          if (
+            previousUploadPath !== null &&
+            previousUploadPath !== uploadRelativePath &&
+            isTakeUploadPath(previousUploadPath, takeId)
+          ) {
             await nodeFs.unlink(path.join(root, previousUploadPath)).catch(() => undefined);
           }
         });
@@ -394,7 +409,7 @@ export function createTakeApi(overrides: TakeApiDeps) {
             onOutput: async () => {
               try {
                 const published = await withProjectLock(root, async () => {
-                  if (!uploadIsCurrent(root, takeId, uploadRelativePath)) {
+                  if (!uploadIsCurrent(openDb, root, takeId, uploadRelativePath)) {
                     return false;
                   }
                   const registered = await register(root, outputPath, {
@@ -408,24 +423,26 @@ export function createTakeApi(overrides: TakeApiDeps) {
                     createdAt: now().toISOString(),
                     durationSeconds: duration,
                   });
-                  const db = ProjectDb.open(root);
+                  const db = openDb(root);
                   try {
                     recordMappedMarkers(db, takeId, registered.source.durationSeconds);
                   } finally {
                     db.close();
                   }
+                  // The canonical media lands inside the same identity-checked
+                  // section, so an earlier job cannot replace newer media.
+                  await fs.rename(outputPath, canonicalPath).catch((error: unknown) => {
+                    // A normalize that produced no output leaves nothing to rename.
+                    if (!isNotFound(error)) throw error;
+                  });
                   return true;
                 });
                 if (!published) {
                   // A later upload replaced this one; publish nothing.
                   await nodeFs.unlink(outputPath).catch(() => undefined);
-                  return;
+                  return { status: "superseded" as const };
                 }
-                // Both saves succeeded; move the new file over the canonical path.
-                await fs.rename(outputPath, canonicalPath).catch((error: unknown) => {
-                  // A normalize that produced no output leaves nothing to rename.
-                  if (!isNotFound(error)) throw error;
-                });
+                return { status: "published" as const };
               } catch (error) {
                 // A failed save or rename leaves the old file and manifest intact.
                 await nodeFs.unlink(outputPath).catch(() => undefined);
