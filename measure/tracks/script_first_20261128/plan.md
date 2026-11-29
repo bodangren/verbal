@@ -52,7 +52,8 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
     Evidence: `packages/takes/src/fixtures/thai-s1.json` (baseline only; the D6 task adds `final`), `align-thai.test.ts`: 18/18; Take B beat 3 coverage 1.0 (was 0.86).
     - [ ] Files: `packages/takes/src/fixtures/thai-s1.json` (new: script, the three takes' Typhoon words, the 18 baseline statuses, the final statuses), `packages/takes/src/align-thai.test.ts` (new).
     - [ ] Baseline: 18 of 18 without D6. Take B beat 3 coverage at least 0.95.
-- [~] Task: Number and name check (D6)
+- [x] Task: Number and name check (D6) `03ca260`
+    Evidence: deepseek flash; `packages/takes/src/numbers.ts`; D6 contract table in `align.test.ts`; final fixture: Take A beat 5 `bungled` with `number`, 17 unchanged; non-standard runs ("two fourteen", "nineteen ninety-eight", Thai digit-by-digit) give no values; Red outputs recorded; 91 tests in scope, `tsc --noEmit` and eslint exit 0. Limit: English "one" can read as a number (tech debt).
     - [ ] Files: `packages/takes/src/numbers.ts` (new), `packages/takes/src/numbers.test.ts` (new), `packages/takes/src/align.ts`, `packages/takes/src/align-thai.test.ts`, `packages/takes/src/index.ts`.
     - [ ] The supported number forms; every row of the D6 contract table; final fixture: Take A beat 5 `bungled` with `number`, the other 17 unchanged.
 - [~] Task: Thai word counts and the prompter jump
