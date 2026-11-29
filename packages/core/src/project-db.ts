@@ -900,6 +900,7 @@ export class ProjectDb {
   addSource(
     input: NewSource,
     now: () => Date = () => new Date(),
+    options: { activate?: boolean } = {},
   ): { source: SourceRow; sequenceId: string; reused: boolean } {
     const contentHash = input.contentHash.trim();
     if (contentHash === "") {
@@ -917,7 +918,9 @@ export class ProjectDb {
         if (!sequence) {
           throw new Error(`source ${source.id} has no sequence`);
         }
-        this.setActiveSource(source.id);
+        if (options.activate !== false) {
+          this.setActiveSource(source.id);
+        }
         this.db.exec("COMMIT");
         return { source, sequenceId: sequence.id, reused: true };
       }
@@ -950,7 +953,9 @@ export class ProjectDb {
         `INSERT INTO sequences (id, source_id, revision, state_json, updated_at)
          VALUES (?, ?, 0, ?, ?)`,
       ).run(sequenceId, id, JSON.stringify(state), createdAt);
-      this.setActiveSource(id);
+      if (options.activate !== false) {
+        this.setActiveSource(id);
+      }
       this.db.exec("COMMIT");
 
       return {
@@ -1044,6 +1049,14 @@ export class ProjectDb {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /** Reads one stored transcript version, or null. */
+  transcriptVersion(sourceId: string, version: number): TranscriptVersionRow | null {
+    const row = this.statement(
+      "SELECT * FROM transcripts WHERE source_id = ? AND version = ?",
+    ).get(sourceId, version);
+    return row ? mapTranscriptRow(row) : null;
   }
 
   /** Reads the newest transcript version of a source, or null. */
@@ -1289,6 +1302,40 @@ export class ProjectDb {
     }
 
     return this.takeOrFail(id);
+  }
+
+  /**
+   * Sends a take back to an earlier step and clears the artifacts that step no
+   * longer has (spec "Step commits"). A retry calls this when a stored artifact
+   * is missing.
+   */
+  rewindTake(takeId: string, step: DraftStep): TakeRow {
+    const id = requireText(takeId, "takeId");
+    const cleared: Record<"uploaded" | "normalized" | "registered" | "transcribed", string> = {
+      uploaded:
+        "normalized_path = NULL, source_id = NULL, draft_transcript_version = NULL, draft_first_revision = NULL, draft_last_revision = NULL",
+      normalized:
+        "source_id = NULL, draft_transcript_version = NULL, draft_first_revision = NULL, draft_last_revision = NULL",
+      registered:
+        "draft_transcript_version = NULL, draft_first_revision = NULL, draft_last_revision = NULL",
+      transcribed: "draft_first_revision = NULL, draft_last_revision = NULL",
+    };
+    if (step !== "uploaded" && step !== "normalized" && step !== "registered" && step !== "transcribed") {
+      throw new ProjectError(
+        "invalid-document",
+        "a take rewinds to uploaded, normalized, registered or transcribed",
+      );
+    }
+    this.statement(
+      `UPDATE takes SET draft_step = ?, draft_error = NULL, ${cleared[step]} WHERE id = ?`,
+    ).run(step, id);
+    return this.takeOrFail(id);
+  }
+
+  /** The sequence id of one source, or null. */
+  sequenceIdForSource(sourceId: string): string | null {
+    const row = this.statement("SELECT id FROM sequences WHERE source_id = ?").get(sourceId);
+    return row ? readText(row, "id") : null;
   }
 
   /** Stores the failed step's sentence on the take. */
@@ -1620,39 +1667,26 @@ export class ProjectDb {
         this.db.exec("COMMIT");
         return { status: 422, code: "draft-refused", message: "The source has edits, so the draft was not applied." };
       }
-      let state = parseState(sequence.state_json);
-      const first = input.steps[0]?.(state) ?? null;
-      if (first) {
-        const known = this.statement(
-          "SELECT sequence_id, revision FROM operations WHERE op_id = ?",
-        ).get(first.opId);
-        if (known) {
-          if (readText(known, "sequence_id") !== sequence.id) {
-            this.db.exec("COMMIT");
-            return {
-              status: 422,
-              code: "draft-refused",
-              message: "The operation id belongs to another sequence.",
-            };
-          }
-          this.db.exec("COMMIT");
-          return {
-            status: 200,
-            firstRevision: take.draftFirstRevision ?? 0,
-            lastRevision: take.draftLastRevision ?? sequence.revision,
-            replayed: true,
-          };
-        }
-      }
       if (sequence.revision !== input.expectedRevision) {
         this.db.exec("COMMIT");
         return { status: 409, code: "stale-revision", revision: sequence.revision };
       }
+      let state = parseState(sequence.state_json);
       let revision = sequence.revision;
       let firstRevision: number | null = null;
-      for (const [index, build] of input.steps.entries()) {
-        const step = index === 0 ? first : build(state);
+      const usedIds = new Set<string>();
+      for (const build of input.steps) {
+        const step = build(state);
         if (!step) continue;
+        if (usedIds.has(step.opId)) {
+          this.db.exec("ROLLBACK");
+          return {
+            status: 422,
+            code: "draft-refused",
+            message: "A draft cannot use one operation id twice.",
+          };
+        }
+        usedIds.add(step.opId);
         const known = this.statement(
           "SELECT sequence_id, revision FROM operations WHERE op_id = ?",
         ).get(step.opId);

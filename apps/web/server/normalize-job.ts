@@ -52,6 +52,11 @@ export type NormalizeJobInput = {
   inputPath: string;
   outputPath: string;
   durationSeconds: number;
+  /**
+   * The caller already started the job and will complete or fail it. Errors are
+   * rethrown to the caller. The draft job runs this way.
+   */
+  deferred?: boolean;
   /** Runs after FFmpeg succeeds and before the job is marked done. */
   onOutput?: (outputPath: string) => Promise<NormalizeJobOutcome | void>;
 };
@@ -71,7 +76,8 @@ export type NormalizeJobOutcome = { status: "published" } | { status: "supersede
 export async function runNormalizeJob(
   deps: NormalizeJobDeps,
   input: NormalizeJobInput,
-): Promise<void> {
+): Promise<NormalizeJobOutcome | void> {
+  const deferred = input.deferred === true;
   const signal = deps.registry.signalOf(input.jobId);
   if (signal === undefined) {
     throw new Error(`job ${input.jobId} has no abort signal`);
@@ -88,7 +94,9 @@ export async function runNormalizeJob(
   });
 
   try {
-    await deps.registry.start(input.jobId);
+    if (!deferred) {
+      await deps.registry.start(input.jobId);
+    }
     await deps.registry.progress(input.jobId, 0.1, "normalizing");
 
     await publishAtomically({
@@ -110,17 +118,26 @@ export async function runNormalizeJob(
 
     await pending;
     if (signal.aborted) return;
+    if (deferred) {
+      return publish.outcome;
+    }
     await deps.registry.complete(
       input.jobId,
       publish.outcome?.status === "superseded"
         ? { superseded: true }
         : { outputPath: input.outputPath },
     );
+    return publish.outcome;
   } catch (error) {
     await pending;
     if (signal.aborted) {
-      await deps.registry.cancel(input.jobId).catch(() => undefined);
+      if (!deferred) {
+        await deps.registry.cancel(input.jobId).catch(() => undefined);
+      }
       return;
+    }
+    if (deferred) {
+      throw error;
     }
     const message = error instanceof Error ? error.message : String(error);
     await deps.registry.fail(input.jobId, message).catch(() => undefined);

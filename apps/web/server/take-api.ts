@@ -11,20 +11,21 @@ import {
   type JobRegistry,
 } from "@verbal/core";
 import { ProjectDb, type NewTakeMarker, type ProjectLanguage, type TakeUpload } from "@verbal/core/project-db";
-import { attemptIntervals, mapMarkerTimes, splitBeats, validateMarkers, type MappedMarker } from "@verbal/takes";
+import { splitBeats, validateMarkers } from "@verbal/takes";
 import { failure } from "./api-errors";
 import { takeLanguage } from "./asr-resolve";
 import { PayloadTooLargeError } from "./http";
 import type { ApiResponse } from "./jobs-api";
-import type { NormalizeJobInput } from "./normalize-job";
+import type { NormalizeJobInput, NormalizeJobOutcome } from "./normalize-job";
 import { withProjectLock } from "./project-lock";
 import {
-  registerProjectMedia,
   type MediaProbe,
   type RegisterProjectMediaOptions,
   type RegisterProjectMediaResult,
 } from "./project-sources";
-import { addTakeUnlocked, isTakeUploadPath, readTakes, TAKES_DIR, takeUploadRelativePath } from "./take-store";
+import { isTakeUploadPath, readTakes, TAKES_DIR, takeUploadRelativePath } from "./take-store";
+import { runDraftJob, type DraftJobDeps, type DraftTranscript } from "./draft-job";
+import { createLocalTranscriber } from "./transcribe-service";
 import { asRecord, requireAbsolutePath } from "./validation";
 
 /** A 30-minute 1080p WebM is well under this; it is a guard, not a target. */
@@ -58,14 +59,6 @@ function* decodeBase64Chunks(encoded: string): Generator<Buffer> {
   }
 }
 
-function isNotFound(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "ENOENT"
-  );
-}
 
 /** Writes the decoded bytes to a private temporary file, then moves it into place. */
 async function writeRecording(encoded: string, target: string): Promise<void> {
@@ -87,64 +80,6 @@ export function normalizeTakeId(value: unknown): string {
     throw new ProjectError("invalid-document", "takeId must be a short slug");
   }
   return value;
-}
-
-/**
- * True when this job's upload is still the take's own upload (spec S3-B01).
- *
- * The check runs under the project lock, before the job publishes anything.
- */
-function uploadIsCurrent(
-  openDb: (root: string) => ProjectDb,
-  root: string,
-  takeId: string,
-  uploadPath: string,
-): boolean {
-  const db = openDb(root);
-  try {
-    const take = db.take(takeId);
-    return take !== null && take.uploadPath === uploadPath;
-  } finally {
-    db.close();
-  }
-}
-
-export function normalizedTakePath(root: string, takeId: string): string {
-  return path.join(root, TAKES_DIR, `${takeId}.mp4`);
-}
-
-/**
- * Maps the stored markers onto the probed source (spec D2).
- *
- * The take keeps its original recording times. Callers use this after
- * normalization, when the probed duration is known.
- */
-export function mappedMarkerTimes(
-  db: ProjectDb,
-  takeId: string,
-  probedDuration: number,
-): MappedMarker[] {
-  const take = db.take(takeId);
-  if (take === null) {
-    return [];
-  }
-  return mapMarkerTimes(db.markers(takeId), take.recordedSeconds, probedDuration);
-}
-
-/**
- * Maps the stored markers onto the probed source and records a refusal (spec D2).
- *
- * A marker list that no longer fits the source records a one-sentence draft
- * error, which a retry cannot fix.
- */
-function recordMappedMarkers(db: ProjectDb, takeId: string, probedDuration: number): void {
-  const check = attemptIntervals(
-    mappedMarkerTimes(db, takeId, probedDuration),
-    probedDuration,
-  );
-  if (!check.ok) {
-    db.recordDraftError(takeId, check.reason);
-  }
 }
 
 /** Reads the take language of an untrusted upload body. */
@@ -236,7 +171,7 @@ function readRecordedSeconds(value: unknown): number {
 /** Dependencies of the take endpoints. */
 export type TakeApiDeps = {
   registry: JobRegistry;
-  runNormalize: (input: NormalizeJobInput) => Promise<void>;
+  runNormalize: (input: NormalizeJobInput) => Promise<NormalizeJobOutcome | void>;
   fs?: FileSystem;
   now?: () => Date;
   /** The environment the take language resolves from; tests inject one. */
@@ -252,6 +187,8 @@ export type TakeApiDeps = {
   ) => Promise<RegisterProjectMediaResult>;
   /** Overrides ffprobe for the source summary; tests inject a stub. */
   probe?: MediaProbe;
+  /** Overrides the local speech engine; tests inject a fake. */
+  transcribe?: (input: { mediaPath: string; language: ProjectLanguage }) => Promise<DraftTranscript>;
 };
 
 /**
@@ -269,7 +206,17 @@ export function createTakeApi(overrides: TakeApiDeps) {
   const env = overrides.env ?? process.env;
   const openDb = overrides.openDb ?? ((root: string) => ProjectDb.open(root));
   const maxUploadBytes = overrides.maxUploadBytes ?? MAX_UPLOAD_BYTES;
-  const register = overrides.register ?? registerProjectMedia;
+
+  const draftDeps: DraftJobDeps = {
+    registry: overrides.registry,
+    runNormalize: overrides.runNormalize,
+    register: overrides.register,
+    transcribe: overrides.transcribe ?? createLocalTranscriber(env),
+    probe: overrides.probe,
+    fs: overrides.fs,
+    now: overrides.now,
+    openDb: overrides.openDb,
+  };
 
   return {
     async list(input: unknown): Promise<ApiResponse> {
@@ -394,62 +341,15 @@ export function createTakeApi(overrides: TakeApiDeps) {
 
         const job = await overrides.registry.create("capture");
 
-        // Normalize to a unique temporary name, then rename it over the
-        // canonical path only after the source and manifest saves succeed.
-        const fileName = `${takeId}.mp4`;
-        const canonicalPath = normalizedTakePath(root, takeId);
-        const outputPath = path.join(root, TAKES_DIR, `${takeId}.${job.id}.mp4`);
-
-        void overrides
-          .runNormalize({
-            jobId: job.id,
-            inputPath: uploadPath,
-            outputPath,
-            durationSeconds: duration,
-            onOutput: async () => {
-              try {
-                const published = await withProjectLock(root, async () => {
-                  if (!uploadIsCurrent(openDb, root, takeId, uploadRelativePath)) {
-                    return false;
-                  }
-                  const registered = await register(root, outputPath, {
-                    mode: "copy",
-                    probe: overrides.probe,
-                    locked: true,
-                  });
-                  await addTakeUnlocked(fs, root, {
-                    id: takeId,
-                    fileName,
-                    createdAt: now().toISOString(),
-                    durationSeconds: duration,
-                  });
-                  const db = openDb(root);
-                  try {
-                    recordMappedMarkers(db, takeId, registered.source.durationSeconds);
-                  } finally {
-                    db.close();
-                  }
-                  // The canonical media lands inside the same identity-checked
-                  // section, so an earlier job cannot replace newer media.
-                  await fs.rename(outputPath, canonicalPath).catch((error: unknown) => {
-                    // A normalize that produced no output leaves nothing to rename.
-                    if (!isNotFound(error)) throw error;
-                  });
-                  return true;
-                });
-                if (!published) {
-                  // A later upload replaced this one; publish nothing.
-                  await nodeFs.unlink(outputPath).catch(() => undefined);
-                  return { status: "superseded" as const };
-                }
-                return { status: "published" as const };
-              } catch (error) {
-                // A failed save or rename leaves the old file and manifest intact.
-                await nodeFs.unlink(outputPath).catch(() => undefined);
-                throw error;
-              }
-            },
-          });
+        // One draft job runs after the upload: normalize, register, transcribe,
+        // plan and apply. It never changes the active source.
+        void runDraftJob(draftDeps, {
+          jobId: job.id,
+          root,
+          takeId,
+          uploadPath: uploadRelativePath,
+          recordedSeconds: duration,
+        });
 
         return { status: 202, body: job };
       } catch (error) {

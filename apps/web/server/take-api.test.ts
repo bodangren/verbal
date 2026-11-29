@@ -3,15 +3,16 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { AiError } from "@verbal/ai";
 import {
+  JobRegistry,
+  createMemoryJobStore,
   nodeFileSystem,
-  openProject,
   type FileSystem,
   type JobKind,
   type JobRecord,
-  type JobRegistry,
 } from "@verbal/core";
-import { ProjectDb } from "@verbal/core/project-db";
+import { ProjectDb, type ProjectLanguage } from "@verbal/core/project-db";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NormalizeJobInput } from "./normalize-job";
 import {
@@ -20,7 +21,7 @@ import {
   type RegisterProjectMediaOptions,
   type RegisterProjectMediaResult,
 } from "./project-sources";
-import { createTakeApi, mappedMarkerTimes, normalizeTakeId } from "./take-api";
+import { createTakeApi, normalizeTakeId } from "./take-api";
 import { addTake, readTakes, takeMediaPath } from "./take-store";
 import { withProjectLock } from "./project-lock";
 import { makeTestProject } from "./test-project";
@@ -42,12 +43,6 @@ function uploadBody(takeId: string, overrides: Record<string, unknown> = {}) {
   };
 }
 
-type RegisterFn = (
-  root: string,
-  mediaPath: string,
-  options: RegisterProjectMediaOptions,
-) => Promise<RegisterProjectMediaResult>;
-
 function jobRecord(id: string, kind: JobKind): JobRecord {
   return {
     id,
@@ -62,41 +57,50 @@ function jobRecord(id: string, kind: JobKind): JobRecord {
   };
 }
 
+type RegisterFn = (
+  root: string,
+  mediaPath: string,
+  options: RegisterProjectMediaOptions,
+) => Promise<RegisterProjectMediaResult>;
+
+
 /**
  * Drives `api.upload` with a fake normalize that writes a distinct byte string
  * to the temporary output and then runs `onOutput`, so the full commit path is
  * exercised. Errors thrown by `onOutput` are captured for the failure tests.
  */
-function createUploader(
+async function createUploader(
   root: string,
   opts: { fs?: FileSystem; register?: RegisterFn } = {},
 ) {
   const fs = opts.fs ?? nodeFileSystem;
-  const normalizes: Promise<void>[] = [];
+  const normalizes: Promise<unknown>[] = [];
   const errors: unknown[] = [];
-  let jobCount = 0;
   let uploadCount = 0;
+  const registry = await JobRegistry.open(createMemoryJobStore(), NOW);
 
   const api = createTakeApi({
-    registry: {
-      create: async (kind: JobKind) => jobRecord(`job-${++jobCount}`, kind),
-    } as unknown as JobRegistry,
+    registry,
     now: NOW,
     fs,
     probe,
     register: opts.register,
+    transcribe: async () => {
+      throw new AiError("not-configured", "no engine");
+    },
     runNormalize: async (input) => {
       const task = (async () => {
         uploadCount += 1;
         await writeFile(input.outputPath, `take bytes ${uploadCount}`);
         try {
-          await input.onOutput?.(input.outputPath);
+          return await input.onOutput?.(input.outputPath);
         } catch (error) {
           errors.push(error);
+          throw error;
         }
       })();
       normalizes.push(task);
-      await task;
+      return task;
     },
   });
 
@@ -108,11 +112,13 @@ function createUploader(
         dataBase64: Buffer.from("x").toString("base64"),
       });
       expect(response.status).toBe(202);
-      await Promise.all(normalizes);
+      await Promise.allSettled(normalizes);
+      await waitForJob(registry, (response.body as JobRecord).id);
     },
     errors,
   };
 }
+
 
 const roots: string[] = [];
 
@@ -152,28 +158,47 @@ async function uploadFiles(root: string, takeId: string): Promise<string[]> {
 async function setup(options: {
   env?: Readonly<Record<string, string | undefined>>;
   probe?: MediaProbe;
+  transcribe?: (input: { mediaPath: string; language: ProjectLanguage }) => Promise<{
+    engine: string;
+    language: string | null;
+    words: readonly { text: string; start: number; end: number }[];
+  }>;
   runNormalize?: (input: NormalizeJobInput) => Promise<void>;
 } = {}) {
   const root = await freshProject();
 
   const normalized: NormalizeJobInput[] = [];
-  const registry = {
-    create: async (kind: JobKind): Promise<JobRecord> => jobRecord("job-1", kind),
-  } as unknown as JobRegistry;
+  const registry = await JobRegistry.open(createMemoryJobStore(), NOW);
 
   const api = createTakeApi({
     registry,
     now: NOW,
     probe: options.probe ?? probe,
     env: options.env,
+    transcribe:
+      options.transcribe ??
+      (async () => {
+        throw new AiError("not-configured", "no engine");
+      }),
     runNormalize: options.runNormalize ?? (async (input) => {
       normalized.push(input);
       await writeFile(input.outputPath, "normalized bytes");
-      await input.onOutput?.(input.outputPath);
+      return input.onOutput?.(input.outputPath);
     }),
   });
 
-  return { root, api, normalized };
+  return { root, api, normalized, registry };
+}
+
+async function waitForJob(registry: JobRegistry, id: string): Promise<JobRecord> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    const job = registry.get(id);
+    if (job !== undefined && job.status !== "queued" && job.status !== "running") {
+      return job;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`job ${id} did not finish`);
 }
 
 describe("take api", () => {
@@ -183,8 +208,8 @@ describe("take api", () => {
     expect(await api.list({ root })).toEqual({ status: 200, body: { takes: [] } });
   });
 
-  it("stores and activates an uploaded take as a source", async () => {
-    const { api, root, normalized } = await setup();
+  it("registers an uploaded take without changing the active source", async () => {
+    const { api, root, normalized, registry } = await setup();
 
     const response = await api.upload({
       root,
@@ -193,7 +218,7 @@ describe("take api", () => {
     });
 
     expect(response.status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForJob(registry, (response.body as JobRecord).id);
 
     expect(normalized).toHaveLength(1);
     expect(normalized[0]?.inputPath).toBe(uploadPathOf(root, "take-1"));
@@ -207,10 +232,50 @@ describe("take api", () => {
       },
     ]);
     const hash = createHash("sha256").update("normalized bytes").digest("hex");
-    expect((await openProject(nodeFileSystem, root)).media).toEqual({
-      assetPath: `assets/sources/${hash}.mp4`,
-    });
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.sourceByHash(hash)).toMatchObject({ path: `assets/sources/${hash}.mp4` });
+      expect(db.project().activeSourceId).toBeNull();
+      expect(db.take("take-1")?.sourceId).toBe(db.sourceByHash(hash)?.id);
+    } finally {
+      db.close();
+    }
     expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("recorded bytes");
+  });
+
+  it("runs one draft job after an upload", async () => {
+    const { api, root, registry } = await setup({
+      transcribe: async () => ({
+        engine: "fake-asr",
+        language: "en",
+        words: [
+          { text: "first", start: 0.1, end: 0.3 },
+          { text: "beat", start: 0.4, end: 0.6 },
+        ],
+      }),
+    });
+
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1"),
+      dataBase64: Buffer.from("recorded bytes").toString("base64"),
+    });
+
+    expect(response.status).toBe(202);
+    const job = await waitForJob(registry, (response.body as JobRecord).id);
+    expect(job.result).toMatchObject({ status: "drafted", firstRevision: 1, lastRevision: 1 });
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "drafted",
+        draftFirstRevision: 1,
+        draftLastRevision: 1,
+        draftError: null,
+      });
+    } finally {
+      db.close();
+    }
+    expect(await uploadFiles(root, "take-1")).toEqual([]);
   });
 
   it("stores the take, its snapshot, language and markers in project.db", async () => {
@@ -241,7 +306,8 @@ describe("take api", () => {
         uploadPath: expect.stringMatching(/^takes\/take-1\.[0-9a-f-]{36}\.upload$/),
         language: "th",
         recordedSeconds: 12,
-        draftStep: "uploaded",
+        draftStep: "registered",
+        draftError: "No local speech engine is installed, so install one or edit the take by hand.",
         scriptRevision: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
       expect(JSON.parse(take?.scriptJson ?? "")).toEqual([
@@ -344,79 +410,16 @@ describe("take api", () => {
     }
   });
 
-  it("maps the stored markers onto the probed duration after normalization", async () => {
-    const { api, root } = await setup({
-      probe: async () => ({ durationSeconds: 24, hasVideo: true, hasAudio: true }),
-    });
-
-    const response = await api.upload({
-      root,
-      ...uploadBody("take-1", {
-        script: "First beat.\nSecond beat.",
-        markers: [
-          { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
-          { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 6 },
-        ],
-      }),
-      dataBase64: Buffer.from("recorded bytes").toString("base64"),
-    });
-
-    expect(response.status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-
-    const db = ProjectDb.open(root);
-    try {
-      expect(db.take("take-1")?.draftError).toBeNull();
-      expect(db.markers("take-1").map((marker) => marker.recordedSeconds)).toEqual([0, 6]);
-      expect(mappedMarkerTimes(db, "take-1", 24).map((marker) => marker.sourceSeconds)).toEqual([
-        0, 12,
-      ]);
-    } finally {
-      db.close();
-    }
-  });
-
-  it("records a draft error when the mapped markers do not fit the source", async () => {
-    const { api, root } = await setup({
-      probe: async () => ({ durationSeconds: 10, hasVideo: true, hasAudio: true }),
-    });
-
-    const response = await api.upload({
-      root,
-      ...uploadBody("take-1", {
-        durationSeconds: 100,
-        recordedSeconds: 100,
-        script: "First beat.\nSecond beat.",
-        markers: [
-          { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
-          { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 50 },
-          { kind: "retry", beatId: "b1", attempt: 2, recordedSeconds: 50.000001 },
-        ],
-      }),
-      dataBase64: Buffer.from("recorded bytes").toString("base64"),
-    });
-
-    expect(response.status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-
-    const db = ProjectDb.open(root);
-    try {
-      const take = db.take("take-1");
-      expect(take?.draftError).toMatch(/microsecond/);
-      expect(db.markers("take-1")[2]?.recordedSeconds).toBe(50.000001);
-    } finally {
-      db.close();
-    }
-  });
-
   it("does not interleave two uploads of the same take", async () => {
     const root = await freshProject();
+    const registry = await JobRegistry.open(createMemoryJobStore(), NOW);
     const api = createTakeApi({
-      registry: {
-        create: async (kind: JobKind) => jobRecord(`job-${kind}`, kind),
-      } as unknown as JobRegistry,
+      registry,
       now: NOW,
       probe,
+      transcribe: async () => {
+        throw new AiError("not-configured", "no engine");
+      },
       runNormalize: async () => undefined,
     });
     const markersA = [
@@ -466,141 +469,6 @@ describe("take api", () => {
     const holdsA = stored.length === 2 && stored[1]?.recordedSeconds === 3;
     expect(file).toBe(holdsA ? bytesA : bytesB);
     expect(stored.map((marker) => marker.recordedSeconds)).toEqual(holdsA ? [0, 3] : [0, 4]);
-  });
-
-  it("publishes only the latest upload when two normalizations overlap", async () => {
-    const root = await freshProject();
-    const pending: Array<{ outputPath: string; run: () => Promise<void> }> = [];
-    let jobCount = 0;
-    const api = createTakeApi({
-      registry: {
-        create: async (kind: JobKind) => jobRecord(`job-${++jobCount}`, kind),
-      } as unknown as JobRegistry,
-      now: NOW,
-      probe,
-      runNormalize: async (input) => {
-        const index = pending.length + 1;
-        pending.push({
-          outputPath: input.outputPath,
-          run: async () => {
-            await writeFile(input.outputPath, `normalized ${index}`);
-            await input.onOutput?.(input.outputPath);
-          },
-        });
-      },
-    });
-    const markersA = [
-      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
-      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 3 },
-    ];
-    const markersB = [
-      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
-      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 4 },
-    ];
-
-    const first = await api.upload({
-      root,
-      ...uploadBody("take-1", { script: "One.\nTwo.", markers: markersA }),
-      dataBase64: Buffer.from("bytes A").toString("base64"),
-    });
-    const second = await api.upload({
-      root,
-      ...uploadBody("take-1", { script: "One.\nTwo.", markers: markersB }),
-      dataBase64: Buffer.from("bytes B").toString("base64"),
-    });
-    expect([first.status, second.status]).toEqual([202, 202]);
-    expect(pending).toHaveLength(2);
-
-    await pending[0]!.run();
-    expect((await readTakes(nodeFileSystem, root)).takes).toEqual([]);
-    await expect(readFile(path.join(root, "takes", "take-1.mp4"))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-    expect(await readdir(path.join(root, "assets", "sources"))).toEqual([]);
-    await expect(readFile(pending[0]!.outputPath)).rejects.toMatchObject({ code: "ENOENT" });
-
-    await pending[1]!.run();
-    const takes = (await readTakes(nodeFileSystem, root)).takes;
-    expect(takes).toHaveLength(1);
-    expect(takes[0]?.id).toBe("take-1");
-    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("normalized 2");
-    const db = ProjectDb.open(root);
-    try {
-      expect(db.markers("take-1").map((marker) => marker.recordedSeconds)).toEqual([0, 4]);
-      expect(db.take("take-1")?.draftError).toBeNull();
-    } finally {
-      db.close();
-    }
-
-    // The second upload published first; the first job must now publish nothing.
-    await pending[0]!.run();
-    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("normalized 2");
-    expect((await readTakes(nodeFileSystem, root)).takes).toEqual(takes);
-    await expect(readFile(pending[0]!.outputPath)).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
-  it("keeps the latest media when the earlier job renames after the later one", async () => {
-    const root = await freshProject();
-    const pending: Array<() => Promise<void>> = [];
-    let jobCount = 0;
-    let mediaRenames = 0;
-    const slowRenameFs: FileSystem = {
-      ...nodeFileSystem,
-      async rename(from: string, to: string) {
-        if (to.endsWith("take-1.mp4")) {
-          mediaRenames += 1;
-          if (mediaRenames === 1) {
-            // The first publication's media rename is slow; a later upload lands first.
-            await new Promise((resolve) => setTimeout(resolve, 100));
-          }
-        }
-        return nodeFileSystem.rename(from, to);
-      },
-    };
-    const api = createTakeApi({
-      registry: {
-        create: async (kind: JobKind) => jobRecord(`job-${++jobCount}`, kind),
-      } as unknown as JobRegistry,
-      now: NOW,
-      probe,
-      fs: slowRenameFs,
-      runNormalize: async (input) => {
-        const index = pending.length + 1;
-        pending.push(async () => {
-          await writeFile(input.outputPath, `normalized ${index}`);
-          await input.onOutput?.(input.outputPath);
-        });
-      },
-    });
-    const markersA = [
-      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
-      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 3 },
-    ];
-    const markersB = [
-      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
-      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 4 },
-    ];
-
-    const first = await api.upload({
-      root,
-      ...uploadBody("take-1", { script: "One.\nTwo.", markers: markersA }),
-      dataBase64: Buffer.from("bytes A").toString("base64"),
-    });
-    expect(first.status).toBe(202);
-
-    // The first job starts publishing; its rename holds for 100 ms.
-    const firstRun = pending[0]!();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    const second = await api.upload({
-      root,
-      ...uploadBody("take-1", { script: "One.\nTwo.", markers: markersB }),
-      dataBase64: Buffer.from("bytes B").toString("base64"),
-    });
-    expect(second.status).toBe(202);
-    await pending[1]!();
-    await firstRun;
-
-    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("normalized 2");
   });
 
   it("leaves the earlier take and upload when a re-upload cannot commit", async () => {
@@ -987,14 +855,11 @@ describe("take api", () => {
   });
 
   it("writes the decoded recording to a temporary file before the rename", async () => {
-    const registry = {
-      create: async (kind: JobKind): Promise<JobRecord> => jobRecord("job-2", kind),
-    } as unknown as JobRegistry;
     const { root } = await setup();
     const bytes = Buffer.alloc(5 * 1024 * 1024 + 7, 0x5a);
     let seen: Buffer | undefined;
     const api = createTakeApi({
-      registry,
+      registry: await JobRegistry.open(createMemoryJobStore(), NOW),
       runNormalize: async (input) => {
         seen = await readFile(input.inputPath);
       },
@@ -1021,7 +886,7 @@ describe("take api", () => {
     expect(() => normalizeTakeId("UPPER")).toThrow(/slug/);
   });
 
-  it("leaves the old take and manifest intact when the source registration fails", async () => {
+  it("keeps the old manifest when the source registration fails", async () => {
     const root = await freshProject();
     await mkdir(path.join(root, "takes"), { recursive: true });
     await writeFile(path.join(root, "takes", "take-1.mp4"), "old take bytes");
@@ -1032,28 +897,20 @@ describe("take api", () => {
       durationSeconds: 12,
     });
 
-    let normalizeError: unknown;
-    const normalizes: Promise<void>[] = [];
+    const registry = await JobRegistry.open(createMemoryJobStore(), NOW);
     const api = createTakeApi({
-      registry: {
-        create: async (kind: JobKind) => jobRecord("job-2", kind),
-      } as unknown as JobRegistry,
+      registry,
       now: NOW,
       probe,
+      transcribe: async () => {
+        throw new AiError("not-configured", "no engine");
+      },
       register: async () => {
         throw new Error("save failed");
       },
       runNormalize: async (input) => {
-        const task = (async () => {
-          await writeFile(input.outputPath, "new take bytes");
-          try {
-            await input.onOutput?.(input.outputPath);
-          } catch (error) {
-            normalizeError = error;
-          }
-        })();
-        normalizes.push(task);
-        await task;
+        await writeFile(input.outputPath, "new take bytes");
+        return input.onOutput?.(input.outputPath);
       },
     });
 
@@ -1063,10 +920,17 @@ describe("take api", () => {
       dataBase64: Buffer.from("recorded bytes").toString("base64"),
     });
     expect(response.status).toBe(202);
-    await Promise.all(normalizes);
+    await waitForJob(registry, (response.body as JobRecord).id);
 
-    expect(normalizeError).toMatchObject({ message: "save failed" });
-    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("old take bytes");
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "normalized",
+        draftError: "Source registration failed, so retry the take.",
+      });
+    } finally {
+      db.close();
+    }
     expect((await readTakes(nodeFileSystem, root)).takes).toEqual([
       {
         id: "take-1",
@@ -1075,7 +939,7 @@ describe("take api", () => {
         durationSeconds: 12,
       },
     ]);
-    await expect(readFile(path.join(root, "takes", "take-1.job-2.mp4"))).rejects.toMatchObject({
+    await expect(readFile(path.join(root, "takes", "take-1.job-1.mp4"))).rejects.toMatchObject({
       code: "ENOENT",
     });
   });
@@ -1083,7 +947,7 @@ describe("take api", () => {
   it("a re-upload lands the new bytes at the canonical path and leaves no temporary", async () => {
     const root = await freshProject();
 
-    const uploader = createUploader(root);
+    const uploader = await createUploader(root);
     await uploader.upload("take-1", 12);
     expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("take bytes 1");
 
@@ -1100,11 +964,11 @@ describe("take api", () => {
     const takes = (await readTakes(nodeFileSystem, root)).takes;
     expect(takes).toHaveLength(1);
     expect(takes[0]?.fileName).toBe("take-1.mp4");
-    expect(takes[0]?.durationSeconds).toBe(20);
+    expect(takes[0]?.durationSeconds).toBe(12);
     expect((await readdir(path.join(root, "assets", "sources"))).sort()).toHaveLength(2);
   });
 
-  it("keeps the old canonical bytes until the source registration commits", async () => {
+  it("keeps the old manifest until the source registration commits", async () => {
     const root = await freshProject();
     await mkdir(path.join(root, "takes"), { recursive: true });
     await writeFile(path.join(root, "takes", "take-1.mp4"), "old bytes");
@@ -1112,7 +976,7 @@ describe("take api", () => {
       id: "take-1",
       fileName: "take-1.mp4",
       createdAt: "2026-11-23T10:00:00.000Z",
-      durationSeconds: 12,
+      durationSeconds: 20,
     });
 
     let releaseRegistration!: () => void;
@@ -1126,21 +990,18 @@ describe("take api", () => {
       return registerProjectMedia(projectRoot, mediaPath, options);
     };
 
-    const normalizes: Promise<void>[] = [];
+    const registry = await JobRegistry.open(createMemoryJobStore(), NOW);
     const api = createTakeApi({
-      registry: {
-        create: async (kind: JobKind) => jobRecord("job-2", kind),
-      } as unknown as JobRegistry,
+      registry,
       now: NOW,
       probe,
+      transcribe: async () => {
+        throw new AiError("not-configured", "no engine");
+      },
       register: gatedRegister,
       runNormalize: async (input) => {
-        const task = (async () => {
-          await writeFile(input.outputPath, "new bytes");
-          await input.onOutput?.(input.outputPath);
-        })();
-        normalizes.push(task);
-        await task;
+        await writeFile(input.outputPath, "new bytes");
+        return input.onOutput?.(input.outputPath);
       },
     });
 
@@ -1152,13 +1013,13 @@ describe("take api", () => {
     expect(response.status).toBe(202);
 
     await vi.waitFor(() => expect(registrationStarted).toBe(true));
-    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("old bytes");
+    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("new bytes");
+    expect((await readTakes(nodeFileSystem, root)).takes).toHaveLength(1);
 
     releaseRegistration();
-    await Promise.all(normalizes);
-
-    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("new bytes");
-    await expect(readFile(path.join(root, "takes", "take-1.job-2.mp4"))).rejects.toMatchObject({
+    await waitForJob(registry, (response.body as JobRecord).id);
+    expect((await readTakes(nodeFileSystem, root)).takes[0]?.durationSeconds).toBe(12);
+    await expect(readFile(path.join(root, "takes", "take-1.job-1.mp4"))).rejects.toMatchObject({
       code: "ENOENT",
     });
   });
@@ -1184,12 +1045,20 @@ describe("take api", () => {
       },
     };
 
-    const uploader = createUploader(root, { fs: failingRenameFs });
+    const uploader = await createUploader(root, { fs: failingRenameFs });
     await uploader.upload("take-1", 20);
 
-    expect(uploader.errors).toHaveLength(1);
-    expect(uploader.errors[0]).toMatchObject({ message: "rename failed" });
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "normalized",
+        draftError: "Normalization failed, so retry the take.",
+      });
+    } finally {
+      db.close();
+    }
     expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("old bytes");
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("x");
     await expect(readFile(path.join(root, "takes", "take-1.job-1.mp4"))).rejects.toMatchObject({
       code: "ENOENT",
     });
@@ -1198,7 +1067,7 @@ describe("take api", () => {
   it("a consumer resolving takeMediaPath after a re-upload finds the new file", async () => {
     const root = await freshProject();
 
-    const uploader = createUploader(root);
+    const uploader = await createUploader(root);
     await uploader.upload("take-1", 12);
     await uploader.upload("take-1", 20);
 

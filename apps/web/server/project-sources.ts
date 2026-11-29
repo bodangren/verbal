@@ -27,6 +27,8 @@ export type RegisterProjectMediaOptions = {
   now?: () => Date;
   /** True when the caller already holds the project lock (the lock is not re-entrant). */
   locked?: boolean;
+  /** False keeps the project's active source; the draft job registers in the background. */
+  activate?: boolean;
   /** A SHA-256 the caller already computed for the file, so an import does not hash it twice. */
   contentHash?: string;
 };
@@ -145,6 +147,7 @@ export async function registerProjectMedia(
           hasAudio: summary.hasAudio,
         },
         options.now,
+        { activate: options.activate },
       );
 
       if (options.mode === "copy") {

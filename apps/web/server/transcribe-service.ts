@@ -5,6 +5,7 @@ import {
   createTyphoonProvider,
   createWhisperProvider,
   AiError,
+  type SpokenWord,
   type TranscriptionProvider,
   type TranscriptionResult,
 } from "@verbal/ai";
@@ -68,13 +69,15 @@ export function describeTranscriptionProvider(resolved: AsrResolution): Transcri
 
 /** Files and PATH entries are read here; the resolver itself stays pure. */
 export function resolveSystemAsr(
-  env: NodeJS.ProcessEnv = process.env,
+  env: Readonly<Record<string, string | undefined>> = process.env,
   projectLanguage: ProjectLanguage | null = null,
+  options: { localOnly?: boolean } = {},
 ): AsrResolution {
   return resolveAsr({
-    dataDir: verbalDataDir(env),
+    dataDir: verbalDataDir(env as NodeJS.ProcessEnv),
     env,
     projectLanguage,
+    localOnly: options.localOnly === true,
     exists: (candidate) => fs.existsSync(candidate),
     list: (dir) => {
       try {
@@ -88,6 +91,49 @@ export function resolveSystemAsr(
         .split(path.delimiter)
         .some((dir) => dir !== "" && fs.existsSync(path.join(dir, name))),
   });
+}
+
+/** One transcript from a local engine, with the language it reported. */
+export type LocalTranscript = {
+  engine: string;
+  language: string | null;
+  words: SpokenWord[];
+};
+
+/** One sentence for a machine with no local engine for the take (spec D4). */
+export const NO_LOCAL_ENGINE_MESSAGE =
+  "No local speech engine is installed, so install one or edit the take by hand.";
+
+/**
+ * Transcribes one media file with a local engine only (spec D4).
+ *
+ * The automatic draft never makes a cloud call. A missing local engine throws
+ * an {@link AiError} with a one-sentence message.
+ */
+export function createLocalTranscriber(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  resolve: typeof resolveSystemAsr = resolveSystemAsr,
+): (input: { mediaPath: string; language: ProjectLanguage }) => Promise<LocalTranscript> {
+  return async (input) => {
+    const resolved = resolve(env, input.language, { localOnly: true });
+    if (resolved.mode === "none" || resolved.mode === "cloud") {
+      throw new AiError("not-configured", NO_LOCAL_ENGINE_MESSAGE);
+    }
+    const provider =
+      resolved.mode === "typhoon"
+        ? createTyphoonProvider({ modelDir: resolved.modelDir })
+        : createLocalWhisperProvider({
+            modelPath: resolved.modelPath,
+            binary: resolved.binary,
+            language: resolved.language,
+          });
+    const result = await provider.transcribe({ filePath: input.mediaPath });
+    return {
+      engine: provider.id,
+      language: result.language ?? resolved.language,
+      words: result.words,
+    };
+  };
 }
 
 /** The provider description served by /api/system. */

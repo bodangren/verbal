@@ -102,6 +102,61 @@ function readOperations(root: string): StoredOperation[] {
   }
 }
 
+describe("ProjectDb.applyDraft refusals", () => {
+  it("refuses one operation id twice in one draft request", () => {
+    const { db, sequenceId } = setup();
+    try {
+      const result = db.applyDraft({
+        takeId: "take-draft",
+        sequenceId,
+        expectedRevision: 0,
+        transcriptVersion: 1,
+        steps: [cut("draft:same", 2, 3), cut("draft:same", 5, 6)],
+      });
+      expect(result).toMatchObject({
+        status: 422,
+        code: "draft-refused",
+        message: "A draft cannot use one operation id twice.",
+      });
+      expect(db.view().revision).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a draft whose first operation already exists", () => {
+    const { db, sequenceId } = setup();
+    try {
+      const manual = db.applyOperation(
+        {
+          opId: "draft:take-draft:attempts",
+          sequenceId,
+          expectedRevision: 0,
+          op: { kind: "cut", targets: [{ itemId: `${sequenceId}:c0`, inSeconds: 2, outSeconds: 3 }] },
+        },
+        "manual",
+      );
+      expect(manual.status).toBe(200);
+
+      const result = db.applyDraft({
+        takeId: "take-draft",
+        sequenceId,
+        expectedRevision: 0,
+        transcriptVersion: 1,
+        steps: [cut("draft:take-draft:attempts", 5, 6)],
+      });
+      expect(result).toMatchObject({
+        status: 422,
+        code: "draft-refused",
+        message: "The source has edits, so the draft was not applied.",
+      });
+      expect(db.view().revision).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("ProjectDb.applyDraft", () => {
   it("commits both steps atomically and undoes them in reverse order", () => {
     const { db, root, sequenceId } = setup();

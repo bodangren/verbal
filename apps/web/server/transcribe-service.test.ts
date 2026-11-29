@@ -5,9 +5,11 @@ import type { AsrResolution } from "./asr-resolve";
 import type { TranscriptionProvider } from "@verbal/ai";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import {
+  createLocalTranscriber,
   createTranscribeService,
   describeTranscriptionProvider,
   INACTIVE_SOURCE_MESSAGE,
+  NO_LOCAL_ENGINE_MESSAGE,
 } from "./transcribe-service";
 import { makeTestProject, type TestProject } from "./test-project";
 
@@ -746,5 +748,24 @@ describe("describeTranscriptionProvider", () => {
       cloud: false,
       hint: "Install whisper (see README, Transcription setup), run npm run fetch:typhoon, or set OPENAI_API_KEY.",
     });
+  });
+});
+
+describe("createLocalTranscriber", () => {
+  it("asks the resolver for a local engine only", async () => {
+    const calls: Array<{ localOnly?: boolean } | undefined> = [];
+    const transcribe = createLocalTranscriber(
+      { OPENAI_API_KEY: "key" },
+      (_env, _language, options) => {
+        calls.push(options);
+        return NONE;
+      },
+    );
+
+    await expect(transcribe({ mediaPath: "/take.mp4", language: "en" })).rejects.toMatchObject({
+      code: "not-configured",
+      message: NO_LOCAL_ENGINE_MESSAGE,
+    });
+    expect(calls).toEqual([{ localOnly: true }]);
   });
 });
