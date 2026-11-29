@@ -120,7 +120,9 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
     - [x] Opus round 1: ACCEPT WITH FIXES (U01 Thai keyboard codes, U02 key press steals focus, U03 transport at 360 px; U04–U11 Minor). Decisions: Home does nothing while recording; Next and Retry resume the prompter like Reread. Fixes with Sol A06: codex luna.
     - [x] Sol fixes A01–A05, A07–A09 (deepseek flash) `d691cf1`: mapped-marker check after normalization, `isUnmarked`, `recordTakeUpload` in one transaction with the file written under the lock, upload kept, malformed markers through the refusal path, microsecond precision, one `takeLanguage` policy, limits and base64 check. Evidence: 1,249 tests, tsc and eslint exit 0.
     - [x] Opus fixes U01–U11 and Sol A06 (codex luna) `b5ecba1`: `KeyN`/`KeyR` codes, key presses keep focus, transport wraps at 360 px with hints hidden, Stop endpoint captured before the async stop at marker precision, "Last beat." in the live region, Home ignored while recording, Next tick test (Red 7.75 vs 4.25), Thai marker test, `aria-keyshortcuts`, 44 px coarse buttons, one key listener, Next/Retry resume the prompter. Evidence: 400 tests, tsc, eslint, e2e PASS (worker run).
-    - [~] Gate, then Sol and Opus round 2.
+    - [x] Opus round 2: ACCEPT (U01–U11 resolved). Orchestrator fixed four Minor points `1ae1190`: transport centred without a transform (full width before wrapping), Reset disabled while recording, a repeated "Last beat." is spoken again, the Thai marker test takes its offset from the segmenter (Red tests first).
+    - [x] Sol round 2: REJECT (A03 partial, B01 Major: normalization keeps no upload identity; A07 partial and two test gaps Minor). Fix: one immutable upload identity per upload (deepseek flash).
+    - [~] Sol B01/A03 fixes, then the gate and Sol round 3.
 
 ## Phase S4: A draft cut appears after Stop
 _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
