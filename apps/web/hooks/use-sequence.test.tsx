@@ -763,6 +763,78 @@ describe("useSequence", () => {
     await waitFor(() => expect(result.current.saveState).toBe("error"));
     expect(result.current.saveMessage).toContain('Could not cut "สวัสดีครับ"');
   });
+
+  it("queues a prepared card operation with save state, pending count and label", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    const answer = viewFor(initial, ENGLISH, 1, { label: "Swap beat 3" }, null);
+    postMock.mockResolvedValueOnce({ ok: true, view: answer });
+    const op = {
+      kind: "swap" as const,
+      restore: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
+      cut: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }],
+      card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b2" },
+    };
+    const onAck = vi.fn();
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    act(() => result.current.applyPrepared(op, "Swap beat 3", { onAck }));
+
+    expect(result.current.dirty).toBe(true);
+    expect(result.current.saveState).toBe("saving");
+    expect(postMock.mock.calls[0]?.[0]).toMatchObject({
+      root: "/p", sequenceId: "seq-1", expectedRevision: 0, op,
+    });
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.saveState).toBe("saved");
+    expect(result.current.undoLabel).toBe("Swap beat 3");
+    expect(onAck).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a stale prepared operation once against the new revision", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    postMock
+      .mockResolvedValueOnce({ ok: false, status: 409, revision: 1 })
+      .mockResolvedValueOnce({
+        ok: true,
+        view: viewFor(initial, ENGLISH, 2, { label: "Cut beat 1" }, null),
+      });
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 1));
+    const op = { kind: "cut" as const, targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }] };
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    act(() => result.current.applyPrepared(op, "Cut beat 1"));
+
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2));
+    expect(postMock.mock.calls[1]?.[0].expectedRevision).toBe(1);
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.saveState).toBe("saved");
+  });
+
+  it("shows the failure and calls onFail when a prepared operation is invalid", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    postMock.mockResolvedValueOnce({
+      ok: false, status: 422, code: "invalid-operation", message: "Targets overlap.",
+    });
+    const onFail = vi.fn();
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    act(() => result.current.applyPrepared(
+      { kind: "cut", targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }] },
+      "Cut beat 1",
+      { onFail },
+    ));
+
+    await waitFor(() => expect(result.current.saveState).toBe("error"));
+    expect(result.current.saveMessage).toContain("Cut beat 1");
+    expect(onFail).toHaveBeenCalledTimes(1);
+    expect(result.current.dirty).toBe(false);
+  });
 });
 
 // --- A tiny in-memory stand-in for the server, built on the real pipeline. ---

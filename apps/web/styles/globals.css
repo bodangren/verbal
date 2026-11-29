@@ -1331,6 +1331,84 @@ h2 {
   text-transform: uppercase;
 }
 
+.review-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.review-cards__open,
+.review-cards__decided ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.review-card {
+  border: 1px solid var(--border);
+  border-radius: var(--rounded-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2);
+}
+
+.review-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.review-card__head h4,
+.review-cards__decided h4 {
+  font-size: 13px;
+  margin: 0;
+}
+
+.review-card__badge {
+  border-left: 3px solid var(--primary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.75em;
+  letter-spacing: 0.06em;
+  padding-left: var(--space-2);
+  text-transform: uppercase;
+}
+
+.review-card__reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.review-card__attempt {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.review-card__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.review-cards__decided {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Controls                                                                */
 /* ---------------------------------------------------------------------- */
@@ -2480,6 +2558,10 @@ dialog.dialog::backdrop {
     min-width: 0;
     overflow-y: visible;
     width: auto;
+  }
+
+  .review-card__actions {
+    flex-wrap: wrap;
   }
 }
 

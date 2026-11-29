@@ -85,6 +85,8 @@ export type SequenceController = {
   removeRange: (fromIndex: number, toIndex: number) => void;
   /** Cuts every kept word in the ranges as one operation. */
   removeRanges: (ranges: readonly IndexRange[]) => void;
+  /** Queues an operation whose targets are already fixed, such as a card choice. */
+  applyPrepared: (op: Operation, subject: string, options?: IntentOptions) => void;
   /** Restores the removed words in [fromIndex, toIndex]. */
   restore: (fromIndex: number, toIndex: number) => void;
   /** Inserts air after a word by its document id. */
@@ -136,7 +138,8 @@ type IntentBody =
   | { kind: "insertGap"; after: WordKey; seconds: number; texts: string[] }
   | { kind: "split"; word: WordKey }
   | { kind: "undo" }
-  | { kind: "redo" };
+  | { kind: "redo" }
+  | { kind: "prepared"; op: Operation; subject: string; wordIds: string[] };
 
 /** The operation of an intent, resolved against one acknowledged view. */
 type Resolved = {
@@ -349,6 +352,8 @@ function subjectOf(body: IntentBody, snap: Snapshot): string {
       return snap.view.undo ? `Could not undo ${snap.view.undo.label}` : "Could not undo";
     case "redo":
       return snap.view.redo ? `Could not redo ${snap.view.redo.label}` : "Could not redo";
+    case "prepared":
+      return body.subject;
   }
 }
 
@@ -488,6 +493,8 @@ function resolveIntent(body: IntentBody, snap: Snapshot): Outcome {
     case "redo":
       if (snap.view.redo == null) return silent;
       return { op: { kind: "redo" }, subject, wordIds: [] };
+    case "prepared":
+      return { op: body.op, subject, wordIds: body.wordIds };
   }
 }
 
@@ -829,6 +836,13 @@ export function useSequence(root: string | null): SequenceController {
     [drain, setFailureText],
   );
 
+  const applyPrepared = useCallback(
+    (op: Operation, subject: string, options: IntentOptions = {}) => {
+      enqueue({ kind: "prepared", op, subject, wordIds: [] }, options);
+    },
+    [enqueue],
+  );
+
   const keysAt = useCallback((fromIndex: number, toIndex: number): WordKey[] => {
     const snap = snapshotRef.current;
     return snap === null ? [] : keysInRange(snap, fromIndex, toIndex);
@@ -1085,6 +1099,7 @@ export function useSequence(root: string | null): SequenceController {
     splitAt,
     removeRange,
     removeRanges,
+    applyPrepared,
     restore,
     insertSilence,
     splitSegment,

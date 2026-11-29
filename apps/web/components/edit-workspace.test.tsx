@@ -7,7 +7,7 @@ import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Acceptance } from "@verbal/cleanup";
 import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
-import { EditWorkspace, useToolbarHeightVariable } from "./EditWorkspace";
+import { armPlaybackStop, EditWorkspace, useToolbarHeightVariable } from "./EditWorkspace";
 import { JobProvider } from "../hooks/use-job";
 import type { SequenceController } from "../hooks/use-sequence";
 
@@ -58,6 +58,7 @@ const editing: SequenceController = {
   splitAt: () => undefined,
   removeRange: () => undefined,
   removeRanges: () => undefined,
+  applyPrepared: () => undefined,
   restore: () => undefined,
   insertSilence: () => undefined,
   splitSegment: () => undefined,
@@ -113,6 +114,43 @@ function renderWorkspace() {
     </JobProvider>,
   );
 }
+
+describe("attempt playback stop", () => {
+  it("stops on a timer and clears it on pause, seek and a new play", () => {
+    vi.useFakeTimers();
+    const listeners: Record<string, () => void> = {};
+    const video = {
+      pause: vi.fn(),
+      addEventListener: vi.fn((name: string, listener: () => void) => {
+        listeners[name] = listener;
+      }),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    const stopAt = { current: 5 };
+    const timer = { current: null as ReturnType<typeof setTimeout> | null };
+
+    const refs = { stopAt, timer };
+    armPlaybackStop(video, 2, refs);
+    expect(timer.current).not.toBeNull();
+    vi.advanceTimersByTime(1999);
+    expect(video.pause).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(video.pause).toHaveBeenCalledTimes(1);
+    expect(stopAt.current).toBeNull();
+    expect(timer.current).toBeNull();
+
+    armPlaybackStop(video, 3, refs);
+    expect(timer.current).not.toBeNull();
+    listeners["seeking"]?.();
+    expect(timer.current).toBeNull();
+    expect(video.pause).toHaveBeenCalledTimes(1);
+
+    armPlaybackStop(video, 1, refs);
+    listeners["pause"]?.();
+    expect(timer.current).toBeNull();
+    vi.useRealTimers();
+  });
+});
 
 describe("EditWorkspace player collapse", () => {
   it("collapses the player by default on a short or narrow viewport", () => {

@@ -1,0 +1,195 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { Card } from "@verbal/takes";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ReviewCards, type ReviewCardsProps } from "./ReviewCards";
+
+afterEach(cleanup);
+
+function card(overrides: Partial<Card> = {}): Card {
+  return {
+    id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b2" },
+    beatIndex: 2,
+    reasons: ["number"],
+    open: true,
+    closedBy: null,
+    options: {
+      keep: true,
+      swap: [{
+        attemptIndex: 2,
+        coverage: 0.92,
+        status: "good",
+        restore: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
+        cut: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }],
+      }],
+      cut: { targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }] },
+    },
+    ...overrides,
+  };
+}
+
+function props(overrides: Partial<ReviewCardsProps> = {}): ReviewCardsProps {
+  return {
+    cards: [card()],
+    takeId: "take-1",
+    hasDraft: true,
+    announcement: "",
+    onKeep: vi.fn(),
+    onSwap: vi.fn(),
+    onCut: vi.fn(),
+    onPlay: vi.fn(),
+    ...overrides,
+  };
+}
+
+function openItems(): HTMLElement[] {
+  return Array.from(
+    screen.getByRole("list", { name: "Open cards" }).querySelectorAll(":scope > li"),
+  ) as HTMLElement[];
+}
+
+describe("ReviewCards", () => {
+  it("lists open cards in beat order with plain reasons and badges", () => {
+    const p = props({
+      cards: [
+        card({ id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b5" }, beatIndex: 4, reasons: ["skipped"] }),
+        card({ id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b2" }, beatIndex: 1, reasons: ["two-good-attempts", "name"] }),
+      ],
+    });
+    render(<ReviewCards {...p} />);
+
+    const items = openItems();
+    expect(items).toHaveLength(2);
+    expect(items[0]?.textContent).toContain("Beat 2");
+    expect(items[0]?.textContent).toContain("Two good attempts");
+    expect(items[0]?.textContent).toContain("Wrong name");
+    expect(items[1]?.textContent).toContain("Beat 5");
+    expect(items[1]?.textContent).toContain("Beat skipped");
+    expect(within(items[0]!).getByText("NEEDS A DECISION")).toBeTruthy();
+  });
+
+  it("sends Keep, Cut and a single-alternative Swap with the exact card", () => {
+    const p = props();
+    render(<ReviewCards {...p} />);
+    const item = openItems()[0]!;
+
+    fireEvent.click(within(item).getByRole("button", { name: "Keep" }));
+    expect(p.onKeep).toHaveBeenCalledWith(p.cards[0]);
+    fireEvent.click(within(item).getByRole("button", { name: "Cut" }));
+    expect(p.onCut).toHaveBeenCalledWith(p.cards[0], p.cards[0]!.options.cut!.targets);
+    fireEvent.click(within(item).getByRole("button", { name: "Swap" }));
+    expect(p.onSwap).toHaveBeenCalledWith(p.cards[0], p.cards[0]!.options.swap[0]);
+  });
+
+  it("needs a pick before swapping when there are two alternatives", () => {
+    const options = [
+      { ...card().options.swap[0]!, attemptIndex: 2, coverage: 0.92 },
+      { ...card().options.swap[0]!, attemptIndex: 3, coverage: 0.8 },
+    ];
+    const p = props({ cards: [card({ options: { ...card().options, swap: options } })] });
+    render(<ReviewCards {...p} />);
+    const item = openItems()[0]!;
+
+    fireEvent.click(within(item).getByRole("button", { name: "Swap" }));
+    expect(p.onSwap).not.toHaveBeenCalled();
+
+    fireEvent.click(within(item).getByRole("radio", { name: "Attempt 3 — 80%" }));
+    fireEvent.click(within(item).getByRole("button", { name: "Swap" }));
+    expect(p.onSwap).toHaveBeenCalledWith(p.cards[0], options[1]);
+  });
+
+  it("plays an attempt's range", () => {
+    const p = props();
+    render(<ReviewCards {...p} />);
+
+    fireEvent.click(within(openItems()[0]!).getByRole("button", { name: "Play attempt 2" }));
+    expect(p.onPlay).toHaveBeenCalledWith(1, 2);
+  });
+
+  it("handles K, S and X only with focus in the list and no modifiers", () => {
+    const p = props();
+    render(<><input aria-label="Script" /><ReviewCards {...p} /></>);
+    const item = openItems()[0]!;
+    item.focus();
+
+    fireEvent.keyDown(item, { key: "k" });
+    expect(p.onKeep).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(item, { key: "x" });
+    expect(p.onCut).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(item, { key: "s" });
+    expect(p.onSwap).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(item, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(item, { key: "k", repeat: true });
+    expect(p.onKeep).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(screen.getByLabelText("Script"), { key: "k" });
+    expect(p.onKeep).toHaveBeenCalledTimes(1);
+  });
+
+  it("focuses the picker with S when there are several alternatives", () => {
+    const options = [
+      { ...card().options.swap[0]!, attemptIndex: 2 },
+      { ...card().options.swap[0]!, attemptIndex: 3 },
+    ];
+    const p = props({ cards: [card({ options: { ...card().options, swap: options } })] });
+    render(<ReviewCards {...p} />);
+    const item = openItems()[0]!;
+    item.focus();
+
+    fireEvent.keyDown(item, { key: "s" });
+
+    expect(document.activeElement).toBe(
+      within(openItems()[0]!).getByRole("radio", { name: "Attempt 2 — 92%" }),
+    );
+    expect(p.onSwap).not.toHaveBeenCalled();
+  });
+
+  it("collapses decided cards with the right wording", () => {
+    const p = props({
+      cards: [
+        card({ id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b1" }, beatIndex: 0, open: false, closedBy: "keep" }),
+        card({ id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b3" }, beatIndex: 2, open: false, closedBy: "cut" }),
+        card({ id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b5" }, beatIndex: 4, open: false, closedBy: "swap" }),
+      ],
+      swapChoices: { "take-1:b5": 2 },
+    });
+    render(<ReviewCards {...p} />);
+
+    const decided = within(screen.getByRole("list", { name: "Decided cards" }));
+    expect(decided.getByText("Beat 1 kept")).toBeTruthy();
+    expect(decided.getByText("Beat 3 cut")).toBeTruthy();
+    expect(decided.getByText("Beat 5 swapped to attempt 2")).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Open cards" })).toBeNull();
+  });
+
+  it("offers Keep only for a skipped beat without material", () => {
+    const p = props({
+      cards: [card({
+        reasons: ["skipped"],
+        options: { keep: true, swap: [], cut: null },
+      })],
+    });
+    render(<ReviewCards {...p} />);
+    const item = openItems()[0]!;
+
+    expect(within(item).getByRole("button", { name: "Keep" })).toBeTruthy();
+    expect(within(item).queryByRole("button", { name: "Swap" })).toBeNull();
+    expect(within(item).queryByRole("button", { name: "Cut" })).toBeNull();
+  });
+
+  it("shows the empty state and the polite announcement", () => {
+    const p = props({ cards: [], announcement: "Beat 3 kept." });
+    render(<ReviewCards {...p} />);
+
+    expect(screen.getByText("The draft needs no decisions.")).toBeTruthy();
+    const region = screen.getAllByRole("status").find((element) =>
+      element.getAttribute("aria-live") === "polite",
+    );
+    expect(region?.textContent).toBe("Beat 3 kept.");
+  });
+
+  it("renders nothing when no take owns the source", () => {
+    render(<ReviewCards {...props({ takeId: null, cards: [] })} />);
+    expect(screen.queryByText("The draft needs no decisions.")).toBeNull();
+  });
+});

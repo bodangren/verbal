@@ -15,11 +15,61 @@ import type { PaneId } from "../hooks/use-studio";
 import type { ErrorCopy } from "../lib/error-copy";
 import { freezeMaster as freezeMasterApi, getCleanup } from "../lib/api-client";
 import { useJob } from "../hooks/use-job";
+import { useReviewCards } from "../hooks/use-review-cards";
+import { ReviewCards } from "./ReviewCards";
 import { PlaybackScreen } from "./PlaybackScreen";
 import { TranscriptEditor, type WordSelection } from "./TranscriptEditor";
 import { CleanupReview } from "./CleanupReview";
 import { EmptyState } from "./EmptyState";
 import { PaneAlert } from "./PaneAlert";
+
+/** Cleanups of the playback stop timer, one per video element. */
+const playbackCleanups = new WeakMap<HTMLVideoElement, () => void>();
+
+export type PlaybackStopRefs = {
+  stopAt: { current: number | null };
+  timer: { current: ReturnType<typeof setTimeout> | null };
+};
+
+/** Clears the timer and listeners of one attempt's playback. */
+export function clearPlaybackStop(video: HTMLVideoElement, refs: PlaybackStopRefs): void {
+  playbackCleanups.get(video)?.();
+  refs.stopAt.current = null;
+}
+
+/**
+ * Stops playback after the attempt's length, or earlier on a pause or seek, so
+ * a missed timeupdate cannot leave the player running past the range.
+ */
+export function armPlaybackStop(
+  video: HTMLVideoElement,
+  seconds: number,
+  refs: PlaybackStopRefs,
+  ignoreSeeksUntil = 0,
+): void {
+  clearPlaybackStop(video, refs);
+  const clear = () => {
+    if (refs.timer.current !== null) {
+      clearTimeout(refs.timer.current);
+      refs.timer.current = null;
+    }
+    video.removeEventListener("pause", clear);
+    video.removeEventListener("seeking", clear);
+    playbackCleanups.delete(video);
+  };
+  const stop = () => {
+    video.pause();
+    clear();
+  };
+  const seeking = () => {
+    if (Date.now() < ignoreSeeksUntil) return;
+    clear();
+  };
+  video.addEventListener("pause", clear);
+  video.addEventListener("seeking", seeking);
+  playbackCleanups.set(video, clear);
+  refs.timer.current = setTimeout(stop, Math.max(0, seconds * 1000));
+}
 
 const SHORT_VIEWPORT = "(max-height: 800px), (max-width: 900px)";
 const PLAYER_COLLAPSE_KEY = "verbal.player.collapsed";
@@ -167,6 +217,14 @@ export function EditWorkspace({
   const playerCollapsed = playerCollapsedOverride ?? defaultPlayerCollapsed;
   const [activeWordId, setActiveWordId] = useState<string | null>(null);
   const [dismissedWarning, setDismissedWarning] = useState<string | null>(null);
+  const stopAtRef = useRef<number | null>(null);
+  const playTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reviewCards = useReviewCards({
+    root,
+    revision: editing.revision,
+    applyPrepared: editing.applyPrepared,
+    onRevised: () => editing.reload(root),
+  });
   /**
    * The keys of the selected words, taken from the view on screen when the
    * selection was made. Edits act on these keys, so a queued edit does not
@@ -184,6 +242,32 @@ export function EditWorkspace({
   const hasMedia = project?.media !== undefined;
   const liveWords =
     transcript === null ? 0 : transcript.words.length - transcript.removedWordIds.length;
+
+  useEffect(() => () => {
+    const video = playerRef.current;
+    if (video !== null) clearPlaybackStop(video, { stopAt: stopAtRef, timer: playTimerRef });
+  }, []);
+
+  /** Plays one attempt's source range in the Edit player and stops at its end. */
+  function playRange(start: number, end: number): void {
+    const video = playerRef.current;
+    if (video === null) return;
+    clearPlaybackStop(video, { stopAt: stopAtRef, timer: playTimerRef });
+    video.currentTime = start;
+    stopAtRef.current = end;
+    video.ontimeupdate = () => {
+      if (stopAtRef.current !== null && video.currentTime >= stopAtRef.current) {
+        video.pause();
+      }
+    };
+    void video.play();
+    armPlaybackStop(
+      video,
+      end - start,
+      { stopAt: stopAtRef, timer: playTimerRef },
+      Date.now() + 100,
+    );
+  }
 
   const matches = useMemo(
     () => (transcript === null ? [] : searchTranscript(transcript, query)),
@@ -750,6 +834,20 @@ export function EditWorkspace({
       </section>
 
       <aside className="inspector" aria-label="Inspector">
+        <section className="inspector__section" aria-label="Review cards">
+          <h3>Review</h3>
+          <ReviewCards
+            cards={reviewCards.cards}
+            takeId={reviewCards.takeId}
+            hasDraft={reviewCards.hasDraft}
+            announcement={reviewCards.announcement}
+            swapChoices={reviewCards.swapChoices}
+            onKeep={(card) => void guard(async () => { await reviewCards.keep(card); })}
+            onSwap={(card, option) => void guard(async () => { await reviewCards.swap(card, option); })}
+            onCut={(card, targets) => void guard(async () => { await reviewCards.cut(card, targets); })}
+            onPlay={playRange}
+          />
+        </section>
         <section className="inspector__section" aria-label="Cleanup">
           <h3>Cleanup</h3>
           {transcript === null ? (
