@@ -161,7 +161,8 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
     - [x] Sol round 2: REJECT (A01–A06, A09, A11–A13 resolved; B01 corrected language lost after a failed retry, B02 a failed failure write leaves the job running, A08 partial: retryable `unknown` blocked at the uploaded step). Fixes: deepseek flash.
     - [x] Opus round 2: ACCEPT WITH FIXES (U01 Blocker resolved; V01 Script panel cannot close after a failure, V02 a new live region per announcement, V03 "Drafting…" forever after a restart; U15 wording). Fixes: hy4 flash free (UI), deepseek flash (`running` flag, wording).
     - [x] Sol round 2 server fixes and Opus server items (deepseek flash) `b438ccf`: corrected language written with the rewind, a failed failure write still completes the job, only `markers`/`detection`/`script` are refused at the uploaded step, repeated zero-operation drafts keep "The take needs no cuts.", `running` in the take list, "edit the take manually" wording, the real test checks the inserted pause and transcribes through the service, Typhoon comments. Evidence: Red 7 failed; 1,873 unit tests, real draft test, tsc and eslint pass.
-    - [~] Opus round 2 UI fixes (hy4 flash free), then the gate and Sol round 3 (Sol only).
+    - [x] Opus round 2 UI fixes and Sol's no-cuts message (hy4 flash free) `b3f8618`: Script panel opens through an effect and closes again, one persistent live region, `running` tells a live draft from a stopped one (stopped → retryable "The draft stopped. Retry the take."), refresh stops when nothing runs, badge token, root recheck after the source read, no "Edit take manually" without a source, retry keeps `manual`/`sourceId`, job message scoped and capitalised, drafted message shown. Evidence: Red 11 failed; 448 tests, tsc, eslint, e2e PASS.
+    - [~] Gate and Sol round 3 (Sol only, both sides).
 
 ## Phase S5: Review cards for judgment calls
 _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
