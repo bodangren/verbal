@@ -10,7 +10,13 @@ import {
   type FileSystem,
   type JobRegistry,
 } from "@verbal/core";
-import { ProjectDb, type NewTakeMarker, type ProjectLanguage, type TakeUpload } from "@verbal/core/project-db";
+import {
+  ProjectDb,
+  type NewTakeMarker,
+  type ProjectLanguage,
+  type TakeRow,
+  type TakeUpload,
+} from "@verbal/core/project-db";
 import { splitBeats, validateMarkers } from "@verbal/takes";
 import { failure } from "./api-errors";
 import { takeLanguage } from "./asr-resolve";
@@ -24,7 +30,7 @@ import {
   type RegisterProjectMediaResult,
 } from "./project-sources";
 import { isTakeUploadPath, readTakes, TAKES_DIR, takeUploadRelativePath } from "./take-store";
-import { createDraftJobDeps, runDraftJob, type DraftTranscript } from "./draft-job";
+import { createDraftJobDeps, startDraft, type DraftTranscript } from "./draft-job";
 import { asRecord, requireAbsolutePath } from "./validation";
 
 /** A 30-minute 1080p WebM is well under this; it is a guard, not a target. */
@@ -226,21 +232,32 @@ export function createTakeApi(overrides: TakeApiDeps) {
         const document = await readTakes(fs, root);
         const db = openDb(root);
         try {
-          const takes = document.takes.map((take) => {
-            const row = db.take(take.id);
-            if (row === null) {
-              return take;
-            }
-            return {
-              ...take,
-              draft: {
-                step: row.draftStep,
-                error: row.draftError,
-                code: row.draftErrorCode,
-                sourceId: row.sourceId,
-              },
-            };
+          const draftOf = (row: TakeRow) => ({
+            step: row.draftStep,
+            error: row.draftError,
+            code: row.draftErrorCode,
+            sourceId: row.sourceId,
           });
+          const rows = new Map(db.listTakes().map((row) => [row.id, row]));
+          const listed = new Set<string>();
+          // Manifest entries keep their order and take their draft state from
+          // project.db. A take that failed before registration exists only in
+          // the database, and is listed after them so it can be retried.
+          const takes: unknown[] = document.takes.map((take) => {
+            listed.add(take.id);
+            const row = rows.get(take.id);
+            return row === undefined ? take : { ...take, draft: draftOf(row) };
+          });
+          for (const row of rows.values()) {
+            if (listed.has(row.id)) continue;
+            takes.push({
+              id: row.id,
+              fileName: `${row.id}.mp4`,
+              createdAt: row.createdAt,
+              durationSeconds: row.recordedSeconds,
+              draft: draftOf(row),
+            });
+          }
           return { status: 200, body: { takes } };
         } finally {
           db.close();
@@ -360,12 +377,9 @@ export function createTakeApi(overrides: TakeApiDeps) {
           return { status: 422, body: { error: refusal } };
         }
 
-        const job = await overrides.registry.create("capture");
-
         // One draft job runs after the upload: normalize, register, transcribe,
         // plan and apply. It never changes the active source.
-        void runDraftJob(draftDeps, {
-          jobId: job.id,
+        const job = await startDraft(draftDeps, {
           root,
           takeId,
           uploadPath: uploadRelativePath,

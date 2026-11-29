@@ -10,6 +10,7 @@
 //
 // Gated by VERBAL_REAL_ASR=1 so `npm run check` never runs a real engine. The
 // NFR1 timing block needs VERBAL_NFR1=1 too.
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -262,6 +263,21 @@ function mappedRange(
 }
 
 /** How much of [from, to) the removed ranges cover. */
+/** Every gap between two consecutive words of the planned attempts. */
+function wordGaps(attempts: readonly { words: readonly { start: number; end: number }[] }[]): Array<{
+  start: number;
+  end: number;
+}> {
+  const gaps: Array<{ start: number; end: number }> = [];
+  for (const attempt of attempts) {
+    const words = [...attempt.words].sort((left, right) => left.start - right.start);
+    for (let index = 1; index < words.length; index += 1) {
+      gaps.push({ start: words[index - 1]!.end, end: words[index]!.start });
+    }
+  }
+  return gaps;
+}
+
 function removedCoverage(
   ranges: ReadonlyArray<{ start: number; end: number }>,
   from: number,
@@ -324,35 +340,57 @@ draftSuite("real draft job", () => {
           stored.sequenceId,
           `draft:${run.takeId}:attempts`,
         );
-        expect(removedCoverage(attemptRanges, spoiltRange.start, spoiltRange.end)).toBeGreaterThan(
-          (spoiltRange.end - spoiltRange.start) * 0.8,
+        expect(removedCoverage(attemptRanges, spoiltRange.start, spoiltRange.end)).toBeGreaterThanOrEqual(
+          spoiltRange.end - spoiltRange.start - 0.02,
         );
 
         // The wrong number raises its reason.
         const numberBeat = planned.decisions.find((decision) => decision.beatId === thai.numberBeatId);
         expect(numberBeat?.reasons).toContain("number");
 
-        // The pause plays as about 0.3 s: the word gap minus the pause cut.
+        // Each pause cut leaves about 0.3 s of its word gap.
         const pauseRanges = operationRanges(run.root, stored.sequenceId, `draft:${run.takeId}:pauses`);
-        const removed = pauseRanges.reduce((sum, range) => sum + (range.end - range.start), 0);
-        const b2Attempt = planned.buildAttempts.find((attempt) => attempt.beatId === "b2")!;
-        const sorted = [...b2Attempt.words].sort((left, right) => left.start - right.start);
-        let gap = 0;
-        for (let index = 1; index < sorted.length; index += 1) {
-          gap = Math.max(gap, sorted[index]!.start - sorted[index - 1]!.end);
+        expect(pauseRanges.length).toBeGreaterThan(0);
+        const gaps = wordGaps(planned.buildAttempts);
+        for (const target of pauseRanges) {
+          const enclosing = gaps.find(
+            (candidate) => candidate.start <= target.start + 0.02 && candidate.end >= target.end - 0.02,
+          );
+          expect(enclosing).toBeDefined();
+          const remaining = enclosing!.end - enclosing!.start - (target.end - target.start);
+          expect(remaining).toBeGreaterThan(0.25);
+          expect(remaining).toBeLessThan(0.35);
         }
-        expect(gap).toBeGreaterThan(1);
-        expect(gap - removed).toBeGreaterThan(0.25);
-        expect(gap - removed).toBeLessThan(0.35);
+
+        // A later transcription, against the applied draft, changes no draft state.
+        db.activateTakeSource(run.takeId);
+        const revision = db.view().revision;
+        const items = db.view().items;
+        const draft = db.take(run.takeId)!;
+        const added = db.addTranscriptVersion(stored.sourceId, {
+          engine: "fake-asr",
+          language: "th",
+          words: stored.transcript.words.map((word, index) => ({ id: `w${index}`, ...word })),
+        });
+        expect(added.version).toBe(stored.transcript.version + 1);
+        expect(db.take(run.takeId)).toMatchObject({
+          draftStep: "drafted",
+          draftTranscriptVersion: draft.draftTranscriptVersion,
+          draftLastRevision: draft.draftLastRevision,
+        });
+        expect(db.view().revision).toBe(revision);
+        expect(db.view().items).toEqual(items);
 
         // The two Undos reverse the pause cut, then the attempt cut.
-        db.activateTakeSource(run.takeId);
         expect(db.view().undo).toEqual({ label: "draft pauses" });
         const afterPause = db.applyOperation(
           { opId: "undo-1", sequenceId: stored.sequenceId, expectedRevision: stored.revision, op: { kind: "undo" } },
           null,
         );
         expect(afterPause.status).toBe(200);
+        expect(db.view().items).toEqual(
+          db.stateAt(stored.sequenceId, stored.take.draftFirstRevision ?? 0)?.items,
+        );
         expect(db.view().undo).toEqual({ label: "draft attempts" });
         const afterAttempts = db.applyOperation(
           { opId: "undo-2", sequenceId: stored.sequenceId, expectedRevision: stored.revision + 1, op: { kind: "undo" } },
@@ -362,22 +400,8 @@ draftSuite("real draft job", () => {
         expect(db.view().undo).toBeNull();
         expect(db.stateAt(stored.sequenceId, 0)?.items).toEqual(db.view().items);
 
-        // A later transcription adds a version and changes no draft state.
-        const revision = db.view().revision;
-        const items = db.view().items;
-        const added = db.addTranscriptVersion(stored.sourceId, {
-          engine: "fake-asr",
-          language: "th",
-          words: stored.transcript.words.map((word, index) => ({ id: `w${index}`, ...word })),
-        });
-        expect(added.version).toBe(stored.transcript.version + 1);
-        expect(db.take(run.takeId)).toMatchObject({
-          draftStep: "drafted",
-          draftTranscriptVersion: stored.transcript.version,
-          draftLastRevision: stored.take.draftLastRevision,
-        });
-        expect(db.view().revision).toBe(revision);
-        expect(db.view().items).toEqual(items);
+        // The raw upload is gone after the draft.
+        expect(existsSync(path.join(run.root, stored.take.uploadPath))).toBe(false);
       } finally {
         db.close();
       }
@@ -415,29 +439,44 @@ draftSuite("real draft job", () => {
           stored.sequenceId,
           `draft:${run.takeId}:attempts`,
         );
-        expect(removedCoverage(attemptRanges, spoiltRange.start, spoiltRange.end)).toBeGreaterThan(
-          (spoiltRange.end - spoiltRange.start) * 0.8,
+        expect(removedCoverage(attemptRanges, spoiltRange.start, spoiltRange.end)).toBeGreaterThanOrEqual(
+          spoiltRange.end - spoiltRange.start - 0.02,
         );
 
         // The edited number raises its reason.
         const numberBeat = planned.decisions.find((decision) => decision.beatId === english.numberBeatId);
         expect(numberBeat?.reasons).toContain("number");
 
-        // The pause plays as about 0.3 s: the word gap minus the pause cut.
+        // Each pause cut leaves about 0.3 s of its word gap.
         const pauseRanges = operationRanges(run.root, stored.sequenceId, `draft:${run.takeId}:pauses`);
-        const removed = pauseRanges.reduce((sum, range) => sum + (range.end - range.start), 0);
-        const pauseAttempt = planned.buildAttempts.find((attempt) => attempt.beatId === "b5")!;
-        const sorted = [...pauseAttempt.words].sort((left, right) => left.start - right.start);
-        let gap = 0;
-        for (let index = 1; index < sorted.length; index += 1) {
-          gap = Math.max(gap, sorted[index]!.start - sorted[index - 1]!.end);
+        expect(pauseRanges.length).toBeGreaterThan(0);
+        const gaps = wordGaps(planned.buildAttempts);
+        for (const target of pauseRanges) {
+          const enclosing = gaps.find(
+            (candidate) => candidate.start <= target.start + 0.02 && candidate.end >= target.end - 0.02,
+          );
+          expect(enclosing).toBeDefined();
+          const remaining = enclosing!.end - enclosing!.start - (target.end - target.start);
+          expect(remaining).toBeGreaterThan(0.25);
+          expect(remaining).toBeLessThan(0.35);
         }
-        expect(gap).toBeGreaterThan(1);
-        expect(gap - removed).toBeGreaterThan(0.25);
-        expect(gap - removed).toBeLessThan(0.35);
+
+        // A later transcription, against the applied draft, changes no draft state.
+        db.activateTakeSource(run.takeId);
+        const revision = db.view().revision;
+        const items = db.view().items;
+        const draft = db.take(run.takeId)!;
+        const added = db.addTranscriptVersion(stored.sourceId, {
+          engine: "fake-asr",
+          language: "en",
+          words: stored.transcript.words.map((word, index) => ({ id: `w${index}`, ...word })),
+        });
+        expect(added.version).toBe(stored.transcript.version + 1);
+        expect(db.view().revision).toBe(revision);
+        expect(db.view().items).toEqual(items);
+        expect(db.take(run.takeId)?.draftTranscriptVersion).toBe(draft.draftTranscriptVersion);
 
         // Two Undos: pause cut first, then the attempt cut.
-        db.activateTakeSource(run.takeId);
         expect(db.view().undo).toEqual({ label: "draft pauses" });
         expect(
           db.applyOperation(
@@ -445,6 +484,9 @@ draftSuite("real draft job", () => {
             null,
           ).status,
         ).toBe(200);
+        expect(db.view().items).toEqual(
+          db.stateAt(stored.sequenceId, stored.take.draftFirstRevision ?? 0)?.items,
+        );
         expect(db.view().undo).toEqual({ label: "draft attempts" });
         expect(
           db.applyOperation(
@@ -454,17 +496,7 @@ draftSuite("real draft job", () => {
         ).toBe(200);
         expect(db.view().undo).toBeNull();
         expect(db.stateAt(stored.sequenceId, 0)?.items).toEqual(db.view().items);
-
-        // A later transcription changes no draft state.
-        const revision = db.view().revision;
-        const added = db.addTranscriptVersion(stored.sourceId, {
-          engine: "fake-asr",
-          language: "en",
-          words: stored.transcript.words.map((word, index) => ({ id: `w${index}`, ...word })),
-        });
-        expect(added.version).toBe(stored.transcript.version + 1);
-        expect(db.view().revision).toBe(revision);
-        expect(db.take(run.takeId)?.draftTranscriptVersion).toBe(stored.transcript.version);
+        expect(existsSync(path.join(run.root, stored.take.uploadPath))).toBe(false);
       } finally {
         db.close();
       }
@@ -483,8 +515,12 @@ type RunRecord = {
   result: DraftJobResult["status"];
 };
 
+const NFR1_COMMAND =
+  "TMPDIR=/home/daniebo/.cache/verbal-tmp HEAVY_PRIORITY=p2 HEAVY_MIN_AVAIL_MB=1500 bash /home/daniebo/Desktop/advantage-pr/scripts/jobs/heavy-run.sh -c 'cd /home/daniebo/Desktop/verbal && export TMPDIR=/home/daniebo/.cache/verbal-tmp VERBAL_REAL_ASR=1 VERBAL_NFR1=1 && npx vitest run apps/web/server/draft-job.integration.test.ts'";
+
 type NfrReport = {
   date: string;
+  command: string;
   hardware: { cpu: string; cores: number; totalMemBytes: number; platform: string; arch: string };
   fixtures: Record<string, { encoding: unknown; durationSeconds: number }>;
   engines: Record<string, unknown>;
@@ -505,6 +541,8 @@ async function timeDraft(
   const bytes = await readFile(fixture.videoPath);
   await mkdir(path.join(root, "takes"), { recursive: true });
   await writeFile(path.join(root, uploadPath), bytes);
+  // NFR1 starts at completed upload storage, before the take row and the job.
+  const started = performance.now();
   const beats = fixture.beats;
   db.recordTakeUpload({
     take: {
@@ -527,7 +565,6 @@ async function timeDraft(
       steps.push({ step, atMs: performance.now() });
     },
   };
-  const started = performance.now();
   const result = await runDraftJob(deps, {
     jobId: job.id,
     root,
@@ -573,6 +610,7 @@ nfr1Suite("NFR1 draft time", () => {
 
       const report: NfrReport = {
         date: new Date().toISOString(),
+        command: NFR1_COMMAND,
         hardware: {
           cpu: os.cpus()[0]?.model ?? "unknown",
           cores: os.cpus().length,

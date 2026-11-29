@@ -18,6 +18,7 @@ import {
   DETECTION_FAILED_MESSAGE,
   MARKERS_INVALID_MESSAGE,
   NO_LOCAL_ENGINE_MESSAGE,
+  NORMALIZE_FAILED_MESSAGE,
   createDraftJobDeps,
   runDraftJob,
   retryDraft,
@@ -350,7 +351,12 @@ describe("runDraftJob", () => {
 
     const result = await startDraft(project, "take-1", uploadPath, recordedSeconds);
 
-    expect(result).toMatchObject({ status: "drafted", firstRevision: 0, lastRevision: 0 });
+    expect(result).toMatchObject({
+      status: "drafted",
+      firstRevision: 0,
+      lastRevision: 0,
+      message: "The take needs no cuts.",
+    });
     expect(takeRow(project, "take-1")).toMatchObject({ draftStep: "drafted", draftFirstRevision: 0 });
     const db = ProjectDb.open(project.root);
     try {
@@ -679,6 +685,207 @@ describe("runDraftJob", () => {
     expect(projectActiveSource(project)).not.toBe(chosen);
     expect(projectActiveSource(project)).not.toBe(result.sourceId);
     expect(itemsAt(project, result.sourceId, 2)).toEqual(UPLOADED_ITEMS);
+  });
+});
+
+describe("draft lifecycle", () => {
+  it("publishes the media before the step and recovers over earlier media", async () => {
+    const project = await makeProject({
+      normalize: async (input) => {
+        const bytes = await readFile(input.inputPath);
+        await writeFile(input.outputPath, bytes);
+        return input.onOutput?.(input.outputPath);
+      },
+    });
+    const take = await addTake(project, { takeId: "take-1", uploadBytes: "new media" });
+    const canonical = path.join(project.root, "takes", "take-1.mp4");
+    await writeFile(canonical, "earlier media");
+
+    const raw = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      raw.exec(
+        "CREATE TRIGGER fail_normalized BEFORE UPDATE OF draft_step ON takes WHEN NEW.draft_step = 'normalized' BEGIN SELECT RAISE(ABORT, 'injected normalize commit'); END;",
+      );
+    } finally {
+      raw.close();
+    }
+
+    const crashed = await startDraft(project, "take-1", take.uploadPath, take.recordedSeconds);
+    expect(crashed).toMatchObject({ status: "failed", reason: "normalize" });
+    expect(await readFile(canonical, "utf8")).toBe("new media");
+    expect(takeRow(project, "take-1")).toMatchObject({ draftStep: "uploaded" });
+
+    const cleanup = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      cleanup.exec("DROP TRIGGER fail_normalized");
+    } finally {
+      cleanup.close();
+    }
+
+    const job = await retryDraft(project.deps, project.root, "take-1");
+    await waitForJob(project.registry, job.id);
+    expect(project.registry.get(job.id)?.result).toMatchObject({ status: "drafted" });
+    const db = ProjectDb.open(project.root);
+    try {
+      const row = db.take("take-1")!;
+      const source = db.source(row.sourceId!)!;
+      expect(await readFile(path.join(project.root, source.path), "utf8")).toBe("new media");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("returns the running job for a second retry of the same upload", async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reached = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let calls = 0;
+    const project = await makeProject({
+      transcribe: async () => {
+        calls += 1;
+        entered();
+        await gate;
+        throw new AiError("not-configured", "no engine");
+      },
+    });
+    await addTake(project, { takeId: "take-1" });
+
+    const first = await retryDraft(project.deps, project.root, "take-1");
+    await reached;
+    const second = await retryDraft(project.deps, project.root, "take-1");
+    expect(second.id).toBe(first.id);
+
+    release();
+    await waitForJob(project.registry, first.id);
+    expect(calls).toBe(1);
+  });
+
+  it("does not store a late failure from a superseded upload", async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reached = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const project = await makeProject({
+      transcribe: async () => {
+        entered();
+        await gate;
+        throw new AiError("not-configured", "no engine");
+      },
+    });
+    const first = await addTake(project, { takeId: "take-1", uploadBytes: "first media" });
+
+    const job = await project.registry.create("capture");
+    const run = runDraftJob(project.deps, {
+      jobId: job.id,
+      root: project.root,
+      takeId: "take-1",
+      uploadPath: first.uploadPath,
+      recordedSeconds: first.recordedSeconds,
+    });
+    await reached;
+    const second = await addTake(project, { takeId: "take-1", uploadBytes: "second media" });
+    release();
+
+    expect(await run).toEqual({ status: "superseded" });
+    expect(takeRow(project, "take-1")).toMatchObject({
+      uploadPath: second.uploadPath,
+      draftError: null,
+      draftStep: "uploaded",
+    });
+  });
+
+  it("uses the take's auto language first and the project language after a detection failure", async () => {
+    const calls: string[] = [];
+    const project = await makeProject({
+      transcribe: async ({ language }) => {
+        calls.push(language);
+        return { engine: "fake-asr", language: "fr", words: WORDS };
+      },
+    });
+    const setProject = ProjectDb.open(project.root);
+    setProject.setProjectLanguage("en");
+    setProject.close();
+    const take = await addTake(project, { takeId: "take-1", language: "auto" });
+
+    const first = await startDraft(project, "take-1", take.uploadPath, take.recordedSeconds);
+    expect(first).toMatchObject({ status: "failed", reason: "detection" });
+    expect(calls).toEqual(["auto"]);
+
+    project.deps.transcribe = async ({ language }) => {
+      calls.push(language);
+      return { engine: "fake-asr", language: "en", words: WORDS };
+    };
+    const job = await retryDraft(project.deps, project.root, "take-1");
+    await waitForJob(project.registry, job.id);
+    expect(calls).toEqual(["auto", "en"]);
+    expect(project.registry.get(job.id)?.result).toMatchObject({ status: "drafted" });
+  });
+
+  it("stores a non-retryable script code for an invalid snapshot", async () => {
+    const project = await makeProject();
+    const take = await addTake(project, { takeId: "take-1" });
+    const raw = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      raw.exec("UPDATE takes SET script_json = 'not json' WHERE id = 'take-1'");
+    } finally {
+      raw.close();
+    }
+
+    const result = await startDraft(project, "take-1", take.uploadPath, take.recordedSeconds);
+
+    expect(result).toMatchObject({ status: "failed", reason: "script", retryable: false });
+    expect(takeRow(project, "take-1")).toMatchObject({
+      draftErrorCode: "script",
+      draftStep: "uploaded",
+    });
+  });
+
+  it("classifies the uploaded-step guard by the stored code", async () => {
+    const project = await makeProject();
+    await addTake(project, { takeId: "take-1" });
+    const db = ProjectDb.open(project.root);
+    try {
+      // The old guard trusted this sentence; the stored code now decides.
+      db.recordDraftError("take-1", NORMALIZE_FAILED_MESSAGE, "markers");
+    } finally {
+      db.close();
+    }
+    const take = takeRow(project, "take-1")!;
+
+    const result = await startDraft(project, "take-1", take.uploadPath, take.recordedSeconds);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      reason: "markers",
+      message: NORMALIZE_FAILED_MESSAGE,
+      retryable: false,
+    });
+  });
+
+  it("persists an unknown code for an unexpected step failure", async () => {
+    const project = await makeProject({
+      onStepCommitted: (step) => {
+        if (step === "normalized") throw new Error("boom");
+      },
+    });
+    const take = await addTake(project, { takeId: "take-1" });
+
+    const result = await startDraft(project, "take-1", take.uploadPath, take.recordedSeconds);
+
+    expect(result).toMatchObject({ status: "failed", reason: "unknown" });
+    expect(takeRow(project, "take-1")).toMatchObject({
+      draftErrorCode: "unknown",
+      draftError: expect.stringMatching(/boom/),
+    });
   });
 });
 

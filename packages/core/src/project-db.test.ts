@@ -1327,6 +1327,100 @@ describe("ProjectDb take markers", () => {
   });
 });
 
+describe("ProjectDb transcription and skip steps", () => {
+  function atRegistered(root: string) {
+    const { db, source } = pairedProject(root);
+    db.addTake(takeInput(), NOW);
+    db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+    db.completeStep("take-1", { step: "registered", sourceId: source.id });
+    return { db, source };
+  }
+
+  it("stores a transcript version and the transcribed step in one transaction", () => {
+    const root = tempRoot();
+    const { db, source } = atRegistered(root);
+    try {
+      const version = db.recordTranscription(
+        "take-1",
+        { engine: "whisper", language: "en", words: WORDS },
+        NOW,
+      );
+      expect(version).toMatchObject({ id: `${source.id}:t1`, version: 1, engine: "whisper" });
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "transcribed",
+        draftTranscriptVersion: 1,
+        draftError: null,
+      });
+      expect(db.transcriptVersion(source.id, 1)).toEqual(version);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rolls back the transcript when the step update fails", () => {
+    const root = tempRoot();
+    const { db, source } = atRegistered(root);
+    const rawDb = raw(root);
+    try {
+      rawDb.exec(
+        "CREATE TRIGGER fail_transcribed BEFORE UPDATE OF draft_step ON takes WHEN NEW.draft_step = 'transcribed' BEGIN SELECT RAISE(ABORT, 'injected step failure'); END;",
+      );
+    } finally {
+      rawDb.close();
+    }
+    try {
+      expect(() =>
+        db.recordTranscription("take-1", { engine: "whisper", language: "en", words: WORDS }, NOW),
+      ).toThrow(/injected step failure/);
+      expect(db.transcriptVersion(source.id, 1)).toBeNull();
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "registered",
+        draftTranscriptVersion: null,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("commits the source association and the skipped step together", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      db.recordSkippedTake("take-1", source.id);
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "skipped",
+        sourceId: source.id,
+        draftError: null,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rolls back the skipped step and its source when the update fails", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    db.addTake(takeInput(), NOW);
+    db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+    const rawDb = raw(root);
+    try {
+      rawDb.exec(
+        "CREATE TRIGGER fail_skipped BEFORE UPDATE OF draft_step ON takes WHEN NEW.draft_step = 'skipped' BEGIN SELECT RAISE(ABORT, 'injected skip failure'); END;",
+      );
+    } finally {
+      rawDb.close();
+    }
+    try {
+      expect(() => db.recordSkippedTake("take-1", source.id)).toThrow(/injected skip failure/);
+      expect(db.take("take-1")).toMatchObject({ draftStep: "normalized", sourceId: null });
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("ProjectDb.activateTakeSource", () => {
   it("makes the take's source active without adding a source", () => {
     const root = tempRoot();

@@ -30,8 +30,13 @@ export default async function handler(
     const body = asRecord(await readJsonBody(request));
     const root = requireAbsolutePath(body.root, "root");
     const takeId = normalizeTakeId(body.takeId);
+    const action = body.action;
+    if (action !== "retry" && action !== "open") {
+      sendJson(response, { status: 400, body: { error: "action must be retry or open" } });
+      return;
+    }
 
-    if (body.action === "open") {
+    if (action === "open") {
       sendJson(response, { status: 200, body: activateTakeSource(root, takeId) });
       return;
     }

@@ -243,6 +243,43 @@ describe("take api", () => {
     expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("recorded bytes");
   });
 
+  it("lists a take that failed before registration", async () => {
+    const { api, root } = await setup();
+    const db = ProjectDb.open(root);
+    try {
+      db.recordTakeUpload({
+        take: {
+          id: "take-early",
+          uploadPath: "takes/take-early.11111111-2222-3333-4444-555555555555.upload",
+          scriptJson: JSON.stringify([{ beatId: "b0", text: "Hello" }]),
+          language: "auto",
+          recordedSeconds: 2,
+        },
+        error: "The markers must be a list.",
+      });
+    } finally {
+      db.close();
+    }
+
+    const list = await api.list({ root });
+
+    expect(list.status).toBe(200);
+    const entries = (list.body as { takes: Array<Record<string, unknown>> }).takes;
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: "take-early",
+          draft: {
+            step: "uploaded",
+            error: "The markers must be a list.",
+            code: "markers",
+            sourceId: null,
+          },
+        }),
+      ]),
+    );
+  });
+
   it("returns each take's stored draft state with the list", async () => {
     const { api, root, registry } = await setup();
     const response = await api.upload({
@@ -1081,7 +1118,7 @@ describe("take api", () => {
     const db = ProjectDb.open(root);
     try {
       expect(db.take("take-1")).toMatchObject({
-        draftStep: "normalized",
+        draftStep: "uploaded",
         draftError: "Normalization failed, so retry the take.",
       });
     } finally {

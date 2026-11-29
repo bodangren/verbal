@@ -86,7 +86,7 @@ describe("POST /api/takes/retry", () => {
     const project = setup();
     const res = response();
 
-    await handler(request({ root: project.root, takeId: "take-1" }), res);
+    await handler(request({ root: project.root, takeId: "take-1", action: "retry" }), res);
 
     expect(res.statusCode).toBe(202);
     expect(res.body).toMatchObject({ id: "job-2" });
@@ -104,12 +104,22 @@ describe("POST /api/takes/retry", () => {
     const project = setup();
 
     const badRoot = response();
-    await handler(request({ root: "relative", takeId: "take-1" }), badRoot);
+    await handler(request({ root: "relative", takeId: "take-1", action: "retry" }), badRoot);
     expect(badRoot.statusCode).toBe(400);
 
     const badTake = response();
-    await handler(request({ root: project.root, takeId: "Bad Id!" }), badTake);
+    await handler(request({ root: project.root, takeId: "Bad Id!", action: "retry" }), badTake);
     expect(badTake.statusCode).toBe(400);
+    expect(retryDraft).not.toHaveBeenCalled();
+  });
+
+  it("refuses an unknown action", async () => {
+    const project = setup();
+    const res = response();
+
+    await handler(request({ root: project.root, takeId: "take-1", action: "delete" }), res);
+
+    expect(res.statusCode).toBe(400);
     expect(retryDraft).not.toHaveBeenCalled();
   });
 

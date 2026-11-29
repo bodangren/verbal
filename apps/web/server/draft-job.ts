@@ -54,7 +54,14 @@ export type DraftTranscript = {
 export type DraftPipelineStep = "uploaded" | "normalized" | "registered" | "transcribed";
 
 export type DraftJobResult =
-  | { status: "drafted"; sourceId: string; firstRevision: number; lastRevision: number }
+  | {
+      status: "drafted";
+      sourceId: string;
+      firstRevision: number;
+      lastRevision: number;
+      /** Set when the draft applied no operation. */
+      message?: string;
+    }
   | { status: "skipped"; sourceId: string; message: string }
   | { status: "superseded" }
   | {
@@ -107,6 +114,7 @@ export const MARKERS_INVALID_MESSAGE =
   "The stored markers are not valid, so edit the take by hand.";
 export const SCRIPT_INVALID_MESSAGE = "The take's script is not valid, so edit the take by hand.";
 export const SKIPPED_MESSAGE = "The source is already used by another take, so no draft was made.";
+export const NO_CUTS_MESSAGE = "The take needs no cuts.";
 
 const STEP_PROGRESS: Record<DraftPipelineStep, { fraction: number; message: string }> = {
   uploaded: { fraction: 0.05, message: "normalizing" },
@@ -115,9 +123,9 @@ const STEP_PROGRESS: Record<DraftPipelineStep, { fraction: number; message: stri
   transcribed: { fraction: 0.8, message: "planning the draft" },
 };
 
-/** Markers and detection failures need a hand edit or a language change. */
+/** Markers, script and detection failures need a hand edit or a language change. */
 function isRetryableReason(reason: DraftErrorCode): boolean {
-  return reason !== "markers" && reason !== "detection";
+  return reason !== "markers" && reason !== "detection" && reason !== "script";
 }
 
 function failure(
@@ -132,14 +140,6 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isNotFound(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "ENOENT"
-  );
-}
 
 function opened(deps: DraftJobDeps): (root: string) => ProjectDb {
   return deps.openDb ?? ((root: string) => ProjectDb.open(root));
@@ -184,22 +184,35 @@ function readProjectLanguage(
   }
 }
 
-/** Records the failure sentence on the take and returns the job result. */
-function failTake(
+/**
+ * Records the failure on the take, but only for this job's own upload.
+ *
+ * A late failure from a superseded upload changes nothing and reports
+ * `superseded` (spec S4 "Superseded uploads").
+ */
+async function failTake(
   openDb: (root: string) => ProjectDb,
   root: string,
   takeId: string,
+  uploadPath: string,
   step: DraftPipelineStep | null,
   message: string,
   reason: DraftErrorCode,
-): DraftJobResult {
-  const db = openDb(root);
-  try {
-    db.recordDraftError(takeId, message, reason);
-  } finally {
-    db.close();
-  }
-  return failure(step, message, reason);
+): Promise<DraftJobResult> {
+  const stored = await withProjectLock(root, async () => {
+    const db = openDb(root);
+    try {
+      const take = db.take(takeId);
+      if (take === null || take.uploadPath !== uploadPath) {
+        return false;
+      }
+      db.recordDraftError(takeId, message, reason);
+      return true;
+    } finally {
+      db.close();
+    }
+  });
+  return stored ? failure(step, message, reason) : { status: "superseded" };
 }
 
 type ScriptRead = { ok: true; beats: Beat[] } | { ok: false; reason: string };
@@ -231,12 +244,21 @@ function readScript(take: TakeRow): ScriptRead {
   }
 }
 
-/** The project language the job transcribes with (spec D4). */
+/**
+ * The language the job transcribes with (spec D4).
+ *
+ * A take stores the language fixed at Record. A stored `auto` take keeps it for
+ * its first draft; only a retry after a detection failure may use a project
+ * language the creator set since.
+ */
 function takeLanguageOf(take: TakeRow, projectLanguage: ProjectLanguage | null): ProjectLanguage {
   if (take.language !== "auto") {
     return take.language;
   }
-  if (projectLanguage === "th" || projectLanguage === "en") {
+  if (
+    take.draftErrorCode === "detection" &&
+    (projectLanguage === "th" || projectLanguage === "en")
+  ) {
     return projectLanguage;
   }
   return "auto";
@@ -259,12 +281,22 @@ export async function runDraftJob(
   deps: DraftJobDeps,
   input: DraftJobInput,
 ): Promise<DraftJobResult> {
+  const openDb = opened(deps);
   let result: DraftJobResult;
   try {
     await deps.registry.start(input.jobId);
     result = await runPipeline(deps, input);
   } catch (error) {
-    result = failure(null, `The draft stopped: ${messageOf(error)}`, "unknown");
+    const message = `The draft stopped: ${messageOf(error)}`;
+    result = await failTake(
+      openDb,
+      input.root,
+      input.takeId,
+      input.uploadPath,
+      null,
+      message,
+      "unknown",
+    );
   }
 
   try {
@@ -305,23 +337,31 @@ async function runPipeline(deps: DraftJobDeps, input: DraftJobInput): Promise<Dr
     return { status: "skipped", sourceId: initial.sourceId ?? "", message: SKIPPED_MESSAGE };
   }
 
-  // A marker list refused at upload never drafts. A normalization failure may retry.
-  if (
-    initial.draftStep === "uploaded" &&
-    initial.draftError !== null &&
-    !initial.draftError.startsWith(NORMALIZE_FAILED_MESSAGE)
-  ) {
-    return failure("uploaded", initial.draftError, "markers");
+  // A stored failure that came before registration drafts only when it is a
+  // normalization failure. The stored machine code decides, not the sentence.
+  if (initial.draftStep === "uploaded" && initial.draftError !== null) {
+    const code = initial.draftErrorCode ?? "unknown";
+    if (code !== "normalize") {
+      return failure("uploaded", initial.draftError, code);
+    }
   }
 
   const script = readScript(initial);
   if (!script.ok) {
-    return failTake(openDb, root, takeId, "uploaded", script.reason, "apply");
+    return failTake(openDb, root, takeId, uploadPath, "uploaded", script.reason, "script");
   }
   const markers = readMarkers(openDb, root, takeId);
   const markerCheck = validateMarkers(markers, script.beats, initial.recordedSeconds);
   if (!markerCheck.ok) {
-    return failTake(openDb, root, takeId, "uploaded", MARKERS_INVALID_MESSAGE, "markers");
+    return failTake(
+      openDb,
+      root,
+      takeId,
+      uploadPath,
+      "uploaded",
+      MARKERS_INVALID_MESSAGE,
+      "markers",
+    );
   }
 
   let step = initial.draftStep as DraftPipelineStep;
@@ -356,7 +396,7 @@ async function runPipeline(deps: DraftJobDeps, input: DraftJobInput): Promise<Dr
       continue;
     }
     if (step === "registered") {
-      const transcribed = await transcribeStep(deps, input, openDb, projectLanguage);
+      const transcribed = await transcribeStep(deps, input, openDb, takeLanguageOf(initial, projectLanguage));
       if (transcribed !== "transcribed") return transcribed;
       step = "transcribed";
       continue;
@@ -428,13 +468,31 @@ async function normalizeStep(
           const db = openDb(root);
           try {
             const take = db.take(takeId);
-            if (take === null || take.uploadPath !== uploadPath) {
+            if (
+              take === null ||
+              take.uploadPath !== uploadPath ||
+              take.draftStep !== "uploaded"
+            ) {
+              return { status: "superseded" as const };
+            }
+            // Publish and verify the media before the step commits, so a commit
+            // never points at a missing or empty file.
+            await fs.rename(outputPath, canonicalPath);
+            const info = await nodeFs.stat(canonicalPath);
+            if (info.size === 0) {
+              throw new Error("the normalized media is empty");
+            }
+            // A re-upload may land while the rename runs; commit only when this
+            // job's upload is still the take's own.
+            const current = db.take(takeId);
+            if (
+              current === null ||
+              current.uploadPath !== uploadPath ||
+              current.draftStep !== "uploaded"
+            ) {
               return { status: "superseded" as const };
             }
             db.completeStep(takeId, { step: "normalized", normalizedPath: canonicalRelative });
-            await fs.rename(outputPath, canonicalPath).catch((error: unknown) => {
-              if (!isNotFound(error)) throw error;
-            });
             return { status: "published" as const };
           } finally {
             db.close();
@@ -443,7 +501,15 @@ async function normalizeStep(
     });
   } catch {
     await nodeFs.unlink(outputPath).catch(() => undefined);
-    return failTake(openDb, root, takeId, "uploaded", NORMALIZE_FAILED_MESSAGE, "normalize");
+    return failTake(
+      openDb,
+      root,
+      takeId,
+      uploadPath,
+      "uploaded",
+      NORMALIZE_FAILED_MESSAGE,
+      "normalize",
+    );
   }
 
   if (outcome === undefined || outcome.status === "superseded") {
@@ -467,7 +533,11 @@ async function registerStep(
       const db = openDb(root);
       try {
         const take = db.take(takeId);
-        if (take === null || take.uploadPath !== uploadPath) {
+        if (
+          take === null ||
+          take.uploadPath !== uploadPath ||
+          take.draftStep !== "normalized"
+        ) {
           return { status: "superseded" };
         }
         const registered = await register(root, mediaPathOf(root, take), {
@@ -486,8 +556,7 @@ async function registerStep(
           .listTakes()
           .some((row) => row.id !== takeId && row.sourceId === registered.source.id);
         if (other) {
-          db.completeStep(takeId, { step: "registered", sourceId: registered.source.id });
-          db.completeStep(takeId, { step: "skipped", sourceId: registered.source.id });
+          db.recordSkippedTake(takeId, registered.source.id);
           await nodeFs.unlink(path.join(root, uploadPath)).catch(() => undefined);
           return {
             status: "skipped",
@@ -506,7 +575,15 @@ async function registerStep(
     }
     return outcome;
   } catch {
-    return failTake(openDb, root, takeId, "normalized", REGISTER_FAILED_MESSAGE, "register");
+    return failTake(
+      openDb,
+      root,
+      takeId,
+      uploadPath,
+      "normalized",
+      REGISTER_FAILED_MESSAGE,
+      "register",
+    );
   }
 }
 
@@ -514,7 +591,7 @@ async function transcribeStep(
   deps: DraftJobDeps,
   input: DraftJobInput,
   openDb: (root: string) => ProjectDb,
-  projectLanguage: ProjectLanguage | null,
+  language: ProjectLanguage,
 ): Promise<"transcribed" | DraftJobResult> {
   const { root, takeId, uploadPath } = input;
 
@@ -527,14 +604,21 @@ async function transcribeStep(
   } finally {
     db.close();
   }
-  if (take === null || take.uploadPath !== uploadPath) {
+  if (take === null || take.uploadPath !== uploadPath || take.draftStep !== "registered") {
     return { status: "superseded" };
   }
   if (source === null) {
-    return failTake(openDb, root, takeId, "normalized", REGISTER_FAILED_MESSAGE, "register");
+    return failTake(
+      openDb,
+      root,
+      takeId,
+      uploadPath,
+      "normalized",
+      REGISTER_FAILED_MESSAGE,
+      "register",
+    );
   }
 
-  const language = takeLanguageOf(take, projectLanguage);
   const mediaPath = source.mode === "copy" ? path.join(root, source.path) : source.path;
 
   let transcript: DraftTranscript;
@@ -547,6 +631,7 @@ async function transcribeStep(
       openDb,
       root,
       takeId,
+      uploadPath,
       "registered",
       message,
       engineFailure ? "engine" : "transcribe",
@@ -554,7 +639,15 @@ async function transcribeStep(
   }
 
   if (transcript.words.length === 0) {
-    return failTake(openDb, root, takeId, "registered", NO_SPEECH_MESSAGE, "transcribe");
+    return failTake(
+      openDb,
+      root,
+      takeId,
+      uploadPath,
+      "registered",
+      NO_SPEECH_MESSAGE,
+      "transcribe",
+    );
   }
 
   const words = createTranscript(transcript.words).words;
@@ -564,17 +657,18 @@ async function transcribeStep(
     const current = openDb(root);
     try {
       const row = current.take(takeId);
-      if (row === null || row.uploadPath !== uploadPath) {
+      if (
+        row === null ||
+        row.uploadPath !== uploadPath ||
+        row.draftStep !== "registered"
+      ) {
         return { status: "superseded" as const };
       }
-      const version = current.addTranscriptVersion(source.id, {
+      // The transcript version and the take's step commit together.
+      current.recordTranscription(takeId, {
         engine: transcript.engine,
         language: storedLanguage,
         words,
-      });
-      current.completeStep(takeId, {
-        step: "transcribed",
-        transcriptVersion: version.version,
       });
       return { status: "transcribed" as const };
     } finally {
@@ -587,7 +681,15 @@ async function transcribeStep(
   }
   await deps.onStepCommitted?.("transcribed");
   if (language === "auto" && transcript.language !== "th" && transcript.language !== "en") {
-    return failTake(openDb, root, takeId, "transcribed", DETECTION_FAILED_MESSAGE, "detection");
+    return failTake(
+      openDb,
+      root,
+      takeId,
+      uploadPath,
+      "transcribed",
+      DETECTION_FAILED_MESSAGE,
+      "detection",
+    );
   }
   return "transcribed";
 }
@@ -603,7 +705,11 @@ async function applyStep(
     const db = openDb(root);
     try {
       const take = db.take(takeId);
-      if (take === null || take.uploadPath !== uploadPath) {
+      if (
+        take === null ||
+        take.uploadPath !== uploadPath ||
+        take.draftStep !== "transcribed"
+      ) {
         return { status: "superseded" };
       }
       if (take.sourceId === null || take.draftTranscriptVersion === null) {
@@ -697,16 +803,57 @@ async function applyStep(
 
       await deps.onStepCommitted?.("drafted");
       await nodeFs.unlink(path.join(root, uploadPath)).catch(() => undefined);
+      const noCuts = plan.attemptRanges.length === 0 && plan.pauseRanges.length === 0;
       return {
         status: "drafted",
         sourceId: source.id,
         firstRevision: applied.firstRevision,
         lastRevision: applied.lastRevision,
+        ...(noCuts ? { message: NO_CUTS_MESSAGE } : {}),
       };
     } finally {
       db.close();
     }
   });
+}
+
+/** The one running draft per take and upload generation. */
+const runningDrafts = new Map<string, Promise<JobRecord>>();
+
+function draftKey(root: string, takeId: string, uploadPath: string): string {
+  return `${path.resolve(root)}\u0000${takeId}\u0000${uploadPath}`;
+}
+
+/**
+ * Starts one draft job for a take's upload generation and returns it.
+ *
+ * A second call for the same take and upload while the first runs returns the
+ * running job instead of starting another (spec S4 "Retry").
+ */
+export async function startDraft(
+  deps: DraftJobDeps,
+  input: { root: string; takeId: string; uploadPath: string; recordedSeconds: number },
+): Promise<JobRecord> {
+  const key = draftKey(input.root, input.takeId, input.uploadPath);
+  const running = runningDrafts.get(key);
+  if (running !== undefined) {
+    return running;
+  }
+
+  const created = (async () => {
+    const job = await deps.registry.create("capture");
+    void runDraftJob(deps, { jobId: job.id, ...input }).finally(() => {
+      runningDrafts.delete(key);
+    });
+    return job;
+  })();
+  runningDrafts.set(key, created);
+  try {
+    return await created;
+  } catch (error) {
+    runningDrafts.delete(key);
+    throw error;
+  }
 }
 
 /**
@@ -725,15 +872,12 @@ export async function retryDraft(
   if (take === null) {
     throw new ProjectError("not-found", `no take ${takeId}`);
   }
-  const job = await deps.registry.create("capture");
-  void runDraftJob(deps, {
-    jobId: job.id,
+  return startDraft(deps, {
     root,
     takeId,
     uploadPath: take.uploadPath,
     recordedSeconds: take.recordedSeconds,
   });
-  return job;
 }
 
 /**

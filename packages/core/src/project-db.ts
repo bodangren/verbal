@@ -95,6 +95,7 @@ export type DraftErrorCode =
   | "engine"
   | "detection"
   | "markers"
+  | "script"
   | "apply"
   | "unknown";
 
@@ -105,6 +106,7 @@ const DRAFT_ERROR_CODES: readonly DraftErrorCode[] = [
   "engine",
   "detection",
   "markers",
+  "script",
   "apply",
   "unknown",
 ];
@@ -1280,6 +1282,99 @@ export class ProjectDb {
     return this.statement("SELECT * FROM takes ORDER BY created_at DESC, rowid DESC")
       .all()
       .map(mapTakeRow);
+  }
+
+  /**
+   * Stores one transcript version and the take's `transcribed` step in one
+   * transaction (spec "Step commits"). A failure leaves neither behind.
+   */
+  recordTranscription(
+    takeId: string,
+    input: { engine: string; language: string; words: SourceWord[] },
+    now: () => Date = () => new Date(),
+  ): TranscriptVersionRow {
+    const id = requireText(takeId, "takeId");
+    const words = normalizeWords(input.words);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const take = this.take(id);
+      if (!take) {
+        throw new ProjectError("not-found", `no take ${id}`);
+      }
+      if (take.draftStep !== "registered") {
+        throw new ProjectError("conflict", "the transcribed step needs the registered step");
+      }
+      if (take.sourceId === null || !this.source(take.sourceId)) {
+        throw new ProjectError("not-found", "the take has no source");
+      }
+      const latest = this.statement(
+        "SELECT MAX(version) AS version FROM transcripts WHERE source_id = ?",
+      ).get(take.sourceId);
+      const version = Number(latest?.["version"] ?? 0) + 1;
+      const transcriptId = `${take.sourceId}:t${version}`;
+      const createdAt = now().toISOString();
+      this.statement(
+        `INSERT INTO transcripts
+           (id, source_id, version, engine, language, words_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        transcriptId,
+        take.sourceId,
+        version,
+        input.engine,
+        input.language,
+        JSON.stringify(words),
+        createdAt,
+      );
+      this.statement(
+        "UPDATE takes SET draft_step = ?, draft_error = NULL, draft_error_code = NULL, draft_transcript_version = ? WHERE id = ?",
+      ).run("transcribed", version, id);
+      this.db.exec("COMMIT");
+      return {
+        id: transcriptId,
+        sourceId: take.sourceId,
+        version,
+        engine: input.engine,
+        language: input.language,
+        words,
+        createdAt,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Commits a reused source's association and the take's `skipped` step in one
+   * transaction (spec "Deduplicated sources").
+   */
+  recordSkippedTake(takeId: string, sourceId: string): TakeRow {
+    const id = requireText(takeId, "takeId");
+    const source = requireText(sourceId, "sourceId");
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const take = this.take(id);
+      if (!take) {
+        throw new ProjectError("not-found", `no take ${id}`);
+      }
+      if (take.draftStep !== "normalized") {
+        throw new ProjectError("conflict", "the skipped step needs the normalized step");
+      }
+      if (!this.source(source)) {
+        throw new ProjectError("not-found", `no source ${source}`);
+      }
+      this.statement(
+        "UPDATE takes SET draft_step = 'skipped', draft_error = NULL, draft_error_code = NULL, source_id = ? WHERE id = ?",
+      ).run(source, id);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return this.takeOrFail(id);
   }
 
   /**
