@@ -147,10 +147,12 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
     - [ ] Sol S2 Minor points: refuse duplicate opIds inside one draft request; keep the source association on `skipped`; remove the redundant opId replay branch in `applyDraft`.
 - [x] Task: Real Thai and English draft test `6377faf`
     Evidence: deepseek flash; gated `draft-job.integration.test.ts` with fixtures built at test time (`draft-fixtures.ts`): Thai (Typhoon) and English (whisper small) both `drafted`, retried beat keeps its good attempt, pause 0.30 ± 0.05 s, wrong number gets `number`, two Undos in order, a second transcription changes nothing. NFR1 (`/home/daniebo/.cache/verbal-s4/nfr1.json`; Ryzen 5 5600T, 32 GB): Thai 6.8 / 6.3 / 6.4 s, English 24.7 / 23.2 / 23.3 s, all under 30 s.
-- [~] Task: Fix: Typhoon drops about 6.5 s of words after a 1.5 s pause (found by the real draft test; the fixture hides it with filler audio until the fix lands) (claude haiku)
+- [x] Task: Fix: Typhoon drops about 6.5 s of words after a 1.5 s pause (claude haiku) `9e829c1`
+    Evidence: trigger isolated (silence followed by speech that ends the window; decoder, state and normalisation ruled out; encoder mechanism inferred, not measured); fix `typhoon-silence.ts` decodes speech regions between silences ≥ 0.5 s with 0.3 s padding; spliced recording with a 1.5 s pause 52 → 82 words (no pause 80–81); fixture filler removed, real draft test passes; NFR1 Thai transcribe 4.5–4.6 s per 120 s; 725 unit tests, gated tests pass, tsc and eslint exit 0. Watch: `capture-api` timeout and a `take-api` step race failed once under load.
     - [ ] Files: `apps/web/server/draft-job.integration.test.ts` (new); fixtures are FFmpeg splices of the S1 Thai takes and of an English local clip; one fixed 120-second Thai fixture and one fixed 120-second English fixture for NFR1.
     - [ ] Retried beat plays only its good attempt; pauses 0.3 s; two Undos; a second transcription changes nothing; NFR1: three cold runs per fixture (six in total) under the heavy lock, each within 30 s; hardware, encoding, engine, model and step times recorded.
-- [ ] Task: Measure - User Manual Verification 'Phase S4: A draft cut appears after Stop' (Protocol in workflow.md)
+- [~] Task: Measure - User Manual Verification 'Phase S4: A draft cut appears after Stop' (Protocol in workflow.md)
+    - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (pipeline, store, Typhoon fix); Opus acceptance (Studio side).
 
 ## Phase S5: Review cards for judgment calls
 _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
