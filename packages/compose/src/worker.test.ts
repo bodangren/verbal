@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { SlideManifest, SlideRenderRequest } from "./types";
+import type {
+  SlideManifest,
+  SlideRenderRequest,
+  SlideStillManifest,
+  SlideStillRequest,
+} from "./types";
 import { createProcessRenderer, type ProcessRunner } from "./worker";
 
 const REQUEST: SlideRenderRequest = {
@@ -20,6 +25,17 @@ const MANIFEST: SlideManifest = {
   hasAlpha: true,
   pattern: "frame-%04d.png",
 };
+
+const STILL: SlideStillManifest = {
+  frame: 10,
+  fps: 30,
+  width: 1920,
+  height: 1080,
+  hasAlpha: true,
+  file: "still.png",
+};
+
+const STILL_REQUEST: SlideStillRequest = { ...REQUEST, frame: 10 };
 
 describe("createProcessRenderer", () => {
   it("passes the request as JSON and parses the manifest", async () => {
@@ -48,6 +64,40 @@ describe("createProcessRenderer", () => {
       outputDirectory: "/cache/x",
       durationSeconds: 3,
     });
+  });
+
+  it("passes a still request as JSON and parses the still manifest", async () => {
+    const calls: { input: string }[] = [];
+    const run: ProcessRunner = async (_file, _args, options) => {
+      calls.push({ input: options.input });
+      return { stdout: JSON.stringify(STILL), stderr: "" };
+    };
+    const renderer = createProcessRenderer({ command: "node", run });
+
+    const manifest = await renderer.renderStill?.(STILL_REQUEST, {
+      outputDirectory: "/cache/x",
+    });
+
+    expect(manifest).toEqual(STILL);
+    const input = JSON.parse(calls[0]?.input ?? "{}") as Record<string, unknown>;
+    expect(input).toMatchObject({
+      mode: "still",
+      frame: 10,
+      template: "title",
+      outputDirectory: "/cache/x",
+    });
+  });
+
+  it("rejects a still file that escapes the cache directory", async () => {
+    const run: ProcessRunner = async () => ({
+      stdout: JSON.stringify({ ...STILL, file: "../still.png" }),
+      stderr: "",
+    });
+    const renderer = createProcessRenderer({ command: "node", run });
+
+    await expect(
+      renderer.renderStill?.(STILL_REQUEST, { outputDirectory: "/cache/x" }),
+    ).rejects.toMatchObject({ code: "invalid-manifest" });
   });
 
   it("rejects an unreadable manifest", async () => {

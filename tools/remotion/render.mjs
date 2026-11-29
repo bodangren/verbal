@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundle } from "@remotion/bundler";
-import { renderFrames, selectComposition } from "@remotion/renderer";
+import { renderFrames, renderStill, selectComposition } from "@remotion/renderer";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SOURCE_DIR = path.join(here, "src");
@@ -129,6 +129,56 @@ async function main() {
   };
 
   await fs.mkdir(outputDirectory, { recursive: true });
+
+  if (request.mode === "still") {
+    const frame = request.frame;
+    if (
+      !Number.isInteger(frame) ||
+      frame < 0 ||
+      frame >= composition.durationInFrames
+    ) {
+      throw new Error("renderSlide: still frame is outside the scene");
+    }
+
+    const file = "still.png";
+    const output = path.join(outputDirectory, file);
+    const temporary = path.join(outputDirectory, `.still-${randomUUID()}.png`);
+
+    try {
+      await renderStill({
+        composition,
+        serveUrl,
+        inputProps,
+        output: temporary,
+        frame,
+        imageFormat: "png",
+        browserExecutable: BROWSER,
+        overwrite: true,
+      });
+
+      const stat = await fs.stat(temporary);
+      if (!stat.isFile() || stat.size === 0) {
+        throw new Error("renderSlide: still was not written");
+      }
+
+      await fs.rename(temporary, output);
+    } catch (error) {
+      await fs.rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
+
+    process.stdout.write(
+      JSON.stringify({
+        frame,
+        fps,
+        width,
+        height,
+        hasAlpha: await pngHasAlpha(output),
+        file,
+      }),
+    );
+    return;
+  }
 
   await renderFrames({
     composition,

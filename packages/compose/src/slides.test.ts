@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { createMemorySlideCache } from "./cache";
-import { renderSceneSlide, slideRequestHash } from "./slides";
+import { renderSceneSlide, renderSceneStill, slideRequestHash, slideStillHash } from "./slides";
 import {
   SlideError,
   type SlideManifest,
   type SlideRenderRequest,
   type SlideRenderer,
+  type SlideStillManifest,
 } from "./types";
 
 const REQUEST: SlideRenderRequest = {
@@ -27,8 +28,23 @@ const MANIFEST: SlideManifest = {
   pattern: "frame-%04d.png",
 };
 
+const STILL_MANIFEST: SlideStillManifest = {
+  frame: 10,
+  fps: 30,
+  width: 1920,
+  height: 1080,
+  hasAlpha: true,
+  file: "still.png",
+};
+
 function renderer(render: SlideRenderer["render"] = async () => MANIFEST): SlideRenderer {
   return { render: vi.fn(render) };
+}
+
+function stillRenderer(
+  renderStill: NonNullable<SlideRenderer["renderStill"]> = async () => STILL_MANIFEST,
+): SlideRenderer {
+  return { render: vi.fn(async () => MANIFEST), renderStill: vi.fn(renderStill) };
 }
 
 describe("slideRequestHash", () => {
@@ -48,6 +64,131 @@ describe("slideRequestHash", () => {
 
   it("returns a stable hexadecimal digest", () => {
     expect(slideRequestHash(REQUEST)).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe("slideStillHash", () => {
+  it("ignores the scene id and changes with the frame, content and renderer", () => {
+    const base = slideStillHash(REQUEST, 10, "renderer-a");
+
+    expect(base).toMatch(/^[0-9a-f]{64}$/);
+    expect(slideStillHash({ ...REQUEST, sceneId: "other" }, 10, "renderer-a")).toBe(base);
+    expect(slideStillHash(REQUEST, 11, "renderer-a")).not.toBe(base);
+    expect(slideStillHash({ ...REQUEST, props: { title: "Other" } }, 10, "renderer-a")).not.toBe(
+      base,
+    );
+    expect(slideStillHash({ ...REQUEST, width: 1280 }, 10, "renderer-a")).not.toBe(base);
+    expect(slideStillHash(REQUEST, 10, "renderer-b")).not.toBe(base);
+  });
+});
+
+describe("renderSceneStill", () => {
+  it("renders one frame on a miss and records the still", async () => {
+    const cache = createMemorySlideCache("/cache");
+    const slideRenderer = stillRenderer();
+
+    const outcome = await renderSceneStill(
+      { renderer: slideRenderer, cache },
+      REQUEST,
+      10,
+      "renderer-a",
+    );
+
+    expect(outcome).toMatchObject({ status: "rendered", cached: false });
+    expect(slideRenderer.renderStill).toHaveBeenCalledWith(
+      { ...REQUEST, frame: 10 },
+      { outputDirectory: `/cache/${slideStillHash(REQUEST, 10, "renderer-a")}` },
+    );
+    expect(await cache.readStill(slideStillHash(REQUEST, 10, "renderer-a"))).toEqual(
+      STILL_MANIFEST,
+    );
+  });
+
+  it("uses the cache on a hit", async () => {
+    const cache = createMemorySlideCache("/cache");
+    const hash = slideStillHash(REQUEST, 10, "renderer-a");
+    await cache.writeStill(hash, STILL_MANIFEST);
+    const slideRenderer = stillRenderer();
+
+    const outcome = await renderSceneStill(
+      { renderer: slideRenderer, cache },
+      REQUEST,
+      10,
+      "renderer-a",
+    );
+
+    expect(outcome).toMatchObject({ status: "rendered", cached: true });
+    expect(slideRenderer.renderStill).not.toHaveBeenCalled();
+  });
+
+  it("rejects a frame outside the scene", async () => {
+    const cache = createMemorySlideCache("/cache");
+    const slideRenderer = stillRenderer();
+
+    await expect(
+      renderSceneStill({ renderer: slideRenderer, cache }, REQUEST, -1, "renderer-a"),
+    ).rejects.toMatchObject({ code: "invalid-frame" });
+    await expect(
+      renderSceneStill({ renderer: slideRenderer, cache }, REQUEST, 90, "renderer-a"),
+    ).rejects.toMatchObject({ code: "invalid-frame" });
+  });
+
+  it("returns a placeholder when the renderer has no still support", async () => {
+    const outcome = await renderSceneStill(
+      { renderer: renderer(), cache: createMemorySlideCache("/cache") },
+      REQUEST,
+      0,
+      "renderer-a",
+    );
+
+    expect(outcome).toMatchObject({ status: "placeholder" });
+  });
+
+  it("rejects a still file that escapes the cache directory", async () => {
+    const outcome = await renderSceneStill(
+      {
+        renderer: stillRenderer(async () => ({ ...STILL_MANIFEST, file: "../still.png" })),
+        cache: createMemorySlideCache("/cache"),
+      },
+      REQUEST,
+      10,
+      "renderer-a",
+    );
+
+    expect(outcome).toMatchObject({ status: "placeholder" });
+  });
+
+  it("re-renders when a cached still manifest is invalid", async () => {
+    const cache = createMemorySlideCache("/cache");
+    const hash = slideStillHash(REQUEST, 10, "renderer-a");
+    await cache.writeStill(hash, { ...STILL_MANIFEST, file: "../still.png" });
+    const slideRenderer = stillRenderer();
+
+    const outcome = await renderSceneStill(
+      { renderer: slideRenderer, cache },
+      REQUEST,
+      10,
+      "renderer-a",
+    );
+
+    expect(outcome).toMatchObject({ status: "rendered", cached: false });
+    expect(slideRenderer.renderStill).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reuse a still across renderer identities", async () => {
+    const cache = createMemorySlideCache("/cache");
+    const slideRenderer = stillRenderer();
+
+    await renderSceneStill({ renderer: slideRenderer, cache }, REQUEST, 10, "renderer-a");
+    const second = await renderSceneStill(
+      { renderer: slideRenderer, cache },
+      REQUEST,
+      10,
+      "renderer-b",
+    );
+
+    expect(second).toMatchObject({ status: "rendered", cached: false });
+    expect(slideRenderer.renderStill).toHaveBeenCalledTimes(2);
   });
 });
 

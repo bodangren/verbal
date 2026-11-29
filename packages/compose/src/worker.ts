@@ -5,6 +5,8 @@ import {
   type SlideRenderOptions,
   type SlideRenderRequest,
   type SlideRenderer,
+  type SlideStillManifest,
+  type SlideStillRequest,
 } from "./types";
 
 /** Runs a process with JSON on stdin and captures stdout/stderr. */
@@ -53,9 +55,7 @@ export const nodeProcessRunner: ProcessRunner = (file, args, options) =>
         return;
       }
 
-      reject(
-        new Error(`renderer exited with code ${String(code)}: ${stderr.trim()}`),
-      );
+      reject(new Error(`renderer exited with code ${String(code)}: ${stderr.trim()}`));
     });
 
     child.stdin.end(options.input);
@@ -112,6 +112,93 @@ function parseManifest(raw: string): SlideManifest {
   return { frames, fps, width, height, hasAlpha: record.hasAlpha === true, pattern };
 }
 
+function parseStillManifest(raw: string, request: SlideStillRequest): SlideStillManifest {
+  let value: unknown;
+
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new SlideError("invalid-manifest", "renderer returned invalid JSON");
+  }
+
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new SlideError("invalid-manifest", "renderer returned a non-object manifest");
+  }
+
+  const record = value as Record<string, unknown>;
+  const frame = numberField(record.frame);
+  const fps = numberField(record.fps);
+  const width = numberField(record.width);
+  const height = numberField(record.height);
+  const file = record.file;
+
+  if (frame === null || !Number.isInteger(frame) || frame !== request.frame) {
+    throw new SlideError("invalid-manifest", "still manifest has an invalid frame");
+  }
+  if (fps === null || fps !== request.fps) {
+    throw new SlideError("invalid-manifest", "still manifest has an invalid frame rate");
+  }
+  if (width === null || height === null || width !== request.width || height !== request.height) {
+    throw new SlideError("invalid-manifest", "still manifest has invalid dimensions");
+  }
+  if (
+    typeof file !== "string" ||
+    file === "" ||
+    file === "." ||
+    file === ".." ||
+    file.includes("/") ||
+    file.includes("\\")
+  ) {
+    throw new SlideError("invalid-manifest", "still manifest has an invalid file name");
+  }
+
+  return { frame, fps, width, height, hasAlpha: record.hasAlpha === true, file };
+}
+
+async function runProcess(
+  config: ProcessRendererConfig,
+  payload: unknown,
+  options: SlideRenderOptions,
+  timeoutMs: number,
+): Promise<string> {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onAbort = () => {
+    controller.abort();
+  };
+
+  if (options.signal?.aborted === true) {
+    controller.abort();
+  } else {
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+  }
+
+  try {
+    const { stdout } = await config.run(config.command, config.args ?? [], {
+      input: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return stdout;
+  } catch (error) {
+    if (timedOut) {
+      throw new SlideError("timeout", `slide render timed out after ${timeoutMs}ms`);
+    }
+    if (options.signal?.aborted === true) {
+      throw new SlideError("cancelled", "slide render cancelled");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
  * Renderer backed by a child process.
  *
@@ -122,42 +209,16 @@ export function createProcessRenderer(config: ProcessRendererConfig): SlideRende
   const timeoutMs = config.timeoutMs ?? 120_000;
 
   return {
-    async render(
-      request: SlideRenderRequest,
-      options: SlideRenderOptions,
-    ): Promise<SlideManifest> {
-      const controller = new AbortController();
-      let timedOut = false;
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, timeoutMs);
-
-      const onAbort = () => {
-        controller.abort();
-      };
-
-      if (options.signal?.aborted === true) {
-        controller.abort();
-      } else {
-        options.signal?.addEventListener("abort", onAbort, { once: true });
-      }
-
+    async render(request: SlideRenderRequest, options: SlideRenderOptions): Promise<SlideManifest> {
       try {
-        const { stdout } = await config.run(config.command, config.args ?? [], {
-          input: JSON.stringify({ ...request, outputDirectory: options.outputDirectory }),
-          signal: controller.signal,
-        });
-
+        const stdout = await runProcess(
+          config,
+          { ...request, outputDirectory: options.outputDirectory },
+          options,
+          timeoutMs,
+        );
         return parseManifest(stdout);
       } catch (error) {
-        if (timedOut) {
-          throw new SlideError("timeout", `slide render timed out after ${timeoutMs}ms`);
-        }
-        if (options.signal?.aborted === true) {
-          throw new SlideError("cancelled", "slide render cancelled");
-        }
         if (error instanceof SlideError) {
           throw error;
         }
@@ -165,9 +226,29 @@ export function createProcessRenderer(config: ProcessRendererConfig): SlideRende
           "render-failed",
           error instanceof Error ? error.message : String(error),
         );
-      } finally {
-        clearTimeout(timer);
-        options.signal?.removeEventListener("abort", onAbort);
+      }
+    },
+
+    async renderStill(
+      request: SlideStillRequest,
+      options: SlideRenderOptions,
+    ): Promise<SlideStillManifest> {
+      try {
+        const stdout = await runProcess(
+          config,
+          { ...request, outputDirectory: options.outputDirectory, mode: "still" },
+          options,
+          timeoutMs,
+        );
+        return parseStillManifest(stdout, request);
+      } catch (error) {
+        if (error instanceof SlideError) {
+          throw error;
+        }
+        throw new SlideError(
+          "render-failed",
+          error instanceof Error ? error.message : String(error),
+        );
       }
     },
   };

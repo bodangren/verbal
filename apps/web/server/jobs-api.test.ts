@@ -25,6 +25,15 @@ describe("job API", () => {
     expect(response.body).toMatchObject({ kind: "export", status: "queued" });
   });
 
+  it("creates a look job", async () => {
+    const { api } = await makeApi();
+
+    const response = await api.create({ kind: "look" });
+
+    expect(response.status).toBe(201);
+    expect(response.body).toMatchObject({ kind: "look", status: "queued" });
+  });
+
   it("rejects an unknown kind", async () => {
     const { api } = await makeApi();
 

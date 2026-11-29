@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { FileSystem } from "@verbal/core";
 import { createFileSlideCache, createMemorySlideCache } from "./cache";
-import type { SlideManifest } from "./types";
+import type { SlideManifest, SlideStillManifest } from "./types";
 
 const MANIFEST: SlideManifest = {
   frames: 30,
@@ -10,6 +10,15 @@ const MANIFEST: SlideManifest = {
   height: 360,
   hasAlpha: true,
   pattern: "frame-%04d.png",
+};
+
+const STILL: SlideStillManifest = {
+  frame: 3,
+  fps: 30,
+  width: 640,
+  height: 360,
+  hasAlpha: true,
+  file: "still.png",
 };
 
 class FakeFileSystem implements FileSystem {
@@ -64,6 +73,15 @@ describe("createMemorySlideCache", () => {
   it("derives its directory from the root and hash", () => {
     expect(createMemorySlideCache("/cache").directory("abc")).toBe("/cache/abc");
   });
+
+  it("stores still manifests separately", async () => {
+    const cache = createMemorySlideCache("/cache");
+
+    expect(await cache.readStill("abc")).toBeNull();
+    await cache.writeStill("abc", STILL);
+
+    expect(await cache.readStill("abc")).toEqual(STILL);
+  });
 });
 
 describe("createFileSlideCache", () => {
@@ -94,5 +112,24 @@ describe("createFileSlideCache", () => {
     const cache = createFileSlideCache(fs, "/cache");
 
     expect(await cache.readManifest("abc")).toBeNull();
+  });
+
+  it("writes a still manifest under the hash directory", async () => {
+    const fs = new FakeFileSystem();
+    const cache = createFileSlideCache(fs, "/cache");
+
+    await cache.writeStill("abc", STILL);
+
+    expect(fs.files.get("/cache/abc/still.json")).toBeDefined();
+    expect(await cache.readStill("abc")).toEqual(STILL);
+  });
+
+  it("reports a miss and rejects a corrupt still manifest", async () => {
+    const fs = new FakeFileSystem();
+    fs.files.set("/cache/abc/still.json", "{not json");
+    const cache = createFileSlideCache(fs, "/cache");
+
+    expect(await cache.readStill("missing")).toBeNull();
+    expect(await cache.readStill("abc")).toBeNull();
   });
 });
