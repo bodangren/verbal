@@ -155,7 +155,9 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
     - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (pipeline, store, Typhoon fix); Opus acceptance (Studio side).
     - [x] Sol round 1: REJECT (planner, draft transaction, schema 4, Typhoon fix pass; lifecycle defects A01 failed takes missing from the list, A02/A05 split commits, A03 normalize commits before publish, A04 concurrent retries, A06 stale failures; A07–A12 Medium; A13 Low). Fixes: deepseek flash (A01–A12), claude haiku (A13).
     - [x] Opus round 1: REJECT (U01 Blocker: the old project's draft can open in a new project's Edit; U02–U08 Major: hidden announcements, hidden failure, no Retry pending state, wrong step word, no "Edit manually" after a registered source, detection dead end, take row at 360 px; U09–U15 Minor). Fixes: opencode-go hy4 flash free (UI); server parts stay with deepseek.
-    - [~] Fixes (deepseek flash, claude haiku, hy4 flash free), then the gate and round 2.
+    - [x] Sol fixes A01–A12 (deepseek flash) `8acba43`: take list = database takes ∪ manifest; `recordTranscription` and `recordSkippedTake` in one transaction; normalize publishes and verifies the media before its step; `startDraft` keeps one running draft per take and upload; `failTake` checks the upload generation; stored `auto` language for the first draft; `script` and `unknown` codes; "The take needs no cuts."; stronger real-engine assertions; NFR1 timer from upload storage (Thai 6.4–6.8 s, English 25.4–26.7 s); retry route accepts only `retry` and `open`. Evidence: Red 14 failed; 131 targeted, 2,300 unit pass outside the UI worker's files; real draft and NFR1 pass.
+    - [x] Sol A13 (claude haiku) `5982d77`: Typhoon window edges stay open; 186 tests; real Typhoon test unchanged (81–82 words).
+    - [~] Opus fixes (hy4 flash free), then the gate and round 2. Risk: English NFR1 has about 3 s of headroom.
 
 ## Phase S5: Review cards for judgment calls
 _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
