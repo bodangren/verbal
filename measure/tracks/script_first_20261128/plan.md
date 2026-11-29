@@ -171,10 +171,11 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
 ## Phase S5: Review cards for judgment calls
 _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
 
-- [~] Task: The `swap` operation
+- [x] Task: The `swap` operation `d641c33`
+    Evidence: deepseek flash; `swap { restore, cut, card? }` and `cut { card? }`: one validation against one state, one normalization, history-based Undo/Redo; a carded Swap or Cut deletes the card's Keep row in the same transaction (rollback test); labels "Swap beat N" / "Cut beat N"; Red 17 failed and 12 type errors; 2,041 tests, tsc and eslint exit 0.
     - [ ] Files: `packages/sequence/src/types.ts`, `apply.ts`, `history.ts`, `validate.ts` and their tests; `apps/web/server/sequence-api.ts`, `apps/web/server/sequence-api.test.ts`, `apps/web/hooks/use-sequence.ts` and its test (if its operation contract changes), `apps/web/lib/api-client.ts` and its test.
     - [ ] Restore targets are the alternative's kept extent without its pause ranges; cut targets are the beat's kept material; both against one input state; one validation before any change; one normalization; the card identity in the payload; the Keep row deleted in the same transaction. Tests: neighbouring clips, partial removed ranges, invalid targets, exact restoration by Undo and Redo.
-- [ ] Task: Cards derived from the take and the sequence
+- [~] Task: Cards derived from the take and the sequence
     - [ ] Files: `packages/takes/src/cards.ts` (new), `packages/takes/src/cards.test.ts` (new), `packages/takes/src/index.ts`, the card route and decision rows in `apps/web/server/sequence-api.ts` and its test, `packages/core/src/project-db.ts` and its test.
     - [ ] Test Keep → manual edit → Swap → Undo → Redo. Stable identity; all reasons; Keep rows with the ranges fingerprint; Swap and Cut through the effective history; Undo reopens; a manual edit invalidates Keep; a skipped beat without recorded material offers Keep only, and a skipped beat with speech (no kept span after clamping) offers Swap or Cut; derived from the draft transcript version.
 - [ ] Task: The card list in the Edit view
