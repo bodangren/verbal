@@ -394,10 +394,19 @@ describe("project.db version 3 migration", () => {
     const takesFile = path.join(root, "takes.json");
     const legacyJson = `${JSON.stringify([{ id: "take-1", durationSeconds: 12 }], null, 2)}\n`;
     writeFileSync(takesFile, legacyJson);
-    const mediaFile = path.join(root, "assets", "takes", "take-1.webm");
+
+    const mediaFile = path.join(root, "takes", "take-1.mp4");
     const mediaBytes = Buffer.from("legacy take media");
     mkdirSync(path.dirname(mediaFile), { recursive: true });
     writeFileSync(mediaFile, mediaBytes);
+
+    const transcriptFile = path.join(root, "takes", "take-1.transcript.json");
+    const legacyTranscript = `${JSON.stringify(
+      { words: [{ text: "hello", start: 0.5, end: 1 }] },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(transcriptFile, legacyTranscript);
 
     ProjectDb.open(root).close();
 
@@ -405,6 +414,8 @@ describe("project.db version 3 migration", () => {
     expect(readFileSync(takesFile, "utf8")).toBe(legacyJson);
     expect(existsSync(mediaFile)).toBe(true);
     expect(readFileSync(mediaFile).equals(mediaBytes)).toBe(true);
+    expect(existsSync(transcriptFile)).toBe(true);
+    expect(readFileSync(transcriptFile, "utf8")).toBe(legacyTranscript);
     expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM takes"))).toBe(0);
   });
 });

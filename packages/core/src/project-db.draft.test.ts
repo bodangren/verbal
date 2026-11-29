@@ -1,9 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { EditOperation, SequenceState } from "@verbal/sequence";
-import { ProjectDb, type NewSource } from "./project-db";
+import { PROJECT_DB_FILE, ProjectDb, type NewSource } from "./project-db";
 
 const roots: string[] = [];
 const now = () => new Date("2026-11-28T09:00:00.000Z");
@@ -53,20 +54,220 @@ function cut(id: string, inSeconds: number, outSeconds: number) {
   };
 }
 
+function otherSourceInput(): NewSource {
+  return { ...sourceInput, contentHash: "b".repeat(64), path: `assets/sources/${"b".repeat(64)}.mp4` };
+}
+
+function rawDb(root: string): DatabaseSync {
+  return new DatabaseSync(path.join(root, PROJECT_DB_FILE));
+}
+
+function operationCount(root: string, sequenceId: string): number {
+  const db = rawDb(root);
+  try {
+    const row = db
+      .prepare("SELECT COUNT(*) AS total FROM operations WHERE sequence_id = ?")
+      .get(sequenceId);
+    return Number(row?.["total"] ?? 0);
+  } finally {
+    db.close();
+  }
+}
+
+type StoredOperation = {
+  seq: number;
+  revision: number;
+  opId: string;
+  kind: string;
+  label: string | null;
+  targetSeq: number | null;
+};
+
+function readOperations(root: string): StoredOperation[] {
+  const db = rawDb(root);
+  try {
+    return db
+      .prepare("SELECT seq, revision, op_id, kind, label, target_seq FROM operations ORDER BY seq")
+      .all()
+      .map((row) => ({
+        seq: Number(row["seq"]),
+        revision: Number(row["revision"]),
+        opId: String(row["op_id"]),
+        kind: String(row["kind"]),
+        label: row["label"] === null ? null : String(row["label"]),
+        targetSeq: row["target_seq"] === null ? null : Number(row["target_seq"]),
+      }));
+  } finally {
+    db.close();
+  }
+}
+
 describe("ProjectDb.applyDraft", () => {
   it("commits both steps atomically and undoes them in reverse order", () => {
-    const { db, sequenceId } = setup();
+    const { db, root, sequenceId } = setup();
     try {
+      const clip = `${sequenceId}:c0`;
+      const initial = [{ kind: "clip", id: clip, inSeconds: 0, outSeconds: 10 }];
+      const afterAttempts = [
+        { kind: "clip", id: clip, inSeconds: 0, outSeconds: 2 },
+        { kind: "removed", id: "draft:take-draft:attempts:1", inSeconds: 2, outSeconds: 3 },
+        { kind: "clip", id: "draft:take-draft:attempts:2", inSeconds: 3, outSeconds: 10 },
+      ];
+      const afterPauses = [
+        { kind: "clip", id: clip, inSeconds: 0, outSeconds: 2 },
+        { kind: "removed", id: "draft:take-draft:attempts:1", inSeconds: 2, outSeconds: 3 },
+        { kind: "clip", id: "draft:take-draft:attempts:2", inSeconds: 3, outSeconds: 6 },
+        { kind: "removed", id: "draft:take-draft:pauses:1", inSeconds: 6, outSeconds: 7 },
+        { kind: "clip", id: "draft:take-draft:pauses:2", inSeconds: 7, outSeconds: 10 },
+      ];
+
       const outcome = db.applyDraft({
         takeId: "take-draft", sequenceId, expectedRevision: 0, transcriptVersion: 1,
         steps: [cut("draft:take-draft:attempts", 2, 3), cut("draft:take-draft:pauses", 6, 7)],
       });
       expect(outcome).toMatchObject({ status: 200, firstRevision: 1, lastRevision: 2 });
       expect(db.take("take-draft")).toMatchObject({ draftStep: "drafted", draftFirstRevision: 1, draftLastRevision: 2 });
-      expect(db.applyOperation({ opId: "undo-pause", sequenceId, expectedRevision: 2, op: { kind: "undo" } }, null)).toMatchObject({ status: 200, view: { revision: 3 } });
-      expect(db.applyOperation({ opId: "undo-attempt", sequenceId, expectedRevision: 3, op: { kind: "undo" } }, null)).toMatchObject({ status: 200, view: { revision: 4 } });
+      expect(db.view().items).toEqual(afterPauses);
+      expect(db.view().revision).toBe(2);
+
+      const undoPause = db.applyOperation({ opId: "undo-pause", sequenceId, expectedRevision: 2, op: { kind: "undo" } }, null);
+      expect(undoPause).toMatchObject({
+        status: 200,
+        view: {
+          revision: 3,
+          items: afterAttempts,
+          undo: { label: "draft:take-draft:attempts" },
+          redo: { label: "draft:take-draft:pauses" },
+        },
+      });
+
+      const undoAttempt = db.applyOperation({ opId: "undo-attempt", sequenceId, expectedRevision: 3, op: { kind: "undo" } }, null);
+      expect(undoAttempt).toMatchObject({
+        status: 200,
+        view: {
+          revision: 4,
+          items: initial,
+          undo: null,
+          redo: { label: "draft:take-draft:attempts" },
+        },
+      });
+
+      const redoAttempt = db.applyOperation({ opId: "redo-attempt", sequenceId, expectedRevision: 4, op: { kind: "redo" } }, null);
+      expect(redoAttempt).toMatchObject({
+        status: 200,
+        view: {
+          revision: 5,
+          items: afterAttempts,
+          undo: { label: "draft:take-draft:attempts" },
+          redo: { label: "draft:take-draft:pauses" },
+        },
+      });
+
+      const redoPause = db.applyOperation({ opId: "redo-pause", sequenceId, expectedRevision: 5, op: { kind: "redo" } }, null);
+      expect(redoPause).toMatchObject({
+        status: 200,
+        view: { revision: 6, items: afterPauses, redo: null },
+      });
+
+      expect(readOperations(root)).toEqual([
+        { seq: 1, revision: 1, opId: "draft:take-draft:attempts", kind: "cut", label: "draft:take-draft:attempts", targetSeq: null },
+        { seq: 2, revision: 2, opId: "draft:take-draft:pauses", kind: "cut", label: "draft:take-draft:pauses", targetSeq: null },
+        { seq: 3, revision: 3, opId: "undo-pause", kind: "undo", label: null, targetSeq: 2 },
+        { seq: 4, revision: 4, opId: "undo-attempt", kind: "undo", label: null, targetSeq: 1 },
+        { seq: 5, revision: 5, opId: "redo-attempt", kind: "redo", label: null, targetSeq: 1 },
+        { seq: 6, revision: 6, opId: "redo-pause", kind: "redo", label: null, targetSeq: 2 },
+      ]);
     } finally { db.close(); }
   });
+
+  it("refuses a replay for a sequence of another source", () => {
+    const { db, sequenceId } = setup();
+    try {
+      db.applyDraft({ takeId: "take-draft", sequenceId, expectedRevision: 0, transcriptVersion: 1, steps: [] });
+      const other = db.addSource(otherSourceInput(), now);
+      const before = db.take("take-draft");
+
+      expect(db.applyDraft({
+        takeId: "take-draft", sequenceId: other.sequenceId, expectedRevision: 0, transcriptVersion: 1, steps: [],
+      })).toMatchObject({ status: 422, code: "draft-refused" });
+      expect(db.take("take-draft")).toEqual(before);
+    } finally { db.close(); }
+  });
+
+  it("refuses an opId that another sequence owns", () => {
+    const { db, root, sequenceId } = setup();
+    try {
+      const other = db.addSource(otherSourceInput(), now);
+      db.applyOperation({
+        opId: "draft:take-draft:pauses",
+        sequenceId: other.sequenceId,
+        expectedRevision: 0,
+        op: {
+          kind: "cut",
+          targets: [{ itemId: `${other.sequenceId}:c0`, inSeconds: 2, outSeconds: 3 }],
+        },
+      }, "manual");
+
+      expect(db.applyDraft({
+        takeId: "take-draft", sequenceId, expectedRevision: 0, transcriptVersion: 1,
+        steps: [cut("draft:take-draft:pauses", 2, 3)],
+      })).toMatchObject({ status: 422, code: "draft-refused" });
+      expect(operationCount(root, sequenceId)).toBe(0);
+
+      expect(db.applyDraft({
+        takeId: "take-draft", sequenceId, expectedRevision: 0, transcriptVersion: 1,
+        steps: [cut("draft:take-draft:attempts", 2, 3), cut("draft:take-draft:pauses", 6, 7)],
+      })).toMatchObject({ status: 422, code: "draft-refused" });
+      expect(operationCount(root, sequenceId)).toBe(0);
+      expect(db.stateAt(sequenceId, 1)).toBeNull();
+      expect(db.take("take-draft")).toMatchObject({
+        draftStep: "transcribed",
+        draftFirstRevision: null,
+        draftLastRevision: null,
+      });
+    } finally { db.close(); }
+  });
+
+  it("refuses a transcript version that is not the take's transcript", () => {
+    const { db, root, sequenceId } = setup();
+    try {
+      const before = db.take("take-draft");
+      expect(db.applyDraft({
+        takeId: "take-draft", sequenceId, expectedRevision: 0, transcriptVersion: 2, steps: [],
+      })).toMatchObject({ status: 422, code: "draft-refused" });
+      expect(db.take("take-draft")).toEqual(before);
+      expect(operationCount(root, sequenceId)).toBe(0);
+
+      expect(db.applyDraft({
+        takeId: "take-draft", sequenceId, expectedRevision: 0, transcriptVersion: 1, steps: [],
+      })).toMatchObject({ status: 200 });
+      const drafted = db.take("take-draft");
+
+      expect(db.applyDraft({
+        takeId: "take-draft", sequenceId, expectedRevision: 0, transcriptVersion: 2, steps: [],
+      })).toMatchObject({ status: 422, code: "draft-refused" });
+      expect(db.take("take-draft")).toEqual(drafted);
+    } finally { db.close(); }
+  });
+
+  it("refuses a transcript version the source does not have", () => {
+    const { db, root, sequenceId } = setup();
+    try {
+      const raw = rawDb(root);
+      try {
+        raw.exec("DELETE FROM transcripts");
+      } finally {
+        raw.close();
+      }
+
+      expect(db.applyDraft({
+        takeId: "take-draft", sequenceId, expectedRevision: 0, transcriptVersion: 1, steps: [],
+      })).toMatchObject({ status: 422, code: "draft-refused" });
+      expect(db.take("take-draft")).toMatchObject({ draftStep: "transcribed", draftTranscriptVersion: 1 });
+      expect(operationCount(root, sequenceId)).toBe(0);
+    } finally { db.close(); }
+  });
+
 
   it("replays a committed request and records a zero-operation draft", () => {
     const { db, sequenceId } = setup();

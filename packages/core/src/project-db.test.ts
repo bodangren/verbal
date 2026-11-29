@@ -991,12 +991,11 @@ describe("ProjectDb takes", () => {
         db.completeStep("take-1", { step: "transcribed", transcriptVersion: transcript.version }),
       ).toMatchObject({ draftStep: "transcribed", draftTranscriptVersion: 1 });
       expect(
-        db.completeStep("take-1", { step: "drafted", firstRevision: 0, lastRevision: 0 }),
-      ).toMatchObject({
-        draftStep: "drafted",
-        draftFirstRevision: 0,
-        draftLastRevision: 0,
-      });
+        errorCode(() =>
+          db.completeStep("take-1", { step: "drafted", firstRevision: 0, lastRevision: 0 }),
+        ),
+      ).toBe("conflict");
+      expect(db.take("take-1")).toMatchObject({ draftStep: "transcribed" });
     } finally {
       db.close();
     }
@@ -1004,7 +1003,7 @@ describe("ProjectDb takes", () => {
     const reopened = ProjectDb.open(root);
     try {
       expect(reopened.take("take-1")).toMatchObject({
-        draftStep: "drafted",
+        draftStep: "transcribed",
         normalizedPath: "cache/take-1.wav",
         draftTranscriptVersion: 1,
       });
@@ -1018,6 +1017,8 @@ describe("ProjectDb takes", () => {
     const { db, source } = pairedProject(root);
     try {
       db.addTake(takeInput(), NOW);
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      db.completeStep("take-1", { step: "registered", sourceId: source.id });
       expect(db.completeStep("take-1", { step: "skipped", sourceId: source.id })).toMatchObject({
         draftStep: "skipped",
         sourceId: source.id,
@@ -1070,16 +1071,59 @@ describe("ProjectDb takes", () => {
           db.completeStep("take-1", { step: "normalized", normalizedPath: "  " }),
         ),
       ).toBe("invalid-document");
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
       expect(
         errorCode(() => db.completeStep("take-1", { step: "registered", sourceId: "src_missing" })),
       ).toBe("not-found");
-      expect(
-        errorCode(() => db.completeStep("take-1", { step: "transcribed", transcriptVersion: 1 })),
-      ).toBe("conflict");
+      expect(db.take("take-1")).toMatchObject({ draftStep: "normalized", sourceId: null });
       db.completeStep("take-1", { step: "registered", sourceId: source.id });
       expect(
         errorCode(() => db.completeStep("take-1", { step: "transcribed", transcriptVersion: 1 })),
       ).toBe("not-found");
+      expect(db.take("take-1")).toMatchObject({ draftStep: "registered", draftTranscriptVersion: null });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses the drafted step, a jump and a repeated step", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+
+      expect(
+        errorCode(() =>
+          db.completeStep("take-1", { step: "drafted", firstRevision: 0, lastRevision: 0 }),
+        ),
+      ).toBe("conflict");
+      expect(
+        errorCode(() => db.completeStep("take-1", { step: "registered", sourceId: source.id })),
+      ).toBe("conflict");
+      expect(
+        errorCode(() => db.completeStep("take-1", { step: "transcribed", transcriptVersion: 1 })),
+      ).toBe("conflict");
+      expect(
+        errorCode(() => db.completeStep("take-1", { step: "skipped", sourceId: source.id })),
+      ).toBe("conflict");
+      expect(db.take("take-1")).toMatchObject({ draftStep: "uploaded", sourceId: null });
+
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      expect(
+        errorCode(() =>
+          db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" }),
+        ),
+      ).toBe("conflict");
+      expect(
+        errorCode(() => db.completeStep("take-1", { step: "transcribed", transcriptVersion: 1 })),
+      ).toBe("conflict");
+      expect(
+        errorCode(() => db.completeStep("take-1", { step: "skipped", sourceId: source.id })),
+      ).toBe("conflict");
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "normalized",
+        normalizedPath: "cache/take-1.wav",
+      });
     } finally {
       db.close();
     }

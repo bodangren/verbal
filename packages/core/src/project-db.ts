@@ -405,14 +405,14 @@ const DRAFT_STEPS: readonly DraftStep[] = [
   "skipped",
 ];
 
-/** The order of the draft steps. A take never goes back to an earlier step. */
-const STEP_RANK: Readonly<Record<DraftStep, number>> = {
-  uploaded: 0,
-  normalized: 1,
-  registered: 2,
-  transcribed: 3,
-  drafted: 4,
-  skipped: 5,
+/** The one step that may come before a step (spec "Step commits"). */
+const STEP_BEFORE: Readonly<
+  Record<Exclude<DraftStep, "uploaded" | "drafted">, DraftStep>
+> = {
+  normalized: "uploaded",
+  registered: "normalized",
+  transcribed: "registered",
+  skipped: "registered",
 };
 
 /** True for a stored or caller language. */
@@ -1098,8 +1098,15 @@ export class ProjectDb {
       if (!take) {
         throw new ProjectError("not-found", `no take ${id}`);
       }
-      if (STEP_RANK[plan.step] < STEP_RANK[take.draftStep]) {
-        throw new ProjectError("conflict", `the take is already at the ${take.draftStep} step`);
+      if (plan.step === "drafted") {
+        throw new ProjectError("conflict", "the drafted step comes only from applyDraft");
+      }
+      const required = STEP_BEFORE[plan.step];
+      if (take.draftStep !== required) {
+        throw new ProjectError(
+          "conflict",
+          `the ${plan.step} step needs the ${required} step`,
+        );
       }
 
       switch (plan.step) {
@@ -1134,13 +1141,6 @@ export class ProjectDb {
           ).run(plan.step, plan.transcriptVersion, id);
           break;
         }
-        case "drafted":
-          this.statement(
-            `UPDATE takes
-             SET draft_step = ?, draft_error = NULL, draft_first_revision = ?, draft_last_revision = ?
-             WHERE id = ?`,
-          ).run(plan.step, plan.firstRevision, plan.lastRevision, id);
-          break;
         case "skipped":
           if (plan.sourceId === undefined) {
             this.statement(
@@ -1455,6 +1455,45 @@ export class ProjectDb {
         this.db.exec("COMMIT");
         return { status: 422, code: "draft-refused", message: "A draft can contain at most two steps." };
       }
+      if (take.draftStep !== "transcribed" && take.draftStep !== "drafted") {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "The take is not ready for drafting." };
+      }
+      if (
+        take.draftTranscriptVersion === null ||
+        input.transcriptVersion !== take.draftTranscriptVersion
+      ) {
+        this.db.exec("COMMIT");
+        return {
+          status: 422,
+          code: "draft-refused",
+          message: "The transcript version is not the take's draft transcript.",
+        };
+      }
+      if (take.sourceId === null) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "The take has no source." };
+      }
+      const transcript = this.statement(
+        "SELECT id FROM transcripts WHERE source_id = ? AND version = ?",
+      ).get(take.sourceId, input.transcriptVersion);
+      if (!transcript) {
+        this.db.exec("COMMIT");
+        return {
+          status: 422,
+          code: "draft-refused",
+          message: "The take's transcript version is missing.",
+        };
+      }
+      const sequence = this.sequence(input.sequenceId);
+      if (!sequence) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "The sequence does not exist." };
+      }
+      if (sequence.source_id !== take.sourceId) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "The sequence does not belong to this take." };
+      }
       if (take.draftStep === "drafted") {
         this.db.exec("COMMIT");
         return {
@@ -1464,47 +1503,55 @@ export class ProjectDb {
           replayed: true,
         };
       }
-      if (take.draftStep !== "transcribed") {
-        this.db.exec("COMMIT");
-        return { status: 422, code: "draft-refused", message: "The take is not ready for drafting." };
-      }
-      const sequence = this.sequence(input.sequenceId);
-      if (!sequence) {
-        this.db.exec("COMMIT");
-        return { status: 422, code: "draft-refused", message: "The sequence does not exist." };
-      }
       if (sequence.revision !== 0) {
         this.db.exec("COMMIT");
         return { status: 422, code: "draft-refused", message: "The source has edits, so the draft was not applied." };
       }
       let state = parseState(sequence.state_json);
       const first = input.steps[0]?.(state) ?? null;
-      if (first && this.statement("SELECT revision FROM operations WHERE op_id = ?").get(first.opId)) {
-        this.db.exec("COMMIT");
-        return {
-          status: 200,
-          firstRevision: take.draftFirstRevision ?? 0,
-          lastRevision: take.draftLastRevision ?? sequence.revision,
-          replayed: true,
-        };
+      if (first) {
+        const known = this.statement(
+          "SELECT sequence_id, revision FROM operations WHERE op_id = ?",
+        ).get(first.opId);
+        if (known) {
+          if (readText(known, "sequence_id") !== sequence.id) {
+            this.db.exec("COMMIT");
+            return {
+              status: 422,
+              code: "draft-refused",
+              message: "The operation id belongs to another sequence.",
+            };
+          }
+          this.db.exec("COMMIT");
+          return {
+            status: 200,
+            firstRevision: take.draftFirstRevision ?? 0,
+            lastRevision: take.draftLastRevision ?? sequence.revision,
+            replayed: true,
+          };
+        }
       }
       if (sequence.revision !== input.expectedRevision) {
         this.db.exec("COMMIT");
         return { status: 409, code: "stale-revision", revision: sequence.revision };
-      }
-      const source = this.source(sequence.source_id);
-      if (!source) throw new Error(`sequence ${sequence.id} has no source`);
-      if (take.sourceId !== source.id) {
-        this.db.exec("COMMIT");
-        return { status: 422, code: "draft-refused", message: "The sequence does not belong to this take." };
       }
       let revision = sequence.revision;
       let firstRevision: number | null = null;
       for (const [index, build] of input.steps.entries()) {
         const step = index === 0 ? first : build(state);
         if (!step) continue;
-        const known = this.statement("SELECT revision FROM operations WHERE op_id = ?").get(step.opId);
+        const known = this.statement(
+          "SELECT sequence_id, revision FROM operations WHERE op_id = ?",
+        ).get(step.opId);
         if (known) {
+          if (readText(known, "sequence_id") !== sequence.id) {
+            this.db.exec("ROLLBACK");
+            return {
+              status: 422,
+              code: "draft-refused",
+              message: "The operation id belongs to another sequence.",
+            };
+          }
           const saved = this.statement("SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?").get(sequence.id, readNumber(known, "revision"));
           if (saved) state = parseState(readText(saved, "state_json"));
           revision = Math.max(revision, readNumber(known, "revision"));
