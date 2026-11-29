@@ -123,6 +123,44 @@ describe("computeSceneSlices", () => {
     expect(split[1]?.items).toEqual([{ kind: "video", startSeconds: 2.1, endSeconds: 3 }]);
   });
 
+  it("starts the first frame slice at zero across a leading gap", () => {
+    const state = stateWith([
+      { kind: "gap", id: "g0", seconds: 0.5 },
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 3 },
+    ]);
+
+    const split = scenes(
+      state,
+      [
+        { id: "a", startWordId: "w1", endWordId: "w1" },
+        { id: "b", startWordId: "w2", endWordId: "w2" },
+      ],
+      WORDS,
+      30,
+    );
+
+    expect(split[0]?.startUs).toBe(0);
+    expect(split[0]?.items[0]).toEqual({ kind: "silence", durationSeconds: 0.5 });
+    expect(split[1]?.startUs).toBeGreaterThan(0);
+  });
+
+  it("starts the first frame slice at zero when words play before its anchor", () => {
+    const state = stateWith(ONE_CLIP);
+
+    const split = scenes(
+      state,
+      [
+        { id: "a", startWordId: "w1", endWordId: "w1" },
+        { id: "b", startWordId: "w2", endWordId: "w2" },
+      ],
+      WORDS,
+      30,
+    );
+
+    expect(split[0]?.startUs).toBe(0);
+    expect(split[0]?.items[0]).toEqual({ kind: "video", startSeconds: 0, endSeconds: 2.1 });
+  });
+
   it("keeps a clip without anchor words with the scene before it", () => {
     const words: SourceWord[] = [
       { id: "w0", text: "one", start: 0.1, end: 0.9 },

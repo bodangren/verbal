@@ -295,6 +295,41 @@ describe("resolve selectors", () => {
     });
   });
 
+  it("resolves a word before the first anchor across a leading gap and round-trips its time link", async () => {
+    const scenes: Scene[] = [
+      {
+        id: "s1",
+        anchor: { startWordId: "w1", endWordId: "w1" },
+        visual: "talk",
+        layer: "full-frame",
+      },
+      {
+        id: "s2",
+        anchor: { startWordId: "w2", endWordId: "w2" },
+        visual: "talk",
+        layer: "full-frame",
+      },
+    ];
+    const project = makeProject(scenes);
+    insertGap(project, 1);
+
+    const wordResult = await api.get({ root: project.root, word: "w0" });
+    const wordBody = wordResult.body as ResolveSceneResponse;
+
+    expect(wordResult.status).toBe(200);
+    expect(wordBody).toMatchObject({ sceneId: "s1", sceneIndex: 0 });
+    expect(wordBody.wordIds).toContain("w0");
+    expect(wordBody.t).toBeGreaterThanOrEqual(3);
+    expect(wordBody.t).toBeLessThan(4);
+
+    const timeResult = await api.get({ root: project.root, t: String(wordBody.t) });
+    const timeBody = timeResult.body as ResolveSceneResponse;
+
+    expect(timeResult.status).toBe(200);
+    expect(timeBody).toMatchObject({ sceneId: "s1", sceneIndex: 0 });
+    expect(parseLink(timeBody.link).target).toEqual({ kind: "time", seconds: wordBody.t });
+  });
+
   it("keeps a word inside its own scene at a fractional frame boundary", async () => {
     const words: SourceWord[] = [
       { id: "w0", text: "one", start: 0, end: 0.2 },

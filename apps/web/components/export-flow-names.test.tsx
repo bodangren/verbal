@@ -81,7 +81,7 @@ function job(overrides: Record<string, unknown> = {}) {
 describe("Export flow names and busy state", () => {
   let current: Record<string, unknown>;
   let exportReply: Response | Promise<Response> | null;
-  let saveStoryboardReply: Response | null;
+  let saveStoryboardReply: Response | Promise<Response> | null;
 
   beforeEach(() => {
     cleanup();
@@ -380,6 +380,50 @@ describe("Export flow names and busy state", () => {
       { timeout: 3000 },
     );
     expect(screen.getAllByRole("status")).toHaveLength(1);
+  });
+
+  it("keeps a newer draft and sends it with the version from the completed save", async () => {
+    await openExport();
+    fireEvent.click(screen.getByText("Advanced: Storyboard Document"));
+    const editor = screen.getByLabelText("Storyboard JSON") as HTMLTextAreaElement;
+    const draft = JSON.stringify({ schemaVersion: 1, scenes: [] }, null, 2);
+
+    const putCalls = () =>
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(
+          ([input, init]) =>
+            String(input) === "/api/storyboard" &&
+            (init as RequestInit | undefined)?.method === "PUT",
+        );
+    let release!: (response: Response) => void;
+    saveStoryboardReply = new Promise((resolve) => {
+      release = resolve;
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save Storyboard" }));
+    await waitFor(() => expect(putCalls()).toHaveLength(1));
+
+    fireEvent.change(editor, { target: { value: draft } });
+    release(reply({ document: storyboard(), version: "e".repeat(64) }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Storyboard saved"),
+    );
+    expect(editor.value).toBe(draft);
+
+    saveStoryboardReply = reply({
+      document: { schemaVersion: 1, scenes: [] },
+      version: "f".repeat(64),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Storyboard" }));
+    await waitFor(() => expect(putCalls()).toHaveLength(2));
+
+    const body = JSON.parse(
+      String((putCalls()[1]?.[1] as RequestInit | undefined)?.body),
+    ) as { expectedVersion: string; document: unknown };
+    expect(body.expectedVersion).toBe("e".repeat(64));
+    expect(body.document).toEqual({ schemaVersion: 1, scenes: [] });
   });
 
   it("keeps the draft and offers a reload after a stale storyboard save", async () => {

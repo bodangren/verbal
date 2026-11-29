@@ -235,13 +235,16 @@ export function DeliverWorkspace({
       throw new Error("The storyboard is still loading. Try again in a moment.");
     }
     const targetRoot = root;
+    const sentText = storyboardText;
 
     try {
       const saved = await saveStoryboardApi(targetRoot, document, storyboardVersion);
       if (isStaleRoot(targetRoot)) {
         return false;
       }
-      setStoryboardText(JSON.stringify(saved.document, null, 2));
+      setStoryboardText((current) =>
+        current === sentText ? JSON.stringify(saved.document, null, 2) : current,
+      );
       setStoryboardVersion(saved.version);
       setConflict(null);
       setMessage(successMessage);

@@ -290,7 +290,12 @@ export function computeSceneSlices(input: SceneSlicesInput): SceneSlice[] {
     const frame =
       index === 0 ? 0 : Math.max(previousFrame, Math.round((scene.startUs * fps) / MICROSECONDS));
     previousFrame = frame;
-    return { id: scene.id, startUs: scene.startUs, startFrame: frame, endFrame: 0 };
+    return {
+      id: scene.id,
+      startUs: index === 0 ? 0 : scene.startUs,
+      startFrame: frame,
+      endFrame: 0,
+    };
   });
   bounds.forEach((bound, index) => {
     bound.endFrame =
