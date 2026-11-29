@@ -18,7 +18,8 @@
 - [x] Task: Link parse and format (pure, `packages/storyboard`), with round-trip tests. `bc5fcfd`. Evidence: 61 link tests, 129 package tests, typecheck, lint and formatting pass. Canonical links percent-encode roots and IDs; decimal values round-trip, including values with small or large magnitudes.
 - [x] Task: `GET /api/resolve` on `computeSceneSlices`, brand cards, `xywh` passed through; route tests. `e06ce6d`. Evidence: 109 related tests pass, typecheck, lint and formatting pass. Clip identity comes from played ranges. Duplicate query values are refused. The resolver uses the current planned export and default brand/fps; custom settings must match on each call. Source probe differences can change a boundary by less than one frame.
 - [x] Task: `api.mjs resolve <link>` in the `verbal-video` skill, and the skill tells agents to answer with links. Evidence: `~/.agents/skills/verbal-video/scripts/api.mjs`, `scripts/api.test.mjs`, `SKILL.md`, `references/api.md`; six Node tests pass, syntax and usage checks pass. The CLI uses the local resolver and accepts the same export settings.
-- [~] Task: Load `packages/storyboard/src/comments.ts` from `<project>/comments.json`; a comment anchored by link resolves to its scene and word
+- [x] Task: Load `packages/storyboard/src/comments.ts` from `<project>/comments.json`; a comment anchored by link resolves to its scene and word. `bba0248`. Evidence: 36 comments and resolver tests pass, typecheck, lint and formatting pass. Missing comments return an empty list; stale anchors keep their comment and an unresolved result. Canonical numeric selectors and shared export settings validation apply to comments.
+- [~] Task: Phase 1 gate — `npm run check` through the heavy lock.
 
 ## Phase 2: Fast look
 
