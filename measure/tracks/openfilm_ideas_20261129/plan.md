@@ -15,7 +15,7 @@
 
 ## Phase 1: Pointing links and the resolver
 
-- [ ] Task: Link parse and format (pure, `packages/storyboard`), with round-trip tests
+- [~] Task: Link parse and format (pure, `packages/storyboard`), with round-trip tests
 - [ ] Task: `GET /api/resolve` on `computeSceneSlices`, brand cards, `xywh` passed through; route tests
 - [ ] Task: `api.mjs resolve <link>` in the `verbal-video` skill, and the skill tells agents to answer with links
 - [ ] Task: Load `packages/storyboard/src/comments.ts` from `<project>/comments.json`; a comment anchored by link resolves to its scene and word

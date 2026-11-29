@@ -30,9 +30,9 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
   *Status: Complete — S1–S6, checkpoint `b50121d`. Sol accepted the full track. Final gate: 2,564 tests pass; both walkthroughs pass. Thai and English each export in three actions after Stop. Independent audio checks confirm removal of spoiled speech and retention of good speech. The 360 px review card check passes.*
   *Link: [./tracks/script_first_20261128](./tracks/script_first_20261128/)*
 
-- [ ] **Track: OpenFilm Ideas (Top 3)** [created: 2026-11-29]
+- [~] **Track: OpenFilm Ideas (Top 3)** [created: 2026-11-29]
   *Focus: Pointing links and `GET /api/resolve` (paste "link#t=22.4 + one line" and the agent edits that scene or word); a fast look (black, freeze and loudness-gap checks in `verify.sh`, one-scene frames before export); a human layer (`locked`/`disabled` scenes, 409 on a stale storyboard write). Backlog: .vtt captions, a CC0 sound set (PM, 2026-11-29).*
-  *Status: Queued after Script-First. Light gates.*
+  *Status: In progress. Phase 1: link parse and format. Light gates.*
   *Link: [./tracks/openfilm_ideas_20261129](./tracks/openfilm_ideas_20261129/)*
 
 - [ ] **Track: Voice Clone Preview and Punch-In** [created: 2026-11-29]
