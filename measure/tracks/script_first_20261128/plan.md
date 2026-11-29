@@ -123,7 +123,8 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
     - [x] Opus round 2: ACCEPT (U01–U11 resolved). Orchestrator fixed four Minor points `1ae1190`: transport centred without a transform (full width before wrapping), Reset disabled while recording, a repeated "Last beat." is spoken again, the Thai marker test takes its offset from the segmenter (Red tests first).
     - [x] Sol round 2: REJECT (A03 partial, B01 Major: normalization keeps no upload identity; A07 partial and two test gaps Minor). Fix: one immutable upload identity per upload (deepseek flash).
     - [x] Sol B01/A03 and Minor fixes (deepseek flash) `80ddabb`: `takes/<takeId>.<uploadId>.upload`, commit or delete the new file, the earlier upload removed only after the commit, normalization publishes only when its upload is current; integer microsecond endpoints; mapped-times and refusal tests. Evidence: 1,312 tests, tsc and eslint exit 0.
-    - [~] Gate and Sol round 3.
+    - [x] Sol round 3: REJECT (A03, A07 resolved; B01 partial; C01 Major: final rename outside the lock; three Minor). Fixes (deepseek flash) `bf29861`: rename inside the identity-checked lock (race test Red 'normalized 1' vs 'normalized 2'), database open inside the cleanup, `isTakeUploadPath` before deleting, superseded runs report no output path. Evidence: 1,319 tests, tsc and eslint exit 0.
+    - [~] Gate and Sol round 4.
 
 ## Phase S4: A draft cut appears after Stop
 _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
