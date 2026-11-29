@@ -153,6 +153,7 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
     - [ ] Retried beat plays only its good attempt; pauses 0.3 s; two Undos; a second transcription changes nothing; NFR1: three cold runs per fixture (six in total) under the heavy lock, each within 30 s; hardware, encoding, engine, model and step times recorded.
 - [~] Task: Measure - User Manual Verification 'Phase S4: A draft cut appears after Stop' (Protocol in workflow.md)
     - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (pipeline, store, Typhoon fix); Opus acceptance (Studio side).
+    - [x] Sol round 1: REJECT (planner, draft transaction, schema 4, Typhoon fix pass; lifecycle defects A01 failed takes missing from the list, A02/A05 split commits, A03 normalize commits before publish, A04 concurrent retries, A06 stale failures; A07–A12 Medium; A13 Low). Fixes: deepseek flash (A01–A12), claude haiku (A13).
 
 ## Phase S5: Review cards for judgment calls
 _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
