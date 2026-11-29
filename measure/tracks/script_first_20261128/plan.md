@@ -74,7 +74,7 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
 - [x] Task: Measure - User Manual Verification 'Phase S1: Align Thai and English scripts correctly' (Protocol in workflow.md)
     Evidence: Sol acceptance (round 3 ACCEPT WITH FIXES, fixes applied); gate above; verification report in the git note of the checkpoint commit; manual steps offered to Daniel (no gate waits on them).
 
-## Phase S2: Store the spoken language per project
+## Phase S2: Store the spoken language per project [checkpoint: 656cc2f]
 _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
 
 - [x] Task: Schema version 3 (spec "Data") `50a2d3b`, `5d7f03e`
@@ -105,7 +105,7 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
 ## Phase S3: Retry a beat while recording
 _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
 
-- [ ] Task: Next and Retry markers in the Studio
+- [~] Task: Next and Retry markers in the Studio
     - [ ] Files: `apps/web/hooks/use-studio.ts`, `apps/web/hooks/use-studio.test.tsx`, `apps/web/components/StudioOverlay.tsx`, `apps/web/components/StudioHost.tsx`, `apps/web/components/Teleprompter.tsx`, `apps/web/components/teleprompter.test.tsx`, `apps/web/lib/capture-recorder.ts` and its test (only if media timing changes).
     - [ ] Buttons and keys `N` and `R`; marker list and prompter clock change together; ignore repeat, modified keys, editable targets, zero-length duplicates, countdown, upload and Stop; the live region; focus stays on Stop.
     - [ ] Tests: rapid Retry presses, presses during the countdown, a jump while the clock runs, Stop focus.

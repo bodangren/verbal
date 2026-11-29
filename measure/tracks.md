@@ -27,7 +27,7 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
 
 - [~] **Track: Script-First Recording** [created: 2026-11-28]
   *Focus: Record against a script, retry a beat on the spot, and get a draft cut (best attempt per beat, long pauses trimmed) with review cards after Stop. Thai and English.*
-  *Status: In progress — Phase S1 complete (checkpoint `fc7562e`, Sol accepted); Phase S2 (language per project, schema version 3) next.*
+  *Status: In progress — Phases S1 and S2 complete (checkpoints `fc7562e`, `656cc2f`); Phase S3 (Next and Retry while recording) next.*
   *Link: [./tracks/script_first_20261128](./tracks/script_first_20261128/)*
 
 - [ ] **Track: OpenFilm Ideas (Top 3)** [created: 2026-11-29]
