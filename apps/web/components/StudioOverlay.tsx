@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { splitBeats, type BeatStatus, type TakeAlignment } from "@verbal/takes";
-import { TakeReview, type TakeReviewLlm } from "./TakeReview";
+import { splitBeats } from "@verbal/takes";
 import { PaneAlert } from "./PaneAlert";
 import { Teleprompter } from "./Teleprompter";
 import { SpokenLanguageControl } from "./SpokenLanguageControl";
@@ -62,21 +61,8 @@ export type StudioOverlayProps = {
   mirror: boolean;
   playing: boolean;
   reducedMotion?: boolean;
-  dimmedBeatIds?: readonly string[];
   videoRef: RefObject<HTMLVideoElement | null>;
   capture: StudioCapture;
-  review: { takeId: string; alignment: TakeAlignment } | null;
-  reviewing: boolean;
-  reviewLlm: TakeReviewLlm;
-  takeUrl?: string;
-  onReview: (takeId: string) => void;
-  onReread: (beatId: string) => void;
-  onStatusChange: (beatId: string, status: BeatStatus) => void;
-  onSeek: (seconds: number) => void;
-  cut?: { ranges: number; durationSeconds: number; building: boolean };
-  onBuildCut?: () => void;
-  onRenderCut?: () => void;
-  rendering?: boolean;
   error?: { message: string; detail: string } | null;
   onDismissError?: () => void;
   onClose: () => void;
@@ -115,21 +101,8 @@ export function StudioOverlay({
   mirror,
   playing,
   reducedMotion = false,
-  dimmedBeatIds,
   videoRef,
   capture,
-  review,
-  reviewing,
-  reviewLlm,
-  takeUrl,
-  onReview,
-  onReread,
-  onStatusChange,
-  onSeek,
-  cut,
-  onBuildCut,
-  onRenderCut,
-  rendering,
   error,
   onDismissError,
   onClose,
@@ -279,7 +252,6 @@ export function StudioOverlay({
           mirror={mirror}
           playing={playing}
           reducedMotion={reducedMotion}
-          dimmedBeatIds={dimmedBeatIds}
           onTogglePlay={onTogglePlay}
           onWpmChange={onWpmChange}
           onFontSizeChange={onFontSizeChange}
@@ -494,14 +466,6 @@ export function StudioOverlay({
                             )}
                           </>
                         )}
-                        <button
-                          type="button"
-                          className="button button--ghost"
-                          onClick={() => onReview(take.id)}
-                          disabled={reviewing}
-                        >
-                          {reviewing ? "Reviewing…" : "Review"}
-                        </button>
                       </div>
                     </li>
                   );
@@ -509,25 +473,6 @@ export function StudioOverlay({
               </ul>
             )}
           </details>
-
-          {review !== null && (
-            <details className="disclosure" open>
-              <summary>Review</summary>
-              <TakeReview
-                beats={splitBeats(script)}
-                alignment={review.alignment}
-                takeUrl={takeUrl}
-                onReread={onReread}
-                onStatusChange={onStatusChange}
-                onSeek={onSeek}
-                llm={reviewLlm}
-                cut={cut}
-                onBuildCut={onBuildCut}
-                onRenderCut={onRenderCut}
-                rendering={rendering}
-              />
-            </details>
-          )}
         </aside>
       )}
     </div>

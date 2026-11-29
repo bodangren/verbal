@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import type { BeatStatus, TakeAlignment } from "@verbal/takes";
-import { alignTake, splitBeats } from "@verbal/takes";
+import { splitBeats } from "@verbal/takes";
 import type { JobRecord, ProjectDocument } from "@verbal/core/browser";
 import type { ProjectLanguage } from "@verbal/core/project-db";
-import type { ReviewProposalView, TakeReviewLlm } from "../components/TakeReview";
 import type {
   StudioCapture,
   StudioDevice,
@@ -22,17 +20,7 @@ import {
   clampFontSize,
   clampWpm,
 } from "../components/prompter-clock";
-import {
-  buildCut as buildCutRequest,
-  getProject,
-  getTakeTranscript,
-  listTakes,
-  previewTakeReview,
-  renderCut as renderCutRequest,
-  runTakeReview,
-  startTakeTranscript,
-  uploadTake,
-} from "../lib/api-client";
+import { getProject, listTakes, uploadTake } from "../lib/api-client";
 
 export type PaneId = "browser" | "ingest" | "edit" | "deliver";
 export const MIN_ATTEMPT_SECONDS = 0.25;
@@ -61,7 +49,6 @@ export type StudioDeps = {
   root: string;
   script: string;
   projectName: string | null;
-  hasMedia: boolean;
   language: ProjectLanguage | null | undefined;
   languageError?: string | null;
   onLanguageSave: (language: ProjectLanguage) => Promise<void | boolean>;
@@ -93,12 +80,6 @@ export type StudioController = {
   markers: readonly StudioMarker[];
   takeScript: string | null;
   takeLanguage: ProjectLanguage | null;
-  review: { takeId: string; alignment: TakeAlignment } | null;
-  reviewing: boolean;
-  reviewLlm: TakeReviewLlm;
-  dimmedBeatIds: string[];
-  cut: { ranges: number; durationSeconds: number; building: boolean } | null;
-  rendering: boolean;
   prompter: {
     offsetWords: number;
     wpm: number;
@@ -106,12 +87,6 @@ export type StudioController = {
     mirror: boolean;
     playing: boolean;
   };
-  onReview: (takeId: string) => void;
-  onReread: (beatId: string) => void;
-  onStatusChange: (beatId: string, status: BeatStatus) => void;
-  onSeek: (seconds: number) => void;
-  onBuildCut: () => void;
-  onRenderCut: () => void;
   onTogglePlay: () => void;
   onWpmChange: (wpm: number) => void;
   onFontSizeChange: (size: number) => void;
@@ -196,26 +171,6 @@ export function useStudio(deps: StudioDeps): StudioController {
   const [cameraId, setCameraId] = useState<string | null>(null);
   const [microphoneId, setMicrophoneId] = useState<string | null>(null);
 
-  // Review and cut.
-  const [review, setReview] = useState<{
-    takeId: string;
-    alignment: TakeAlignment;
-  } | null>(null);
-  const [reviewing, setReviewing] = useState(false);
-  const [llmReview, setLlmReview] = useState<{
-    takeId: string;
-    provider: string | null;
-    estimate: { tokens: number; cost: number } | null;
-    proposals: ReviewProposalView[];
-    running: boolean;
-  } | null>(null);
-  const [rereadTarget, setRereadTarget] = useState<string | null>(null);
-  const [cut, setCut] = useState<{
-    ranges: number;
-    durationSeconds: number;
-    building: boolean;
-  } | null>(null);
-  const [rendering, setRendering] = useState(false);
   const [panelRequest, setPanelRequest] = useState(0);
   const [takeJobId, setTakeJobId] = useState<string | null>(null);
 
@@ -563,184 +518,11 @@ export function useStudio(deps: StudioDeps): StudioController {
         } else {
           setMessage("Take saved");
         }
-        setRereadTarget(null);
-        setLlmReview(null);
-        setCut(null);
-        setRendering(false);
       } finally {
         setTakeState("idle");
         setElapsedSeconds(0);
       }
     });
-  }
-
-  function reviewTake(takeId: string) {
-    return guard(async () => {
-      setReviewing(true);
-      const started = await startTakeTranscript(root, takeId);
-      setJob(started);
-
-      const finished = await pollJob(started.id);
-      if (finished.status !== "done") {
-        throw new Error(finished.error ?? `transcribe ${finished.status}`);
-      }
-
-      const saved = await getTakeTranscript(root, takeId);
-      setReview({ takeId, alignment: alignTake(scriptBeats, saved.words) });
-      setLlmReview(null);
-      setRereadTarget(null);
-      setCut(null);
-      setRendering(false);
-    }).finally(() => setReviewing(false));
-  }
-
-  function rereadBeat(beatId: string) {
-    const beatIndex = scriptBeats.findIndex((beat) => beat.id === beatId);
-    const offset = scriptBeats
-      .slice(0, Math.max(0, beatIndex))
-      .reduce((sum, beat) => sum + beat.wordCount, 0);
-    resetPrompterClock(offset);
-    setPrompterPlaying(true);
-    setRereadTarget(beatId);
-    setMessage(`Reread from ${beatId}`);
-  }
-
-  function overrideReviewStatus(beatId: string, status: BeatStatus) {
-    setReview((current) =>
-      current === null
-        ? current
-        : {
-            ...current,
-            alignment: {
-              beats: current.alignment.beats.map((beat) =>
-                beat.beatId === beatId ? { ...beat, status } : beat,
-              ),
-            },
-          },
-    );
-  }
-
-  function seekReview(seconds: number) {
-    setMessage(`Take at ${seconds.toFixed(1)}s`);
-  }
-
-  function previewEdits(takeId: string) {
-    return guard(async () => {
-      const preview = await previewTakeReview(root, takeId);
-      setLlmReview({
-        takeId,
-        provider: preview.provider,
-        estimate: preview.estimate,
-        proposals: [],
-        running: false,
-      });
-    });
-  }
-
-  function runEdits(takeId: string) {
-    return guard(async () => {
-      setLlmReview((current) =>
-        current === null ? current : { ...current, running: true },
-      );
-      const result = await runTakeReview(root, takeId);
-      setLlmReview((current) =>
-        current === null
-          ? current
-          : {
-              ...current,
-              running: false,
-              provider: result.provider,
-              proposals: result.proposals.map((proposal) => ({
-                ...proposal,
-                selected: proposal.action !== "keep",
-              })),
-            },
-      );
-    });
-  }
-
-  function toggleProposal(beatId: string) {
-    setLlmReview((current) =>
-      current === null
-        ? current
-        : {
-            ...current,
-            proposals: current.proposals.map((proposal) =>
-              proposal.beatId === beatId
-                ? { ...proposal, selected: !proposal.selected }
-                : proposal,
-            ),
-          },
-    );
-  }
-
-  function applyProposals() {
-    if (llmReview === null) {
-      return;
-    }
-    const actions = new Map(
-      llmReview.proposals
-        .filter((proposal) => proposal.selected)
-        .map((proposal) => [proposal.beatId, proposal.action]),
-    );
-    setReview((current) =>
-      current === null
-        ? current
-        : {
-            ...current,
-            alignment: {
-              beats: current.alignment.beats.map((beat) => {
-                const action = actions.get(beat.beatId);
-                if (action === undefined) {
-                  return beat;
-                }
-                const status: BeatStatus =
-                  action === "cut" ? "skipped" : action === "reread" ? "bungled" : "good";
-                return { ...beat, status };
-              }),
-            },
-          },
-    );
-    setLlmReview(null);
-  }
-
-  function dismissProposals() {
-    setLlmReview(null);
-  }
-
-  function buildCut(takeId: string) {
-    return guard(async () => {
-      setCut({ ranges: 0, durationSeconds: 0, building: true });
-      const result = await buildCutRequest(root, takeId);
-      setCut({
-        ranges: result.ranges.length,
-        durationSeconds: result.durationSeconds,
-        building: false,
-      });
-      setMessage(
-        `Cut: ${result.ranges.length} ${
-          result.ranges.length === 1 ? "range" : "ranges"
-        } · ${result.durationSeconds.toFixed(1)}s`,
-      );
-    }).finally(() => {
-      setCut((current) =>
-        current === null ? current : { ...current, building: false },
-      );
-    });
-  }
-
-  function renderCut(takeId: string) {
-    return guard(async () => {
-      setRendering(true);
-      const started = await renderCutRequest(root, takeId);
-      setJob(started);
-      const finished = await pollJob(started.id);
-      if (finished.status !== "done") {
-        throw new Error(finished.error ?? `render ${finished.status}`);
-      }
-      setProject(await getProject(root));
-      setMessage("Cut rendered");
-    }).finally(() => setRendering(false));
   }
 
   function close() {
@@ -753,10 +535,6 @@ export function useStudio(deps: StudioDeps): StudioController {
     setCountdown(null);
     setElapsedSeconds(0);
     setPrompterPlaying(false);
-    setRereadTarget(null);
-    setLlmReview(null);
-    setCut(null);
-    setRendering(false);
     stopPreview();
   }
 
@@ -796,70 +574,18 @@ export function useStudio(deps: StudioDeps): StudioController {
     onMicrophoneChange: changeMicrophone,
   };
 
-  const reviewLlm: TakeReviewLlm = {
-    provider: llmReview?.provider ?? null,
-    estimate: llmReview?.estimate ?? null,
-    proposals: llmReview?.proposals ?? [],
-    running: llmReview?.running ?? false,
-    onPreview: () => {
-      if (review !== null) {
-        void previewEdits(review.takeId);
-      }
-    },
-    onRun: () => {
-      if (review !== null) {
-        void runEdits(review.takeId);
-      }
-    },
-    onToggle: toggleProposal,
-    onApply: applyProposals,
-    onDismiss: dismissProposals,
-  };
-
-  const dimmedBeatIds =
-    rereadTarget === null
-      ? []
-      : scriptBeats
-          .filter((beat) => beat.id !== rereadTarget)
-          .filter(
-            (beat) =>
-              review?.alignment.beats.find((item) => item.beatId === beat.id)?.status ===
-              "good",
-          )
-          .map((beat) => beat.id);
-
   return {
     videoRef,
     capture,
     markers,
     takeScript,
     takeLanguage,
-    review,
-    reviewing,
-    reviewLlm,
-    dimmedBeatIds,
-    cut,
-    rendering,
     prompter: {
       offsetWords: prompterOffset,
       wpm: prompterWpm,
       fontSize: prompterFontSize,
       mirror: prompterMirror,
       playing: prompterPlaying,
-    },
-    onReview: (takeId) => void reviewTake(takeId),
-    onReread: rereadBeat,
-    onStatusChange: overrideReviewStatus,
-    onSeek: seekReview,
-    onBuildCut: () => {
-      if (review !== null) {
-        void buildCut(review.takeId);
-      }
-    },
-    onRenderCut: () => {
-      if (review !== null) {
-        void renderCut(review.takeId);
-      }
     },
     onTogglePlay: () => setPrompterPlaying((value) => !value),
     onWpmChange: (value) => setPrompterWpm(clampWpm(value)),

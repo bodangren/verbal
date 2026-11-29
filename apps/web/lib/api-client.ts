@@ -6,7 +6,7 @@ import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose"
 import type { MediaInfo } from "@verbal/media";
 import type { ExportPresetId } from "@verbal/media/presets";
 import type { StoryboardDocument } from "@verbal/storyboard";
-import type { BeatProposal, Card, TakeMarker } from "@verbal/takes";
+import type { Card, TakeMarker } from "@verbal/takes";
 import type { FsListing } from "../server/fs-api";
 import type { StudioTake } from "../components/StudioOverlay";
 
@@ -431,51 +431,4 @@ export function listFolder(
   }
   const query = params.length === 0 ? "" : `?${params.join("&")}`;
   return request<FsListing>(`/api/fs/list${query}`);
-}
-
-export function startTakeTranscript(root: string, takeId: string): Promise<JobRecord> {
-  return postJson<JobRecord>("/api/take-transcript", { root, takeId });
-}
-
-export function getTakeTranscript(
-  root: string,
-  takeId: string,
-): Promise<{ words: { text: string; start: number; end: number }[] }> {
-  return request<{ words: { text: string; start: number; end: number }[] }>(
-    `/api/take-transcript?root=${encodeURIComponent(root)}&takeId=${encodeURIComponent(takeId)}`,
-  );
-}
-
-export function previewTakeReview(
-  root: string,
-  takeId: string,
-): Promise<{ provider: string; estimate: { tokens: number; cost: number } }> {
-  return request<{ provider: string; estimate: { tokens: number; cost: number } }>(
-    `/api/take-review?root=${encodeURIComponent(root)}&takeId=${encodeURIComponent(takeId)}`,
-  );
-}
-
-export function runTakeReview(
-  root: string,
-  takeId: string,
-): Promise<{ provider: string; proposals: BeatProposal[] }> {
-  return postJson<{ provider: string; proposals: BeatProposal[] }>("/api/take-review", {
-    root,
-    takeId,
-    confirm: true,
-  });
-}
-
-export function buildCut(
-  root: string,
-  takeId: string,
-): Promise<{ ranges: { startSeconds: number; endSeconds: number }[]; durationSeconds: number }> {
-  return postJson<{ ranges: { startSeconds: number; endSeconds: number }[]; durationSeconds: number }>(
-    "/api/assembly",
-    { root, takeId },
-  );
-}
-
-export function renderCut(root: string, takeId: string): Promise<JobRecord> {
-  return postJson<JobRecord>("/api/assembly", { root, takeId, render: true });
 }

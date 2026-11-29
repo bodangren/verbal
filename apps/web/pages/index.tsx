@@ -758,7 +758,6 @@ function HomePage() {
             root,
             script,
             projectName: project?.name ?? null,
-            hasMedia: project?.media !== undefined,
             language: projectLanguage.language,
             languageError: projectLanguage.error,
             onLanguageSave: projectLanguage.save,

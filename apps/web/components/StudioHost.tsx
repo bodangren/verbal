@@ -34,21 +34,8 @@ export function StudioHost({ deps }: { deps: StudioDeps }) {
       capture={studio.capture}
       jobMessage={jobMessageFor(job, studio.capture.jobId ?? null)}
       panelRequest={studio.capture.panelRequest}
-      review={studio.review}
-      reviewing={studio.reviewing}
-      reviewLlm={studio.reviewLlm}
-      dimmedBeatIds={studio.dimmedBeatIds}
-      cut={studio.cut ?? undefined}
-      onBuildCut={studio.onBuildCut}
-      rendering={studio.rendering}
-      onRenderCut={studio.onRenderCut}
       error={deps.paneError?.copy ?? null}
       onDismissError={deps.onDismissError}
-      takeUrl={deps.hasMedia ? `/api/media/file?root=${encodeURIComponent(deps.root)}` : undefined}
-      onReview={studio.onReview}
-      onReread={studio.onReread}
-      onStatusChange={studio.onStatusChange}
-      onSeek={studio.onSeek}
       onClose={studio.close}
       onScriptChange={deps.onScriptChange}
       onUseTranscript={deps.onUseTranscript}

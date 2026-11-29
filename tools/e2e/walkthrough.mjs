@@ -774,49 +774,6 @@ try {
     "a failed draft must offer Retry draft or Edit take manually",
   );
   console.log("studio: draft failed without a local engine and offers a recovery action");
-  await studio.getByRole("button", { name: "Review", exact: true }).click();
-  await studio.getByLabel("Status for b1").selectOption("bungled");
-  // Reread starts the prompter clock at once. Freeze page time so the check
-  // measures the jump itself, not how far the clock scrolled afterwards.
-  await page.clock.install();
-  await page.clock.pauseAt(Date.now() + 1000);
-  await studio.getByRole("button", { name: "Reread", exact: true }).nth(1).click();
-  const beatTwo = studio.locator('[data-testid="prompter-beats"] [data-beat-id="b1"]');
-  const guide = studio.locator(".teleprompter__guide");
-  // Wait for the render after the jump. Poll from Node: the frozen page
-  // clock also stops page timers. Give up after 3 s and report the distance.
-  const guideHandle = await guide.elementHandle();
-  let distance = Number.POSITIVE_INFINITY;
-  for (let attempt = 0; attempt < 30 && distance > 4; attempt += 1) {
-    distance = await beatTwo.evaluate(
-      (beat, guideElement) =>
-        Math.abs(beat.getBoundingClientRect().top - guideElement.getBoundingClientRect().top),
-      guideHandle,
-    );
-    if (distance > 4) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-  }
-  console.log(`studio: beat 2 to guide distance ${distance.toFixed(2)}px`);
-  assert(distance <= 4, `beat 2 is ${distance.toFixed(2)}px from the guide`);
-  // Reduced motion steps by lines; the beat jump must still land on the guide.
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await studio.getByRole("button", { name: "Reread", exact: true }).nth(1).click();
-  let reducedDistance = Number.POSITIVE_INFINITY;
-  for (let attempt = 0; attempt < 30 && reducedDistance > 4; attempt += 1) {
-    reducedDistance = await beatTwo.evaluate(
-      (beat, guideElement) =>
-        Math.abs(beat.getBoundingClientRect().top - guideElement.getBoundingClientRect().top),
-      guideHandle,
-    );
-    if (reducedDistance > 4) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-  }
-  console.log(`studio: reduced motion beat 2 to guide distance ${reducedDistance.toFixed(2)}px`);
-  assert(reducedDistance <= 4, `with reduced motion, beat 2 is ${reducedDistance.toFixed(2)}px from the guide`);
-  await page.emulateMedia({ reducedMotion: null });
-  await page.clock.resume();
   await studio.getByRole("button", { name: "Close", exact: true }).click();
   console.log("studio: recorded a take with the fake camera");
 

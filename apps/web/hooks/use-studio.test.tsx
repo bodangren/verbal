@@ -9,12 +9,6 @@ const api = vi.hoisted(() => ({
   listTakes: vi.fn(),
   uploadTake: vi.fn(),
   getProject: vi.fn(),
-  startTakeTranscript: vi.fn(),
-  getTakeTranscript: vi.fn(),
-  previewTakeReview: vi.fn(),
-  runTakeReview: vi.fn(),
-  buildCut: vi.fn(),
-  renderCut: vi.fn(),
   getSequence: vi.fn(),
   retryTakeDraft: vi.fn(),
   openTakeDraft: vi.fn(),
@@ -57,7 +51,6 @@ function makeDeps(overrides: Partial<StudioDeps> = {}): StudioDeps {
     rootRef: { current: "/p" },
     script: "Hello world.",
     projectName: "Demo",
-    hasMedia: false,
     language: "auto",
     onLanguageSave: vi.fn(async () => undefined),
     words: 2,
@@ -253,16 +246,6 @@ describe("useStudio", () => {
 
     act(() => result.current.onReset());
     expect(result.current.prompter.offsetWords).toBe(0);
-  });
-
-  it("jumps to the first Thai word of the selected beat", () => {
-    const { result } = renderHook(() =>
-      useStudio(makeDeps({ script: "สวัสดีครับวันนี้ดี\nขอบคุณมากลาก่อน" })),
-    );
-
-    act(() => result.current.onReread("b1"));
-
-    expect(result.current.prompter.offsetWords).toBe(5);
   });
 
   it("exposes the reset handle Home calls on a script change", () => {
@@ -595,81 +578,6 @@ describe("useStudio", () => {
     expect(upload.durationSeconds).toBe(1.5);
     expect(upload.markers.at(-1)!.recordedSeconds).toBe(1.25);
     expect(upload.markers.at(-1)!.recordedSeconds).toBeLessThan(upload.recordedSeconds);
-  });
-
-  it("keeps a playing prompter at the Reread beat after the next tick", async () => {
-    vi.useFakeTimers();
-    let now = 0;
-    vi.spyOn(performance, "now").mockImplementation(() => now);
-    const { result } = renderHook(() =>
-      useStudio(makeDeps({ script: "One two three four.\nFive six." })),
-    );
-    act(() => result.current.onTogglePlay());
-    now = 4000;
-    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
-    expect(result.current.prompter.offsetWords).toBeGreaterThan(4);
-    act(() => result.current.onReread("b1"));
-    expect(result.current.prompter.offsetWords).toBe(4);
-    now = 4100;
-    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
-    expect(result.current.prompter.offsetWords).toBeCloseTo(4.25);
-  });
-
-  async function openReview(result: { current: StudioController }) {
-    api.startTakeTranscript.mockResolvedValue(doneJob("job-1"));
-    api.getTakeTranscript.mockResolvedValue({ words: [] });
-
-    await act(async () => {
-      result.current.onReview("take-1");
-    });
-    await waitFor(() => expect(result.current.review?.takeId).toBe("take-1"));
-  }
-
-  it("renderCut sets rendering true, then false once, on success", async () => {
-    let resolveRender!: (job: JobRecord) => void;
-    api.renderCut.mockReturnValue(
-      new Promise<JobRecord>((resolve) => {
-        resolveRender = resolve;
-      }),
-    );
-    api.getProject.mockResolvedValue(projectFixture);
-
-    const deps = makeDeps();
-    const { result } = renderHook(() => useStudio(deps));
-    await openReview(result);
-
-    act(() => {
-      result.current.onRenderCut();
-    });
-    expect(result.current.rendering).toBe(true);
-
-    await act(async () => {
-      resolveRender(doneJob("job-1"));
-    });
-    await waitFor(() => expect(result.current.rendering).toBe(false));
-    expect(deps.setMessage).toHaveBeenCalledWith("Cut rendered");
-  });
-
-  it("renderCut resets rendering once when the render fails", async () => {
-    api.renderCut.mockRejectedValue(new Error("render failed"));
-    api.getProject.mockResolvedValue(projectFixture);
-
-    const deps = makeDeps({
-      guard: async (run: () => Promise<void>) => {
-        try {
-          await run();
-        } catch {
-          // The page turns this into a pane error; the hook must still reset.
-        }
-      },
-    });
-    const { result } = renderHook(() => useStudio(deps));
-    await openReview(result);
-
-    await act(async () => {
-      result.current.onRenderCut();
-    });
-    await waitFor(() => expect(result.current.rendering).toBe(false));
   });
 
   async function stopWithDraft(

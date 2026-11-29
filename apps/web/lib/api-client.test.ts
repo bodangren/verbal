@@ -47,18 +47,12 @@ describe("GET endpoints", () => {
     expect(lastCall().url).toBe("/api/takes?root=%2Fp%2Fx");
   });
 
-  it("reads the job, system and take transcript/review", async () => {
+  it("reads the job and system", async () => {
     await api.getJob("job-1");
     expect(lastCall()).toMatchObject({ url: "/api/jobs/job-1", method: "GET" });
 
     await api.getSystem();
     expect(lastCall().url).toBe("/api/system");
-
-    await api.getTakeTranscript("/p/x", "take-1");
-    expect(lastCall().url).toBe("/api/take-transcript?root=%2Fp%2Fx&takeId=take-1");
-
-    await api.previewTakeReview("/p/x", "take-1");
-    expect(lastCall().url).toBe("/api/take-review?root=%2Fp%2Fx&takeId=take-1");
   });
 
   it("lists folders with and without media files", async () => {
@@ -287,23 +281,6 @@ describe("POST and PUT endpoints", () => {
     await api.transcribeBatch(["/p", "/q"]);
     expect(lastCall()).toMatchObject({ url: "/api/transcribe/batch", method: "POST" });
     expect(JSON.parse(String(lastCall().body))).toEqual({ roots: ["/p", "/q"] });
-  });
-
-  it("starts a take transcript, runs a review and assembles a cut", async () => {
-    await api.startTakeTranscript("/p", "take-1");
-    expect(lastCall()).toMatchObject({ url: "/api/take-transcript", method: "POST" });
-    expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p", takeId: "take-1" });
-
-    await api.runTakeReview("/p", "take-1");
-    expect(lastCall()).toMatchObject({ url: "/api/take-review", method: "POST" });
-    expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p", takeId: "take-1", confirm: true });
-
-    await api.buildCut("/p", "take-1");
-    expect(lastCall()).toMatchObject({ url: "/api/assembly", method: "POST" });
-    expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p", takeId: "take-1" });
-
-    await api.renderCut("/p", "take-1");
-    expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p", takeId: "take-1", render: true });
   });
 
   it("uploads a take as a JSON body", async () => {
