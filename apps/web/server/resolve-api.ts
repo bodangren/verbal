@@ -149,11 +149,7 @@ function readProjectName(root: string): string {
   }
 }
 
-function readBrand(value: unknown, projectName: string): BrandKit {
-  if (value === undefined || value === null || value === "") {
-    return defaultBrand(projectName);
-  }
-
+function parseBrand(value: unknown): BrandKit {
   let parsed: unknown = value;
   if (typeof value === "string") {
     try {
@@ -177,6 +173,29 @@ function readIncludeBrand(value: unknown): boolean {
     return false;
   }
   throw new StoryboardError("invalid-link", "includeBrand must be true or false");
+}
+
+export type ResolveOverrides = {
+  brand?: BrandKit;
+  includeBrand: boolean;
+  fps: number;
+};
+
+/** Validates the optional brand, fps and includeBrand overrides once. */
+export function validateResolveOverrides(input: {
+  brand?: unknown;
+  includeBrand?: unknown;
+  fps?: unknown;
+}): ResolveOverrides {
+  const brandValue = singleValue(input.brand, "brand");
+  const overrides: ResolveOverrides = {
+    includeBrand: readIncludeBrand(singleValue(input.includeBrand, "includeBrand")),
+    fps: readFps(singleValue(input.fps, "fps")),
+  };
+  if (brandValue !== undefined && brandValue !== null && brandValue !== "") {
+    overrides.brand = parseBrand(brandValue);
+  }
+  return overrides;
 }
 
 function readFps(value: unknown): number {
@@ -528,8 +547,8 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
         const word = singleValue(query.word, "word");
         const xywh = singleValue(query.xywh, "xywh");
         const selector = parseSelector({ root, t, scene, word, xywh }, root);
-        const fps = readFps(singleValue(query.fps, "fps"));
-        const includeBrand = readIncludeBrand(singleValue(query.includeBrand, "includeBrand"));
+        const settings = validateResolveOverrides(query);
+        const { fps, includeBrand } = settings;
 
         const loaded = readProject(root);
         if (!loaded.snapshot.ok) {
@@ -541,7 +560,7 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
           assertExportable(scene);
         }
 
-        const brand = readBrand(singleValue(query.brand, "brand"), readProjectName(root));
+        const brand = settings.brand ?? defaultBrand(readProjectName(root));
         const anchors = storyboard.scenes.map((scene) => ({
           id: scene.id,
           startWordId: scene.anchor.startWordId,
