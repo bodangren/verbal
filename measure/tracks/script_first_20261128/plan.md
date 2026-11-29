@@ -56,9 +56,10 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
     Evidence: deepseek flash; `packages/takes/src/numbers.ts`; D6 contract table in `align.test.ts`; final fixture: Take A beat 5 `bungled` with `number`, 17 unchanged; non-standard runs ("two fourteen", "nineteen ninety-eight", Thai digit-by-digit) give no values; Red outputs recorded; 91 tests in scope, `tsc --noEmit` and eslint exit 0. Limit: English "one" can read as a number (tech debt).
     - [ ] Files: `packages/takes/src/numbers.ts` (new), `packages/takes/src/numbers.test.ts` (new), `packages/takes/src/align.ts`, `packages/takes/src/align-thai.test.ts`, `packages/takes/src/index.ts`.
     - [ ] The supported number forms; every row of the D6 contract table; final fixture: Take A beat 5 `bungled` with `number`, the other 17 unchanged.
-- [~] Task: Thai word counts and the prompter jump
+- [x] Task: Thai word counts and the prompter jump `b20f50e`
+    Evidence: codex luna; `countWords`/`splitBeats` use `tokenize` (Thai detected by script); `rereadBeat` Thai jump test; English `well-known don't` = 3 (test); WPM read as "words per minute" by screen readers (orchestrator fixed the markup to `sr-only` text); 119 tests in 9 files, eslint exit 0. Open: the prompter line model assumes 8 words per line, which is short for Thai (tech debt).
     - [ ] Files: `packages/takes/src/beats.ts`, `packages/takes/src/beats.test.ts`, `apps/web/hooks/use-studio.ts`, `apps/web/hooks/use-studio.test.tsx`, `apps/web/components/Teleprompter.tsx`, `apps/web/components/teleprompter.test.tsx`, `apps/web/components/StudioOverlay.tsx`, `apps/web/components/IngestWorkspace.tsx`, `apps/web/pages/index.tsx` (callers of the changed exports only).
-- [ ] Task: Measure - User Manual Verification 'Phase S1: Align Thai and English scripts correctly' (Protocol in workflow.md)
+- [~] Task: Measure - User Manual Verification 'Phase S1: Align Thai and English scripts correctly' (Protocol in workflow.md)
 
 ## Phase S2: Store the spoken language per project
 _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
