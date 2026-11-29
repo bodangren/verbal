@@ -34,6 +34,12 @@ describe("splitBeats", () => {
     expect(beats.map((beat) => beat.wordCount)).toEqual([3, 2]);
   });
 
+  it("counts Thai words in each beat", () => {
+    const script = "สวัสดีครับวันนี้ดี\nขอบคุณมากลาก่อน";
+    expect(splitBeats(script).map((beat) => beat.wordCount)).toEqual([5, 4]);
+    expect(splitBeats(script)[0]?.wordCount).toBe(countWords("สวัสดีครับวันนี้ดี"));
+  });
+
   it("gives the same ids for the same text", () => {
     expect(splitBeats("One. Two.")).toEqual(splitBeats("One. Two."));
   });
@@ -43,6 +49,17 @@ describe("read time", () => {
   it("counts words", () => {
     expect(countWords("one two  three")).toBe(3);
     expect(countWords("   ")).toBe(0);
+  });
+
+  it("keeps English hyphenated and contracted forms as single word-like tokens", () => {
+    expect(countWords("well-known don't")).toBe(3);
+    expect(countWords("well-known don't", "en")).toBe(3);
+  });
+
+  it("calculates a plausible read time from Thai word tokens", () => {
+    const words = countWords("สวัสดีครับวันนี้ดี ขอบคุณมากลาก่อน");
+    expect(words).toBe(9);
+    expect(formatReadTime(readTimeSeconds(words))).toBe("0:04");
   });
 
   it("reads 150 words in one minute", () => {

@@ -145,6 +145,16 @@ describe("useStudio", () => {
     expect(result.current.prompter.offsetWords).toBe(0);
   });
 
+  it("jumps to the first Thai word of the selected beat", () => {
+    const { result } = renderHook(() =>
+      useStudio(makeDeps({ script: "สวัสดีครับวันนี้ดี\nขอบคุณมากลาก่อน" })),
+    );
+
+    act(() => result.current.onReread("b1"));
+
+    expect(result.current.prompter.offsetWords).toBe(5);
+  });
+
   it("exposes the reset handle Home calls on a script change", () => {
     const reset = { current: () => undefined };
     const deps = makeDeps({ resetPrompterRef: reset });

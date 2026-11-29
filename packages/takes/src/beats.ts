@@ -1,3 +1,5 @@
+import { tokenize } from "./tokens";
+
 export type Beat = {
   /** Stable within one script revision. */
   id: string;
@@ -6,10 +8,14 @@ export type Beat = {
   wordCount: number;
 };
 
-/** Words in `text`, ignoring whitespace-only input. */
-export function countWords(text: string): number {
-  const trimmed = text.trim();
-  return trimmed === "" ? 0 : trimmed.split(/\s+/).length;
+/** Word-like tokens in `text`, ignoring whitespace-only input. */
+export function countWords(text: string, language?: string): number {
+  if (text.trim() === "") {
+    return 0;
+  }
+  const segmentLanguage =
+    language ?? (/\p{Script=Thai}/u.test(text) ? "th" : undefined);
+  return tokenize(text, segmentLanguage).length;
 }
 
 /**
@@ -20,7 +26,7 @@ export function countWords(text: string): number {
  * Common abbreviations ("Mr. Smith") will split; the script editor can join
  * them with a line break if needed.
  */
-export function splitBeats(text: string): Beat[] {
+export function splitBeats(text: string, language?: string): Beat[] {
   const normalized = text.replace(/\r\n?/g, "\n").trim();
   if (normalized === "") {
     return [];
@@ -29,7 +35,7 @@ export function splitBeats(text: string): Beat[] {
   const beats: Beat[] = [];
   for (const part of normalized.split(/(?<=[.!?])\s+|\n+/)) {
     const trimmed = part.trim();
-    const wordCount = countWords(trimmed);
+    const wordCount = countWords(trimmed, language);
     if (wordCount === 0) {
       continue;
     }

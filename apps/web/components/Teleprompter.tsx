@@ -148,7 +148,10 @@ export function Teleprompter({
         >
           Slower
         </button>
-        <span className="muted">{wpm} WPM</span>
+        <span className="muted">
+          <span aria-hidden="true">{wpm} WPM</span>
+          <span className="sr-only">{wpm} words per minute</span>
+        </span>
         <button
           type="button"
           className="button button--ghost"

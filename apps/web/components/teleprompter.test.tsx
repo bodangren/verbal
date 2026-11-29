@@ -60,6 +60,7 @@ describe("Teleprompter", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Larger" }));
     expect(props.onFontSizeChange).toHaveBeenCalledWith(44);
+    expect(screen.getByText("150 words per minute")).toBeTruthy();
   });
 
   it("mirrors and resets", () => {
