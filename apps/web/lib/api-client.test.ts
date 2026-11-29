@@ -97,14 +97,31 @@ describe("POST and PUT endpoints", () => {
     expect(job.id).toBe("job-2");
 
     fetchMock.mockResolvedValue(reply({ sourceId: "src_1" }));
-    const opened = await api.openTakeDraft("/p/x", "take-1");
+    const opened = await api.openTakeDraft("/p/x", "take-1", "src_old");
 
     expect(JSON.parse(String(lastCall().body))).toEqual({
       root: "/p/x",
       takeId: "take-1",
       action: "open",
+      expectedActiveSourceId: "src_old",
     });
     expect(opened.sourceId).toBe("src_1");
+
+    await api.openTakeDraft("/p/x", "take-1", null);
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      root: "/p/x",
+      takeId: "take-1",
+      action: "open",
+      expectedActiveSourceId: null,
+    });
+
+    // A user asked for the open, so the source is activated without a check.
+    await api.openTakeDraft("/p/x", "take-1");
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      root: "/p/x",
+      takeId: "take-1",
+      action: "open",
+    });
   });
 
   it("sets the project language with PATCH", async () => {

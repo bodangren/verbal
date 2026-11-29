@@ -78,8 +78,8 @@ describe("useDraft", () => {
       await result.current.handleResult("take-1", done(drafted()));
     });
 
-    expect(api.openTakeDraft).toHaveBeenCalledWith("/p", "take-1");
-    expect(deps.onOpenEdit).toHaveBeenCalledWith("take-1");
+    expect(api.openTakeDraft).toHaveBeenCalledWith("/p", "take-1", "src_old");
+    expect(deps.onOpenEdit).toHaveBeenCalledWith("take-1", "/p");
     expect(result.current.statuses["take-1"]).toMatchObject({
       state: "drafted",
       ready: false,
@@ -173,7 +173,7 @@ describe("useDraft", () => {
 
     expect(api.retryTakeDraft).toHaveBeenCalledWith("/p", "take-1");
     expect(deps.setJob).toHaveBeenCalledWith({ id: "job-2" });
-    expect(deps.onOpenEdit).toHaveBeenCalledWith("take-1");
+    expect(deps.onOpenEdit).toHaveBeenCalledWith("take-1", "/p");
     expect(result.current.statuses["take-1"]).toMatchObject({ state: "drafted" });
   });
 
@@ -571,6 +571,236 @@ describe("useDraft", () => {
     });
   });
 
+  it("keeps a usable Retry when the retry request fails", async () => {
+    const deps = makeDeps();
+    api.retryTakeDraft.mockRejectedValueOnce(new Error("the retry was refused"));
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.handleResult("take-1", done({
+        status: "failed",
+        step: "registered",
+        message: "Source registration failed, so retry the take.",
+        reason: "register",
+        retryable: true,
+      }));
+    });
+    await act(async () => {
+      await result.current.retry("take-1");
+    });
+
+    expect(result.current.statuses["take-1"]).toMatchObject({
+      state: "failed",
+      pending: false,
+      retryable: true,
+      message: "the retry was refused",
+    });
+    expect(announcementOf(result.current.announcement)).toMatch(/the retry was refused/);
+
+    api.retryTakeDraft.mockResolvedValueOnce({ id: "job-3" });
+    await act(async () => {
+      await result.current.retry("take-1");
+    });
+    expect(api.retryTakeDraft).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a usable Retry when polling the retry fails", async () => {
+    const deps = makeDeps();
+    deps.pollJob.mockRejectedValueOnce(new Error("the connection was lost"));
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.handleResult("take-1", done({
+        status: "failed",
+        step: "registered",
+        message: "Source registration failed, so retry the take.",
+        reason: "register",
+        retryable: true,
+      }));
+    });
+    await act(async () => {
+      await result.current.retry("take-1");
+    });
+
+    expect(result.current.statuses["take-1"]).toMatchObject({
+      state: "failed",
+      pending: false,
+      retryable: true,
+      message: "the connection was lost",
+    });
+
+    api.retryTakeDraft.mockResolvedValueOnce({ id: "job-3" });
+    await act(async () => {
+      await result.current.retry("take-1");
+    });
+    expect(api.retryTakeDraft).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a separate origin for each overlapping retry", async () => {
+    const resolvers = new Map<string, (record: JobRecord) => void>();
+    const deps = makeDeps();
+    deps.pollJob.mockImplementation(
+      (id: string) => new Promise<JobRecord>((resolve) => { resolvers.set(id, resolve); }),
+    );
+    api.retryTakeDraft.mockImplementation(async (_root: string, takeId: string) => ({
+      id: `job-${takeId}`,
+    }));
+    api.getSequence
+      .mockResolvedValueOnce({ sourceId: "src_one" })
+      .mockResolvedValueOnce({ sourceId: "src_two" })
+      .mockResolvedValueOnce({ sourceId: "src_one" })
+      .mockResolvedValueOnce({ sourceId: "src_two" });
+    const { result } = renderHook(() => useDraft(deps));
+
+    const failed = {
+      status: "failed",
+      step: "registered",
+      message: "Source registration failed, so retry the take.",
+      reason: "register",
+      retryable: true,
+    };
+    await act(async () => {
+      await result.current.handleResult("take-1", done(failed));
+      await result.current.handleResult("take-2", done(failed));
+    });
+    await act(async () => {
+      void result.current.retry("take-1");
+    });
+    await act(async () => {
+      void result.current.retry("take-2");
+    });
+    expect(api.getSequence).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolvers.get("job-take-1")?.(done(drafted()));
+      resolvers.get("job-take-2")?.(done(drafted()));
+      for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    });
+
+    expect(api.openTakeDraft).toHaveBeenCalledWith("/p", "take-1", "src_one");
+    expect(api.openTakeDraft).toHaveBeenCalledWith("/p", "take-2", "src_two");
+    expect(deps.onOpenEdit).toHaveBeenCalledWith("take-1", "/p");
+    expect(deps.onOpenEdit).toHaveBeenCalledWith("take-2", "/p");
+  });
+
+  it("sends a retry to its own project when the project changes during the origin lookup", async () => {
+    const deps = makeDeps();
+    api.getSequence.mockImplementationOnce(async () => {
+      deps.rootRef.current = "/other";
+      return { sourceId: "src_old" };
+    });
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.handleResult("take-1", done({
+        status: "failed",
+        step: "registered",
+        message: "Source registration failed, so retry the take.",
+        reason: "register",
+        retryable: true,
+      }));
+    });
+    await act(async () => {
+      await result.current.retry("take-1");
+    });
+
+    expect(api.retryTakeDraft).toHaveBeenCalledWith("/p", "take-1");
+    expect(api.retryTakeDraft).not.toHaveBeenCalledWith("/other", "take-1");
+    expect(deps.onOpenEdit).not.toHaveBeenCalled();
+  });
+
+  it("does not open Edit and offers it when the server refuses the activation", async () => {
+    const deps = makeDeps();
+    api.openTakeDraft.mockRejectedValueOnce(new Error("the active source changed"));
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.rememberOrigin();
+      await result.current.handleResult("take-1", done(drafted()));
+    });
+
+    expect(api.openTakeDraft).toHaveBeenCalledWith("/p", "take-1", "src_old");
+    expect(deps.onOpenEdit).not.toHaveBeenCalled();
+    expect(result.current.statuses["take-1"]).toMatchObject({
+      state: "drafted",
+      ready: true,
+    });
+  });
+
+  it("does not open Edit when the source lookup at the start failed", async () => {
+    const deps = makeDeps();
+    api.getSequence.mockRejectedValueOnce(new Error("the sequence is unavailable"));
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.rememberOrigin();
+      await result.current.handleResult("take-1", done(drafted()));
+    });
+
+    expect(api.openTakeDraft).not.toHaveBeenCalled();
+    expect(deps.onOpenEdit).not.toHaveBeenCalled();
+    expect(result.current.statuses["take-1"]).toMatchObject({ ready: true });
+  });
+
+  it("treats a failed source read before activation as a change", async () => {
+    const deps = makeDeps();
+    api.getSequence
+      .mockResolvedValueOnce({ sourceId: null })
+      .mockRejectedValueOnce(new Error("the sequence is unavailable"));
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.rememberOrigin();
+      await result.current.handleResult("take-1", done(drafted()));
+    });
+
+    expect(api.openTakeDraft).not.toHaveBeenCalled();
+    expect(deps.onOpenEdit).not.toHaveBeenCalled();
+    expect(result.current.statuses["take-1"]).toMatchObject({ ready: true });
+  });
+
+  it("keeps the no-cuts message for a stored zero-operation draft", () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useDraft(deps));
+
+    act(() => {
+      result.current.syncStored([
+        {
+          id: "take-no-cuts",
+          draft: {
+            step: "drafted",
+            error: null,
+            code: null,
+            sourceId: "src_1",
+            firstRevision: 0,
+            lastRevision: 0,
+          },
+        },
+        {
+          id: "take-cut",
+          draft: {
+            step: "drafted",
+            error: null,
+            code: null,
+            sourceId: "src_2",
+            firstRevision: 1,
+            lastRevision: 2,
+          },
+        },
+      ]);
+    });
+
+    expect(result.current.statuses["take-no-cuts"]).toMatchObject({
+      state: "drafted",
+      message: "The take needs no cuts.",
+      ready: true,
+    });
+    expect(result.current.statuses["take-cut"]).toMatchObject({
+      state: "drafted",
+      message: null,
+    });
+  });
+
   it("opens Edit from the ready action after a source change", async () => {
     api.getSequence
       .mockResolvedValueOnce({ sourceId: "src_old" })
@@ -587,7 +817,7 @@ describe("useDraft", () => {
     });
 
     expect(api.openTakeDraft).toHaveBeenCalledWith("/p", "take-1");
-    expect(deps.onOpenEdit).toHaveBeenCalledWith("take-1");
+    expect(deps.onOpenEdit).toHaveBeenCalledWith("take-1", "/p");
     await waitFor(() =>
       expect(result.current.statuses["take-1"]).toMatchObject({ state: "drafted" }),
     );

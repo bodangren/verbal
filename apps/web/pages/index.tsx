@@ -770,10 +770,11 @@ function HomePage() {
             paneError,
             resetPrompterRef,
             onClose: () => setStudioOpen(false),
-            onOpenEdit: async () => {
+            onOpenEdit: async (_takeId, jobRoot) => {
+              if (jobRoot !== root) return;
               setStudioOpen(false);
               changeMode("edit");
-              await loadTranscriptState(root);
+              await loadTranscriptState(jobRoot);
             },
             onScriptChange: handleScriptChange,
             onUseTranscript: useTranscriptAsScript,

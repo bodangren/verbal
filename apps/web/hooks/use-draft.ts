@@ -66,12 +66,25 @@ export type DraftTakeStatus = {
 /** A polite announcement with a sequence number so repeats are spoken again. */
 export type DraftAnnouncement = { text: string; seq: number };
 
+/**
+ * The project and active source a draft job started from. The job keeps its
+ * own copy, so a later job or project change cannot move it.
+ */
+export type DraftOrigin = {
+  root: string;
+  sourceId: string | null;
+  /** True when the active source could not be read at the start. */
+  failed: boolean;
+};
+
 export type UseDraftDeps = {
   rootRef: { current: string };
   pollJob: (id: string) => Promise<JobRecord>;
   setJob: (job: JobRecord) => void;
-  onOpenEdit: (takeId: string) => void | Promise<void>;
+  onOpenEdit: (takeId: string, root: string) => void | Promise<void>;
 };
+
+const NO_CUTS_MESSAGE = "The take needs no cuts.";
 
 /** Reads an untrusted job result without trusting its shape. */
 export function readDraftResult(value: unknown): DraftResult | null {
@@ -127,11 +140,17 @@ export function isRetryableReason(reason: DraftFailureReason | null): boolean {
   return reason !== null && reason !== "markers" && reason !== "detection" && reason !== "script";
 }
 
-async function activeSourceOf(root: string): Promise<string | null> {
+type ActiveSource = { ok: true; sourceId: string | null } | { ok: false };
+
+/**
+ * Reads the project's active source. A failed read is not "no active source":
+ * callers treat it as a change and do not navigate automatically.
+ */
+async function activeSourceOf(root: string): Promise<ActiveSource> {
   try {
-    return (await getSequence(root)).sourceId ?? null;
+    return { ok: true, sourceId: (await getSequence(root)).sourceId ?? null };
   } catch {
-    return null;
+    return { ok: false };
   }
 }
 
@@ -159,8 +178,21 @@ export function statusFromStored(stored: StoredDraftState): DraftTakeStatus {
     origin: "stored" as const,
   };
   if (stored.step === "drafted") {
-    return { ...base, state: "drafted", message: null, step: null, retryable: false,
-      detection: false, manual: false, pending: false, ready: true };
+    const noCuts =
+      typeof stored.firstRevision === "number" &&
+      typeof stored.lastRevision === "number" &&
+      stored.firstRevision === stored.lastRevision;
+    return {
+      ...base,
+      state: "drafted",
+      message: noCuts ? NO_CUTS_MESSAGE : null,
+      step: null,
+      retryable: false,
+      detection: false,
+      manual: false,
+      pending: false,
+      ready: true,
+    };
   }
   if (stored.step === "skipped") {
     return { ...base, state: "skipped", message: stored.error, step: null, retryable: false,
@@ -190,7 +222,8 @@ export function useDraft(deps: UseDraftDeps) {
   const { rootRef, pollJob, setJob, onOpenEdit } = deps;
   const [statuses, setStatuses] = useState<Record<string, DraftTakeStatus>>({});
   const [announcement, setAnnouncement] = useState<DraftAnnouncement>({ text: "", seq: 0 });
-  const originRef = useRef<{ root: string; sourceId: string | null } | null>(null);
+  const latestOriginRef = useRef<DraftOrigin | null>(null);
+  const originsRef = useRef<Record<string, DraftOrigin>>({});
   const pendingRef = useRef<Record<string, boolean>>({});
   const statusesRef = useRef(statuses);
   useEffect(() => {
@@ -208,30 +241,75 @@ export function useDraft(deps: UseDraftDeps) {
   /** Opens a take's source in Edit. Every caller goes through this function. */
   const openDraft = useCallback(
     async (takeId: string) => {
-      await openTakeDraft(rootRef.current, takeId);
-      await onOpenEdit(takeId);
+      const root = rootRef.current;
+      await openTakeDraft(root, takeId);
+      if (rootRef.current !== root) return;
+      await onOpenEdit(takeId, root);
       focusEditView();
     },
     [rootRef, onOpenEdit],
   );
 
-  /** Records the project and source selection the take started from. */
-  const rememberOrigin = useCallback(async () => {
-    const root = rootRef.current;
-    originRef.current = { root, sourceId: await activeSourceOf(root) };
-  }, [rootRef]);
+  const readOrigin = useCallback(async (root: string): Promise<DraftOrigin> => {
+    const active = await activeSourceOf(root);
+    return active.ok
+      ? { root, sourceId: active.sourceId, failed: false }
+      : { root, sourceId: null, failed: true };
+  }, []);
+
+  /**
+   * Records the project and source selection the take started from. A later
+   * job gets its own origin, so two overlapping jobs never share one.
+   */
+  const rememberOrigin = useCallback(async (): Promise<DraftOrigin> => {
+    const origin = await readOrigin(rootRef.current);
+    latestOriginRef.current = origin;
+    return origin;
+  }, [rootRef, readOrigin]);
+
+  /** Captures a retry's own origin before the request leaves the browser. */
+  const captureOrigin = useCallback(
+    async (takeId: string, root: string): Promise<DraftOrigin> => {
+      const origin = await readOrigin(root);
+      originsRef.current[takeId] = origin;
+      return origin;
+    },
+    [readOrigin],
+  );
 
   const handleResult = useCallback(
-    async (takeId: string, finished: JobRecord): Promise<DraftResult | null> => {
+    async (
+      takeId: string,
+      finished: JobRecord,
+      explicitOrigin?: DraftOrigin | null,
+    ): Promise<DraftResult | null> => {
       const result = readDraftResult(finished.result);
       if (result === null || result.status === "superseded") return result;
 
       if (result.status === "drafted") {
-        const origin = originRef.current;
+        const origin =
+          explicitOrigin ?? originsRef.current[takeId] ?? latestOriginRef.current;
         let unchanged = false;
-        if (origin !== null && origin.root === rootRef.current) {
-          unchanged = origin.sourceId === (await activeSourceOf(rootRef.current));
+        if (origin !== null && !origin.failed && origin.root === rootRef.current) {
+          const active = await activeSourceOf(origin.root);
+          unchanged =
+            active.ok &&
+            origin.root === rootRef.current &&
+            active.sourceId === origin.sourceId;
         }
+
+        // Activation is conditional on the server, in one transaction. A
+        // conflict means the source moved, so Edit is offered instead.
+        let navigated = false;
+        if (unchanged && origin !== null) {
+          try {
+            await openTakeDraft(origin.root, takeId, origin.sourceId);
+            navigated = rootRef.current === origin.root;
+          } catch {
+            navigated = false;
+          }
+        }
+
         setStatuses((current) => ({
           ...current,
           [takeId]: {
@@ -243,14 +321,15 @@ export function useDraft(deps: UseDraftDeps) {
             retryable: false,
             detection: false,
             manual: false,
-            ready: !unchanged || (origin !== null && origin.root !== rootRef.current),
+            ready: !navigated,
             pending: false,
             origin: "live",
           },
         }));
         emit(result.message === undefined ? "Draft ready." : `Draft ready. ${result.message}`);
-        if (unchanged && origin !== null && origin.root === rootRef.current) {
-          await openDraft(takeId);
+        if (navigated && origin !== null) {
+          await onOpenEdit(takeId, origin.root);
+          focusEditView();
         }
         return result;
       }
@@ -296,59 +375,77 @@ export function useDraft(deps: UseDraftDeps) {
       emit(`Draft failed. ${result.message}`);
       return result;
     },
-    [rootRef, emit, openDraft],
+    [rootRef, emit, onOpenEdit],
   );
 
   const retry = useCallback(
     async (takeId: string) => {
       if (pendingRef.current[takeId] === true) return;
-      const current = statusesRef.current[takeId];
-      if (current !== undefined && !current.retryable && !current.detection) return;
+      const previous = statusesRef.current[takeId];
+      if (previous !== undefined && !previous.retryable && !previous.detection) return;
+      const jobRoot = rootRef.current;
+      if (jobRoot === "") return;
+      const fallback = previous ?? statusFromStored({
+        step: "uploaded",
+        error: null,
+        code: null,
+        sourceId: null,
+      });
       pendingRef.current[takeId] = true;
       setStatuses((current) => {
-        const previous = current[takeId] ?? statusFromStored({
-          step: "uploaded",
-          error: null,
-          code: null,
-          sourceId: null,
-        });
-        return { ...current, [takeId]: { ...previous, origin: "live", pending: true } };
+        const base = current[takeId] ?? fallback;
+        return { ...current, [takeId]: { ...base, origin: "live", pending: true } };
       });
+
+      let origin: DraftOrigin | null = null;
+      let finished: JobRecord;
       try {
-        await rememberOrigin();
-        const job = await retryTakeDraft(rootRef.current, takeId);
+        // The retry keeps the root it started from, even if the project
+        // changes while the origin is read.
+        origin = await captureOrigin(takeId, jobRoot);
+        const job = await retryTakeDraft(jobRoot, takeId);
         setJob(job);
-        const finished = await pollJob(job.id);
-        if (finished.status !== "done") {
-          const message = finished.error ?? "The retry did not finish.";
-          setStatuses((current) => {
-            const previous = current[takeId];
-            return {
-              ...current,
-              [takeId]: {
-                state: "failed",
-                sourceId: previous?.sourceId ?? null,
-                message,
-                step: previous?.step ?? null,
-                lastRevision: null,
-                retryable: previous?.retryable ?? true,
-                detection: false,
-                manual: previous?.manual ?? false,
-                ready: false,
-                pending: false,
-                origin: "live",
-              },
-            };
-          });
-          emit(`Draft failed. ${message}`);
-          return;
-        }
-        await handleResult(takeId, finished);
+        finished = await pollJob(job.id);
+      } catch (error) {
+        const message =
+          error instanceof Error && error.message !== ""
+            ? error.message
+            : fallback.message ?? "The retry did not start.";
+        setStatuses((current) => ({
+          ...current,
+          [takeId]: {
+            ...fallback,
+            state: "failed",
+            message,
+            ready: false,
+            pending: false,
+          },
+        }));
+        emit(`Draft failed. ${message}`);
+        return;
       } finally {
         pendingRef.current[takeId] = false;
       }
+
+      if (finished.status !== "done") {
+        const message = finished.error ?? "The retry did not finish.";
+        setStatuses((current) => ({
+          ...current,
+          [takeId]: {
+            ...fallback,
+            state: "failed",
+            message,
+            lastRevision: null,
+            ready: false,
+            pending: false,
+          },
+        }));
+        emit(`Draft failed. ${message}`);
+        return;
+      }
+      await handleResult(takeId, finished, origin);
     },
-    [rootRef, rememberOrigin, setJob, pollJob, handleResult, emit],
+    [rootRef, captureOrigin, setJob, pollJob, handleResult, emit],
   );
 
   /** Merges stored states; a live status is never replaced by a stored one. */

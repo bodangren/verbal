@@ -1442,6 +1442,38 @@ describe("ProjectDb.activateTakeSource", () => {
     }
   });
 
+  it("activates only when the active source still matches", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    try {
+      const second = db.addSource(sourceOf({ contentHash: HASH_B }), NOW);
+      expect(db.project().activeSourceId).toBe(second.source.id);
+      db.addTake(takeInput(), NOW);
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      db.completeStep("take-1", { step: "registered", sourceId: source.id });
+
+      expect(
+        errorCode(() =>
+          db.activateTakeSource("take-1", { expectedActiveSourceId: source.id }),
+        ),
+      ).toBe("conflict");
+      expect(db.project().activeSourceId).toBe(second.source.id);
+
+      expect(
+        db.activateTakeSource("take-1", { expectedActiveSourceId: second.source.id }),
+      ).toEqual({ sourceId: source.id });
+      expect(db.project().activeSourceId).toBe(source.id);
+
+      // null expects the project to still have no active source.
+      expect(
+        errorCode(() => db.activateTakeSource("take-1", { expectedActiveSourceId: null })),
+      ).toBe("conflict");
+      expect(db.project().activeSourceId).toBe(source.id);
+    } finally {
+      db.close();
+    }
+  });
+
   it("refuses a take without a source and an unknown take", () => {
     const root = tempRoot();
     const db = ProjectDb.create(root, { name: "Demo", now: NOW });

@@ -242,6 +242,8 @@ export function createTakeApi(overrides: TakeApiDeps) {
             error: row.draftError,
             code: row.draftErrorCode,
             sourceId: row.sourceId,
+            firstRevision: row.draftFirstRevision,
+            lastRevision: row.draftLastRevision,
             running: isDraftRunning(root, row.id, row.uploadPath),
           });
           const rows = new Map(db.listTakes().map((row) => [row.id, row]));

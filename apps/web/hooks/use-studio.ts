@@ -13,7 +13,7 @@ import type {
 import type { WorkspaceMode } from "../components/TopBar";
 import type { ErrorCopy } from "../lib/error-copy";
 import type { TakeListEntry } from "../lib/api-client";
-import { useDraft } from "./use-draft";
+import { useDraft, type DraftOrigin } from "./use-draft";
 import { CaptureRecorder, type MediaRecorderLike } from "../lib/capture-recorder";
 import {
   DEFAULT_FONT,
@@ -75,7 +75,7 @@ export type StudioDeps = {
   /** Assigned by the hook so Home can reset the prompter on a script change. */
   resetPrompterRef: { current: () => void };
   onClose: () => void;
-  onOpenEdit: (takeId: string) => void | Promise<void>;
+  onOpenEdit: (takeId: string, root: string) => void | Promise<void>;
   onScriptChange: (text: string) => void;
   onUseTranscript: () => void;
   onDismissError: () => void;
@@ -220,6 +220,7 @@ export function useStudio(deps: StudioDeps): StudioController {
   const [takeJobId, setTakeJobId] = useState<string | null>(null);
 
   const recorderRef = useRef<CaptureRecorder | null>(null);
+  const takeOriginRef = useRef<DraftOrigin | null>(null);
   const takeStartRef = useRef<number | null>(null);
   const takeCancelledRef = useRef(false);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -424,7 +425,7 @@ export function useStudio(deps: StudioDeps): StudioController {
 
       takeCancelledRef.current = false;
       draft.clearAnnouncement();
-      await draft.rememberOrigin();
+      takeOriginRef.current = await draft.rememberOrigin();
       const stream = await ensureStream();
       setTakeState("countdown");
 
@@ -542,7 +543,7 @@ export function useStudio(deps: StudioDeps): StudioController {
         if (finished.status !== "done") {
           throw new Error(finished.error ?? `normalize ${finished.status}`);
         }
-        const result = await draft.handleResult(takeId, finished);
+        const result = await draft.handleResult(takeId, finished, takeOriginRef.current);
         if (rootRef.current !== startedRoot) {
           return;
         }

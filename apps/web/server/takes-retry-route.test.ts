@@ -166,10 +166,16 @@ describe("POST /api/takes/retry", () => {
     });
     db.completeStep("take-open", { step: "registered", sourceId: project.sourceId! });
     expect(db.project().activeSourceId).not.toBe(project.sourceId);
+    const activeBefore = db.project().activeSourceId;
     db.close();
 
     const res = response();
-    await handler(request({ root: project.root, takeId: "take-open", action: "open" }), res);
+    await handler(request({
+      root: project.root,
+      takeId: "take-open",
+      action: "open",
+      expectedActiveSourceId: activeBefore,
+    }), res);
 
     expect(res.statusCode).toBe(200);
     expect(res.body).toMatchObject({ sourceId: project.sourceId });
@@ -177,6 +183,57 @@ describe("POST /api/takes/retry", () => {
     expect(after.project().activeSourceId).toBe(project.sourceId);
     expect(after.source(project.sourceId!)).not.toBeNull();
     after.close();
+    expect(retryDraft).not.toHaveBeenCalled();
+  });
+
+  it("refuses the open action when the active source changed", async () => {
+    const project = setup();
+    const db = project.open();
+    db.recordTakeUpload({
+      take: {
+        id: "take-open",
+        uploadPath: "takes/take-open.upload",
+        scriptJson: '[{"beatId":"b0","text":"Hello"}]',
+        language: "auto",
+        recordedSeconds: 1,
+      },
+      markers: [],
+    });
+    db.completeStep("take-open", {
+      step: "normalized",
+      normalizedPath: "takes/take-open.mp4",
+    });
+    db.completeStep("take-open", { step: "registered", sourceId: project.sourceId! });
+    const hash = "b".repeat(64);
+    const second = db.addSource({
+      contentHash: hash,
+      path: `assets/sources/${hash}.mp4`,
+      mode: "copy",
+      sizeBytes: 1,
+      mtimeMs: 0,
+      durationSeconds: 5,
+      hasVideo: true,
+      hasAudio: true,
+    });
+    expect(db.project().activeSourceId).toBe(second.source.id);
+    db.close();
+
+    const res = response();
+    await handler(request({
+      root: project.root,
+      takeId: "take-open",
+      action: "open",
+      expectedActiveSourceId: project.sourceId,
+    }), res);
+
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ error: expect.stringMatching(/changed/i) });
+    const after = ProjectDb.open(project.root);
+    try {
+      expect(after.project().activeSourceId).toBe(second.source.id);
+    } finally {
+      after.close();
+    }
     expect(retryDraft).not.toHaveBeenCalled();
   });
 

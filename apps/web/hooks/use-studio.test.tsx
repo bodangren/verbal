@@ -713,9 +713,34 @@ describe("useStudio", () => {
 
     const takeId = await stopWithDraft(result, draft);
 
-    await waitFor(() => expect(deps.onOpenEdit).toHaveBeenCalledWith(takeId));
+    await waitFor(() => expect(deps.onOpenEdit).toHaveBeenCalledWith(takeId, "/p"));
     expect(result.current.capture.state).toBe("idle");
-    expect(api.openTakeDraft).toHaveBeenCalledWith("/p", takeId);
+    expect(api.openTakeDraft).toHaveBeenCalledWith("/p", takeId, "src_old");
+  });
+
+  it("keeps the Studio open and offers Open in Edit when activation conflicts", async () => {
+    const draft = {
+      status: "drafted",
+      sourceId: "src_draft",
+      firstRevision: 1,
+      lastRevision: 2,
+    };
+    api.openTakeDraft.mockRejectedValueOnce(new Error("the active source changed"));
+    const deps = makeDeps({
+      pollJob: vi.fn(async () => ({ ...doneJob("job-1"), result: draft })),
+    });
+    const { result } = renderHook(() => useStudio(deps));
+
+    const takeId = await stopWithDraft(result, draft);
+
+    await waitFor(() =>
+      expect(result.current.capture.takes[0]?.draft).toMatchObject({
+        state: "drafted",
+        ready: true,
+      }),
+    );
+    expect(deps.onOpenEdit).not.toHaveBeenCalled();
+    expect(takeId).not.toBe("");
   });
 
   it("returns to idle and offers Retry after a failed draft", async () => {
@@ -756,7 +781,7 @@ describe("useStudio", () => {
     });
 
     expect(api.retryTakeDraft).toHaveBeenCalledWith("/p", takeId);
-    await waitFor(() => expect(deps.onOpenEdit).toHaveBeenCalledWith(takeId));
+    await waitFor(() => expect(deps.onOpenEdit).toHaveBeenCalledWith(takeId, "/p"));
   });
 
   it("shows only the take's own job message, capitalised", () => {

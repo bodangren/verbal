@@ -1512,10 +1512,22 @@ export class ProjectDb {
    * It touches only `active_source_id`: no source row, sequence or file changes.
    * A take without a source, or a source row that is gone, is refused.
    */
-  activateTakeSource(takeId: string): { sourceId: string } {
+  activateTakeSource(
+    takeId: string,
+    options: { expectedActiveSourceId?: string | null } = {},
+  ): { sourceId: string } {
     const id = requireText(takeId, "takeId");
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (
+        options.expectedActiveSourceId !== undefined &&
+        this.project().activeSourceId !== options.expectedActiveSourceId
+      ) {
+        throw new ProjectError(
+          "conflict",
+          "the active source changed, so open the draft again",
+        );
+      }
       const take = this.take(id);
       if (!take) {
         throw new ProjectError("not-found", `no take ${id}`);

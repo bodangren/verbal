@@ -19,6 +19,7 @@ export function statusFor(error: unknown): number {
         return 410;
       case "already-exists":
       case "unsupported-version":
+      case "conflict":
         return 409;
       default:
         return 400;

@@ -8,10 +8,14 @@ import { normalizeTakeId } from "../../../server/take-api";
 import { asRecord, requireAbsolutePath } from "../../../server/validation";
 
 /** Makes the take's stored source active without registering anything (spec S4). */
-function activateTakeSource(root: string, takeId: string): { sourceId: string } {
+function activateTakeSource(
+  root: string,
+  takeId: string,
+  options?: { expectedActiveSourceId?: string | null },
+): { sourceId: string } {
   const db = ProjectDb.open(root);
   try {
-    return db.activateTakeSource(takeId);
+    return db.activateTakeSource(takeId, options);
   } finally {
     db.close();
   }
@@ -37,7 +41,22 @@ export default async function handler(
     }
 
     if (action === "open") {
-      sendJson(response, { status: 200, body: activateTakeSource(root, takeId) });
+      const expected = body.expectedActiveSourceId;
+      if (expected !== undefined && expected !== null && typeof expected !== "string") {
+        sendJson(response, {
+          status: 400,
+          body: { error: "expectedActiveSourceId must be a string or null" },
+        });
+        return;
+      }
+      sendJson(response, {
+        status: 200,
+        body: activateTakeSource(
+          root,
+          takeId,
+          expected === undefined ? undefined : { expectedActiveSourceId: expected },
+        ),
+      });
       return;
     }
 

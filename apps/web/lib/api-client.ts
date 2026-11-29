@@ -292,6 +292,9 @@ export type TakeDraftState = {
   error: string | null;
   code: string | null;
   sourceId: string | null;
+  /** The revision before and after the draft; equal means no cuts. */
+  firstRevision?: number | null;
+  lastRevision?: number | null;
 };
 
 /** One take list entry: the legacy manifest entry plus its stored draft state. */
@@ -308,9 +311,22 @@ export function retryTakeDraft(root: string, takeId: string): Promise<JobRecord>
   return postJson<JobRecord>("/api/takes/retry", { root, takeId, action: "retry" });
 }
 
-/** Makes a take's source active so its draft opens in Edit. */
-export function openTakeDraft(root: string, takeId: string): Promise<{ sourceId: string }> {
-  return postJson<{ sourceId: string }>("/api/takes/retry", { root, takeId, action: "open" });
+/**
+ * Makes a take's source active so its draft opens in Edit. When
+ * `expectedActiveSourceId` is given, the server refuses if the active source
+ * changed since the draft job started.
+ */
+export function openTakeDraft(
+  root: string,
+  takeId: string,
+  expectedActiveSourceId?: string | null,
+): Promise<{ sourceId: string }> {
+  return postJson<{ sourceId: string }>("/api/takes/retry", {
+    root,
+    takeId,
+    action: "open",
+    ...(expectedActiveSourceId === undefined ? {} : { expectedActiveSourceId }),
+  });
 }
 
 /**

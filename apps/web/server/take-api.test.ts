@@ -285,6 +285,65 @@ describe("take api", () => {
     expect(await runningOf()).toBe(false);
   });
 
+  it("returns the draft revisions so a zero-cut draft keeps its message", async () => {
+    const { api, root } = await setup();
+    const db = ProjectDb.open(root);
+    try {
+      const added = db.addSource({
+        contentHash: "c".repeat(64),
+        path: `assets/sources/${"c".repeat(64)}.mp4`,
+        mode: "copy",
+        sizeBytes: 1,
+        mtimeMs: 0,
+        durationSeconds: 12,
+        hasVideo: true,
+        hasAudio: true,
+      });
+      db.recordTakeUpload({
+        take: {
+          id: "take-1",
+          uploadPath: "takes/take-1.upload",
+          scriptJson: '[{"beatId":"b0","text":"First beat."}]',
+          language: "en",
+          recordedSeconds: 12,
+        },
+        markers: [],
+      });
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "takes/take-1.mp4" });
+      db.completeStep("take-1", { step: "registered", sourceId: added.source.id });
+      const transcript = db.addTranscriptVersion(added.source.id, {
+        engine: "fake-asr",
+        language: "en",
+        words: [{ id: "w0", text: "First", start: 0.1, end: 0.5 }],
+      });
+      db.completeStep("take-1", {
+        step: "transcribed",
+        transcriptVersion: transcript.version,
+      });
+      expect(db.applyDraft({
+        takeId: "take-1",
+        sequenceId: added.sequenceId,
+        expectedRevision: 0,
+        transcriptVersion: transcript.version,
+        steps: [],
+      })).toMatchObject({ status: 200, firstRevision: 0, lastRevision: 0 });
+    } finally {
+      db.close();
+    }
+
+    const list = await api.list({ root });
+    expect(list.status).toBe(200);
+    const entries = (list.body as { takes: Array<Record<string, unknown>> }).takes;
+    expect(entries.find((entry) => entry["id"] === "take-1")).toMatchObject({
+      draft: {
+        step: "drafted",
+        firstRevision: 0,
+        lastRevision: 0,
+        running: false,
+      },
+    });
+  });
+
   it("lists a take that failed before registration", async () => {
     const { api, root } = await setup();
     const db = ProjectDb.open(root);
@@ -316,6 +375,8 @@ describe("take api", () => {
             error: "The markers must be a list.",
             code: "markers",
             sourceId: null,
+            firstRevision: null,
+            lastRevision: null,
             running: false,
           },
         }),
