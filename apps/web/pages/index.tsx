@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ProjectDocument } from "@verbal/core/browser";
+import type { ProjectLanguage } from "@verbal/core/project-db";
 import { DEFAULT_ACCEPTANCE, type Acceptance, type CleanupProposal } from "@verbal/cleanup";
 import { countWords, formatReadTime, readTimeSeconds } from "@verbal/takes";
 import type { FsEntry } from "../server/fs-api";
@@ -24,6 +25,7 @@ import {
   createProject as createProjectApi,
   getCleanup,
   getProject,
+  setProjectLanguage,
   getScript,
   importMedia as importMediaApi,
   listFolder,
@@ -139,6 +141,7 @@ function HomePage() {
 
   const [root, setRoot] = useState("");
   const [project, setProject] = useState<ProjectDocument | null>(null);
+  const [language, setLanguage] = useState<ProjectLanguage | null>(null);
   const editing = useSequence(root === "" ? null : root);
   const { undo: undoEdit, redo: redoEdit } = editing;
   const transcript = editing.document;
@@ -222,6 +225,8 @@ function HomePage() {
   // otherwise fetch transcripts for the previous (or empty) project.
   async function loadProjectFiles(next: ProjectDocument, projectRoot: string = root) {
     setProject(next);
+    const openedProject = await getProject(projectRoot).catch(() => null);
+    setLanguage(openedProject?.language ?? null);
     await loadTranscriptState(projectRoot);
 
     try {
@@ -236,6 +241,11 @@ function HomePage() {
     resetPrompterRef.current();
     void refreshBrowser();
     setMessage(`Opened ${next.name}`);
+  }
+
+  async function saveLanguage(nextLanguage: ProjectLanguage): Promise<void> {
+    const saved = await setProjectLanguage(root, nextLanguage);
+    setLanguage(saved.language);
   }
 
   /** Opens a project by path, for callers that already know which one. */
@@ -631,6 +641,8 @@ function HomePage() {
           <IngestWorkspace
             active={mode === "ingest"}
             project={project}
+            language={language}
+            onLanguageSave={saveLanguage}
             root={root}
             transcript={transcript}
             transcribeFailure={transcribeFailure}
@@ -737,6 +749,8 @@ function HomePage() {
             root,
             script,
             projectName: project?.name ?? null,
+            language,
+            onLanguageSave: saveLanguage,
             words: scriptWords,
             readTime: formatReadTime(readTimeSeconds(scriptWords)),
             reducedMotion,

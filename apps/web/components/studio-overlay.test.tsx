@@ -69,6 +69,8 @@ function setup(overrides: Partial<StudioOverlayProps> = {}) {
     onFontSizeChange: vi.fn(),
     onToggleMirror: vi.fn(),
     onReset: vi.fn(),
+    language: "th",
+    onLanguageSave: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
 
@@ -142,6 +144,14 @@ describe("StudioOverlay", () => {
     expect(screen.getByRole("status").textContent).toBe("2");
     const button = screen.getByRole("button", { name: "Record" }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
+  });
+
+  it("shows language selection and disables it while recording", () => {
+    setup({ capture: capture({ state: "recording" }) });
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    const thai = screen.getByRole("radio", { name: "Thai" }) as HTMLButtonElement;
+    expect(thai.disabled).toBe(true);
+    expect(screen.getByText("Spoken language cannot change while recording or uploading.")).toBeTruthy();
   });
 
   it("changes devices and lists takes", () => {

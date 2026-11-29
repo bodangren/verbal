@@ -11,11 +11,15 @@ import type { PaneId } from "../hooks/use-studio";
 import type { ErrorCopy } from "../lib/error-copy";
 import { getSystem, probeMedia } from "../lib/api-client";
 import { useJob } from "../hooks/use-job";
+import { SpokenLanguageControl } from "./SpokenLanguageControl";
+import type { ProjectLanguage } from "@verbal/core/project-db";
 
 export type IngestWorkspaceProps = {
   /** True only while Ingest is the active mode; hides the pane, not the state. */
   active: boolean;
   project: ProjectDocument | null;
+  language: ProjectLanguage | null;
+  onLanguageSave: (language: ProjectLanguage) => Promise<void>;
   root: string;
   transcript: TranscriptDocument | null;
   transcribeFailure: string | null;
@@ -82,6 +86,8 @@ function toProbeSummary(info: MediaInfo): ProbeSummary {
 export function IngestWorkspace({
   active,
   project,
+  language,
+  onLanguageSave,
   root,
   transcript,
   transcribeFailure,
@@ -241,6 +247,9 @@ export function IngestWorkspace({
             />
           )}
 
+          {project !== null && (
+            <SpokenLanguageControl value={language} onSave={onLanguageSave} />
+          )}
           {project !== null && (
             <ScriptEditor
               script={script}

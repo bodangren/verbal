@@ -52,6 +52,8 @@ function makeDeps(overrides: Partial<StudioDeps> = {}): StudioDeps {
     root: "/p",
     script: "Hello world.",
     projectName: "Demo",
+    language: "auto",
+    onLanguageSave: vi.fn(async () => undefined),
     words: 2,
     readTime: "0:01",
     reducedMotion: false,

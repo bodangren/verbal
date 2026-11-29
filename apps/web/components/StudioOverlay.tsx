@@ -3,6 +3,8 @@ import { splitBeats, type BeatStatus, type TakeAlignment } from "@verbal/takes";
 import { TakeReview, type TakeReviewLlm } from "./TakeReview";
 import { PaneAlert } from "./PaneAlert";
 import { Teleprompter } from "./Teleprompter";
+import { SpokenLanguageControl } from "./SpokenLanguageControl";
+import type { ProjectLanguage } from "@verbal/core/project-db";
 
 export type StudioTake = {
   id: string;
@@ -72,6 +74,8 @@ export type StudioOverlayProps = {
   onFontSizeChange: (size: number) => void;
   onToggleMirror: () => void;
   onReset: () => void;
+  language: ProjectLanguage | null;
+  onLanguageSave: (language: ProjectLanguage) => Promise<void>;
 };
 
 function formatElapsed(seconds: number): string {
@@ -120,6 +124,8 @@ export function StudioOverlay({
   onFontSizeChange,
   onToggleMirror,
   onReset,
+  language,
+  onLanguageSave,
 }: StudioOverlayProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const [scriptOpen, setScriptOpen] = useState(() => script.trim() === "");
@@ -274,6 +280,12 @@ export function StudioOverlay({
             onChange={(event) => onScriptChange(event.target.value)}
             placeholder="Write or paste the script you will read…"
             spellCheck={false}
+          />
+          <SpokenLanguageControl
+            value={language}
+            onSave={onLanguageSave}
+            disabled={capture.state === "recording" || capture.state === "uploading"}
+            description="Spoken language cannot change while recording or uploading."
           />
 
           <details className="disclosure" open>

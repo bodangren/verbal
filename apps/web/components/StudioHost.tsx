@@ -16,6 +16,8 @@ export function StudioHost({ deps }: { deps: StudioDeps }) {
   return (
     <StudioOverlay
       projectName={deps.projectName}
+      language={deps.language}
+      onLanguageSave={deps.onLanguageSave}
       script={deps.script}
       words={deps.words}
       readTime={deps.readTime}

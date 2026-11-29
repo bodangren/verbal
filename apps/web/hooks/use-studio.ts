@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import type { BeatStatus, TakeAlignment } from "@verbal/takes";
 import { alignTake, splitBeats } from "@verbal/takes";
 import type { JobRecord, ProjectDocument } from "@verbal/core/browser";
+import type { ProjectLanguage } from "@verbal/core/project-db";
 import type { ReviewProposalView, TakeReviewLlm } from "../components/TakeReview";
 import type {
   StudioCapture,
@@ -40,6 +41,8 @@ export type StudioDeps = {
   root: string;
   script: string;
   projectName: string | null;
+  language: ProjectLanguage | null;
+  onLanguageSave: (language: ProjectLanguage) => Promise<void>;
   words: number;
   readTime: string;
   reducedMotion: boolean;
