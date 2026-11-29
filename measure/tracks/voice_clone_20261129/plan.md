@@ -2,50 +2,225 @@
 
 **Status:** IN PROGRESS (Phase V0)
 **Created:** 2026-11-29
+**Revised:** 2026-11-30 (Sol round 1 F1–F14 applied; see `spec-review.md`)
 **Spec:** [spec.md](./spec.md)
-**Check command:** inner loop `npx vitest run --changed HEAD~1` (or `--since-last-run`); every phase ends with the full `npm run check` through the heavy lock; the UX gate and `npm run e2e` at V3 and V4 (orchestrator).
+**Check command:** inner loop `npx vitest run --changed HEAD~1` (or `--since-last-run`); every phase ends with the full `npm run check` through the heavy lock; the UX gate and `npm run e2e` at V5 (orchestrator).
 
 ---
 
 ## Worker rules (every task)
 
 The worker and model rules of `script_first_20261128/plan.md` apply. In addition:
-- No live MiniMax call from a worker. Tests use the fake speech provider.
-- Before each dispatch, the orchestrator lists the direct callers and affected tests and adds them to the task's file list.
+- No live MiniMax call from any worker. Tests use the fake speech provider.
+- Review and acceptance run on `openai/gpt-6.2-sol` only, one reviewer per round.
+- Before each dispatch, the orchestrator confirms the files, direct callers and tests below and adds any new caller to the task.
+- A task adds a new item kind or a new schema field only with every consumer in the same phase. Old operations, exports and playback must pass at each phase boundary.
+- No implementation starts before Sol accepts the revised spec (V0 round 2).
+
+## Phase map
+
+| Phase | Spec story |
+|---|---|
+| V0 | Spec review |
+| V1 | Story V1 (provider, quote, cache) |
+| V2 | Story V2 (anchors, context) |
+| V3 | Story V2 (preview, animatic, export) |
+| V4 | Story V3 (punch-in, generated item, cover, sound match) |
+| V5 | All stories (offline acceptance) |
+
+## Data ownership
+
+- `packages/ai`: the speech provider contract, the MiniMax adapter and its parser. No storage.
+- `packages/core`: schema 5 tables, migrations and the `ProjectDb` accessors. It also stores `editor_scripts`. No pricing or HTTP.
+- `apps/web/server/script-api.ts`: saves the editor script row and `script.md` under the project lock.
+- `apps/web/server/speech-store.ts`: request keys, batch quotes and parts, confirmations, pricing reads, publication and the byte check.
+- `apps/web/server/speech-job.ts`, `preview-job.ts`, `hear-job.ts`: job lifecycles. They call the store and the provider.
+- `packages/sequence`: the `generated` item, `punchIn`, validation and compilation. No file paths.
+- `packages/storyboard`: schema 2 anchors and parsing. No transcript lookup.
+- `apps/web/server/anchor-resolve.ts`: token and word resolution over one media context.
+- `apps/web/server/storyboard-api.ts`: the single context read for preview, export, resolve and look.
 
 ---
 
 ## Phase V0: Spec review
 
 - [~] Task: Independent spec review, fix every finding (Sol)
-    - [ ] Sol reviews `spec.md` and this plan against the code and the finished Script-First contracts (report-only); the orchestrator fixes each finding and records the rounds in `spec-review.md`.
+    - [x] Sol round 1 (baseline `290fb0a`, `runs/voice_clone_20261129/spec-review-290fb0a.json`) rejected the spec with F1–F14. Report-only; no files changed by Sol.
+    - [x] Orchestrator applied every F1–F14 finding to `spec.md` and this plan on 2026-11-30; the mapping is in `spec-review.md`.
+    - [x] Second pass on 2026-11-30 removed the quote/provider/preview/anchor/generated/card contradictions. The corrections table is in `spec-review.md`.
+    - [ ] Sol round 2 reviews the revised spec and plan against the code. Acceptance of V0 is the gate for V1.
+    - Gate: V1-1 runs before V1-2, V1-3 and V1-4. If the documented-shape parser cannot produce valid words and times for both languages, the track stops and records a new decision before any storage work.
 
-## Phase V1: A speech provider with cost and cache
-_Story ref: spec.md#story-v1-a-speech-provider-with-cost-and-cache_
+---
 
-- [ ] Task: `SpeechProvider` contract, fake provider and MiniMax provider in `packages/ai`
-- [ ] Task: Cache by content hash and the cost preview with confirmation
-- [ ] Task: Measure - User Manual Verification 'Phase V1' (Protocol in workflow.md)
+## Phase V1: Speech provider, schema 5 and the paid-call gate
+_Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
 
-## Phase V2: Preview the planned video before recording
+- [ ] Task V1-1: `SpeechProvider` contract, MiniMax adapter and offline timing proof
+    - Files: `packages/ai/src/speech.ts` (contract, adapter, parser), `packages/ai/src/speech.test.ts`, `packages/ai/src/speech/__fixtures__/th-final.json`, `en-final.json`, `th.wav`, `en.wav`, `packages/ai/src/index.ts`.
+    - Callers: `packages/ai/src/index.ts` (exports), `apps/web/server/speech-store.ts` (V1-3), `apps/web/server/speech-job.ts` (V1-4).
+    - Tests: documented request body with valid JSON and the under-10,000 text rule; final-aggregate parse for th and en; MP3 hex aggregate decoded to WAV PCM 44.1 kHz mono; numeric milliseconds converted with microsecond precision; duration cross-check; missing final packet, missing `subtitles`, missing `audio`, non-zero `base_resp`, decreasing times, duplicate words; `language_boost` mapping; `auto` refusal; defaults; abort before send; no network in tests (injected `fetch`); fake provider id `fake`; a fake row is not a live cache hit.
+    - Edge cases: empty audio; word offsets outside segment text; two segments with a repeated word; Thai and English words; `usage_voice_count` absent; text at 9,999 and 10,000 code points.
+
+- [ ] Task V1-2: `project.db` schema 5 migration, source origin, editor script and consent
+    - Files: `packages/core/src/project-db.ts`, `packages/core/src/project-db.test.ts`, `packages/core/src/project-db.migration.test.ts`, `packages/core/src/project-db.crash.test.ts`, `packages/core/src/project.ts`, `packages/core/src/index.ts`, `apps/web/server/script-api.ts`, `apps/web/server/script-api.test.ts`.
+    - Callers: `apps/web/server/project-sources.ts` (confirms the default origin), `apps/web/server/draft-job.ts`, `apps/web/server/take-api.ts`, `apps/web/server/storyboard-api.ts`, `apps/web/server/export-job.ts`, `apps/web/pages/api/export.ts`, `apps/web/pages/api/script.ts`. `SourceRow` test literals gain the two fields in `packages/core/src/project-db.test.ts`, `project-db.crash.test.ts`, `project.test.ts`, `library.test.ts`, `apps/web/server/test-project.ts`, `export-route.test.ts`, `storyboard-api.test.ts`, `take-api.test.ts`, `draft-job.test.ts`, `transcribe-service.test.ts`, `fs-api.test.ts`.
+    - Tests: version 4→5; 3→5 and 2→5; version last; rollback on failure; `voice_id` and `voice_consent_at` NULL; `origin` defaults to `recording`; `media_hash` NULL for recordings; preview source insert with `previewIdentity`; identical bytes with different inputs make two sources; `setActiveSource` and `activateTakeSource` refuse a preview; `addSource({activate:true})` with preview refuses; `addSource` without the new fields still works; `editor_scripts` save and read; a missing row reads `script.md` once; script revision and settings hash; `speech_quotes` header plus ordered parts; `speech_pricing.revision`; `speech_assets.provider`.
+    - Edge cases: a version 4 project with takes and decisions; a crash between the ALTERs; a reopened migrated project; an empty script; a script.md with no row.
+
+- [ ] Task V1-3: Speech store: request key, quote, confirmation, pricing, atomic publish
+    - Files: `apps/web/server/speech-store.ts`, `apps/web/server/speech-store.test.ts`, `apps/web/server/speech-pricing.test.ts`, `apps/web/server/speech-pricing.ts`, `tools/speech-pricing.mjs`, `tools/speech-pricing.test.mjs`, `package.json` (the `speech:pricing` script), `packages/compose/src/prune.ts`, `packages/compose/src/prune.test.ts`.
+    - Callers: `apps/web/server/speech-job.ts`, `apps/web/server/preview-job.ts`, `apps/web/pages/api/speech/quote.ts`, `confirm.ts`, `apps/web/server/prune-api.ts`.
+    - Tests: canonical key for every changed field; cache hit before quote; per-part `priceCents`; the first-use fee in every missing part; ordered `speech_quote_parts`; `request_keys_hash`; all-cached path creates no quote; 15-minute expiry; one-use confirmation idempotent by `confirmationId`; different confirmation gets `quote-used`; confirm rechecks `SPEECH_LIVE`, pricing revision, voice consent and context and answers `quote-stale`; concurrent same key; `charge_state` transitions; `none`, `charged` and `unknown` retries need a new quote; byte check detects a missing and a corrupt file; write-temp-sync-rename; database commit after the file; an orphan is reported and kept; prune keeps every ready request asset and every revision asset; pricing missing; voice consent missing; fake provider isolation; the pricing command writes an incremented revision and refuses a negative rate or fee; recorded cost above quote gives `unexpected-usage`.
+    - Edge cases: zero-length text; text at 10,000 code points; a batch with 0 missing parts; a project ID mismatch; a quote from another project; a changed pricing row between quote and confirm.
+
+- [ ] Task V1-4: Speech job, routes and job kinds
+    - Files: `apps/web/server/speech-job.ts`, `apps/web/server/speech-job.test.ts`, `packages/core/src/jobs.ts`, `apps/web/server/jobs-api.ts`, `apps/web/server/jobs-api.test.ts`, `apps/web/pages/api/speech/quote.ts`, `apps/web/pages/api/speech/confirm.ts`, `apps/web/pages/api/media/speech/[assetId].ts`, `apps/web/server/media-file.ts` (asset branch).
+    - Callers: `apps/web/lib/api-client.ts`, `apps/web/hooks/use-job.ts`.
+    - Tests: route bodies and status codes from the Contracts table; job kind list; progress and cancel; abort after send records `unknown`; restart turns a stale `running` row into `failed`; missing key at quote; asset route serves only a stored speech asset and refuses traversal; a cache hit needs no quote and starts no job; one confirmation starts one job for the exact batch; `quote-required` when a part is missing.
+    - Edge cases: confirm before quote; quote after cache hit; job restarted twice; media route with an unknown ID; a confirm after the pricing revision changed.
+
+- [ ] Task V1-5: Phase V1 check
+    - Run the full `npm run check` through the heavy lock. All existing tests pass. No file outside `packages/ai` imports vendor speech code.
+    - Measure: `Measure - User Manual Verification 'Phase V1'` (Protocol in `workflow.md`).
+
+---
+
+## Phase V2: Script anchors, cues and one media context
 _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
-- [ ] Task: Beat-anchored scenes and cues, resolved against the preview source or the draft (D4)
-- [ ] Task: The preview source job: per-beat generation, join, loudness, transcript from word timings (D5)
-- [ ] Task: The animatic: camera placeholder for `talk` scenes, preview label, export with the preview card (D6)
-- [ ] Task: Measure - User Manual Verification 'Phase V2' (Protocol in workflow.md)
+- [ ] Task V2-1: Storyboard schema 2 with word and beat anchors
+    - Files: `packages/storyboard/src/types.ts`, `packages/storyboard/src/parse.ts`, `packages/storyboard/src/parse.test.ts`, `packages/storyboard/src/anchors.ts`, `packages/storyboard/src/anchors.test.ts`, `packages/storyboard/src/patches.ts`, `packages/storyboard/src/patches.test.ts`, `packages/storyboard/src/hash.ts`.
+    - Callers: `apps/web/server/storyboard-api.ts`, `apps/web/server/image-api.ts`, `apps/web/server/resolve-api.ts`, `apps/web/server/look-api.ts`, `apps/web/components/StoryboardPreview.tsx`.
+    - Tests: schema 1 parse to an unbound `WordAnchor`; schema 2 round trip; save writes schema 2; lock and disabled flags preserved; start beat after end beat refused; an absent token index stays absent; a present index must be a non-negative integer; a newer schema refused; content hash ignores `id` as today; a read-only GET keeps the canonical version after in-memory binding; an explicit save changes it.
+    - Edge cases: a schema 1 document with a stale word id; a schema 2 scene with only one token; an empty beat; a token index beyond the beat.
 
-## Phase V3: Punch in a word or phrase
+- [ ] Task V2-2: Pure `alignScriptTokens` and token spans
+    - Files: `packages/takes/src/align.ts`, `packages/takes/src/align.test.ts`, `packages/takes/src/align-thai.test.ts`, `packages/takes/src/index.ts`.
+    - Callers: `apps/web/server/anchor-resolve.ts` (V2-3), `packages/takes/src/cards.ts` (V4-4).
+    - Tests: one-to-one; 2–4 token join in each direction; number step; a name mismatch step; repeated token; Thai repeat mark; missing token; skipped beat; extra take word; token indexes count from zero; English unchanged fixtures.
+    - Edge cases: a token that joins across a beat boundary is not joined; a number expression; overlapping take words; an empty beat.
+
+- [ ] Task V2-3: Anchor and cue resolver with visible unresolved reasons
+    - Files: `apps/web/server/anchor-resolve.ts`, `apps/web/server/anchor-resolve.test.ts`, `apps/web/server/prop-cues.ts`, `apps/web/server/prop-cues.test.ts`.
+    - Callers: `apps/web/server/storyboard-api.ts`, `apps/web/server/talk-ranges.ts`, `apps/web/server/storyboard-export.ts`, `apps/web/server/look-api.ts`, `apps/web/server/comments-api.ts`.
+    - Tests: every row of the D7 table; absent token defaults from context; stale revision; locked scene; skipped beat; cut start word with kept end word; both removed; swap changes the attempt; preview word anchor gives `recording-words`; a schema 1 word anchor binds in memory when both ids exist; it stays `unbound-words` otherwise; a different transcript version gives `stale-words`; the read-only version does not change; cue by word; cue by beat token; cue for a generated word; unresolved cue dropped and reported.
+    - Edge cases: a scene whose start token maps to a removed word; a locked scene with a missing beat; a cue token after the last token.
+
+- [ ] Task V2-4: `MediaContext`, preview read and activation refusal
+    - Files: `apps/web/server/storyboard-api.ts`, `apps/web/server/storyboard-api.test.ts`, `apps/web/server/resolve-api.ts`, `apps/web/server/look-api.ts`, `apps/web/server/comments-api.ts`, `apps/web/server/talk-ranges.ts`, `apps/web/server/talk-ranges.test.ts`, `apps/web/pages/api/storyboard/preview.ts`, `apps/web/pages/api/resolve.ts`, `apps/web/pages/api/look.ts`, `apps/web/pages/api/comments.ts`.
+    - Callers: `apps/web/components/EditWorkspace.tsx`, `apps/web/components/StoryboardPreview.tsx`, `apps/web/components/DeliverWorkspace.tsx`, `apps/web/lib/api-client.ts`.
+    - Tests: absent `context` reads the active recording as today; an old client that omits it still gets a preview; explicit `kind: "recording"` checks the source and sequence; explicit `kind: "preview"` reads the pointer and never the active source; 404 `no-preview`; preview context on comments gives `preview-read-only`; export with `context` uses its sequence and revision; storyboard version mismatch gives 409; preview slices join to `compileSequence`; preview layout full-frame; disabled scene as talk; a schema 1 word anchor resolves in memory with no version change.
+    - Edge cases: a pointer whose source or transcript row is missing; a context revision from another sequence; a storyboard saved during the read; a context with a foreign source.
+
+- [ ] Task V2-5: Phase V2 check
+    - Full `npm run check`; old storyboard schema 1 tests and exports pass.
+    - Measure - User Manual Verification 'Phase V2'.
+
+---
+
+## Phase V3: Preview source, animatic and export
+_Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
+
+- [ ] Task V3-1: Batch preview quote, per-beat cache and partial failure
+    - Files: `apps/web/server/preview-plan.ts`, `apps/web/server/preview-plan.test.ts`, `apps/web/server/speech-store.ts`, `apps/web/pages/api/preview/build.ts`.
+    - Callers: `apps/web/components/StoryboardPreview.tsx`, `apps/web/lib/api-client.ts`.
+    - Tests: one request key per beat; per-beat settings in the key; ordered batch parts; each missing part includes its own first-use fee; cached beats are excluded from the price; all-cached path needs no quote; one failed beat keeps the others ready; resume quotes only missing parts; a changed script revision or pricing revision gives `quote-stale`; the batch is reconstructible from `speech_quote_parts`; before the first take the preview reads `editor_scripts`, and with a take it reads the take snapshot, never browser state.
+    - Edge cases: 40 beats; one beat over 25 words; a beat with no text; all beats cached; a script save between quote and build.
+
+- [ ] Task V3-2: Preview job: per-beat generate, join, loudness, transcript, pointer
+    - Files: `apps/web/server/preview-job.ts`, `apps/web/server/preview-job.test.ts`, `apps/web/server/preview-job.integration.test.ts`, `apps/web/server/project-sources.ts`.
+    - Callers: `apps/web/pages/api/preview/build.ts`, `apps/web/server/speech-job.ts`.
+    - Tests: 0.7 s joins at exact sample offsets; word offsets; -16 LUFS gain-only normalization; duration check; transcript engine and language; preview identity includes script revision, settings hash and request keys; identical bytes with different inputs do not share a source or transcript; preview source not active; pointer replacement is atomic; a stale job discards publication only and deletes no file; missing beat never publishes a partial source; restart behavior.
+    - Edge cases: one-beat script; a beat with a leading pause; a 30-beat script; normalization that changes duration above 1 ms; the same bytes from two different scripts.
+
+- [ ] Task V3-3: Preview plan and export with the PREVIEW card
+    - Files: `apps/web/server/storyboard-api.ts`, `apps/web/server/storyboard-export.ts`, `apps/web/server/storyboard-export.test.ts`, `packages/compose/src/assemble.ts`, `packages/compose/src/assemble.test.ts`, `packages/compose/src/render-step.ts`, `packages/compose/src/provenance.ts`.
+    - Callers: `apps/web/pages/api/storyboard/preview.ts`, `apps/web/pages/api/storyboard/export.ts`, `apps/web/components/ExportControls.tsx`.
+    - Tests: 2.0 s PREVIEW card first; title and outro unchanged; frame count equals plan plus card; 48 kHz stereo; -16 LUFS within 1 LU; label in provenance; preview context in provenance; talk placeholder; full-frame inset; disabled slide as talk; unresolved anchor refuses.
+    - Edge cases: `includeBrand: false`; no title; zero renderable scenes; a card longer than the title.
+
+- [ ] Task V3-4: Preview panel and label in the UI
+    - Files: `apps/web/components/StoryboardPreview.tsx`, `apps/web/components/StoryboardPreview.test.tsx`, `apps/web/components/PreviewVoicePanel.tsx`, `apps/web/components/PreviewVoicePanel.test.tsx`, `apps/web/components/EditWorkspace.tsx`, `apps/web/hooks/use-preview.ts`, `apps/web/hooks/use-preview.test.tsx`, `apps/web/lib/api-client.ts`.
+    - Callers: `apps/web/pages/index.tsx`, `apps/web/components/TopBar.tsx`.
+    - Tests: language choice shown for `auto`; no detection; quote shown before confirmation; cache note; "Preview (synthetic voice)" label; unresolved scene message; keyboard and focus; no paid call without confirmation; Thai and English labels.
+    - Edge cases: a project with no take; a stale preview; a project with no voice set.
+
+- [ ] Task V3-5: Phase V3 check and browser walkthrough
+    - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
+    - Measure - User Manual Verification 'Phase V3'.
+
+---
+
+## Phase V4: Punch-in, generated item, cover and sound match
 _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
 
-- [ ] Task: The `punchIn` operation and the `generated` item in `packages/sequence`, with history and projection (D7, D8)
-- [ ] Task: Sound match job (D10) and the export compile of generated items with the automatic cover (D9)
-- [ ] Task: The punch-in panel in the Edit view (Hear, Insert, limit, cost) and "Fix with my voice" on review cards (D11)
-- [ ] Task: Measure - User Manual Verification 'Phase V3' (Protocol in workflow.md)
+- [ ] Task V4-1: `Generated` item, `punchIn` operation and validation
+    - Merge rule: V4-1 does not merge alone. Its consumers in V4-2 land in the same change set, so no build adds an item kind with an unhandled consumer.
+    - Files: `packages/sequence/src/types.ts`, `packages/sequence/src/apply.ts`, `packages/sequence/src/validate.ts`, `packages/sequence/src/compile.ts`, `packages/sequence/src/project.ts`, `packages/sequence/src/history.ts`, `packages/sequence/src/index.ts`, `packages/sequence/src/apply.test.ts`, `packages/sequence/src/validate.test.ts`, `packages/sequence/src/apply.property.test.ts`, `packages/sequence/src/compile.property.test.ts`.
+    - Callers: `packages/core/src/project-db.ts` (`applyOperation`, `view`, `stateAt`), `apps/web/server/sequence-api.ts`.
+    - Tests: one input state validation; sorted targets; one passage with removed ranges between targets; a kept clip, gap or generated item between targets refuses; 30 s limit; at least one word; deterministic item IDs; removed markers carry `punchInId`; generated item before the first marker; `coverSourceSeconds`; coverage invariant; compile; projection with word midpoints and `<punchInId>:w<n>@<itemId>` keys; words validated against the full asset; undo/redo exact state; fold replays a stored operation without the store; idempotent `opId`; stale revision.
+    - Edge cases: target at clip start; target at clip end; adjacent targets; a target that covers the whole clip; a second punch-in next to the first; a word exactly on a split boundary.
 
-## Phase V4: Live check and walkthrough
+- [ ] Task V4-2: Every consumer of the generated item
+    - Files: `packages/sequence/src/select.ts`, `packages/sequence/src/adapter.ts`, `packages/sequence/src/roundtrip.test.ts`, `packages/sequence/src/select.test.ts`, `packages/sequence/src/adapter.test.ts`, `packages/core/src/project-db.ts`, `packages/core/src/search.ts`, `packages/core/src/transcript.ts`, `packages/cleanup/src/freeze.ts`, `packages/media/src/export.ts`, `apps/web/server/export-job.ts`, `apps/web/server/talk-ranges.ts`, `apps/web/pages/api/export.ts`, `apps/web/hooks/use-playback-sync.ts`, `apps/web/components/PlaybackScreen.tsx`, `apps/web/lib/api-client.ts`, `apps/web/server/sequence-api.ts`.
+    - Callers: the plain export, the storyboard export, playback, search, freeze, transcript view and Undo labels.
+    - Tests: cut splits and offsets; cut entirely leaves markers; Restore refuses a marker while its generated replacement remains; Restore is allowed after the last part is cut; move whole only and moves `coverSourceSeconds`; swap refuses; point inside generated refuses; selection rules; search finds a generated word; retranscription leaves generated words; freeze round trip; plain export with one generated item and the same cover; playback schedule with the same cover; missing asset stops with one sentence; old operations unchanged.
+    - Edge cases: two generated items adjacent; generated item at the sequence start; generated area at the end; a cut that empties a generated item then Restore.
 
-- [ ] Task: e2e: Thai and English, storyboard → animatic → recording → one punch-in → export (fake provider)
-- [ ] Task: One live smoke test per language after Daniel approves the cost; videos checked with the `verbal-video` skill
-- [ ] Task: Update the `verbal-video` skill with the preview and punch-in recipe
-- [ ] Task: Measure - User Manual Verification 'Phase V4' (Protocol in workflow.md)
+- [ ] Task V4-3: Hear job, sound match and matched asset store
+    - Files: `apps/web/server/hear-job.ts`, `apps/web/server/hear-job.test.ts`, `apps/web/server/hear-job.integration.test.ts`, `apps/web/server/speech-store.ts`, `apps/web/pages/api/speech/hear.ts`.
+    - Callers: `apps/web/components/PunchInPanel.tsx`, `apps/web/server/sequence-api.ts`.
+    - Tests: `G_speech_dB = clamp(L_surround - L_clip, -12, +12)`; gain clamp and true-peak guard; room-tone search backward and forward; room-tone level at the source window and `G_room_dB`; no-pause fallback; no room tone from a target; 20 ms fades inside the clip; short and very short clip; 48 kHz stereo; unchanged duration; edge criteria: no overlap, first/last sample 0, monotonic fade, samples within [-1, 1]; Hear writes provider and matched cache rows but no sequence state; 10 s refusal keeps the cache; heard record expiry and revision mismatch.
+    - Edge cases: adjacent clips; silent source; one target at the source start; a clip at 60 ms; a clip at 30 ms; a source with no room tone.
+
+- [ ] Task V4-4: Fix with my voice, target derivation and Insert binding
+    - Files: `packages/takes/src/cards.ts`, `packages/takes/src/cards.test.ts`, `apps/web/server/review-cards.ts`, `apps/web/server/review-cards.test.ts`, `apps/web/server/card-fix.ts`, `apps/web/server/card-fix.test.ts`, `apps/web/server/sequence-api.ts`, `apps/web/components/PunchInPanel.tsx`, `apps/web/components/PunchInPanel.test.tsx`, `apps/web/components/ReviewCards.tsx`, `apps/web/components/ReviewCards.test.tsx`.
+    - Callers: `apps/web/pages/api/takes/cards.ts`, `apps/web/hooks/use-review-cards.ts`, `apps/web/components/EditWorkspace.tsx`.
+    - Tests: exactly one unique short span offers the action; a number span; a unique name substitution span; a missing or ambiguous name disables; a gap number disables; two or more separate error spans disable; a span over 25 words or 10 s disables; skipped and no-good do not offer; card identity and revision binding; transcript version mismatch; span list change; heard clip mismatch; Keep deletion in the same transaction; the action does not reappear after Insert; Undo reopens and Redo closes.
+    - Edge cases: two equal number expressions; a number that spans several words; a manually restored attempt; a Swap to another attempt; a card after one punch-in; a card with one number and one name error.
+
+- [ ] Task V4-5: Automatic cover and export rendering
+    - Files: `apps/web/server/cover.ts`, `apps/web/server/cover.test.ts`, `packages/compose/src/assemble.ts`, `packages/compose/src/render-step.ts`, `packages/compose/src/slice-media.ts`, `packages/compose/src/types.ts`, `apps/web/server/storyboard-export.ts`, `apps/web/server/storyboard-export.test.ts`.
+    - Callers: `apps/web/pages/api/storyboard/export.ts`, `apps/web/server/talk-ranges.ts`.
+    - Tests: the four precedence rules; keep-picture is one muted source-video policy with last-frame freeze; no audio-bearing still; slide props with a clamped cue; generated image and video; video loop; disabled slide falls to text card; missing asset falls to text card with a warning; scene boundary does not change the cover; plain export and playback call the same cover; muted source audio.
+    - Edge cases: keep-picture with no scene; a scene at the generated item's start that was deleted; a generated item at the sequence start; a 0.3 s clip.
+
+- [ ] Task V4-6: Phase V4 check and punch-in e2e
+    - Full `npm run check`; `npm run e2e` Thai and English punch-in path with the fake provider; UX gate.
+    - Measure - User Manual Verification 'Phase V4'.
+
+---
+
+## Phase V5: Offline acceptance and docs
+_Story refs: all three stories_
+
+- [ ] Task V5-1: Thai and English offline journey
+    - Files: `apps/web/server/e2e.test.ts`, `tools/e2e/voice-clone.mjs`, `tools/e2e/voice-clone.test.mjs`, `tools/e2e/walkthrough.mjs`, fixtures under `apps/web/server/__fixtures__/voice-clone/`.
+    - Tests: storyboard → preview → recording → one punch-in → export for Thai and English; fake provider only; the export checks of the `verbal-video` skill; one PREVIEW card; one cover; exact undo; a cached rerun needs no quote.
+    - Edge cases: rerun the same preview (all cached); resume after one failed beat.
+
+- [ ] Task V5-2: Full gate
+    - `npm run check`, the UX gate and `npm run e2e` with the fake provider. Record the commands and results in the plan task result.
+
+- [ ] Task V5-3: Update the `verbal-video` skill
+    - Files: `/home/daniebo/.agents/skills/verbal-video/references/narration.md` (outside this repository; owner-approved edit), `measure/lessons-learned.md`.
+    - Content: the preview recipe, the punch-in recipe, the estimated batch quote rule, the live gate and the Thai check. No company-facing claim and no price.
+
+- [ ] Task V5-4: Offline closeout
+    - Sol acceptance of V1–V4. Close the track on the offline criteria. Live evidence is not a prerequisite.
+
+---
+
+## Deferred owner backlog (not a gate)
+
+These tasks stay `[b]` and never block the fake-provider closeout.
+
+- [b] Task D-1: Live timing check and smoke
+    - deferred:pm; owner Daniel. Requires explicit written approval of the model, the rate and the first-use fee.
+    - The Thai text needs Daniel's Thai check before it leaves the machine. The English text needs no separate check.
+    - One live request per language with the real voice; verify the final aggregate, the word times and the audio. One short preview and one punch-in per language.
+    - A failed timing check turns live preview off for that language and adds a new decision (local alignment or a changed provider). No worker starts this task.
+
+- [b] Task D-2: Thai review and public/release gate
+    - deferred:pm; owner Daniel. Thai text leaves the machine only after the Thai check. Any public or release material still needs the existing public/release gate. Neither is part of this track's offline acceptance.
