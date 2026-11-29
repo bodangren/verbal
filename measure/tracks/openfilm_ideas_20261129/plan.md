@@ -1,0 +1,38 @@
+# Plan: OpenFilm Ideas (Top 3)
+
+**Created:** 2026-11-29
+**Order:** after `script_first_20261128` (PM, 2026-11-29: "Add one card after your current work").
+**Source:** PM, 2026-11-29, from Daniel's question; review at `/home/daniebo/Desktop/handoff/openfilm-ideas-2026-11-29/ideas-to-steal.md` (OpenFilm, https://github.com/openfilm/openfilm, MIT).
+**Gates:** light (PM): each task ends with Red/Green tests and the targeted checks; each phase ends with the full `npm run check` through the heavy lock; one Sol read-only review at the end of the card. No spec review.
+**Models:** pick from `ra-quota status` per dispatch (approved worker models only).
+**Licence:** copy ideas, not code. Any copied OpenFilm code keeps its MIT notice. Never name anything "OpenFilm" or a confusable name in Verbal (trademark).
+
+## Contracts (short)
+
+- **Link form:** `verbal:<project-root>#t=<seconds>`, `#scene=<sceneId>`, `#word=<wordId>`, optional `&xywh=<x>,<y>,<w>,<h>` (pixels in output geometry). `t` is output time of the exported video, brand cards included.
+- **Resolver:** `GET /api/resolve?root=&t=` (also `&scene=` or `&word=`) returns `{ t, sceneId, sceneIndex, sceneStart, sceneEnd, wordIds, sequenceItemId, cueWordIds, link }`, built on `computeSceneSlices` (`apps/web/server/talk-ranges.ts`). A brand card returns `{ brand: "title" | "outro" }`. A round trip (link → resolve → link) returns the same scene and word.
+- **Human layer:** `Scene.locked?: boolean`, `Scene.disabled?: boolean`. A disabled scene is skipped in preview and export (its words play as a talk scene). `PUT /api/storyboard` takes `expectedVersion` (sha256 of the saved document) and answers 409 with the current document and version when it differs.
+
+## Phase 1: Pointing links and the resolver
+
+- [ ] Task: Link parse and format (pure, `packages/storyboard`), with round-trip tests
+- [ ] Task: `GET /api/resolve` on `computeSceneSlices`, brand cards, `xywh` passed through; route tests
+- [ ] Task: `api.mjs resolve <link>` in the `verbal-video` skill, and the skill tells agents to answer with links
+- [ ] Task: Load `packages/storyboard/src/comments.ts` from `<project>/comments.json`; a comment anchored by link resolves to its scene and word
+
+## Phase 2: Fast look
+
+- [ ] Task: `verify.sh`: `blackdetect`, `freezedetect`, loudness gap to -16 LUFS, `--json`, one exit code; the handoff section of the skill lists these lines
+- [ ] Task: `look scene <id> [cueWordId|seconds]`: one Remotion frame for that scene through the slide cache, prints the PNG path; time to first picture recorded
+
+## Phase 3: Human layer
+
+- [ ] Task: `locked` and `disabled` scene flags in types, validation, preview and export
+- [ ] Task: `expectedVersion` on `PUT /api/storyboard` with 409 and the current document; client and route tests
+- [ ] Task: `storyboard-example.mjs` reads the saved document, keeps locked scenes, logs "skipped N locked scenes: …"; a test shows a hand edit surviving an agent rebuild
+- [ ] Task: Sol read-only review of the card; fix every finding
+
+## Backlog (after the Top 3)
+
+- [ ] Task: `.vtt` captions per language from the sequence words (Thai line-break rule; Thai text goes to Daniel's Thai check before it leaves the machine)
+- [ ] Task: A small CC0 sound set (bed, stamp, tick, whoosh): check each file's licence record before use, store it with a licence note
