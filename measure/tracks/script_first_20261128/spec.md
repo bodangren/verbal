@@ -134,6 +134,8 @@ CREATE TABLE review_decisions (
 
 **Deduplicated sources.** Source registration reuses a source when the content hash matches (`project-sources.ts`). When the reused source already belongs to another take, the new take stores that source, its draft step becomes `skipped`, and the job reports the reused source. The existing draft stays the authority for that sequence, and the job makes no sequence change.
 
+**Schema version 4 (2026-11-29).** `ALTER TABLE takes ADD COLUMN draft_error_code TEXT` stores the machine reason of a failed draft step next to `draft_error`, so the take list keeps "Retry" or "Edit manually" (markers and detection failures are not retryable) after a reload. One migration from version 3 in place; a version 2 file migrates through 3 to 4.
+
 Legacy take entries in `takes.json` without a verified source association stay legacy entries: readable, listed, never given a guessed `source_id`. Opening a migrated project creates no draft and does not change its sequence.
 
 ## Stories
