@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "role": "spec-review",
+  "track": "voice_clone_20261129",
+  "phase": "track setup",
+  "baseline_sha": "001d9950cae59e9748afeb9df9452127f7a696c8",
+  "audited_head_sha": "001d9950cae59e9748afeb9df9452127f7a696c8",
+  "status": "fail",
+  "summary": "REJECT before Red. Five prior findings are resolved. Nine remain. No new finding IDs.",
+  "blocking_findings": [
+    "F1 [Blocker] spec.md D2, HTTP contracts and Data: Persist the quote's script revision, settings hash and purpose-specific context. Reserve each distinct missing request key once, including repeated beats. Specify how confirmation handles a key that becomes ready after the quote. Define the cost check when usage is absent. Require current owner-approved live timing eligibility per language and the Thai check before a live send. Rationale: The quote tables cannot reconstruct the exact context. Cache races or repeated beats can authorize extra calls, and the live flag alone enables both languages.",
+    "F3 [Blocker] spec.md D5–D6 and Data: Separate the ordered request-key hash for preview identity from the quote hash that contains cached flags. Define a new immutable source identity when the same preview inputs produce different bytes after a rebuild. Rationale: Cache flags change between the first build and a rerun. A regenerated paid result can also differ from the saved source bytes.",
+    "F4 [Blocker] spec.md D6–D7 and plan.md V1-2/V3-1: Use one canonical beat snapshot revision for editor previews and recorded takes. Use the current saved editor snapshot for a new planned preview, even when a previous take exists. Keep the take snapshot for recorded resolution. Rationale: ProjectDb.recordTakeUpload hashes scriptJson, which take-api constructs from beatId/text pairs. D6 hashes raw script_text, so recording an unchanged script makes the existing beat anchors stale.",
+    "F5 [Blocker] spec.md D7: Complete the resolver rules for unmatched end tokens, multiple kept attempts, reversed token bounds in one beat and cue revision scope. Define what happens to beat/token anchors on replaced speech after a punch-in. Explicit unresolved behavior is sufficient. Rationale: A manual restore can leave two playing attempts. A generated word has no take token identity unless the contract supplies one. An unscoped cue can follow another script revision.",
+    "F6 [Blocker] spec.md D8: Include the 2 s preview card in the preview-context output-time resolver. State whether the player plan includes it. Preserve the existing frame-rounded boundaries or define the translation from microsecond preview time to exported time. Rationale: Top 3 links name exported output time, including brand cards. Current storyboard-api.preview uses fps in computeSceneSlices. The proposed timeline can make a link point to a different frame.",
+    "F7 [Blocker] spec.md D9–D10: Apply restore eligibility to every restoration path, including Swap, and refuse disjoint targets within one clip. Define generated-word paragraph split behavior; a refusal is sufficient. Rationale: Swap can restore a removed marker without targeting a generated item. The stated refusal thus permits duplicate speech. A kept fragment between two targets of the same clip escapes the item-between check.",
+    "F9 [Blocker] spec.md D10, D12–D13: Preserve generated item identity, cover metadata and cover origin through compilation and scene splitting. Define visual offsets for cut pieces and finite-value fallbacks for silent audio measurements. Rationale: The compiled member has only assetId, inSeconds and durationSeconds. Two items with identical audio can have different cover policies and source positions. A silent non-empty measurement can produce an invalid gain.",
+    "F10 [Blocker] spec.md D14, V3 and plan.md V4-4: Give number/name reasons priority over coexisting no-good-attempt. Refuse Fix when manual restoration leaves ambiguous playing attempts. Reconcile the open-card condition with the test for a prior Swap. Rationale: packages/takes/src/cards.ts::reasonsFor returns no-good-attempt together with number/name. An effective Swap closes the card. The stated rules can suppress every intended Fix action.",
+    "F11 [Blocker] spec.md HTTP contracts, D2 and D13–D14: Specify one confirmation flow per purpose, with no second paid entry point. Confirm reserves the exact batch; Hear/build consume its ready parts or an all-cached request only. Persist the project, sequenceId, transcriptVersion, revision, targets, text/settings and card in the Hear record and validate them at Insert. Rationale: Confirm and Hear both claim to start paid jobs. Build both consumes ready parts and generates them. The Hear body and record omit transcriptVersion, so stale results can survive retranscription."
+  ],
+  "nonblocking_findings": [],
+  "evidence": [
+    "HEAD matches supplied 001d995; role_base_sha not separately supplied.",
+    "F1 remains: D2 adds quote, rate, expiry and retry policy; exact context, duplicate keys and live eligibility remain open.",
+    "F2 withdrawn: D1/D4 specify provider options, defaults, final aggregate, units and error policy. V1-1 gates storage work on documented-shape parser tests. Live verification remains deferred.",
+    "F3 remains: D5 separates byte and request identities, publication and retention. D2/D6 still couple preview identity to mutable cache flags.",
+    "F4 remains: D6/Data separate origin and pointer, but script revision differs from the take snapshot contract. Checked ProjectDb.recordTakeUpload and take-api upload.",
+    "F5 remains: D7 defines versioned anchors and most resolution cases. The remaining cases affect valid edits and cues.",
+    "F6 remains: D8 preserves version guard, locked and disabled behavior and defines card placement. Output-time parity remains open.",
+    "F7 remains: D9/D10 define generated data and history. Same-clip target gaps and Swap restoration still bypass replacement rules.",
+    "F8 withdrawn: D9/D11 define the pre-call and post-call limits, source duration, Thai tokenizer and cache retention for excessive duration.",
+    "F9 remains: D12/D13 define cover precedence, matching, fades and unchanged duration. Compiled cover identity and non-finite measurements remain open.",
+    "F10 remains: D14 adds target derivation and card binding. Checked packages/takes/src/cards.ts reasonsFor and deriveCards.",
+    "F11 remains: route and job contracts exist but conflict on paid job ownership and exact Hear identity.",
+    "F12 withdrawn: the revised plan names files, callers and normal/edge tests and requires generated-item consumers in the same phase. Correct the affected tasks with the remaining findings.",
+    "F13 withdrawn: Overview and D1 correct the baseline and cite ProviderOptions, AiError and VideoProvider.estimateCost.",
+    "F14 withdrawn: NFRs and track acceptance separate the live timing/smoke, Thai and public gates from offline closeout. Live language eligibility remains in F1.",
+    "HEAD verified before and after reads as 001d9950cae59e9748afeb9df9452127f7a696c8. No live call or test ran. The orchestrator supplied the public documentation result. No real timing response was inspected."
+  ],
+  "commands": [
+    "git rev-parse HEAD",
+    "git status --short",
+    "sed/cat current spec, plan and round 1 artifact",
+    "rg/sed existing take snapshot, card, storyboard, sequence and template contracts",
+    "git rev-parse HEAD (end)"
+  ],
+  "changed_files": [],
+  "test_strategy_violations": [],
+  "live_contract_violations": [],
+  "prod_wiring_violations": [],
+  "route_parity_violations": [],
+  "retry_recommendation": "escalate_human",
+  "confidence": "high",
+  "paraphrase": {
+    "proposes": "The revised track adds quoted and cached speech generation for the creator's own voice. It builds an isolated synthetic source for a script-based storyboard. It adds a short generated speech replacement to the recorded sequence. The offline gate uses fake speech; live calls require owner approval.",
+    "current_system": "Script-First saves a snapshot of each take and its attempts in SQLite. The editor projects and exports recorded ranges from versioned sequence states. The storyboard resolves word anchors and guards document saves with a version hash. Existing narration runs outside the app."
+  }
+}

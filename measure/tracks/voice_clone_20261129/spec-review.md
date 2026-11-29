@@ -46,8 +46,29 @@ The parent review found seven groups of contradictions in the first fix pass. Th
 - A card fix needs exactly one unique short passage. A beat with separate errors is fixed manually.
 - The sound match renders once before Insert. The export plays the matched asset unchanged.
 
-## Round 2 — Sol, pending
+## Round 2 — Sol (`openai/gpt-6.2-sol`), 2026-11-30
 
-The revised spec and plan await Sol round 2. No implementation starts before that acceptance.
+**Baseline:** `001d9950cae59e9748afeb9df9452127f7a696c8` (`runs/voice_clone_20261129/spec-review-001d995.json`).
+**Verdict:** REJECT before Red. Nine findings remain: F1, F3–F7, F9–F11. F2, F8 and F12–F14 are withdrawn. Report-only; Sol changed no files.
+
+The orchestrator applied every remaining finding on 2026-11-30. The table gives the place of each fix.
+
+| Finding | Fix in `spec.md` / `plan.md` |
+|---|---|
+| F1 Quote context, key reservation, live eligibility | D2: quote stores purpose, canonical context JSON/hash, script revision and settings hash; distinct parts reserve each key once; ordered beat list shares repeated parts; ready-after-quote reduces the charge; lost cached part needs a fresh quote; missing usage gives `unknown` and stops; confirm rechecks live flag, pricing, consent, language probe and Thai text hash. Contracts, schema, V1-2 to V1-4, V3-1. |
+| F3 Preview identity hash | D2 separates `ordered_keys_hash` from `quote_hash`; D6 identity includes ordered keys, beat keys, bytes hash and timing hash. A rebuild with new bytes or timings gets a new source. Data, V1-3, V3-2. |
+| F4 Canonical beat snapshot | D6 uses the same `snapshot_json` serialization as `take-api` and `ProjectDb.recordTakeUpload`; a new planned preview always uses the current editor snapshot; recorded resolution uses the take snapshot. Data, V1-2, V3-1. |
+| F5 Resolver completion | D7 adds unmatched end fallback, ambiguous multiple attempts, reversed intra-beat bounds, cue revision scope and replaced-token unresolved behavior. V2-3. |
+| F6 Preview output time | D8 uses the same frame-rounded timeline for preview and export, includes the 2.0 s card first and maps preview output frames through the card and brand frames. V2-4, V3-3. |
+| F7 Restore and paragraph rules | D9/D10 share `restoreEligibility` between restore and swap; refuse disjoint targets with kept material between; refuse a paragraph break inside a punch-in-replaced marker. V4-1, V4-2. |
+| F9 Compiled generated identity | D9/D10 add `CompiledGenerated` with item identity, resolved cover and `visualOffsetSeconds`; split keeps cover and offset; cut pieces use coherent offsets; D13 uses finite fallbacks. V4-1, V4-2, V4-5. |
+| F10 Card reason priority | D14 gives number/name priority over `no-good-attempt`, disables on multiple playing attempts, and states an effective Swap closes the card until Undo. V3, V4-4. |
+| F11 One paid entry and Hear identity | D2/Contracts make confirm the only paid entry; Hear and build are ready-only local jobs; `hear_records` binds project, source, sequence, transcript version, revision, targets, card, text, settings and asset. Data, V1-4, V4-3. |
+
+**Results:** F2, F8 and F12–F14 stay closed. No new finding IDs were added.
+
+## Round 3 — Sol, pending
+
+The revised spec and plan await Sol round 3. No implementation starts before that acceptance.
 
 **Provider documentation evidence (2026-11-30):** The parent read [MiniMax's synchronous speech API documentation](https://platform.minimax.io/docs/api-reference/speech-t2a-http.md). It documents `speech-2.8-hd`, streaming word subtitles, millisecond timestamps and the final `data.subtitles` aggregate. It also documents the final aggregate audio and usage fields. This is evidence of the documented contract, not a measured Thai or English response. No synthesis request was sent.
