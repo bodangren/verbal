@@ -97,7 +97,8 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
     - [x] Sol round 1: REJECT (A01 cloud precedence, A02 replay ownership, A03 transcript version, A04 step transitions; A05–A07 Minor). D4 now defines the operator-mode precedence. Fixes: deepseek flash (store; resolver and route).
     - [x] Sol fixes: resolver operator mode and route body errors `dae6110`; store ownership, transcript version, step order, legacy transcript and Undo content tests `e5cac44` (deepseek flash). Evidence: 721 tests in `packages/core` and `apps/web/server`; tsc and eslint exit 0.
     - [x] Opus fixes U01–U10, U12 (codex luna; U11 optional, skipped) `a9fa4a0`: checked style, `use-project-language` hook (root and request guards, unknown and error states), `.field` wrapper, `aria-disabled` radios, null-state arrows, safe error copy; `pages/index.tsx` back to 844 lines. Orchestrator proved the save and load guards with Red runs (guards removed: 2 and 1 failures) and reordered the stale-load test so it catches the race. Evidence: 399 tests, page-size test, tsc, eslint, e2e PASS (worker run).
-    - [~] Gate, then Sol and Opus round 2.
+    - [x] Sol round 2: ACCEPT (A01–A07 resolved; three Minor points moved to the S4 draft-job task).
+    - [~] Gate and Opus round 2.
 
 ## Phase S3: Retry a beat while recording
 _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
@@ -121,6 +122,7 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
 - [ ] Task: The draft job after Stop
     - [ ] Files: `apps/web/server/draft-job.ts` (new), `apps/web/server/draft-job.test.ts` (new), the draft retry route (`apps/web/pages/api/takes.ts` or a new route named at dispatch) and its route test, `apps/web/lib/api-client.ts` and its test, the take list control and its test, `apps/web/server/take-api.ts`, `apps/web/server/take-transcript.ts`, `apps/web/server/transcribe-service.ts`, `apps/web/server/normalize-job.ts`, `apps/web/server/project-sources.ts`, their tests, `packages/core/src/project-db.ts`, `apps/web/hooks/use-studio.ts`, `apps/web/components/StudioHost.tsx`, `apps/web/pages/index.tsx`.
     - [ ] Each step commits its artifact and `takes.draft_step` together; resume verifies artifacts; deduplicated source gives `skipped`; explicit sequence ID for the draft store API, active source unchanged; failed draft returns the Studio to idle; crash tests between every pair of steps; source-change tests during normalization, transcription and commit; `auto` detection failure stops before alignment; deterministic op IDs; draft only at the initial revision; one transaction for both operations; job identities (project, take, source); open Edit only when the originating project and source are still active; one-sentence failure per step; local engines only.
+    - [ ] Sol S2 Minor points: refuse duplicate opIds inside one draft request; keep the source association on `skipped`; remove the redundant opId replay branch in `applyDraft`.
 - [ ] Task: Real Thai and English draft test
     - [ ] Files: `apps/web/server/draft-job.integration.test.ts` (new); fixtures are FFmpeg splices of the S1 Thai takes and of an English local clip; one fixed 120-second Thai fixture and one fixed 120-second English fixture for NFR1.
     - [ ] Retried beat plays only its good attempt; pauses 0.3 s; two Undos; a second transcription changes nothing; NFR1: three cold runs per fixture (six in total) under the heavy lock, each within 30 s; hardware, encoding, engine, model and step times recorded.
