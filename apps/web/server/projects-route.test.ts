@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import handler from "../pages/api/projects";
+import { MAX_JSON_BYTES } from "./http";
 
 const parents: string[] = [];
 
@@ -25,6 +26,22 @@ function request(method: string, url: string, body?: unknown): IncomingMessage {
   request.headers = {};
   request.url = url;
   request.body = body;
+  return request;
+}
+
+function streamRequest(
+  method: string,
+  url: string,
+  text: string,
+  headers: Record<string, string> = {},
+): IncomingMessage {
+  const request = new EventEmitter() as IncomingMessage;
+  request.method = method;
+  request.headers = headers;
+  request.url = url;
+  (request as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
+    yield Buffer.from(text);
+  };
   return request;
 }
 
@@ -83,5 +100,30 @@ describe("project language route", () => {
 
     expect(res.statusCode).toBe(400);
     expect(res.body).toEqual({ error: "language must be th, en or auto" });
+  });
+
+  it("returns a JSON 400 for invalid JSON", async () => {
+    const res = response();
+
+    await handler(streamRequest("PATCH", "/api/projects", "{not json"), res);
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toMatchObject({ error: expect.any(String) });
+  });
+
+  it("returns a JSON 413 for a body above the limit", async () => {
+    const root = await tempRoot();
+    await createProject(root);
+    const res = response();
+
+    await handler(
+      streamRequest("PATCH", "/api/projects", "", {
+        "content-length": String(MAX_JSON_BYTES + 1),
+      }),
+      res,
+    );
+
+    expect(res.statusCode).toBe(413);
+    expect(res.body).toMatchObject({ error: expect.any(String) });
   });
 });

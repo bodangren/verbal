@@ -481,3 +481,111 @@ describe("resolveAsr project language policy", () => {
     expect(resolved).toEqual({ mode: "cloud", language: "th" });
   });
 });
+
+describe("resolveAsr operator cloud mode", () => {
+  const cloud = { VERBAL_ASR: "cloud", OPENAI_API_KEY: "key" };
+
+  it("selects cloud with Thai for an explicit Thai project", () => {
+    expect(resolveAsr(typhoonInput({ projectLanguage: "th", env: cloud }))).toEqual({
+      mode: "cloud",
+      language: "th",
+    });
+  });
+
+  it("selects cloud with English for an explicit English project", () => {
+    expect(resolveAsr(typhoonInput({ projectLanguage: "en", env: cloud }))).toEqual({
+      mode: "cloud",
+      language: "en",
+    });
+  });
+
+  it("selects cloud with detection for an explicit auto project", () => {
+    expect(resolveAsr(typhoonInput({ projectLanguage: "auto", env: cloud }))).toEqual({
+      mode: "cloud",
+    });
+  });
+
+  it("selects cloud with the environment language for a migrated project", () => {
+    expect(
+      resolveAsr(
+        typhoonInput({
+          projectLanguage: null,
+          env: { ...cloud, VERBAL_ASR_LANGUAGE: "th" },
+        }),
+      ),
+    ).toEqual({ mode: "cloud", language: "th" });
+  });
+
+  it("selects cloud with detection for a migrated project without a language", () => {
+    expect(resolveAsr(typhoonInput({ projectLanguage: null, env: cloud }))).toEqual({
+      mode: "cloud",
+    });
+  });
+
+  it("passes nothing when the operator mode meets an unsupported language", () => {
+    expect(
+      resolveAsr(
+        typhoonInput({
+          projectLanguage: null,
+          env: { ...cloud, VERBAL_ASR_LANGUAGE: "fr" },
+        }),
+      ),
+    ).toEqual({ mode: "cloud" });
+  });
+
+  it("uses the local Thai engine under localOnly and ignores cloud", () => {
+    expect(
+      resolveAsr(typhoonInput({ projectLanguage: "th", localOnly: true, env: cloud })),
+    ).toEqual({ mode: "typhoon", modelDir: TYPHOON_DIR, language: "th" });
+  });
+
+  it("uses local English whisper under localOnly and ignores cloud", () => {
+    expect(
+      resolveAsr(typhoonInput({ projectLanguage: "en", localOnly: true, env: cloud })),
+    ).toEqual({
+      mode: "local",
+      binary: BINARY,
+      modelPath: MODEL,
+      modelName: "small",
+      language: "en",
+    });
+  });
+
+  it("uses local whisper with detection for an auto project under localOnly", () => {
+    expect(
+      resolveAsr(typhoonInput({ projectLanguage: "auto", localOnly: true, env: cloud })),
+    ).toEqual({
+      mode: "local",
+      binary: BINARY,
+      modelPath: MODEL,
+      modelName: "small",
+      language: "auto",
+    });
+  });
+
+  it("uses local whisper with detection for a migrated project under localOnly", () => {
+    expect(
+      resolveAsr(typhoonInput({ projectLanguage: null, localOnly: true, env: cloud })),
+    ).toEqual({
+      mode: "local",
+      binary: BINARY,
+      modelPath: MODEL,
+      modelName: "small",
+      language: "auto",
+    });
+  });
+
+  it("returns none under localOnly when no local engine fits, even with a key", () => {
+    expect(
+      resolveAsr(
+        input({
+          projectLanguage: "th",
+          localOnly: true,
+          env: cloud,
+          exists: () => false,
+          list: () => [],
+        }),
+      ),
+    ).toEqual({ mode: "none", missing: "both" });
+  });
+});

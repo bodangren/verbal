@@ -111,11 +111,33 @@ function cloudLanguageOf(
 }
 
 /**
+ * The language the operator's cloud mode passes.
+ *
+ * The cloud engine handles Thai and English only. An automatic or unknown
+ * language asks it to detect the language instead.
+ */
+function operatorCloudLanguage(
+  projectLanguage: AsrProjectLanguage,
+  envLanguage: string | undefined,
+): string | undefined {
+  if (projectLanguage === "th" || projectLanguage === "en") {
+    return projectLanguage;
+  }
+  if (projectLanguage === "auto") {
+    return undefined;
+  }
+  const lowered = envLanguage?.toLowerCase();
+  return lowered === "th" || lowered === "en" ? lowered : undefined;
+}
+
+/**
  * Chooses the speech engine before any audio is read.
  *
- * Local first keeps audio on the machine. A cloud key is used only when the
- * user has no local engine, did not ask for local mode explicitly, and did not
- * ask for local-only. An explicit project language overrides the environment.
+ * Local first keeps audio on the machine. An operator cloud choice wins for
+ * manual transcription and passes the project language. Otherwise a cloud key
+ * is used only when no local engine fits, the user did not ask for local mode,
+ * and the caller did not ask for local-only. An explicit project language
+ * overrides the environment.
  */
 export function resolveAsr(input: AsrResolveInput): AsrResolution {
   const { dataDir, env, exists, list, onPath } = input;
@@ -129,9 +151,16 @@ export function resolveAsr(input: AsrResolveInput): AsrResolution {
     mode: "cloud",
     ...(cloudLanguage === undefined ? {} : { language: cloudLanguage }),
   });
+  const operatorLanguage = operatorCloudLanguage(projectLanguage, envLanguage);
+  const operatorCloud = (): AsrResolution => ({
+    mode: "cloud",
+    ...(operatorLanguage === undefined ? {} : { language: operatorLanguage }),
+  });
 
+  // The operator mode wins for manual transcription. It never applies to a
+  // draft, which resolves with localOnly and keeps audio on the machine.
   if (!localOnly && set(env.VERBAL_ASR) === "cloud") {
-    return cloud();
+    return operatorCloud();
   }
 
   const explicitLocal = set(env.VERBAL_ASR) === "local";
