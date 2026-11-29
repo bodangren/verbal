@@ -154,6 +154,8 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
 - [~] Task: Measure - User Manual Verification 'Phase S4: A draft cut appears after Stop' (Protocol in workflow.md)
     - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (pipeline, store, Typhoon fix); Opus acceptance (Studio side).
     - [x] Sol round 1: REJECT (planner, draft transaction, schema 4, Typhoon fix pass; lifecycle defects A01 failed takes missing from the list, A02/A05 split commits, A03 normalize commits before publish, A04 concurrent retries, A06 stale failures; A07–A12 Medium; A13 Low). Fixes: deepseek flash (A01–A12), claude haiku (A13).
+    - [x] Opus round 1: REJECT (U01 Blocker: the old project's draft can open in a new project's Edit; U02–U08 Major: hidden announcements, hidden failure, no Retry pending state, wrong step word, no "Edit manually" after a registered source, detection dead end, take row at 360 px; U09–U15 Minor). Fixes: opencode-go hy4 flash free (UI); server parts stay with deepseek.
+    - [~] Fixes (deepseek flash, claude haiku, hy4 flash free), then the gate and round 2.
 
 ## Phase S5: Review cards for judgment calls
 _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
