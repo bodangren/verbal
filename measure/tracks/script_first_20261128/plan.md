@@ -102,7 +102,7 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
     - [x] Opus round 2: ACCEPT (U01–U10, U12 resolved). Orchestrator fixed its Minor points `f43a4ab`: a failed open keeps the open project (regression from a9fa4a0; Red test first), a disabled checked option stays readable, the stylesheet test reads its file from `__dirname`.
     - [x] Gate: `npm run check` 2,252 passed, 3 skipped; `npm run e2e` PASS.
 
-## Phase S3: Retry a beat while recording
+## Phase S3: Retry a beat while recording [checkpoint: 9315d84]
 _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
 
 - [x] Task: Next and Retry markers in the Studio `722e74b`
@@ -131,7 +131,7 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
 ## Phase S4: A draft cut appears after Stop
 _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
 
-- [ ] Task: Attempts, choice and pauses (pure)
+- [~] Task: Attempts, choice and pauses (pure)
     - [ ] Files: `packages/takes/src/attempts.ts`, `packages/takes/src/choose.ts`, `packages/takes/src/pauses.ts`, `packages/takes/src/draft.ts` (all new), their tests, `packages/takes/src/index.ts`.
     - [ ] D5 midpoint and boundary rules, unmarked alignment into disjoint attempts, kept extent, tie rule; D6; D7 explicit pause times; D8 ranges in source seconds, up to two operations, empty operations omitted, pause targets resolved after the attempt cut.
     - [ ] Tests: an attempt across a transcription window boundary; a retry on each side of a boundary.
