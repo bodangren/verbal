@@ -69,6 +69,9 @@
   - The draft records its input transcript version and its first and last revisions on the take.
 - **D9. Review cards.**
   - A card has a stable identity: take ID, script revision and beat ID. It shows every reason that applies: `no-good-attempt`, `number`, `name`, `two-good-attempts`, `skipped`.
+  - Reason rule: `no-good-attempt`, `two-good-attempts` and `skipped` describe the beat; `number` and `name` describe the attempt that plays now (the chosen one). A good attempt has no `number` or `name` reason, so `two-good-attempts` never comes with them.
+  - A card decision is bound to the sequence state the creator reviewed: the cards response carries the sequence ID and revision, and a Swap, Cut or Keep sends them back. A changed state refuses the decision (no automatic retry with old targets); the card list reloads and says "The draft changed. Check the card again."
+  - The server accepts a card decision only for the take whose source owns the sequence, with the current script revision, a drafted take and an open card, checked in the decision's transaction.
   - Choices: **Keep** (accept the draft), **Swap** (use another attempt), **Cut** (remove the beat). A skipped beat without recorded material offers Keep only.
   - **Keep** stores a decision row in `project.db` with a fingerprint of the kept ranges of the beat, and changes no sequence history. **Swap** and **Cut** are sequence operations that carry the card identity in their payload; they close the card through the effective history.
   - A new review choice supersedes every earlier choice for that card. Swap and Cut delete the Keep row of the card in the same transaction as their operation. The card state follows the latest applicable review choice. Undo of a Swap or Cut reopens the card, and Redo closes it again.

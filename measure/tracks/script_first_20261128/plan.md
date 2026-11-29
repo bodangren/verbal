@@ -185,6 +185,7 @@ _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
     - [ ] Keep, Swap, Cut by button and by `K`, `S`, `X` only while focus is in the card list; play each attempt; the empty state.
 - [~] Task: Measure - User Manual Verification 'Phase S5: Review cards for judgment calls' (Protocol in workflow.md)
     - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (only reviewer).
+    - [x] Sol round 1: REJECT (A01 Critical: queued card ops keep stale targets; A02–A06 High: cards for the wrong source, no server card ownership check, Keep outside the queue and revision check, Swap/Cut miss restored material, Play covers part of an attempt; A07–A11 Medium). D9 now binds decisions to the reviewed revision and states the reason rule. Fixes: deepseek flash (server and pure), hy4 flash free (client).
 
 ## Phase S6: Retire the manual take path
 _Story ref: spec.md#story-s6-retire-the-manual-take-path_
