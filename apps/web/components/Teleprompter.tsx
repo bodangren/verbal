@@ -1,4 +1,4 @@
-import type { CSSProperties, KeyboardEvent } from "react";
+import { useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import type { Beat } from "@verbal/takes";
 import {
   clampFontSize,
@@ -7,6 +7,7 @@ import {
   LINE_HEIGHT_EM,
   lineForWord,
   offsetPixels,
+  pixelsForOffset,
   WPM_STEP,
   WORDS_PER_LINE,
 } from "./prompter-clock";
@@ -50,10 +51,56 @@ export function Teleprompter({
   onReset,
 }: TeleprompterProps) {
   const size = clampFontSize(fontSize);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const beatsRef = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState<{ top: number; height: number }[]>([]);
+  const [guideTop, setGuideTop] = useState(0);
+  // The parent rebuilds `beats` on every clock tick, so the layout is measured
+  // again only when the text changes, not 10 times a second.
+  const beatsKey = beats.map((beat) => `${beat.id}\u0000${beat.text}`).join("\n");
+  useLayoutEffect(() => {
+    const measure = () => {
+      const parent = beatsRef.current;
+      if (!parent) return;
+      // Every position is measured from the top of the beats container.
+      // Chrome makes the container (will-change: transform) the offset parent
+      // of the beats; elsewhere their offset parent is the viewport.
+      const next = Array.from(parent.querySelectorAll<HTMLElement>("[data-beat-id]"), (beat) => ({
+        top: beat.offsetParent === parent ? beat.offsetTop : beat.offsetTop - parent.offsetTop,
+        height: beat.offsetHeight,
+      }));
+      setLayout((current) =>
+        current.length === next.length &&
+        current.every((beat, index) => beat.top === next[index]!.top && beat.height === next[index]!.height)
+          ? current
+          : next,
+      );
+      // The guide and the container share the viewport as offset parent, and
+      // offsetTop ignores the scroll transform.
+      const guide = viewportRef.current?.querySelector<HTMLElement>(".teleprompter__guide");
+      if (guide) {
+        setGuideTop(guide.offsetTop - parent.offsetTop);
+      }
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(measure);
+    if (viewportRef.current) observer?.observe(viewportRef.current);
+    if (beatsRef.current) observer?.observe(beatsRef.current);
+    return () => observer?.disconnect();
+  }, [beatsKey, size]);
   const dimmed = new Set(dimmedBeatIds);
-  const shift = reducedMotion
+  const fallback = reducedMotion
     ? lineForWord(offsetWords, WORDS_PER_LINE) * size * LINE_HEIGHT_EM
     : offsetPixels(offsetWords, size);
+  const target = pixelsForOffset(
+    offsetWords,
+    beats.map((beat, index) => ({ wordCount: beat.wordCount, ...(layout[index] ?? { top: 0, height: 0 }) })),
+    fallback,
+  );
+  const rawShift = Math.max(0, target - guideTop);
+  const shift = reducedMotion ? Math.round(rawShift / (size * LINE_HEIGHT_EM)) * size * LINE_HEIGHT_EM : rawShift;
 
   function handleKey(event: KeyboardEvent<HTMLElement>) {
     const tag = (event.target as HTMLElement).tagName;
@@ -107,6 +154,7 @@ export function Teleprompter({
       onKeyDown={handleKey}
     >
       <div
+        ref={viewportRef}
         className="teleprompter__viewport"
         data-testid="prompter-viewport"
         aria-hidden="true"
@@ -119,6 +167,7 @@ export function Teleprompter({
         }
       >
         <div
+          ref={beatsRef}
           className="teleprompter__beats"
           data-testid="prompter-beats"
           style={{ transform: `translateY(-${shift}px)` }}

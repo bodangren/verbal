@@ -10,6 +10,27 @@ export const DEFAULT_FONT = 40;
 export const WORDS_PER_LINE = 8;
 export const LINE_HEIGHT_EM = 1.4;
 
+export type BeatLayout = { wordCount: number; top: number; height: number };
+
+export function pixelsForOffset(
+  offsetWords: number,
+  beatsLayout: readonly BeatLayout[],
+  fallback: number,
+): number {
+  if (beatsLayout.length === 0 || beatsLayout.every((beat) => beat.height <= 0)) {
+    return fallback;
+  }
+  let remaining = Math.max(0, Number.isFinite(offsetWords) ? offsetWords : 0);
+  for (const beat of beatsLayout) {
+    if (remaining < beat.wordCount) {
+      return beat.top + (beat.wordCount > 0 ? remaining / beat.wordCount : 0) * beat.height;
+    }
+    remaining -= beat.wordCount;
+  }
+  const last = beatsLayout[beatsLayout.length - 1]!;
+  return last.top + last.height;
+}
+
 export function wordsPerSecond(wpm: number): number {
   if (!Number.isFinite(wpm) || wpm <= 0) {
     return 0;

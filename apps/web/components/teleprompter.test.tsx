@@ -38,6 +38,35 @@ describe("Teleprompter", () => {
     );
   });
 
+  it("aligns a Thai second beat with the reading guide", () => {
+    const beats = splitBeats("วันนี้ดีมาก. พรุ่งนี้เจอกันนะ. แล้วพบกันใหม่.");
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    const originalTop = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetTop");
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+      configurable: true,
+      get() {
+        if (this.classList?.contains("teleprompter__viewport")) return 190;
+        if (this.classList?.contains("teleprompter__guide")) return 0;
+        if (this.hasAttribute?.("data-beat-id")) return 80;
+        return 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "offsetTop", {
+      configurable: true,
+      get() {
+        if (this.classList?.contains("teleprompter__guide")) return 62.7;
+        if (this.hasAttribute?.("data-beat-id")) return [...this.parentElement!.children].indexOf(this) * 100;
+        return 0;
+      },
+    });
+    setup({ beats, offsetWords: beats[0]!.wordCount });
+    expect(screen.getByTestId("prompter-beats").getAttribute("style")).toContain(
+      "translateY(-37.3px)",
+    );
+    if (original) Object.defineProperty(HTMLElement.prototype, "offsetHeight", original);
+    if (originalTop) Object.defineProperty(HTMLElement.prototype, "offsetTop", originalTop);
+  });
+
   it("toggles play", () => {
     const props = setup();
 

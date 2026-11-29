@@ -757,12 +757,40 @@ try {
   await page.getByRole("button", { name: "Record", exact: true }).click();
   const studio = page.getByRole("dialog", { name: "Studio" });
   await studio.waitFor();
+  await studio.getByRole("textbox", { name: "Script" }).fill("วันนี้อากาศดี. พรุ่งนี้เราจะพบกัน. ขอบคุณที่รับชม.");
   await studio.getByRole("button", { name: "Record", exact: true }).click();
   const stopTake = studio.getByRole("button", { name: "Stop", exact: true });
   await stopTake.waitFor({ timeout: 12000 });
   await page.waitForTimeout(1000);
   await stopTake.click();
   await page.getByText("Take saved").waitFor({ timeout: 60000 });
+  await studio.getByText("Takes", { exact: true }).click();
+  await studio.getByRole("button", { name: "Review", exact: true }).click();
+  await studio.getByLabel("Status for b1").selectOption("bungled");
+  // Reread starts the prompter clock at once. Freeze page time so the check
+  // measures the jump itself, not how far the clock scrolled afterwards.
+  await page.clock.install();
+  await page.clock.pauseAt(Date.now() + 1000);
+  await studio.getByRole("button", { name: "Reread", exact: true }).nth(1).click();
+  const beatTwo = studio.locator('[data-testid="prompter-beats"] [data-beat-id="b1"]');
+  const guide = studio.locator(".teleprompter__guide");
+  // Wait for the render after the jump. Poll from Node: the frozen page
+  // clock also stops page timers. Give up after 3 s and report the distance.
+  const guideHandle = await guide.elementHandle();
+  let distance = Number.POSITIVE_INFINITY;
+  for (let attempt = 0; attempt < 30 && distance > 4; attempt += 1) {
+    distance = await beatTwo.evaluate(
+      (beat, guideElement) =>
+        Math.abs(beat.getBoundingClientRect().top - guideElement.getBoundingClientRect().top),
+      guideHandle,
+    );
+    if (distance > 4) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  console.log(`studio: beat 2 to guide distance ${distance.toFixed(2)}px`);
+  assert(distance <= 4, `beat 2 is ${distance.toFixed(2)}px from the guide`);
+  await page.clock.resume();
   await studio.getByRole("button", { name: "Close", exact: true }).click();
   console.log("studio: recorded a take with the fake camera");
 
