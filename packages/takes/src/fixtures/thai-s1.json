@@ -1059,5 +1059,31 @@
       "good",
       "good"
     ]
+  },
+  "final": {
+    "a": [
+      "good",
+      "good",
+      "good",
+      "bungled",
+      "good",
+      "bungled"
+    ],
+    "b": [
+      "good",
+      "good",
+      "good",
+      "good",
+      "skipped",
+      "good"
+    ],
+    "c": [
+      "good",
+      "good",
+      "improvised",
+      "good",
+      "good",
+      "good"
+    ]
   }
 }

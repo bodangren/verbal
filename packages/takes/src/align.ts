@@ -1,4 +1,5 @@
 import type { Beat } from "./beats";
+import { extractNames, extractNumbers } from "./numbers";
 import { tokenize } from "./tokens";
 
 export type TakeWord = {
@@ -8,6 +9,8 @@ export type TakeWord = {
 };
 
 export type BeatStatus = "good" | "bungled" | "skipped" | "improvised";
+
+export type BeatReason = "number" | "name";
 
 export type BeatAlignment = {
   beatId: string;
@@ -20,6 +23,8 @@ export type BeatAlignment = {
   startSeconds: number | null;
   endSeconds: number | null;
   spokeText: string;
+  /** Present only when a check failed. */
+  reasons?: BeatReason[];
 };
 
 export type TakeAlignment = {
@@ -29,7 +34,41 @@ export type TakeAlignment = {
 export type AlignOptions = {
   /** BCP 47 tag for the segmenter. Without a tag, Thai still segments. */
   language?: string;
+  /** Defaults to true. False skips the number and name check of D6. */
+  checkNumbersAndNames?: boolean;
 };
+
+/** True when one script value has no unused spoken value. */
+function hasMissingNumber(
+  scriptValues: readonly number[],
+  spokenValues: readonly number[],
+): boolean {
+  const remaining = [...spokenValues];
+
+  for (const value of scriptValues) {
+    const index = remaining.indexOf(value);
+    if (index === -1) {
+      return true;
+    }
+    remaining.splice(index, 1);
+  }
+
+  return false;
+}
+
+/** True when one script name is absent from the spoken passage. */
+function hasMissingName(
+  scriptNames: readonly string[],
+  passageText: string,
+  language: string | undefined,
+): boolean {
+  if (scriptNames.length === 0) {
+    return false;
+  }
+
+  const spokenNorms = new Set(tokenize(passageText, language).map((token) => token.norm));
+  return scriptNames.some((name) => !spokenNorms.has(name));
+}
 
 /** Lower case, drop punctuation and apostrophes, keep letters and digits. */
 export function normalizeToken(text: string): string {
@@ -243,6 +282,7 @@ export function alignTake(
     let startSeconds: number | null = null;
     let endSeconds: number | null = null;
     let spoken: string[] = [];
+    const reasons: BeatReason[] = [];
 
     if (matched !== undefined) {
       coverage = tokenCount === 0 ? 0 : matched.covered / tokenCount;
@@ -254,6 +294,24 @@ export function alignTake(
       endSeconds = words[last]?.end ?? null;
       status = coverage >= 0.85 ? "good" : "bungled";
       cursor = last + 1;
+
+      if (options.checkNumbersAndNames !== false) {
+        const passageText = spoken.join(" ");
+        const scriptValues = extractNumbers(beat.text, options.language);
+        const spokenValues = extractNumbers(passageText, options.language);
+        if (hasMissingNumber(scriptValues, spokenValues)) {
+          reasons.push("number");
+        }
+
+        const scriptNames = extractNames(beat.text, options.language);
+        if (hasMissingName(scriptNames, passageText, options.language)) {
+          reasons.push("name");
+        }
+
+        if (reasons.length > 0) {
+          status = "bungled";
+        }
+      }
     } else {
       let nextMatched = words.length;
       for (let later = index + 1; later < beats.length; later += 1) {
@@ -276,7 +334,7 @@ export function alignTake(
       cursor = nextMatched;
     }
 
-    result.push({
+    const alignment: BeatAlignment = {
       beatId: beat.id,
       index,
       status,
@@ -285,7 +343,11 @@ export function alignTake(
       startSeconds,
       endSeconds,
       spokeText: spoken.join(" "),
-    });
+    };
+    if (reasons.length > 0) {
+      alignment.reasons = reasons;
+    }
+    result.push(alignment);
   }
 
   return { beats: result };

@@ -108,3 +108,133 @@ describe("alignTake", () => {
     expect(alignment.beats[0]?.status).toBe("good");
   });
 });
+
+function oneBeat(script: string, spoken: string, language: string) {
+  return alignTake(splitBeats(script), words(spoken), { language }).beats[0]!;
+}
+
+describe("alignTake number and name checks", () => {
+  it("marks a different Thai number bungled with a number reason", () => {
+    const beat = oneBeat(
+      "ทริปนี้เราใช้เงินทั้งหมดประมาณห้าพันบาทต่อคนทุกคน",
+      "ทริปนี้เราใช้เงินทั้งหมดประมาณสามพันบาทต่อคนทุกคน",
+      "th",
+    );
+
+    expect(beat.status).toBe("bungled");
+    expect(beat.reasons).toEqual(["number"]);
+  });
+
+  it("matches a Thai number word against digits", () => {
+    const beat = oneBeat(
+      "ทริปนี้เราใช้เงินทั้งหมดประมาณห้าพันบาทต่อคนทุกคน",
+      "ทริปนี้เราใช้เงินทั้งหมดประมาณ 5,000 บาทต่อคนทุกคน",
+      "th",
+    );
+
+    expect(beat.status).toBe("good");
+    expect(beat.reasons).toBeUndefined();
+  });
+
+  it("matches Thai digits against Arabic digits", () => {
+    const beat = oneBeat(
+      "ทริปนี้เราใช้เงินทั้งหมดประมาณ๕๐๐๐บาทต่อคนทุกคน",
+      "ทริปนี้เราใช้เงินทั้งหมดประมาณ5000บาทต่อคนทุกคน",
+      "th",
+    );
+
+    expect(beat.status).toBe("good");
+    expect(beat.reasons).toBeUndefined();
+  });
+
+  it("marks a different English number bungled with a number reason", () => {
+    const beat = oneBeat(
+      "the budget for the whole trip is five thousand baht for each person",
+      "the budget for the whole trip is three thousand baht for each person",
+      "en",
+    );
+
+    expect(beat.status).toBe("bungled");
+    expect(beat.reasons).toEqual(["number"]);
+  });
+
+  it("matches an English number word against digits", () => {
+    const beat = oneBeat(
+      "the budget for the whole trip is about five thousand baht for each person here",
+      "the budget for the whole trip is about 5000 baht for each person here",
+      "en",
+    );
+
+    expect(beat.status).toBe("good");
+    expect(beat.reasons).toBeUndefined();
+  });
+
+  it("marks a missing number bungled with a number reason", () => {
+    const beat = oneBeat(
+      "the budget for the whole trip is 5,000 baht per person",
+      "the budget for the whole trip is baht per person",
+      "en",
+    );
+
+    expect(beat.status).toBe("bungled");
+    expect(beat.reasons).toEqual(["number"]);
+  });
+
+  it("marks a different name bungled with a name reason", () => {
+    const beat = oneBeat(
+      "we went to Bangkok for the meeting today with our team",
+      "we went to Chiang Mai for the meeting today with our team",
+      "en",
+    );
+
+    expect(beat.status).toBe("bungled");
+    expect(beat.reasons).toEqual(["name"]);
+  });
+
+  it("matches a name spoken without a capital", () => {
+    const beat = oneBeat(
+      "we fly to Bangkok early with our team",
+      "we fly to bangkok early with our team",
+      "en",
+    );
+
+    expect(beat.status).toBe("good");
+    expect(beat.reasons).toBeUndefined();
+  });
+
+  it("skips a sentence-initial capital", () => {
+    const beat = oneBeat("Today we start", "today we start", "en");
+
+    expect(beat.status).toBe("good");
+    expect(beat.reasons).toBeUndefined();
+  });
+
+  it("gives no number reason for a clock form", () => {
+    const beat = oneBeat(
+      "we met at the station near the market at 2:14 in the afternoon today",
+      "we met at the station near the market at two fourteen in the afternoon today",
+      "en",
+    );
+
+    expect(beat.status).toBe("good");
+    expect(beat.reasons).toBeUndefined();
+  });
+
+  it("gives no number reason for a dotted clock time", () => {
+    const beat = oneBeat("two fourteen A.M.", "2.14 a.m.", "en");
+
+    expect(beat.reasons ?? []).not.toContain("number");
+  });
+
+  it("gives no number reason for a year read in two parts", () => {
+    const beat = oneBeat("in nineteen ninety-eight", "in 1998", "en");
+
+    expect(beat.reasons ?? []).not.toContain("number");
+  });
+
+  it("gives no number reason for a Thai digit-by-digit year", () => {
+    const beat = oneBeat("ปี หนึ่ง เก้า เก้า แปด", "ปี 1998", "th");
+
+    expect(beat.reasons ?? []).not.toContain("number");
+  });
+});
