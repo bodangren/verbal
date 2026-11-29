@@ -1077,6 +1077,54 @@ export class ProjectDb {
     return row ? mapTakeRow(row) : null;
   }
 
+  /**
+   * Replaces the stored upload of an existing take and clears its draft state.
+   * Markers and review decisions go with it. One transaction.
+   */
+  reuploadTake(input: NewTake, now: () => Date = () => new Date()): TakeRow {
+    const id = requireText(input.id, "take id");
+    const uploadPath = requireText(input.uploadPath, "uploadPath");
+    if (!isProjectLanguage(input.language)) {
+      throw new ProjectError("invalid-document", "language must be th, en or auto");
+    }
+    const recordedSeconds = requireNumber(input.recordedSeconds, "recordedSeconds");
+    if (recordedSeconds <= 0) {
+      throw new ProjectError("invalid-document", "recordedSeconds must be greater than zero");
+    }
+    validateScriptSnapshot(input.scriptJson);
+    const scriptRevision = createHash("sha256").update(input.scriptJson).digest("hex");
+    const createdAt = now().toISOString();
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.take(id)) {
+        throw new ProjectError("not-found", `no take ${id}`);
+      }
+      this.statement("DELETE FROM take_markers WHERE take_id = ?").run(id);
+      this.statement("DELETE FROM review_decisions WHERE take_id = ?").run(id);
+      this.statement(
+        `UPDATE takes SET source_id = NULL, upload_path = ?, normalized_path = NULL,
+           script_json = ?, script_revision = ?, language = ?, recorded_seconds = ?,
+           draft_step = 'uploaded', draft_error = NULL, draft_transcript_version = NULL,
+           draft_first_revision = NULL, draft_last_revision = NULL, created_at = ?
+         WHERE id = ?`,
+      ).run(
+        uploadPath,
+        input.scriptJson,
+        scriptRevision,
+        input.language,
+        recordedSeconds,
+        createdAt,
+        id,
+      );
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return this.takeOrFail(id);
+  }
+
   /** Reads every take, newest first. */
   listTakes(): TakeRow[] {
     return this.statement("SELECT * FROM takes ORDER BY created_at DESC, rowid DESC")

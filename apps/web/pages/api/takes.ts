@@ -55,6 +55,10 @@ export default async function handler(
           root: body.root,
           takeId: body.takeId,
           durationSeconds: body.durationSeconds,
+          recordedSeconds: body.recordedSeconds,
+          script: body.script,
+          markers: body.markers,
+          language: body.language,
           dataBase64,
         }),
       );

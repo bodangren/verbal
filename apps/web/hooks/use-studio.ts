@@ -466,10 +466,15 @@ export function useStudio(deps: StudioDeps): StudioController {
       const takeId = `take-${Date.now()}`;
 
       const dataBase64 = await blobToBase64(blob);
+      const recordedSeconds = Number(duration.toFixed(3));
       const job = await uploadTake({
         root,
         takeId,
-        durationSeconds: Number(duration.toFixed(3)),
+        durationSeconds: recordedSeconds,
+        recordedSeconds,
+        script: takeScript ?? script,
+        language: takeLanguage,
+        markers: markersRef.current,
         dataBase64,
       });
       setJob(job);

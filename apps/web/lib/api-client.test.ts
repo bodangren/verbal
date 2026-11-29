@@ -230,10 +230,17 @@ describe("POST and PUT endpoints", () => {
     fetchMock.mockResolvedValue(
       reply({ id: "job-1", kind: "capture", status: "queued", progress: 0 }),
     );
+    const markers = [
+      { kind: "start" as const, beatId: "b0", attempt: 1, recordedSeconds: 0 },
+    ];
     await api.uploadTake({
       root: "/p",
       takeId: "take-1",
       durationSeconds: 1.5,
+      recordedSeconds: 1.4,
+      script: "Hello.",
+      language: "th",
+      markers,
       dataBase64: "abc",
     });
     expect(lastCall()).toMatchObject({ url: "/api/takes", method: "POST" });
@@ -241,6 +248,10 @@ describe("POST and PUT endpoints", () => {
       root: "/p",
       takeId: "take-1",
       durationSeconds: 1.5,
+      recordedSeconds: 1.4,
+      script: "Hello.",
+      language: "th",
+      markers,
       dataBase64: "abc",
     });
   });
@@ -260,12 +271,12 @@ describe("error mapping", () => {
   it("maps an upload failure to its error or the upload status", async () => {
     fetchMock.mockResolvedValue(reply({ error: "too large" }, 413));
     await expect(
-      api.uploadTake({ root: "/p", takeId: "t", durationSeconds: 1, dataBase64: "x" }),
+      api.uploadTake({ root: "/p", takeId: "t", durationSeconds: 1, recordedSeconds: 1, script: "Hi.", language: "auto", markers: [], dataBase64: "x" }),
     ).rejects.toThrow("too large");
 
     fetchMock.mockResolvedValue(reply(null, 500));
     await expect(
-      api.uploadTake({ root: "/p", takeId: "t", durationSeconds: 1, dataBase64: "x" }),
+      api.uploadTake({ root: "/p", takeId: "t", durationSeconds: 1, recordedSeconds: 1, script: "Hi.", language: "auto", markers: [], dataBase64: "x" }),
     ).rejects.toThrow("upload 500");
   });
 });

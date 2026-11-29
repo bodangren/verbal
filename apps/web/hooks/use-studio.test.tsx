@@ -247,6 +247,15 @@ describe("useStudio", () => {
     await waitFor(() => expect(api.uploadTake).toHaveBeenCalled(), { timeout: 5000 });
     await waitFor(() => expect(result.current.capture.takes).toEqual([takeFixture]));
 
+    expect(api.uploadTake).toHaveBeenCalledWith(
+      expect.objectContaining({
+        root: "/p",
+        script: "Hello world.",
+        language: "auto",
+        markers: [{ kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 }],
+        recordedSeconds: expect.any(Number),
+      }),
+    );
     expect(api.listTakes).toHaveBeenCalledWith("/p");
     expect(api.getProject).toHaveBeenCalledWith("/p");
     expect(deps.setProject).toHaveBeenCalledWith(projectFixture);

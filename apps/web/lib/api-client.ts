@@ -6,7 +6,7 @@ import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose"
 import type { MediaInfo } from "@verbal/media";
 import type { ExportPresetId } from "@verbal/media/presets";
 import type { StoryboardDocument } from "@verbal/storyboard";
-import type { BeatProposal } from "@verbal/takes";
+import type { BeatProposal, TakeMarker } from "@verbal/takes";
 import type { FsListing } from "../server/fs-api";
 import type { StudioTake } from "../components/StudioOverlay";
 
@@ -298,6 +298,10 @@ export async function uploadTake(body: {
   root: string;
   takeId: string;
   durationSeconds: number;
+  recordedSeconds: number;
+  script: string;
+  language: ProjectLanguage | null;
+  markers: readonly TakeMarker[];
   dataBase64: string;
 }): Promise<JobRecord> {
   const response = await fetch("/api/takes", {

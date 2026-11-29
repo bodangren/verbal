@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   nodeFileSystem,
   openProject,
@@ -10,6 +11,7 @@ import {
   type JobRecord,
   type JobRegistry,
 } from "@verbal/core";
+import { ProjectDb } from "@verbal/core/project-db";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NormalizeJobInput } from "./normalize-job";
 import {
@@ -25,6 +27,19 @@ import { makeTestProject } from "./test-project";
 const SCRATCH = process.env.TMPDIR ?? os.tmpdir();
 const NOW = () => new Date("2026-11-23T10:00:00.000Z");
 const probe: MediaProbe = async () => ({ durationSeconds: 12, hasVideo: true, hasAudio: true });
+
+/** The take fields every upload carries; tests override the ones they exercise. */
+function uploadBody(takeId: string, overrides: Record<string, unknown> = {}) {
+  return {
+    takeId,
+    durationSeconds: 12,
+    recordedSeconds: 12,
+    script: "First beat.",
+    markers: [{ kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 }],
+    language: "en",
+    ...overrides,
+  };
+}
 
 type RegisterFn = (
   root: string,
@@ -88,8 +103,7 @@ function createUploader(
     async upload(takeId: string, durationSeconds: number) {
       const response = await api.upload({
         root,
-        takeId,
-        durationSeconds,
+        ...uploadBody(takeId, { durationSeconds, recordedSeconds: durationSeconds }),
         dataBase64: Buffer.from("x").toString("base64"),
       });
       expect(response.status).toBe(202);
@@ -112,7 +126,7 @@ async function freshProject(): Promise<string> {
   return makeTestProject({ parent, name: "Take" }).root;
 }
 
-async function setup() {
+async function setup(options: { env?: Readonly<Record<string, string | undefined>> } = {}) {
   const root = await freshProject();
 
   const normalized: NormalizeJobInput[] = [];
@@ -124,6 +138,7 @@ async function setup() {
     registry,
     now: NOW,
     probe,
+    env: options.env,
     runNormalize: async (input) => {
       normalized.push(input);
       await writeFile(input.outputPath, "normalized bytes");
@@ -146,8 +161,7 @@ describe("take api", () => {
 
     const response = await api.upload({
       root,
-      takeId: "take-1",
-      durationSeconds: 12,
+      ...uploadBody("take-1"),
       dataBase64: Buffer.from("recorded bytes").toString("base64"),
     });
 
@@ -174,17 +188,154 @@ describe("take api", () => {
     });
   });
 
+  it("stores the take, its snapshot, language and markers in project.db", async () => {
+    const { api, root } = await setup();
+    const markers = [
+      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 3 },
+      { kind: "retry", beatId: "b1", attempt: 2, recordedSeconds: 4.5 },
+    ];
+
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1", {
+        script: "First beat.\nSecond beat.",
+        language: "th",
+        markers,
+      }),
+      dataBase64: Buffer.from("recorded bytes").toString("base64"),
+    });
+
+    expect(response.status).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const db = ProjectDb.open(root);
+    try {
+      const take = db.take("take-1");
+      expect(take).toMatchObject({
+        uploadPath: "takes/take-1.upload",
+        language: "th",
+        recordedSeconds: 12,
+        draftStep: "uploaded",
+        scriptRevision: expect.stringMatching(/^[0-9a-f]{64}$/),
+      });
+      expect(JSON.parse(take?.scriptJson ?? "")).toEqual([
+        { beatId: "b0", text: "First beat." },
+        { beatId: "b1", text: "Second beat." },
+      ]);
+      expect(db.markers("take-1")).toEqual(
+        markers.map((marker, index) => ({ takeId: "take-1", seq: index, ...marker })),
+      );
+    } finally {
+      db.close();
+    }
+    expect((await readTakes(nodeFileSystem, root)).takes).toHaveLength(1);
+  });
+
+  it("resolves a migrated project's language through the D4 policy", async () => {
+    const { api, root } = await setup({ env: { VERBAL_ASR_LANGUAGE: "th" } });
+    const raw = new DatabaseSync(path.join(root, "project.db"));
+    try {
+      raw.exec("UPDATE project SET language = NULL");
+    } finally {
+      raw.close();
+    }
+
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1", { language: null }),
+      dataBase64: Buffer.from("thai take").toString("base64"),
+    });
+
+    expect(response.status).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.take("take-1")?.language).toBe("th");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps an upload with an unknown beat and records the reason", async () => {
+    const { api, root } = await setup();
+
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1", {
+        markers: [{ kind: "start", beatId: "b9", attempt: 1, recordedSeconds: 0 }],
+      }),
+      dataBase64: Buffer.from("bad markers").toString("base64"),
+    });
+
+    expect(response.status).toBe(422);
+    const reason = (response.body as { error?: string }).error;
+    expect(reason).toMatch(/unknown beat/);
+    expect(await readFile(uploadedTakePath(root, "take-1"), "utf8")).toBe("bad markers");
+
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.take("take-1")).toMatchObject({
+        uploadPath: "takes/take-1.upload",
+        draftStep: "uploaded",
+        draftError: reason,
+        language: "en",
+      });
+      expect(db.markers("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
+    expect((await readTakes(nodeFileSystem, root)).takes).toEqual([]);
+  });
+
+  it("refuses a marker at Stop and keeps the upload for retry", async () => {
+    const { api, root } = await setup();
+
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1", {
+        markers: [
+          { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+          { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 12 },
+        ],
+      }),
+      dataBase64: Buffer.from("bad markers").toString("base64"),
+    });
+
+    expect(response.status).toBe(422);
+    expect((response.body as { error?: string }).error).toMatch(/before the recording ends/);
+    expect(await readFile(uploadedTakePath(root, "take-1"), "utf8")).toBe("bad markers");
+
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "uploaded",
+        draftError: expect.any(String),
+      });
+      expect(db.markers("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("rejects a bad id, an empty body, and a bad duration", async () => {
     const { api, root } = await setup();
 
     expect(
-      (await api.upload({ root, takeId: "bad/id", durationSeconds: 1, dataBase64: "eA==" })).status,
+      (await api.upload({ root, ...uploadBody("bad/id"), dataBase64: "eA==" })).status,
     ).toBe(400);
     expect(
-      (await api.upload({ root, takeId: "take-2", durationSeconds: 1, dataBase64: "" })).status,
+      (await api.upload({ root, ...uploadBody("take-2"), dataBase64: "" })).status,
     ).toBe(400);
     expect(
-      (await api.upload({ root, takeId: "take-3", durationSeconds: 0, dataBase64: "eA==" })).status,
+      (
+        await api.upload({
+          root,
+          ...uploadBody("take-3", { durationSeconds: 0, recordedSeconds: 0 }),
+          dataBase64: "eA==",
+        })
+      ).status,
     ).toBe(400);
   });
 
@@ -203,8 +354,7 @@ describe("take api", () => {
 
     const response = await api.upload({
       root,
-      takeId: "take-big",
-      durationSeconds: 1,
+      ...uploadBody("take-big", { durationSeconds: 1, recordedSeconds: 1 }),
       dataBase64: "A".repeat(64),
     });
 
@@ -230,8 +380,7 @@ describe("take api", () => {
 
     const response = await api.upload({
       root,
-      takeId: "take-stream",
-      durationSeconds: 3,
+      ...uploadBody("take-stream", { durationSeconds: 3, recordedSeconds: 3 }),
       dataBase64: bytes.toString("base64"),
     });
 
@@ -288,8 +437,7 @@ describe("take api", () => {
 
     const response = await api.upload({
       root,
-      takeId: "take-1",
-      durationSeconds: 12,
+      ...uploadBody("take-1"),
       dataBase64: Buffer.from("recorded bytes").toString("base64"),
     });
     expect(response.status).toBe(202);
@@ -376,8 +524,7 @@ describe("take api", () => {
 
     const response = await api.upload({
       root,
-      takeId: "take-1",
-      durationSeconds: 20,
+      ...uploadBody("take-1", { durationSeconds: 20, recordedSeconds: 20 }),
       dataBase64: Buffer.from("x").toString("base64"),
     });
     expect(response.status).toBe(202);
