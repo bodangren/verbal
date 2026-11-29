@@ -88,9 +88,11 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
     Evidence: deepseek flash; `th`/`en`/`auto`/NULL policy and `localOnly` (`mode: "none"`, never cloud); one resolution per job shared by the provider and the starting source (orchestrator follow-up); take route resolves from the project; projects route PATCH `language`; 749 tests in `apps/web/server`, `apps/web/lib`, `packages/core`; tsc and eslint exit 0.
     - [ ] Files: `apps/web/server/asr-resolve.ts`, `apps/web/server/asr-resolve.test.ts`, `apps/web/server/transcribe-service.ts` and its test (`providerFor()` and `startingSource()` through one resolver), `apps/web/server/take-transcript.ts` and its test, `apps/web/pages/api/projects.ts` and the project route test, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
     - [ ] `th`, `en`, `auto` policies; the job fixes its language and engine at start; no cloud fallback for the draft path.
-- [~] Task: The language control in the Studio and Ingest
+- [x] Task: The language control in the Studio and Ingest `2ceee83`
+    Evidence: codex luna; `SpokenLanguageControl` (radio group, arrow keys, unset hint, save with revert and live region) in the Studio script panel (disabled while recording or uploading) and in Ingest, shared state in `pages/index.tsx`; orchestrator fixed a stale choice across views and duplicate description IDs (Red tests first); 368 tests, tsc and eslint exit 0; e2e PASS (worker run).
     - [ ] Files: `apps/web/components/StudioOverlay.tsx`, `apps/web/components/IngestWorkspace.tsx`, `apps/web/pages/index.tsx`, their tests.
-- [ ] Task: Measure - User Manual Verification 'Phase S2: Store the spoken language per project' (Protocol in workflow.md)
+- [~] Task: Measure - User Manual Verification 'Phase S2: Store the spoken language per project' (Protocol in workflow.md)
+    - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (store, server); Opus acceptance (control).
 
 ## Phase S3: Retry a beat while recording
 _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
