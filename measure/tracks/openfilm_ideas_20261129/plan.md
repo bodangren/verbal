@@ -25,11 +25,11 @@
 
 - [x] Task: `verify.sh`: `blackdetect`, `freezedetect`, loudness gap to -16 LUFS, `--json`, one exit code; the handoff section of the skill lists these lines. Evidence: `~/.agents/skills/verbal-video/scripts/{verify.sh,verify-report.py,verify.test.mjs}`, `SKILL.md`, `references/sound.md`. 12 tests pass (including real healthy, black and frozen clips); syntax check passes. Exit 0 pass, 1 review, 2 failure. Fresh per-run evidence preserves earlier files; freeze to end of video reports the full duration.
 - [x] Task: `look scene <id> [cueWordId|seconds]`: one Remotion frame for that scene through the slide cache, prints the PNG path; time to first picture recorded. `4b49099`. Evidence: 261 related tests pass, 3 skipped, typecheck and lint pass; CLI and skill updated. A real 1280 × 720 frame at cue 1 s rendered in 1,838 ms; cache hit 0 ms. PNG viewed by the parent. The still key hashes current renderer source, and publication uses a complete temporary PNG. Non-slide scenes return an explicit unsupported result.
-- [~] Task: Phase 2 gate — `npm run check` through the heavy lock.
+- [x] Task: Phase 2 gate — `npm run check` through the heavy lock. Evidence: 2,686 tests pass, 7 skipped; typecheck, lint, build and `npm run e2e` pass on `da3682e`.
 
 ## Phase 3: Human layer
 
-- [ ] Task: `locked` and `disabled` scene flags in types, validation, preview and export
+- [~] Task: `locked` and `disabled` scene flags in types, validation, preview and export
 - [ ] Task: `expectedVersion` on `PUT /api/storyboard` with 409 and the current document; client and route tests
 - [ ] Task: `storyboard-example.mjs` reads the saved document, keeps locked scenes, logs "skipped N locked scenes: …"; a test shows a hand edit surviving an agent rebuild
 - [ ] Task: Sol read-only review of the card; fix every finding
