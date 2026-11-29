@@ -154,7 +154,7 @@
 
 - **Use only models Daniel names exactly.** Never infer a model from a provider name. Ask when a name is unclear.
 - **Approved DeepSeek models: flash models only, on any provider.** No other DeepSeek model is approved on any provider. Example: `deepseek/deepseek-flash`.
-- **Volcano Engine agent plan (Daniel, 2026-11-28).** `volcengine-agent-plan/glm-5.3-flash` is an approved worker model, like the DeepSeek flash models. `volcengine-agent-plan/glm-5.4` is an approved review model, like Sol and Opus. The same GLM models on other providers are not approved.
+- **Volcano Engine agent plan (Daniel, 2026-11-28).** `volcengine-agent-plan/glm-5.3-flash` is an approved worker model, like the DeepSeek flash models. `volcengine-agent-plan/glm-5.4` is an approved review model, like Sol. (Superseded 2026-11-29: reviews and acceptances run on `openai/gpt-6.2-sol` only, one reviewer per round; no Opus, no parallel second reviewer.) The same GLM models on other providers are not approved.
 - **Balance the work across the approved models.** Cap any one model at about 25% of worker tokens. Check each model's share after every round and report it.
 - **Fix reviewer gaps by default (Daniel, 2026-11-28).** Treat each reviewer finding as correct and fix it. Do not ask Daniel each round. Ask only for one of his four gates.
 - **Incident.** In the 27 Nov run, 34 worker sessions used `deepseek/deepseek-v4-pro` without approval. They cost $12.02 and used 69% of all worker tokens. Do not repeat this.

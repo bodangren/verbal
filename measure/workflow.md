@@ -66,6 +66,10 @@ All tasks follow a strict lifecycle:
     - **Action:** Stage the modified `plan.md` file.
     - **Action:** Commit this change with a descriptive message (e.g., `measure(plan): Mark task 'Create user model' as complete`).
 
+### Review Model Rule (Daniel via the PM, 2026-11-29)
+
+Every review, spec review, look review and phase acceptance runs on `openai/gpt-6.2-sol` only, with one reviewer per round. Opus (`claude-agent/opus`) reviews and acceptances are retired, and no second reviewer runs in parallel. A look review that needs vision also uses Sol.
+
 ### Phase Completion Verification and Checkpointing Protocol
 
 **Trigger:** This protocol is executed immediately after a task is completed that also concludes a phase in `plan.md`.

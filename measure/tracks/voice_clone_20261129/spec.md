@@ -87,7 +87,7 @@
 
 - The three stories meet their criteria; `npm run check`, the UX gate and `npm run e2e` pass.
 - One Thai and one English script go from storyboard to an exported animatic, then from recording to an exported video with one punch-in, in the e2e run (fake provider), and once live with Daniel's cost approval.
-- Sol accepts the provider, the operation and the export; Opus accepts the preview and the punch-in panel.
+- Sol (`openai/gpt-6.2-sol`) accepts every phase: the provider, the operation, the export, the preview and the punch-in panel (one reviewer per round; Daniel, 2026-11-29).
 
 ## Out of Scope
 

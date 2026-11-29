@@ -52,6 +52,10 @@ npm run e2e      # browser walkthrough (playwright-core + system Chrome; builds 
 
 `npm run check` replaces the old `make check` and is the required pre-commit validation.
 
+Reviews (Daniel via the PM, 2026-11-29):
+- Every review, spec review, look review and acceptance runs on `openai/gpt-6.2-sol` only, one reviewer per round.
+- No Opus (`claude-agent/opus`) reviews or acceptances, and no second reviewer in parallel. A look review that needs vision also uses Sol.
+
 Tests (Vitest 5.1, PM 2026-11-29):
 - Red and Green inner loops: run `npx vitest run --changed HEAD~1` (or `npx vitest run --since-last-run`) while iterating.
 - Gates (phase checks, review, acceptance, the pre-push check): still run the full suite (`npm run check`).

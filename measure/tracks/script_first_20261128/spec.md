@@ -265,7 +265,7 @@ Legacy take entries in `takes.json` without a verified source association stay l
 
 - All six stories meet their criteria; `npm run check`, the UX gate and `npm run e2e` pass.
 - A Thai recording and an English recording, each with one retry and one wrong number, go from Record to an exported draft with at most 5 user actions after Stop. An action is each intentional click, key press or control selection after Stop. Automatic transitions, background jobs and waiting do not count. The test starts with configured output settings, resolves the required review card, and completes the export. Thai and English are separate e2e runs.
-- Sol accepts the store, the server and the pipeline; Opus accepts the Studio and the cards.
+- Sol (`openai/gpt-6.2-sol`) accepts every phase: the store, the server, the pipeline, the Studio and the cards (one reviewer per round; Daniel, 2026-11-29).
 
 ## Out of Scope
 

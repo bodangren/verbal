@@ -30,7 +30,7 @@
 - Workers use only the approved models: claude haiku, codex luna, opencode-go hy4 flash free, opencode-go muse spark contributor, opencode-go mimo 2.6 flash, DeepSeek flash models, and `volcengine-agent-plan/glm-5.3-flash`.
 - No model takes more than about 25% of worker tokens. muse spark contributor starts this track over its share from the last track, so it gets small tasks only.
 - Check `ra-quota status` before each dispatch; start no work on a route that shows WAIT. On 2026-11-28 `ark-agent` and `opencode-go` are WAIT.
-- Acceptance: Sol (`openai/gpt-6.2-sol`) for the store, the server and the pipeline; Opus (`claude-agent/opus`) for the Studio and the cards; `volcengine-agent-plan/glm-5.4` when its route is GO.
+- Acceptance (Daniel via the PM, 2026-11-29): Sol (`openai/gpt-6.2-sol`) only, one reviewer per round, for the whole phase: store, server, pipeline, Studio and cards. No Opus reviews and no second reviewer in parallel. (Until 2026-11-29 Opus reviewed the UI; those rounds stay recorded below.)
 
 ---
 
@@ -152,7 +152,7 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
     - [ ] Files: `apps/web/server/draft-job.integration.test.ts` (new); fixtures are FFmpeg splices of the S1 Thai takes and of an English local clip; one fixed 120-second Thai fixture and one fixed 120-second English fixture for NFR1.
     - [ ] Retried beat plays only its good attempt; pauses 0.3 s; two Undos; a second transcription changes nothing; NFR1: three cold runs per fixture (six in total) under the heavy lock, each within 30 s; hardware, encoding, engine, model and step times recorded.
 - [~] Task: Measure - User Manual Verification 'Phase S4: A draft cut appears after Stop' (Protocol in workflow.md)
-    - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (pipeline, store, Typhoon fix); Opus acceptance (Studio side).
+    - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (pipeline, store, Typhoon fix, and from round 3 the Studio side too: Opus retired 2026-11-29).
     - [x] Sol round 1: REJECT (planner, draft transaction, schema 4, Typhoon fix pass; lifecycle defects A01 failed takes missing from the list, A02/A05 split commits, A03 normalize commits before publish, A04 concurrent retries, A06 stale failures; A07–A12 Medium; A13 Low). Fixes: deepseek flash (A01–A12), claude haiku (A13).
     - [x] Opus round 1: REJECT (U01 Blocker: the old project's draft can open in a new project's Edit; U02–U08 Major: hidden announcements, hidden failure, no Retry pending state, wrong step word, no "Edit manually" after a registered source, detection dead end, take row at 360 px; U09–U15 Minor). Fixes: opencode-go hy4 flash free (UI); server parts stay with deepseek.
     - [x] Sol fixes A01–A12 (deepseek flash) `8acba43`: take list = database takes ∪ manifest; `recordTranscription` and `recordSkippedTake` in one transaction; normalize publishes and verifies the media before its step; `startDraft` keeps one running draft per take and upload; `failTake` checks the upload generation; stored `auto` language for the first draft; `script` and `unknown` codes; "The take needs no cuts."; stronger real-engine assertions; NFR1 timer from upload storage (Thai 6.4–6.8 s, English 25.4–26.7 s); retry route accepts only `retry` and `open`. Evidence: Red 14 failed; 131 targeted, 2,300 unit pass outside the UI worker's files; real draft and NFR1 pass.
