@@ -22,7 +22,8 @@
   - The first marker starts beat zero, attempt one, at recording time zero. While recording, **Next** starts the next beat and **Retry** starts the current beat again. Each accepted press records `{kind, beatId, attempt, recordedSeconds}`.
   - Each marker starts a half-open attempt interval `[start, next start)`. Stop ends the final interval. Next on the final beat creates no interval.
   - Before mapping, the server validates the original marker times against `recordedDuration`: finite, strictly increasing, inside `[0, recordedDuration)`, with a valid beat ID and a valid beat transition (Next: next beat, attempt one; Retry: same beat, attempt plus one).
-  - The server then maps recording times to source times. The map is linear from `[0, recordedDuration]` onto `[0, probedDuration]` of the normalized source; results are clamped to the source. The server validates the mapped intervals against the source bounds and the time precision of the sequence. The take stores the original recording times; a new normalization recalculates the map.
+  - The recorded duration ends when Stop is pressed, on the same clock and at the same precision as the marker times.
+  - The server then maps recording times to source times. The map is linear from `[0, recordedDuration]` onto `[0, probedDuration]` of the normalized source; results are clamped to the source. The server validates the mapped intervals against the source bounds and the time precision of the sequence (whole microseconds), when normalization gives the probed duration; a failure records a one-sentence draft error. The take stores the original recording times; a new normalization recalculates the map.
 - **D3. Thai-aware tokens.** Script and take tokens come from `Intl.Segmenter` with the take language (word granularity). Each token keeps its original text and a normalized text: lower case, letters, marks and digits only. The Thai repeat mark `ๆ` repeats the previous token. A take word that is a concatenation of 2–4 consecutive script tokens, or the reverse, matches as one unit. The aligner scores these concatenations inside the alignment, not as a pass before it, and an exact one-to-one match wins a tie. The alignment also has a number step: a complete script number expression matches a take expression of the same value as one step and covers all its script tokens, so `five thousand` (two script tokens) aligns with `5000` and counts as two covered tokens. A number of a different value falls back to token matching. (A unit made before alignment was tried and lowered Take A beat 5 to 0.82, below the baseline.) A take word that holds tokens of two beats belongs to the beat that owns most of its matched tokens (the later beat on a tie), so beat ranges never overlap. A take word that is only `ๆ` repeats the last token of the previous take word. English results stay as today.
 - **D4. Language per project, and the engine policy.**
   - The project stores its spoken language: `th`, `en` or `auto`. A new project starts as `auto`.
@@ -34,6 +35,7 @@
   - A migrated version 2 project stores no language (NULL) until the creator selects one. For NULL, the resolver uses `VERBAL_ASR_LANGUAGE` when it is set, else the `auto` policy. Both `providerFor()` and `startingSource()` in `transcribe-service.ts` take the project language through one resolver.
 - **D5. Attempt boundaries and the best attempt rule (deterministic, no LLM).**
   - **With markers:** each transcript word belongs to the interval that contains its midpoint. A word exactly on a boundary belongs to the later interval. An interval without speech is not a usable attempt.
+  - A take whose marker list is empty or holds only the start marker is unmarked (the creator pressed neither Next nor Retry).
   - **Without markers:** the pipeline aligns the complete transcript to the script and makes disjoint attempt ranges from that alignment: one attempt per beat that the alignment finds.
   - **Kept extent:** a kept attempt keeps its aligned speech, from its first word start minus 0.15 s to its last word end plus 0.15 s, clamped to its interval. The rest of the interval (the marker press, a reaction, silence) is removed.
   - **Choice:** for each beat, the draft keeps the last usable attempt whose status is `good`. When no attempt is `good`, it keeps the usable attempt with the highest coverage and raises a card. Equal coverage selects the latest usable attempt. A beat without a usable attempt is skipped and raises a card.
@@ -86,7 +88,7 @@ ALTER TABLE project ADD COLUMN language TEXT
 CREATE TABLE takes (
   id TEXT PRIMARY KEY,
   source_id TEXT REFERENCES sources(id),             -- NULL until registration; not unique (sources deduplicate)
-  upload_path TEXT NOT NULL,                         -- the raw upload, kept for retry
+  upload_path TEXT NOT NULL,                         -- the raw upload, kept until the draft step is 'drafted' or 'skipped'
   normalized_path TEXT,                              -- set when normalization completes
   script_json TEXT NOT NULL,                         -- the script snapshot: [{beatId, text}]
   script_revision TEXT NOT NULL,                     -- sha256 of script_json
@@ -121,6 +123,8 @@ CREATE TABLE review_decisions (
   PRIMARY KEY (take_id, script_revision, beat_id)
 );
 ```
+
+**Upload retention.** The raw upload stays on disk after normalization, whether it succeeds or fails, so a retry can start again from it. The draft job deletes it after the take reaches `drafted` or `skipped`. The take, its markers (or its refusal reason) commit in one transaction, after the upload file is in place.
 
 **Step commits.** Each completed step commits its artifact (normalized path, source ID, transcript version) and its `draft_step` value in one transaction. A retry verifies the stored artifact (the file exists, the source and transcript rows exist) before it continues from the next step; an artifact that fails the check sends the job back to the step that makes it.
 

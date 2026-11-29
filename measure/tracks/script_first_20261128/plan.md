@@ -116,6 +116,7 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
     - [ ] Validation of original times against the recorded duration, then the D2 map, then validation of mapped intervals against the source. Tests: reported and probed durations differ; unknown beat ID; wrong attempt number; markers at Stop.
 - [~] Task: Measure - User Manual Verification 'Phase S3: Retry a beat while recording' (Protocol in workflow.md)
     - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (markers module, server); Opus acceptance (Studio).
+    - [x] Sol round 1: REJECT (A01 mapping not connected, A02 unmarked takes, A03 atomicity, A04 upload deleted, A05 malformed markers lose the upload, A06 Stop clock; A07–A09 Minor). Spec: D2 Stop clock and precision, D5 unmarked takes, upload retention. Fixes: deepseek flash (server, module); A06 with the Opus findings.
 
 ## Phase S4: A draft cut appears after Stop
 _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
