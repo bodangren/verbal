@@ -77,13 +77,14 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
 ## Phase S2: Store the spoken language per project
 _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
 
-- [~] Task: Schema version 3 (spec "Data")
+- [x] Task: Schema version 3 (spec "Data") `50a2d3b`, `5d7f03e`
     - [ ] Files: `packages/core/src/project-db.ts`, `packages/core/src/project-db.test.ts`, `packages/core/src/project-db.crash.test.ts`, `packages/core/src/fixtures/project-db-writer.ts`, `packages/core/src/index.ts`.
     - [ ] Migration tests: a migrated project has NULL language and a new project stores `auto`; open a populated version 2 database; source IDs, transcript versions, sequence revisions and operation history unchanged; reopen without a second migration; roll back a failed migration; refuse unsupported versions; legacy take files untouched.
     - [x] Migration, version 3 tables, language, takes, markers, Keep decisions, step commits (deepseek flash; orchestrator: the migration ends at a literal version 3). `50a2d3b`
         Evidence: 667 tests in `packages/core` and `apps/web/server`; migration tests: data unchanged, reopen, rollback (stray `takes` table), versions 1 and 4 refused, legacy files untouched; `tsc --noEmit` and eslint exit 0.
-    - [~] One-transaction draft apply on an explicit sequence ID, without selecting its source (D8) (codex luna). Keep superseded by Swap and Cut moves to S5, with the `swap` operation.
-- [ ] Task: The language reaches transcription (D4)
+    - [x] One-transaction draft apply on an explicit sequence ID, without selecting its source (D8) (codex luna). `5d7f03e`
+        Evidence: `applyDraft` shares `applyEditOperation` with `applyOperation`; 8 tests (atomic two steps with reverse Undo, state handoff, null step, zero steps, replay, refusal after a manual edit, active-source isolation, rollback); 675 tests in `packages/core` and `apps/web/server`; tsc and eslint exit 0. Keep superseded by Swap and Cut moves to S5, with the `swap` operation.
+- [~] Task: The language reaches transcription (D4)
     - [ ] Files: `apps/web/server/asr-resolve.ts`, `apps/web/server/asr-resolve.test.ts`, `apps/web/server/transcribe-service.ts` and its test (`providerFor()` and `startingSource()` through one resolver), `apps/web/server/take-transcript.ts` and its test, `apps/web/pages/api/projects.ts` and the project route test, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
     - [ ] `th`, `en`, `auto` policies; the job fixes its language and engine at start; no cloud fallback for the draft path.
 - [ ] Task: The language control in the Studio and Ingest
