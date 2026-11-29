@@ -329,8 +329,14 @@ export function openTakeDraft(
   });
 }
 
-/** The cards of one take, each with its Keep, Swap and Cut choices (spec D9). */
-export type TakeCardsResult = { takeId: string; cards: Card[] };
+/** The cards of one take, bound to the sequence state the creator reviewed. */
+export type TakeCardsResult = {
+  takeId: string;
+  sourceId: string;
+  sequenceId: string;
+  revision: number;
+  cards: Card[];
+};
 
 /** Reads the review cards of one take; a later transcription does not change them. */
 export function getTakeCards(root: string, takeId: string): Promise<TakeCardsResult> {
@@ -339,16 +345,24 @@ export function getTakeCards(root: string, takeId: string): Promise<TakeCardsRes
   );
 }
 
-/** Stores a Keep for one open card with the beat's current fingerprint. */
+/** Stores a Keep for one open card at the revision the creator reviewed. */
 export function keepCard(
   root: string,
-  card: { takeId: string; scriptRevision: string; beatId: string },
+  card: {
+    takeId: string;
+    scriptRevision: string;
+    beatId: string;
+    sequenceId: string;
+    expectedRevision: number;
+  },
 ): Promise<TakeCardsResult> {
   return postJson<TakeCardsResult>("/api/takes/cards", {
     root,
     takeId: card.takeId,
     scriptRevision: card.scriptRevision,
     beatId: card.beatId,
+    sequenceId: card.sequenceId,
+    expectedRevision: card.expectedRevision,
   });
 }
 

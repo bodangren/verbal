@@ -152,6 +152,39 @@ describe("attempt playback stop", () => {
   });
 });
 
+describe("attempt playback timer order", () => {
+  it("keeps the timeupdate stop after the endpoint is set", () => {
+    vi.useFakeTimers();
+    const listeners: Record<string, () => void> = {};
+    const video = {
+      currentTime: 0,
+      ontimeupdate: null as null | (() => void),
+      pause: vi.fn(),
+      addEventListener: vi.fn((name: string, listener: () => void) => {
+        listeners[name] = listener;
+      }),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    const refs = { stopAt: { current: null as number | null }, timer: { current: null as ReturnType<typeof setTimeout> | null } };
+
+    armPlaybackStop(video, 5, refs);
+    video.ontimeupdate = () => {
+      if (refs.stopAt.current !== null && video.currentTime >= refs.stopAt.current) {
+        video.pause();
+      }
+    };
+    refs.stopAt.current = 5;
+    video.currentTime = 5;
+    video.ontimeupdate?.call(video, new Event("timeupdate"));
+    listeners["pause"]?.();
+
+    expect(video.pause).toHaveBeenCalledTimes(1);
+    expect(refs.stopAt.current).toBeNull();
+    expect(refs.timer.current).toBeNull();
+    vi.useRealTimers();
+  });
+});
+
 describe("EditWorkspace player collapse", () => {
   it("collapses the player by default on a short or narrow viewport", () => {
     mockMatchMedia(true);

@@ -792,15 +792,10 @@ describe("useSequence", () => {
     expect(onAck).toHaveBeenCalledTimes(1);
   });
 
-  it("retries a stale prepared operation once against the new revision", async () => {
+  it("does not retry an unbound card operation against a new revision", async () => {
     const initial = stateFor();
     getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
-    postMock
-      .mockResolvedValueOnce({ ok: false, status: 409, revision: 1 })
-      .mockResolvedValueOnce({
-        ok: true,
-        view: viewFor(initial, ENGLISH, 2, { label: "Cut beat 1" }, null),
-      });
+    postMock.mockResolvedValueOnce({ ok: false, status: 409, revision: 1 });
     getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 1));
     const op = { kind: "cut" as const, targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }] };
     const { result } = renderHook(() => useSequence("/p"));
@@ -808,10 +803,9 @@ describe("useSequence", () => {
 
     act(() => result.current.applyPrepared(op, "Cut beat 1"));
 
-    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2));
-    expect(postMock.mock.calls[1]?.[0].expectedRevision).toBe(1);
+    await waitFor(() => expect(result.current.saveState).toBe("error"));
+    expect(postMock).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(result.current.dirty).toBe(false));
-    expect(result.current.saveState).toBe("saved");
   });
 
   it("shows the failure and calls onFail when a prepared operation is invalid", async () => {
@@ -832,6 +826,27 @@ describe("useSequence", () => {
 
     await waitFor(() => expect(result.current.saveState).toBe("error"));
     expect(result.current.saveMessage).toContain("Cut beat 1");
+    expect(onFail).toHaveBeenCalledTimes(1);
+    expect(result.current.dirty).toBe(false);
+  });
+
+  it("does not retry a bound card operation after a stale answer", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    postMock.mockResolvedValueOnce({ ok: false, status: 409, revision: 1 });
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 1));
+    const onFail = vi.fn();
+    const { result } = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+
+    act(() => result.current.applyPrepared(
+      { kind: "cut", targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }] },
+      "Cut beat 1",
+      { bound: { sequenceId: "seq-1", revision: 0 }, onFail },
+    ));
+
+    await waitFor(() => expect(result.current.saveState).toBe("error"));
+    expect(postMock).toHaveBeenCalledTimes(1);
     expect(onFail).toHaveBeenCalledTimes(1);
     expect(result.current.dirty).toBe(false);
   });

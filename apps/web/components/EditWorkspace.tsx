@@ -53,6 +53,7 @@ export function armPlaybackStop(
       clearTimeout(refs.timer.current);
       refs.timer.current = null;
     }
+    refs.stopAt.current = null;
     video.removeEventListener("pause", clear);
     video.removeEventListener("seeking", clear);
     playbackCleanups.delete(video);
@@ -222,6 +223,7 @@ export function EditWorkspace({
   const reviewCards = useReviewCards({
     root,
     revision: editing.revision,
+    queueIdle: () => !editing.dirty,
     applyPrepared: editing.applyPrepared,
     onRevised: () => editing.reload(root),
   });
@@ -252,21 +254,17 @@ export function EditWorkspace({
   function playRange(start: number, end: number): void {
     const video = playerRef.current;
     if (video === null) return;
-    clearPlaybackStop(video, { stopAt: stopAtRef, timer: playTimerRef });
+    const refs = { stopAt: stopAtRef, timer: playTimerRef };
+    clearPlaybackStop(video, refs);
     video.currentTime = start;
-    stopAtRef.current = end;
     video.ontimeupdate = () => {
       if (stopAtRef.current !== null && video.currentTime >= stopAtRef.current) {
         video.pause();
       }
     };
     void video.play();
-    armPlaybackStop(
-      video,
-      end - start,
-      { stopAt: stopAtRef, timer: playTimerRef },
-      Date.now() + 100,
-    );
+    armPlaybackStop(video, end - start, refs, Date.now() + 100);
+    stopAtRef.current = end;
   }
 
   const matches = useMemo(
@@ -841,7 +839,6 @@ export function EditWorkspace({
             takeId={reviewCards.takeId}
             hasDraft={reviewCards.hasDraft}
             announcement={reviewCards.announcement}
-            swapChoices={reviewCards.swapChoices}
             onKeep={(card) => void guard(async () => { await reviewCards.keep(card); })}
             onSwap={(card, option) => void guard(async () => { await reviewCards.swap(card, option); })}
             onCut={(card, targets) => void guard(async () => { await reviewCards.cut(card, targets); })}

@@ -16,7 +16,6 @@ export type ReviewCardsProps = {
   takeId: string | null;
   hasDraft: boolean;
   announcement: string;
-  swapChoices?: Record<string, number>;
   onKeep: (card: Card) => void;
   onSwap: (card: Card, option: SwapOption) => void;
   onCut: (card: Card, targets: Target[]) => void;
@@ -27,27 +26,19 @@ function beatNumber(card: Card): number {
   return card.beatIndex + 1;
 }
 
-/** The earliest start and latest end of the targets that carry an attempt. */
-function playRange(targets: readonly Target[]): { start: number; end: number } | null {
-  let start = Number.POSITIVE_INFINITY;
-  let end = Number.NEGATIVE_INFINITY;
-  for (const target of targets) {
-    if (!("inSeconds" in target)) continue;
-    start = Math.min(start, target.inSeconds);
-    end = Math.max(end, target.outSeconds);
-  }
-  return Number.isFinite(start) && end > start ? { start, end } : null;
+/** A radio belongs to one card identity and one attempt, not just an attempt. */
+function attemptKey(card: Card, attempt: number): string {
+  return `${card.id.takeId}:${card.id.scriptRevision}:${card.id.beatId}:${attempt}`;
 }
 
-function closedText(card: Card, takeId: string, choices: Record<string, number>): string {
+function closedText(card: Card): string {
   const beat = beatNumber(card);
   if (card.closedBy === "keep") return `Beat ${beat} kept`;
   if (card.closedBy === "cut") return `Beat ${beat} cut`;
   if (card.closedBy === "swap") {
-    const attempt = choices[cardKey(takeId, card.id.beatId)];
-    return attempt === undefined
+    return card.selectedAttempt === null
       ? `Beat ${beat} swapped`
-      : `Beat ${beat} swapped to attempt ${attempt}`;
+      : `Beat ${beat} swapped to attempt ${card.selectedAttempt}`;
   }
   return `Beat ${beat} decided`;
 }
@@ -57,7 +48,6 @@ export function ReviewCards({
   cards,
   takeId,
   announcement,
-  swapChoices = {},
   onKeep,
   onSwap,
   onCut,
@@ -71,7 +61,12 @@ export function ReviewCards({
 
   const open = cards.filter((card) => card.open).sort((a, b) => a.beatIndex - b.beatIndex);
   const decided = cards.filter((card) => !card.open).sort((a, b) => a.beatIndex - b.beatIndex);
-  const focused = open.find((card) => cardKey(takeId, card.id.beatId) === focusedId) ?? open[0];
+  const focused = (target: EventTarget | null): Card | undefined => {
+    const fromEvent = target instanceof Element
+      ? target.closest("[data-card-key]")?.getAttribute("data-card-key") ?? null
+      : null;
+    return open.find((card) => cardKey(takeId, card.id.beatId) === (fromEvent ?? focusedId)) ?? open[0];
+  };
 
   function swap(card: Card): void {
     const key = cardKey(takeId!, card.id.beatId);
@@ -83,27 +78,28 @@ export function ReviewCards({
   }
 
   function handleKey(event: KeyboardEvent<HTMLDivElement>): void {
-    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
     const target = event.target;
     if (
       target instanceof HTMLElement &&
       (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
     ) return;
-    if (focused === undefined) return;
+    const card = focused(target);
+    if (card === undefined) return;
     const key = event.key.toLowerCase();
     if (key === "k") {
       event.preventDefault();
-      onKeep(focused);
+      onKeep(card);
     } else if (key === "x") {
       event.preventDefault();
-      if (focused.options.cut !== null) onCut(focused, focused.options.cut.targets);
+      if (card.options.cut !== null) onCut(card, card.options.cut.targets);
     } else if (key === "s") {
       event.preventDefault();
-      if (focused.options.swap.length === 1) {
-        swap(focused);
-      } else if (focused.options.swap.length > 1) {
-        const first = focused.options.swap[0]!;
-        radioRefs.current[cardKey(takeId!, `${first.attemptIndex}`)]?.focus();
+      if (card.options.swap.length === 1) {
+        swap(card);
+      } else if (card.options.swap.length > 1) {
+        const first = card.options.swap[0]!;
+        radioRefs.current[attemptKey(card, first.attemptIndex)]?.focus();
       }
     }
   }
@@ -129,6 +125,7 @@ export function ReviewCards({
                   <li
                     key={key}
                     className="review-card"
+                    data-card-key={key}
                     tabIndex={0}
                     onFocus={() => setFocusedId(key)}
                   >
@@ -142,14 +139,14 @@ export function ReviewCards({
                       ))}
                     </ul>
                     {options.map((option) => {
-                      const range = playRange(option.restore);
+                      const range = option.playback;
                       return (
                         <div key={option.attemptIndex} className="review-card__attempt">
                           {mustPick && (
                             <label>
                               <input
                                 ref={(element) => {
-                                  radioRefs.current[cardKey(takeId!, `${option.attemptIndex}`)] = element;
+                                  radioRefs.current[attemptKey(card, option.attemptIndex)] = element;
                                 }}
                                 type="radio"
                                 name={`attempt-${key}`}
@@ -206,7 +203,7 @@ export function ReviewCards({
               <ul aria-label="Decided cards">
                 {decided.map((card) => (
                   <li key={cardKey(takeId!, card.id.beatId)} className="muted">
-                    {closedText(card, takeId!, swapChoices)}
+                    {closedText(card)}
                   </li>
                 ))}
               </ul>

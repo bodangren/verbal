@@ -78,7 +78,13 @@ describe("GET endpoints", () => {
 
 describe("take cards", () => {
   it("reads the cards of a take and posts a Keep", async () => {
-    const body = { takeId: "take-1", cards: [] };
+    const body = {
+      takeId: "take-1",
+      sourceId: "src_1",
+      sequenceId: "seq-1",
+      revision: 4,
+      cards: [],
+    };
     fetchMock.mockResolvedValue(reply(body));
 
     expect(await api.getTakeCards("/p/x", "take-1")).toEqual(body);
@@ -89,7 +95,13 @@ describe("take cards", () => {
 
     fetchMock.mockResolvedValue(reply(body));
     expect(
-      await api.keepCard("/p/x", { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" }),
+      await api.keepCard("/p/x", {
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beatId: "b0",
+        sequenceId: "seq-1",
+        expectedRevision: 4,
+      }),
     ).toEqual(body);
     expect(lastCall()).toMatchObject({ url: "/api/takes/cards", method: "POST" });
     expect(JSON.parse(String(lastCall().body))).toEqual({
@@ -97,6 +109,8 @@ describe("take cards", () => {
       takeId: "take-1",
       scriptRevision: "rev-1",
       beatId: "b0",
+      sequenceId: "seq-1",
+      expectedRevision: 4,
     });
   });
 });

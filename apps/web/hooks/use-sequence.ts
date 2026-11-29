@@ -45,6 +45,8 @@ export type IntentOptions = {
   onAck?: () => void;
   /** Runs when the edit does not apply. */
   onFail?: () => void;
+  /** Binds a prepared op to a reviewed sequence; a stale answer never retries. */
+  bound?: { sequenceId: string; revision: number };
 };
 
 export type SequenceSaveState = "idle" | "saving" | "retrying" | "saved" | "error";
@@ -139,7 +141,13 @@ type IntentBody =
   | { kind: "split"; word: WordKey }
   | { kind: "undo" }
   | { kind: "redo" }
-  | { kind: "prepared"; op: Operation; subject: string; wordIds: string[] };
+  | {
+      kind: "prepared";
+      op: Operation;
+      subject: string;
+      wordIds: string[];
+      bound?: { sequenceId: string; revision: number };
+    };
 
 /** The operation of an intent, resolved against one acknowledged view. */
 type Resolved = {
@@ -687,11 +695,14 @@ export function useSequence(root: string | null): SequenceController {
             if (resolved.drop !== "") failWith(resolved.drop, intent.options);
             continue;
           }
-          intent.prepared = {
-            ...resolved,
-            sequenceId: snap.view.sequenceId ?? "",
-            expectedRevision: snap.view.revision,
-          };
+          const bound = intent.body.kind === "prepared" ? intent.body.bound : undefined;
+          intent.prepared = bound === undefined
+            ? {
+                ...resolved,
+                sequenceId: snap.view.sequenceId ?? "",
+                expectedRevision: snap.view.revision,
+              }
+            : { ...resolved, sequenceId: bound.sequenceId, expectedRevision: bound.revision };
         }
         const prepared = intent.prepared;
 
@@ -768,7 +779,7 @@ export function useSequence(root: string | null): SequenceController {
           if (fresh !== null) adopt(fresh, epoch);
           const retry = fresh === null ? null : snapshotOf(viewRef.current);
           const isHistory = intent.body.kind === "undo" || intent.body.kind === "redo";
-          if (isHistory || intent.retried || retry === null) {
+          if (isHistory || intent.body.kind === "prepared" || intent.retried || retry === null) {
             takeHead();
             failWith(messageFor(prepared.subject, CHANGED_REASON), intent.options);
             continue;
@@ -838,7 +849,7 @@ export function useSequence(root: string | null): SequenceController {
 
   const applyPrepared = useCallback(
     (op: Operation, subject: string, options: IntentOptions = {}) => {
-      enqueue({ kind: "prepared", op, subject, wordIds: [] }, options);
+      enqueue({ kind: "prepared", op, subject, wordIds: [], bound: options.bound }, options);
     },
     [enqueue],
   );

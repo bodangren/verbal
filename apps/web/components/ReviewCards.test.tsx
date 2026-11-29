@@ -21,11 +21,12 @@ function card(overrides: Partial<Card> = {}): Card {
         status: "good",
         restore: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
         cut: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }],
+        playback: { start: 1, end: 2 },
       }],
       cut: { targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }] },
     },
     ...overrides,
-  };
+  } as Card;
 }
 
 function props(overrides: Partial<ReviewCardsProps> = {}): ReviewCardsProps {
@@ -149,9 +150,14 @@ describe("ReviewCards", () => {
       cards: [
         card({ id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b1" }, beatIndex: 0, open: false, closedBy: "keep" }),
         card({ id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b3" }, beatIndex: 2, open: false, closedBy: "cut" }),
-        card({ id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b5" }, beatIndex: 4, open: false, closedBy: "swap" }),
+        card({
+          id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b5" },
+          beatIndex: 4,
+          open: false,
+          closedBy: "swap",
+          selectedAttempt: 2,
+        } as Card),
       ],
-      swapChoices: { "take-1:b5": 2 },
     });
     render(<ReviewCards {...p} />);
 
@@ -186,6 +192,58 @@ describe("ReviewCards", () => {
       element.getAttribute("aria-live") === "polite",
     );
     expect(region?.textContent).toBe("Beat 3 kept.");
+  });
+
+  it("ignores Shift-modified shortcuts", () => {
+    const p = props();
+    render(<ReviewCards {...p} />);
+    const item = openItems()[0]!;
+    item.focus();
+
+    fireEvent.keyDown(item, { key: "K", shiftKey: true });
+    expect(p.onKeep).not.toHaveBeenCalled();
+    fireEvent.keyDown(item, { key: "x", shiftKey: true });
+    expect(p.onCut).not.toHaveBeenCalled();
+  });
+
+  it("keys attempt radios by the full card identity", () => {
+    const twoOptions = { ...card().options, swap: [
+      { ...card().options.swap[0]!, attemptIndex: 2 },
+      { ...card().options.swap[0]!, attemptIndex: 3 },
+    ] };
+    const first = card({
+      id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b1" },
+      beatIndex: 0,
+      options: twoOptions,
+    });
+    const second = card({
+      id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b5" },
+      beatIndex: 4,
+      options: twoOptions,
+    });
+    const p = props({ cards: [first, second] });
+    render(<ReviewCards {...p} />);
+    const items = openItems();
+    const radios = items.flatMap((item) => within(item).getAllByRole("radio"));
+    expect(radios).toHaveLength(4);
+    expect(radios[1]).not.toBe(radios[3]);
+
+    items[1]!.focus();
+    fireEvent.keyDown(items[1]!, { key: "s" });
+    expect(document.activeElement).toBe(radios[2]);
+  });
+
+  it("plays the recorded playback extent, not the restore targets", () => {
+    const option = {
+      ...card().options.swap[0]!,
+      restore: [{ itemId: "c1" }],
+      playback: { start: 0.25, end: 3.5 },
+    };
+    const p = props({ cards: [card({ options: { ...card().options, swap: [option] } } as Card)] });
+    render(<ReviewCards {...p} />);
+
+    fireEvent.click(within(openItems()[0]!).getByRole("button", { name: "Play attempt 2" }));
+    expect(p.onPlay).toHaveBeenCalledWith(0.25, 3.5);
   });
 
   it("renders nothing when no take owns the source", () => {

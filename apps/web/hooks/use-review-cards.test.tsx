@@ -17,7 +17,7 @@ vi.mock("../lib/api-client", () => api);
 const card: Card = {
   id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b2" },
   beatIndex: 2,
-  reasons: ["number", "no-good-attempt"],
+  reasons: ["number"],
   open: true,
   closedBy: null,
   options: {
@@ -28,19 +28,36 @@ const card: Card = {
       status: "good",
       restore: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
       cut: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }],
+      playback: { start: 1, end: 2 },
     }],
     cut: { targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }] },
   },
-};
+} as Card;
+
+function cardsResult(overrides: Partial<{ takeId: string; sourceId: string; sequenceId: string; revision: number; cards: Card[] }> = {}) {
+  return {
+    takeId: "take-1",
+    sourceId: "src_1",
+    sequenceId: "seq-1",
+    revision: 4,
+    cards: [card],
+    ...overrides,
+  };
+}
 
 function makeDeps(overrides: Partial<ReviewCardsDeps> = {}): ReviewCardsDeps {
   return {
     root: "/p",
     revision: 1,
+    queueIdle: () => true,
     applyPrepared: vi.fn<(op: unknown, subject: string, options?: IntentOptions) => void>(),
     onRevised: vi.fn(async () => undefined),
     ...overrides,
   };
+}
+
+function opts(deps: ReviewCardsDeps, call = 0): IntentOptions {
+  return vi.mocked(deps.applyPrepared).mock.calls[call]?.[2] as IntentOptions;
 }
 
 beforeEach(() => {
@@ -48,13 +65,12 @@ beforeEach(() => {
   for (const fn of Object.values(api)) fn.mockReset();
   api.getSequence.mockResolvedValue({ sourceId: "src_1" });
   api.listTakes.mockResolvedValue({
-    takes: [{ id: "take-1", fileName: "take-1.mp4", draft: { sourceId: "src_1", step: "drafted" } }],
+    takes: [{ id: "take-1", draft: { sourceId: "src_1", step: "drafted" } }],
   });
-  api.getTakeCards.mockResolvedValue({ takeId: "take-1", cards: [card] });
-  api.keepCard.mockResolvedValue({
-    takeId: "take-1",
+  api.getTakeCards.mockResolvedValue(cardsResult());
+  api.keepCard.mockResolvedValue(cardsResult({
     cards: [{ ...card, open: false, closedBy: "keep" }],
-  });
+  }));
 });
 
 afterEach(cleanup);
@@ -63,53 +79,47 @@ describe("useReviewCards", () => {
   it("loads the cards of the take that owns the active source", async () => {
     const { result } = renderHook(() => useReviewCards(makeDeps()));
 
-    await waitFor(() => expect(result.current.takeId).toBe("take-1"));
+    await waitFor(() => expect(result.current.cards).toEqual([card]));
     expect(api.getTakeCards).toHaveBeenCalledWith("/p", "take-1");
-    expect(result.current.cards).toEqual([card]);
     expect(result.current.hasDraft).toBe(true);
   });
 
-  it("refreshes when the sequence revision changes", async () => {
+  it("keeps no cards while loading and drops a response from an earlier source", async () => {
+    const deferred: Record<string, (value: unknown) => void> = {};
+    api.getSequence
+      .mockResolvedValueOnce({ sourceId: "src_1" })
+      .mockResolvedValue({ sourceId: "src_2" });
+    api.listTakes.mockResolvedValue({
+      takes: [
+        { id: "take-1", draft: { sourceId: "src_1", step: "drafted" } },
+        { id: "take-2", draft: { sourceId: "src_2", step: "drafted" } },
+      ],
+    });
+    api.getTakeCards.mockImplementation((_root: string, takeId: string) =>
+      takeId === "take-2"
+        ? Promise.resolve(cardsResult({ takeId: "take-2", sourceId: "src_2", cards: [] }))
+        : new Promise((resolve) => { deferred[takeId] = resolve; }),
+    );
     const deps = makeDeps();
     const { result, rerender } = renderHook((props: ReviewCardsDeps) => useReviewCards(props), {
       initialProps: deps,
     });
-    await waitFor(() => expect(api.getTakeCards).toHaveBeenCalledTimes(1));
+
+    await waitFor(() => expect(typeof deferred["take-1"]).toBe("function"));
+    expect(result.current.cards).toEqual([]);
+    expect(result.current.takeId).toBeNull();
 
     rerender({ ...deps, revision: 2 });
-
-    await waitFor(() => expect(api.getTakeCards).toHaveBeenCalledTimes(2));
-    expect(result.current.cards).toEqual([card]);
-  });
-
-  it("shows nothing when no take owns the active source", async () => {
-    api.listTakes.mockResolvedValue({
-      takes: [{ id: "take-2", draft: { sourceId: "src_other", step: "drafted" } }],
-    });
-    const { result } = renderHook(() => useReviewCards(makeDeps()));
-
-    await waitFor(() => expect(api.listTakes).toHaveBeenCalled());
-    expect(result.current.takeId).toBeNull();
-    expect(result.current.cards).toEqual([]);
-    expect(result.current.hasDraft).toBe(false);
-    expect(api.getTakeCards).not.toHaveBeenCalled();
-  });
-
-  it("sends a Keep and updates the cards from the answer", async () => {
-    const deps = makeDeps();
-    const { result } = renderHook(() => useReviewCards(deps));
-    await waitFor(() => expect(result.current.cards).toHaveLength(1));
+    await waitFor(() => expect(result.current.takeId).toBe("take-2"));
 
     await act(async () => {
-      await result.current.keep(card);
+      deferred["take-1"]!(cardsResult());
     });
-
-    expect(api.keepCard).toHaveBeenCalledWith("/p", card.id);
-    expect(result.current.cards[0]).toMatchObject({ open: false, closedBy: "keep" });
-    expect(result.current.announcement).toBe("Beat 3 kept.");
+    expect(result.current.takeId).toBe("take-2");
+    expect(result.current.cards).toEqual([]);
   });
 
-  it("sends the exact swap operation with the card identity", async () => {
+  it("binds Swap to the cards' sequence and revision and never retries it", async () => {
     const deps = makeDeps();
     const { result } = renderHook(() => useReviewCards(deps));
     await waitFor(() => expect(result.current.cards).toHaveLength(1));
@@ -123,17 +133,16 @@ describe("useReviewCards", () => {
         kind: "swap",
         restore: card.options.swap[0]!.restore,
         cut: card.options.swap[0]!.cut,
-        card: card.id,
+        card: { ...card.id, attemptIndex: 2 },
       },
       "Swap beat 3",
-      expect.objectContaining({ onFail: expect.any(Function) }),
+      expect.objectContaining({ bound: { sequenceId: "seq-1", revision: 4 } }),
     );
-    const options = vi.mocked(deps.applyPrepared).mock.calls[0]?.[2] as IntentOptions;
-    await act(async () => { options.onAck?.(); });
+    await act(async () => { opts(deps).onAck?.(); });
     expect(result.current.announcement).toBe("Beat 3 swapped to attempt 2.");
   });
 
-  it("reloads the cards when a prepared operation fails", async () => {
+  it("reloads and announces a changed draft when a card op fails", async () => {
     const deps = makeDeps();
     const { result } = renderHook(() => useReviewCards(deps));
     await waitFor(() => expect(result.current.cards).toHaveLength(1));
@@ -142,31 +151,62 @@ describe("useReviewCards", () => {
       await result.current.cut(card, card.options.cut!.targets);
     });
     const before = api.getTakeCards.mock.calls.length;
-    const options = vi.mocked(deps.applyPrepared).mock.calls[0]?.[2] as IntentOptions;
     await act(async () => {
-      options.onFail?.();
+      opts(deps).onFail?.();
       await Promise.resolve();
     });
 
+    expect(result.current.announcement).toBe("The draft changed. Check the card again.");
     expect(api.getTakeCards.mock.calls.length).toBeGreaterThan(before);
   });
 
-  it("sends the exact cut operation with the card identity", async () => {
-    const deps = makeDeps();
+  it("waits for the edit queue before posting Keep with the cards' revision", async () => {
+    let idle = false;
+    const deps = makeDeps({ queueIdle: () => idle });
     const { result } = renderHook(() => useReviewCards(deps));
     await waitFor(() => expect(result.current.cards).toHaveLength(1));
 
-    await act(async () => {
-      await result.current.cut(card, card.options.cut!.targets);
-    });
+    const pending = result.current.keep(card);
+    await act(async () => { await Promise.resolve(); });
+    expect(api.keepCard).not.toHaveBeenCalled();
 
-    expect(deps.applyPrepared).toHaveBeenCalledWith(
-      { kind: "cut", targets: card.options.cut!.targets, card: card.id },
-      "Cut beat 3",
-      expect.objectContaining({ onFail: expect.any(Function) }),
-    );
-    const options = vi.mocked(deps.applyPrepared).mock.calls[0]?.[2] as IntentOptions;
-    await act(async () => { options.onAck?.(); });
-    expect(result.current.announcement).toBe("Beat 3 cut.");
+    idle = true;
+    await act(async () => { await pending; });
+
+    expect(api.keepCard).toHaveBeenCalledWith("/p", {
+      takeId: "take-1",
+      scriptRevision: "rev-1",
+      beatId: "b2",
+      sequenceId: "seq-1",
+      expectedRevision: 4,
+    });
+    expect(result.current.cards[0]).toMatchObject({ closedBy: "keep" });
+    expect(result.current.announcement).toBe("Beat 3 kept.");
+  });
+
+  it("announces and reloads when Keep is refused", async () => {
+    api.keepCard.mockRejectedValueOnce(new Error("conflict"));
+    const deps = makeDeps();
+    const { result } = renderHook(() => useReviewCards(deps));
+    await waitFor(() => expect(result.current.cards).toHaveLength(1));
+    const before = api.getTakeCards.mock.calls.length;
+
+    await act(async () => { await result.current.keep(card); });
+
+    expect(result.current.announcement).toBe("The draft changed. Check the card again.");
+    expect(api.getTakeCards.mock.calls.length).toBeGreaterThan(before);
+    expect(result.current.cards).toHaveLength(1);
+  });
+
+  it("shows nothing when no take owns the active source", async () => {
+    api.listTakes.mockResolvedValue({
+      takes: [{ id: "take-2", draft: { sourceId: "src_other", step: "drafted" } }],
+    });
+    const { result } = renderHook(() => useReviewCards(makeDeps()));
+
+    await waitFor(() => expect(api.listTakes).toHaveBeenCalled());
+    expect(result.current.takeId).toBeNull();
+    expect(result.current.cards).toEqual([]);
+    expect(api.getTakeCards).not.toHaveBeenCalled();
   });
 });
