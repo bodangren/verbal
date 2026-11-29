@@ -1,5 +1,6 @@
 import { StudioOverlay } from "./StudioOverlay";
 import { useStudio, type StudioDeps } from "../hooks/use-studio";
+import { useJob } from "../hooks/use-job";
 
 /**
  * Mounts the Studio subtree: `useStudio` owns every piece of capture and
@@ -8,6 +9,7 @@ import { useStudio, type StudioDeps } from "../hooks/use-studio";
  */
 export function StudioHost({ deps }: { deps: StudioDeps }) {
   const studio = useStudio(deps);
+  const { job } = useJob();
 
   if (!deps.open) {
     return null;
@@ -30,6 +32,8 @@ export function StudioHost({ deps }: { deps: StudioDeps }) {
       reducedMotion={deps.reducedMotion}
       videoRef={studio.videoRef}
       capture={studio.capture}
+      jobMessage={job?.message ?? undefined}
+      panelRequest={studio.capture.panelRequest}
       review={studio.review}
       reviewing={studio.reviewing}
       reviewLlm={studio.reviewLlm}

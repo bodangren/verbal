@@ -4,7 +4,7 @@ import { TakeReview, type TakeReviewLlm } from "./TakeReview";
 import { PaneAlert } from "./PaneAlert";
 import { Teleprompter } from "./Teleprompter";
 import { SpokenLanguageControl } from "./SpokenLanguageControl";
-import type { DraftTakeStatus } from "../hooks/use-draft";
+import type { DraftAnnouncement, DraftTakeStatus } from "../hooks/use-draft";
 import type { ProjectLanguage } from "@verbal/core/project-db";
 
 export type StudioTake = {
@@ -30,7 +30,8 @@ export type StudioCapture = {
   elapsedSeconds: number;
   markers: readonly { kind: "start" | "next" | "retry"; beatId: string; attempt: number; recordedSeconds: number }[];
   markerAnnouncement: string;
-  draftAnnouncement?: string;
+  draftAnnouncement?: DraftAnnouncement;
+  panelRequest?: number;
   onNextBeat: () => void;
   onRetryDraft?: (takeId: string) => void;
   onOpenDraft?: (takeId: string) => void;
@@ -85,6 +86,8 @@ export type StudioOverlayProps = {
   onFontSizeChange: (size: number) => void;
   onToggleMirror: () => void;
   onReset: () => void;
+  jobMessage?: string;
+  panelRequest?: number;
   language: ProjectLanguage | null | undefined;
   languageError?: string | null;
   onLanguageSave: (language: ProjectLanguage) => Promise<void | boolean>;
@@ -136,6 +139,8 @@ export function StudioOverlay({
   onFontSizeChange,
   onToggleMirror,
   onReset,
+  jobMessage,
+  panelRequest,
   language,
   languageError,
   onLanguageSave,
@@ -144,7 +149,9 @@ export function StudioOverlay({
   const stopButtonRef = useRef<HTMLButtonElement>(null);
   const captureRef = useRef(capture);
   const onCloseRef = useRef(onClose);
-  const [scriptOpen, setScriptOpen] = useState(() => script.trim() === "");
+  const [scriptOpened, setScriptOpened] = useState(() => script.trim() === "");
+  const scriptOpen = scriptOpened || (panelRequest ?? 0) > 0;
+  const takesOpen = (panelRequest ?? 0) > 0;
 
   useLayoutEffect(() => {
     captureRef.current = capture;
@@ -185,6 +192,10 @@ export function StudioOverlay({
   }, []);
 
   const busy = capture.state === "countdown" || capture.state === "uploading";
+  const draftText = capture.draftAnnouncement?.text ?? "";
+  const announcement = capture.state === "recording"
+    ? capture.markerAnnouncement
+    : draftText || capture.markerAnnouncement;
 
   return (
     <div
@@ -230,7 +241,7 @@ export function StudioOverlay({
           className="button button--ghost"
           aria-expanded={scriptOpen}
           aria-controls="studio-script"
-          onClick={() => setScriptOpen((open) => !open)}
+          onClick={() => setScriptOpened((open) => !open)}
         >
           Script
         </button>
@@ -300,14 +311,21 @@ export function StudioOverlay({
             }}>Retry beat <kbd aria-hidden="true">R</kbd></button>
           </>
         )}
-        <span className="sr-only" role="status" aria-live="polite">
-          {capture.draftAnnouncement || capture.markerAnnouncement}
+        <span
+          key={capture.draftAnnouncement?.seq ?? 0}
+          className="sr-only"
+          role="status"
+          aria-live="polite"
+        >
+          {announcement}
         </span>
         <span className="muted">{formatElapsed(capture.elapsedSeconds)}</span>
         {capture.state === "recording" && (
           <span className="muted studio-overlay__recording-label">Recording</span>
         )}
-        {capture.state === "uploading" && <span className="muted">Saving take…</span>}
+        {capture.state === "uploading" && (
+          <span className="muted">{jobMessage ?? "Saving take…"}</span>
+        )}
         {capture.takes.length > 0 && (
           <span className="muted">
             {capture.takes.length} {capture.takes.length === 1 ? "take" : "takes"}
@@ -327,7 +345,7 @@ export function StudioOverlay({
             <button
               type="button"
               className="button button--ghost"
-              onClick={() => setScriptOpen(false)}
+              onClick={() => setScriptOpened(false)}
             >
               Close Script
             </button>
@@ -380,78 +398,101 @@ export function StudioOverlay({
             </label>
           </details>
 
-          <details className="disclosure">
+          <details className="disclosure" open={takesOpen}>
             <summary>Takes</summary>
             {capture.takes.length === 0 ? (
               <p className="muted">No takes yet.</p>
             ) : (
               <ul className="studio-overlay__takes" aria-label="Takes">
-                {capture.takes.map((take) => (
-                  <li key={take.id} className="studio-overlay__take">
-                    <span>{take.fileName}</span>
-                    <span className="muted">{formatElapsed(take.durationSeconds)}</span>
-                    {take.draft?.state === "drafted" && (
-                      <>
-                        <span className="muted">Draft ready</span>
-                        {take.draft.ready && (
+                {capture.takes.map((take) => {
+                  const draft = take.draft;
+                  const canRetry = draft !== undefined && (
+                    draft.retryable ||
+                    (draft.detection && (language === "th" || language === "en"))
+                  );
+                  const badge = draft === undefined
+                    ? null
+                    : draft.pending
+                      ? "DRAFTING…"
+                      : draft.state === "drafted"
+                        ? "DRAFT READY"
+                        : draft.state === "skipped"
+                          ? "SKIPPED"
+                          : "FAILED";
+                  return (
+                    <li key={take.id} className="studio-overlay__take">
+                      <span className="studio-overlay__take-name">{take.fileName}</span>
+                      <span className="muted">{formatElapsed(take.durationSeconds)}</span>
+                      <div className="studio-overlay__take-details">
+                        {badge !== null && (
+                          <span className="studio-overlay__badge">{badge}</span>
+                        )}
+                        {draft?.state === "drafted" && draft.ready && (
                           <button
                             type="button"
                             className="button button--ghost"
-                            aria-label={`Open ${take.fileName} in Edit`}
+                            aria-label={`Open in Edit, ${take.fileName}`}
                             onClick={() => capture.onOpenDraft?.(take.id)}
                           >
                             Open in Edit
                           </button>
                         )}
-                      </>
-                    )}
-                    {take.draft?.state === "skipped" && take.draft.message !== null && (
-                      <span className="muted">{take.draft.message}</span>
-                    )}
-                    {take.draft?.state === "failed" && (
-                      <>
-                        <span className="muted">
-                          Draft failed{take.draft.step === null ? "" : ` at ${take.draft.step}`}: {take.draft.message ?? ""}
-                        </span>
-                        {take.draft.retryable ? (
-                          <button
-                            type="button"
-                            className="button button--ghost"
-                            aria-label={`Retry draft for ${take.fileName}`}
-                            onClick={() => capture.onRetryDraft?.(take.id)}
-                          >
-                            Retry draft
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="button button--ghost"
-                            aria-label={`Edit ${take.fileName} manually`}
-                            onClick={() => capture.onOpenDraft?.(take.id)}
-                          >
-                            Edit manually
-                          </button>
+                        {draft?.state === "skipped" && draft.message !== null && (
+                          <span className="muted">{draft.message}</span>
                         )}
-                        {take.draft.detection && (
-                          <SpokenLanguageControl
-                            value={language}
-                            loadError={languageError}
-                            onSave={onLanguageSave}
-                            description="Set the project language, then retry the take."
-                          />
+                        {draft?.state === "failed" && (
+                          <>
+                            <span className="muted">Draft failed. {draft.message ?? ""}</span>
+                            {canRetry && (
+                              <button
+                                type="button"
+                                className="button button--ghost"
+                                aria-label={`Retry draft, ${take.fileName}`}
+                                aria-disabled={draft.pending || undefined}
+                                onClick={() => {
+                                  if (draft.pending) return;
+                                  capture.onRetryDraft?.(take.id);
+                                }}
+                              >
+                                {draft.pending ? "Drafting…" : "Retry draft"}
+                              </button>
+                            )}
+                            {draft.manual && (
+                              <button
+                                type="button"
+                                className="button button--ghost"
+                                aria-label={`Edit take manually, ${take.fileName}`}
+                                onClick={() => capture.onOpenDraft?.(take.id)}
+                              >
+                                Edit take manually
+                              </button>
+                            )}
+                            {draft.detection && (
+                              <>
+                                <p className="muted">
+                                  Set the project language, then retry the take.
+                                </p>
+                                <SpokenLanguageControl
+                                  value={language}
+                                  loadError={languageError}
+                                  onSave={onLanguageSave}
+                                />
+                              </>
+                            )}
+                          </>
                         )}
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      className="button button--ghost"
-                      onClick={() => onReview(take.id)}
-                      disabled={reviewing}
-                    >
-                      {reviewing ? "Reviewing…" : "Review"}
-                    </button>
-                  </li>
-                ))}
+                        <button
+                          type="button"
+                          className="button button--ghost"
+                          onClick={() => onReview(take.id)}
+                          disabled={reviewing}
+                        >
+                          {reviewing ? "Reviewing…" : "Review"}
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </details>

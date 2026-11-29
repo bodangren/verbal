@@ -59,6 +59,7 @@ export type StudioDeps = {
   reducedMotion: boolean;
   cameraAvailable: boolean;
   mode: WorkspaceMode;
+  rootRef?: { current: string };
   paneError: { pane: PaneId; copy: ErrorCopy } | null;
   /** Assigned by the hook so Home can reset the prompter on a script change. */
   resetPrompterRef: { current: () => void };
@@ -149,8 +150,12 @@ export function useStudio(deps: StudioDeps): StudioController {
     pollJob,
     guard,
   } = deps;
-  const draft = useDraft({ root, pollJob, setJob, onOpenEdit });
+  const ownRootRef = useRef(root);
+  const rootRef = deps.rootRef ?? ownRootRef;
+  rootRef.current = root;
+  const draft = useDraft({ rootRef, pollJob, setJob, onOpenEdit });
   const syncDraftStatuses = draft.syncStored;
+  const anyDraftPending = Object.values(draft.statuses).some((status) => status.pending);
   const scriptBeats = splitBeats(script);
 
   // Prompter.
@@ -200,6 +205,7 @@ export function useStudio(deps: StudioDeps): StudioController {
     building: boolean;
   } | null>(null);
   const [rendering, setRendering] = useState(false);
+  const [panelRequest, setPanelRequest] = useState(0);
 
   const recorderRef = useRef<CaptureRecorder | null>(null);
   const takeStartRef = useRef<number | null>(null);
@@ -293,6 +299,31 @@ export function useStudio(deps: StudioDeps): StudioController {
     };
   }, [root, syncDraftStatuses]);
 
+  // A stored draft that has not finished refreshes until its step is final.
+  useEffect(() => {
+    if (!anyDraftPending || root === "") {
+      return;
+    }
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const saved = await listTakes(root);
+        if (!cancelled) {
+          setTakes(saved.takes);
+          syncDraftStatuses(saved.takes);
+        }
+      } catch {
+        // Keep the last good take list; the next tick tries again.
+      }
+    };
+    void refresh();
+    const handle = setInterval(() => void refresh(), 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(handle);
+    };
+  }, [anyDraftPending, root, syncDraftStatuses]);
+
   // Home resets the prompter on a script change through this handle.
   const resetPrompter = useCallback(() => {
     if (takeState === "recording") return;
@@ -380,6 +411,7 @@ export function useStudio(deps: StudioDeps): StudioController {
       }
 
       takeCancelledRef.current = false;
+      draft.clearAnnouncement();
       await draft.rememberOrigin();
       const stream = await ensureStream();
       setTakeState("countdown");
@@ -471,6 +503,7 @@ export function useStudio(deps: StudioDeps): StudioController {
       const recordedSeconds =
         recordingStartedAt === null ? 0 : Math.max(0, (stoppedAt - recordingStartedAt) / 1000);
       takeStartRef.current = null;
+      const startedRoot = rootRef.current;
       setTakeState("uploading");
       setPrompterPlaying(false);
       setCountdown(null);
@@ -482,7 +515,7 @@ export function useStudio(deps: StudioDeps): StudioController {
 
         const dataBase64 = await blobToBase64(blob);
         const job = await uploadTake({
-          root,
+          root: startedRoot,
           takeId,
           durationSeconds: recordedSeconds,
           recordedSeconds,
@@ -496,13 +529,26 @@ export function useStudio(deps: StudioDeps): StudioController {
         if (finished.status !== "done") {
           throw new Error(finished.error ?? `normalize ${finished.status}`);
         }
-        await draft.handleResult(takeId, finished);
+        const result = await draft.handleResult(takeId, finished);
+        if (rootRef.current !== startedRoot) {
+          return;
+        }
 
-        const saved = await listTakes(root);
+        const saved = await listTakes(startedRoot);
         setTakes(saved.takes);
         syncDraftStatuses(saved.takes);
-        setProject(await getProject(root));
-        setMessage("Take saved");
+        setProject(await getProject(startedRoot));
+        if (result !== null && result.status === "drafted") {
+          setMessage("Take saved");
+        } else if (result !== null && result.status === "failed") {
+          setMessage("Draft failed. Open Takes to retry.");
+          setPanelRequest((current) => current + 1);
+        } else if (result !== null && result.status === "skipped") {
+          setMessage("Draft skipped. Open Takes to see why.");
+          setPanelRequest((current) => current + 1);
+        } else {
+          setMessage("Take saved");
+        }
         setRereadTarget(null);
         setLlmReview(null);
         setCut(null);
@@ -707,6 +753,7 @@ export function useStudio(deps: StudioDeps): StudioController {
     markers,
     markerAnnouncement: lastMarkerAnnouncement,
     draftAnnouncement: draft.announcement,
+    panelRequest,
     onRetryDraft: (takeId) => void guard(async () => {
       await draft.retry(takeId);
     }),

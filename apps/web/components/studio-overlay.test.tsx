@@ -7,7 +7,9 @@ import {
   StudioOverlay,
   type StudioCapture,
   type StudioOverlayProps,
+  type StudioTakeView,
 } from "./StudioOverlay";
+import type { DraftTakeStatus } from "../hooks/use-draft";
 
 afterEach(cleanup);
 
@@ -18,7 +20,7 @@ function capture(overrides: Partial<StudioCapture> = {}): StudioCapture {
     elapsedSeconds: 0,
     markers: [],
     markerAnnouncement: "",
-    draftAnnouncement: "",
+    draftAnnouncement: { text: "", seq: 0 },
     onRetryDraft: vi.fn(),
     onOpenDraft: vi.fn(),
     onNextBeat: vi.fn(),
@@ -280,86 +282,87 @@ describe("StudioOverlay", () => {
     durationSeconds: 65,
   };
 
-  it("offers Open in Edit for a ready draft and announces Draft ready", () => {
+  function draftTake(draft: DraftTakeStatus): StudioTakeView {
+    return { ...take, draft };
+  }
+
+  function baseDraft(overrides: Partial<DraftTakeStatus> = {}): DraftTakeStatus {
+    return {
+      state: "drafting" as const,
+      sourceId: null,
+      message: null,
+      step: null,
+      lastRevision: null,
+      retryable: false,
+      detection: false,
+      manual: false,
+      ready: false,
+      pending: false,
+      origin: "live",
+      ...overrides,
+    };
+  }
+
+  it("offers Open in Edit for a ready draft with a status badge", () => {
     const props = setup({
       capture: capture({
-        takes: [{
-          ...take,
-          draft: {
-            state: "drafted",
-            sourceId: "src_draft",
-            message: null,
-            step: null,
-            lastRevision: 2,
-            retryable: false,
-            detection: false,
-            ready: true,
-          },
-        }],
-        draftAnnouncement: "Draft ready.",
+        takes: [draftTake(baseDraft({ state: "drafted", sourceId: "src_draft", ready: true }))],
+        draftAnnouncement: { text: "Draft ready.", seq: 1 },
       }),
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Script" }));
-    expect(screen.getByText("Draft ready")).toBeTruthy();
+    expect(screen.getByText("DRAFT READY")).toBeTruthy();
     expect(screen.getAllByRole("status").map((element) => element.textContent)).toContain(
       "Draft ready.",
     );
-    fireEvent.click(screen.getByRole("button", { name: "Open take-1.mp4 in Edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open in Edit, take-1.mp4" }));
     expect(props.capture.onOpenDraft).toHaveBeenCalledWith("take-1");
   });
 
-  it("shows the failed step, sentence and Retry action", () => {
+  it("shows the sentence without a raw step word, and both actions for a registered source", () => {
     const props = setup({
       capture: capture({
-        takes: [{
-          ...take,
-          draft: {
-            state: "failed",
-            sourceId: null,
-            message: "Source registration failed, so retry the take.",
-            step: "registered",
-            lastRevision: null,
-            retryable: true,
-            detection: false,
-            ready: false,
-          },
-        }],
-        draftAnnouncement: "Draft failed at registered. Source registration failed, so retry the take.",
+        takes: [draftTake(baseDraft({
+          state: "failed",
+          sourceId: "src_1",
+          message: "Source registration failed, so retry the take.",
+          step: "registered",
+          retryable: true,
+          manual: true,
+        }))],
+        draftAnnouncement: { text: "Draft failed. Source registration failed, so retry the take.", seq: 1 },
       }),
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Script" }));
-    expect(screen.getAllByText(/at registered/).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/at registered/)).toBeNull();
     expect(screen.getAllByText(/Source registration failed/).length).toBeGreaterThan(0);
-    fireEvent.click(screen.getByRole("button", { name: "Retry draft for take-1.mp4" }));
+    expect(screen.getByText("FAILED")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry draft, take-1.mp4" }));
     expect(props.capture.onRetryDraft).toHaveBeenCalledWith("take-1");
-    expect(screen.queryByRole("button", { name: /Edit manually/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit take manually, take-1.mp4" }));
+    expect(props.capture.onOpenDraft).toHaveBeenCalledWith("take-1");
   });
 
-  it("offers Edit manually and the language control when a retry cannot fix the failure", () => {
+  it("offers Retry for a detection failure once a language is set", () => {
     const props = setup({
+      language: "th",
       capture: capture({
-        takes: [{
-          ...take,
-          draft: {
-            state: "failed",
-            sourceId: "src_draft",
-            message: "Speech detection did not return Thai or English, so set the project language or edit the take by hand.",
-            step: "transcribed",
-            lastRevision: null,
-            retryable: false,
-            detection: true,
-            ready: false,
-          },
-        }],
+        takes: [draftTake(baseDraft({
+          state: "failed",
+          step: "transcribed",
+          message: "Speech detection did not return Thai or English.",
+          detection: true,
+          manual: true,
+        }))],
       }),
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Script" }));
-    expect(screen.queryByRole("button", { name: /Retry draft/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Edit take-1.mp4 manually" }));
-    expect(props.capture.onOpenDraft).toHaveBeenCalledWith("take-1");
+    fireEvent.click(screen.getByRole("button", { name: "Retry draft, take-1.mp4" }));
+    expect(props.capture.onRetryDraft).toHaveBeenCalledWith("take-1");
+    expect(screen.getByText("Set the project language, then retry the take.")).toBeTruthy();
     expect(
       within(screen.getByRole("list", { name: "Takes" })).getByRole("radiogroup", {
         name: "Spoken language",
@@ -367,27 +370,57 @@ describe("StudioOverlay", () => {
     ).toBeTruthy();
   });
 
+  it("shows Drafting and an aria-disabled row while a retry runs", () => {
+    const props = setup({
+      capture: capture({
+        takes: [draftTake(baseDraft({
+          state: "failed",
+          step: "registered",
+          message: "Source registration failed, so retry the take.",
+          retryable: true,
+          pending: true,
+        }))],
+      }),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    expect(screen.getByText("DRAFTING…")).toBeTruthy();
+    const retry = screen.getByRole("button", { name: "Retry draft, take-1.mp4" });
+    expect(retry.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(retry);
+    expect(props.capture.onRetryDraft).not.toHaveBeenCalled();
+  });
+
+  it("opens the Takes and script panels when a panel request arrives", () => {
+    setup({
+      panelRequest: 1,
+      capture: capture({ takes: [draftTake(baseDraft({ state: "failed", message: "Failed." }))] }),
+    });
+
+    expect(screen.getByRole("textbox", { name: "Script" })).toBeTruthy();
+    expect(screen.getByText(/Draft failed\. Failed\./)).toBeTruthy();
+  });
+
+  it("shows the job progress message while saving", () => {
+    setup({ capture: capture({ state: "uploading" }), jobMessage: "Transcribing…" });
+
+    expect(screen.getByText("Transcribing…")).toBeTruthy();
+    expect(screen.queryByText("Saving take…")).toBeNull();
+  });
+
   it("shows the message for a reused source without an action", () => {
     setup({
       capture: capture({
-        takes: [{
-          ...take,
-          draft: {
-            state: "skipped",
-            sourceId: "src_old",
-            message: "The source is already used by another take, so no draft was made.",
-            step: null,
-            lastRevision: null,
-            retryable: false,
-            detection: false,
-            ready: false,
-          },
-        }],
+        takes: [draftTake(baseDraft({
+          state: "skipped",
+          sourceId: "src_old",
+          message: "The source is already used by another take, so no draft was made.",
+        }))],
       }),
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Script" }));
     expect(screen.getByText(/already used by another take/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Open take-1.mp4 in Edit/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Open in Edit/ })).toBeNull();
   });
 });

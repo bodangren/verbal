@@ -27,7 +27,6 @@ import {
   getScript,
   importMedia as importMediaApi,
   listFolder,
-  openTakeDraft,
   saveScript,
   transcribe,
   transcribeBatch,
@@ -771,11 +770,11 @@ function HomePage() {
             paneError,
             resetPrompterRef,
             onClose: () => setStudioOpen(false),
-            onOpenEdit: (takeId) => void guard(async () => {
-              await openTakeDraft(root, takeId);
-              setStudioOpen(false); changeMode("edit");
+            onOpenEdit: async () => {
+              setStudioOpen(false);
+              changeMode("edit");
               await loadTranscriptState(root);
-            }),
+            },
             onScriptChange: handleScriptChange,
             onUseTranscript: useTranscriptAsScript,
             onDismissError: () => setPaneError(null),

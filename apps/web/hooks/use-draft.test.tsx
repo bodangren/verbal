@@ -3,6 +3,11 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { JobRecord } from "@verbal/core/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readDraftResult, useDraft, type UseDraftDeps } from "./use-draft";
+import type { DraftAnnouncement } from "./use-draft";
+
+function announcementOf(value: DraftAnnouncement): string {
+  return value.text;
+}
 
 const api = vi.hoisted(() => ({
   getSequence: vi.fn(),
@@ -39,11 +44,12 @@ function makeDeps(overrides: Partial<UseDraftDeps> = {}): UseDraftDeps & {
 } {
   return {
     root: "/p",
+    rootRef: { current: "/p" },
     pollJob: vi.fn(async () => done(drafted())),
     setJob: vi.fn(),
     onOpenEdit: vi.fn(),
     ...overrides,
-  } as UseDraftDeps & {
+  } as unknown as UseDraftDeps & {
     pollJob: ReturnType<typeof vi.fn>;
     setJob: ReturnType<typeof vi.fn>;
     onOpenEdit: ReturnType<typeof vi.fn>;
@@ -79,7 +85,7 @@ describe("useDraft", () => {
       ready: false,
       lastRevision: 2,
     });
-    expect(result.current.announcement).toMatch(/Draft ready/);
+    expect(announcementOf(result.current.announcement)).toMatch(/Draft ready/);
   });
 
   it("does not open Edit after a source change and marks the draft ready", async () => {
@@ -104,14 +110,12 @@ describe("useDraft", () => {
 
   it("does not open Edit after a project change", async () => {
     const deps = makeDeps();
-    const { result, rerender } = renderHook((props: UseDraftDeps) => useDraft(props), {
-      initialProps: deps,
-    });
+    const { result } = renderHook(() => useDraft(deps));
 
     await act(async () => {
       await result.current.rememberOrigin();
     });
-    rerender({ ...deps, root: "/other" });
+    deps.rootRef.current = "/other";
     await act(async () => {
       await result.current.handleResult("take-1", done(drafted()));
     });
@@ -138,7 +142,7 @@ describe("useDraft", () => {
       message: "The source is already used by another take, so no draft was made.",
     });
     expect(deps.onOpenEdit).not.toHaveBeenCalled();
-    expect(result.current.announcement).toMatch(/already used by another take/);
+    expect(announcementOf(result.current.announcement)).toMatch(/already used by another take/);
   });
 
   it("reports a retryable failure and retries the existing take without an upload", async () => {
@@ -161,7 +165,7 @@ describe("useDraft", () => {
       step: "registered",
       retryable: true,
     });
-    expect(result.current.announcement).toMatch(/Draft failed/);
+    expect(announcementOf(result.current.announcement)).toMatch(/Draft failed/);
 
     await act(async () => {
       await result.current.retry("take-1");
@@ -233,6 +237,40 @@ describe("useDraft", () => {
         retryable: false,
       }),
     ).toMatchObject({ status: "failed", reason: "markers" });
+    expect(
+      readDraftResult({
+        status: "failed",
+        step: "uploaded",
+        message: "The take's script is not valid, so edit the take by hand.",
+        reason: "script",
+        retryable: false,
+      }),
+    ).toMatchObject({ status: "failed", reason: "script", retryable: false });
+  });
+
+  it("does not offer a retry for an invalid script snapshot", async () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.handleResult("take-1", done({
+        status: "failed",
+        step: "uploaded",
+        message: "The take's script is not valid, so edit the take by hand.",
+        reason: "script",
+        retryable: false,
+      }));
+    });
+
+    expect(result.current.statuses["take-1"]).toMatchObject({
+      state: "failed",
+      retryable: false,
+      manual: true,
+    });
+    await act(async () => {
+      await result.current.retry("take-1");
+    });
+    expect(api.retryTakeDraft).not.toHaveBeenCalled();
   });
 
   it("derives the status from a stored draft state after a reload", async () => {
@@ -316,7 +354,117 @@ describe("useDraft", () => {
     });
 
     expect(result.current.statuses["take-1"]).toBeUndefined();
-    expect(result.current.announcement).toBe("");
+    expect(announcementOf(result.current.announcement)).toBe("");
+  });
+
+  it("announces a repeated message again and clears it when a take starts", async () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.handleResult("take-1", done(drafted()));
+    });
+    const first = result.current.announcement;
+    await act(async () => {
+      await result.current.handleResult("take-2", done(drafted()));
+    });
+    expect(result.current.announcement.seq).toBeGreaterThan(first.seq);
+
+    act(() => result.current.clearAnnouncement());
+    expect(announcementOf(result.current.announcement)).toBe("");
+  });
+
+  it("refuses a second retry while the first runs", async () => {
+    let finish!: (record: JobRecord) => void;
+    const deps = makeDeps();
+    deps.pollJob.mockReturnValue(new Promise<JobRecord>((resolve) => { finish = resolve; }));
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      void result.current.retry("take-1");
+    });
+    expect(result.current.statuses["take-1"]).toMatchObject({ pending: true });
+
+    await act(async () => {
+      await result.current.retry("take-1");
+    });
+    expect(api.retryTakeDraft).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      finish({ ...done("job-2"), status: "failed", error: "retry refused" });
+      await Promise.resolve();
+    });
+    expect(result.current.statuses["take-1"]).toMatchObject({ state: "failed", pending: false });
+  });
+
+  it("uses the server sentence without a raw step word in the announcement", async () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.handleResult("take-1", done({
+        status: "failed",
+        step: "registered",
+        message: "Source registration failed, so retry the take.",
+        reason: "register",
+        retryable: true,
+      }));
+    });
+
+    expect(announcementOf(result.current.announcement)).toBe(
+      "Draft failed. Source registration failed, so retry the take.",
+    );
+  });
+
+  it("offers a manual edit for a failure with a source", async () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.handleResult("take-1", done({
+        status: "failed",
+        step: "registered",
+        message: "Source registration failed, so retry the take.",
+        reason: "register",
+        retryable: true,
+      }));
+    });
+
+    expect(result.current.statuses["take-1"]).toMatchObject({ manual: true, retryable: true });
+  });
+
+  it("shows a stored non-final step as drafting and keeps stored origins separate", async () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useDraft(deps));
+
+    act(() => {
+      result.current.syncStored([{
+        id: "take-running",
+        draft: { step: "registered", error: null, code: null, sourceId: "src_1" },
+      }]);
+    });
+    expect(result.current.statuses["take-running"]).toMatchObject({
+      state: "drafting",
+      origin: "stored",
+      pending: true,
+    });
+
+    await act(async () => {
+      await result.current.rememberOrigin();
+      await result.current.handleResult("take-1", done(drafted()));
+    });
+    expect(result.current.statuses["take-1"]).toMatchObject({ origin: "live" });
+    act(() => {
+      result.current.syncStored([
+        { id: "take-1", draft: { step: "uploaded", error: null, code: null, sourceId: null } },
+        { id: "take-running", draft: { step: "drafted", error: null, code: null, sourceId: "src_1" } },
+      ]);
+    });
+    expect(result.current.statuses["take-1"]).toMatchObject({ state: "drafted", origin: "live" });
+    expect(result.current.statuses["take-running"]).toMatchObject({
+      state: "drafted",
+      origin: "stored",
+    });
   });
 
   it("opens Edit from the ready action after a source change", async () => {

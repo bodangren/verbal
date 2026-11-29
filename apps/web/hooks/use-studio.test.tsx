@@ -54,6 +54,7 @@ function makeDeps(overrides: Partial<StudioDeps> = {}): StudioDeps {
   return {
     open: false,
     root: "/p",
+    rootRef: { current: "/p" },
     script: "Hello world.",
     projectName: "Demo",
     hasMedia: false,
@@ -756,5 +757,98 @@ describe("useStudio", () => {
 
     expect(api.retryTakeDraft).toHaveBeenCalledWith("/p", takeId);
     await waitFor(() => expect(deps.onOpenEdit).toHaveBeenCalledWith(takeId));
+  });
+
+  it("does not open another project's Edit or overwrite its takes after Stop", async () => {
+    const draft = {
+      status: "drafted",
+      sourceId: "src_draft",
+      firstRevision: 1,
+      lastRevision: 2,
+    };
+    let finish!: (record: JobRecord) => void;
+    const deps = makeDeps({
+      pollJob: vi.fn(() => new Promise<JobRecord>((resolve) => { finish = resolve; })),
+    });
+    const { result } = renderHook(() => useStudio(deps));
+    api.uploadTake.mockResolvedValue(doneJob("job-1"));
+
+    await beginRecording(result);
+    vi.useRealTimers();
+    await act(async () => {
+      result.current.capture.onStop();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(deps.pollJob).toHaveBeenCalled());
+    api.listTakes.mockClear();
+    api.getProject.mockClear();
+    deps.rootRef!.current = "/other";
+    await act(async () => {
+      finish({ ...doneJob("job-1"), result: draft });
+    });
+
+    expect(deps.onOpenEdit).not.toHaveBeenCalled();
+    expect(api.openTakeDraft).not.toHaveBeenCalled();
+    expect(api.listTakes).not.toHaveBeenCalled();
+    expect(api.getProject).not.toHaveBeenCalled();
+  });
+
+  it("clears the draft announcement when a new take starts", async () => {
+    const draft = {
+      status: "drafted",
+      sourceId: "src_draft",
+      firstRevision: 1,
+      lastRevision: 2,
+    };
+    const deps = makeDeps({
+      pollJob: vi.fn(async () => ({ ...doneJob("job-1"), result: draft })),
+    });
+    const { result } = renderHook(() => useStudio(deps));
+    await stopWithDraft(result, draft);
+    await waitFor(() => expect(result.current.capture.draftAnnouncement?.text).toBe("Draft ready."));
+
+    await beginRecording(result);
+
+    expect(result.current.capture.draftAnnouncement?.text).toBe("");
+    expect(result.current.capture.state).toBe("recording");
+  });
+
+  it("names a failed draft in the page message and opens the panels", async () => {
+    const failed = {
+      status: "failed",
+      step: "registered",
+      message: "Source registration failed, so retry the take.",
+      reason: "register",
+      retryable: true,
+    };
+    const deps = makeDeps({
+      pollJob: vi.fn(async () => ({ ...doneJob("job-1"), result: failed })),
+    });
+    const { result } = renderHook(() => useStudio(deps));
+
+    await stopWithDraft(result, failed);
+
+    expect(deps.setMessage).toHaveBeenCalledWith("Draft failed. Open Takes to retry.");
+    expect(result.current.capture.panelRequest).toBeGreaterThan(0);
+  });
+
+  it("moves focus to the Edit view after a successful draft", async () => {
+    const draft = {
+      status: "drafted",
+      sourceId: "src_draft",
+      firstRevision: 1,
+      lastRevision: 2,
+    };
+    const deps = makeDeps({
+      pollJob: vi.fn(async () => ({ ...doneJob("job-1"), result: draft })),
+      onOpenEdit: vi.fn(async () => {
+        document.body.innerHTML = '<button id="edit-active" aria-current="page">Edit</button>';
+      }),
+    });
+    const { result } = renderHook(() => useStudio(deps));
+
+    await stopWithDraft(result, draft);
+
+    await waitFor(() => expect(document.activeElement?.id).toBe("edit-active"));
   });
 });

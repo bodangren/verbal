@@ -2240,6 +2240,34 @@ dialog.dialog::backdrop {
   gap: var(--space-2);
 }
 
+.studio-overlay__take {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.studio-overlay__take-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.studio-overlay__take-details {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.studio-overlay__badge {
+  border-left: 3px solid var(--primary);
+  padding-left: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+
 /* Take review: script beats against the take's coverage. */
 .take-review {
   display: flex;

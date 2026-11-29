@@ -763,8 +763,17 @@ try {
   await stopTake.waitFor({ timeout: 12000 });
   await page.waitForTimeout(1000);
   await stopTake.click();
-  await page.getByText("Take saved").waitFor({ timeout: 60000 });
-  await studio.getByText("Takes", { exact: true }).click();
+  // The e2e server has no local speech engine, so the local-only draft fails at
+  // transcription. Accept that result and check its recovery action.
+  const takesList = studio.getByRole("list", { name: "Takes" });
+  await takesList.getByText(/Draft failed\./).waitFor({ timeout: 60000 });
+  const retryDraft = studio.getByRole("button", { name: /^Retry draft,/ });
+  const editManually = studio.getByRole("button", { name: /^Edit take manually,/ });
+  assert(
+    (await retryDraft.count()) > 0 || (await editManually.count()) > 0,
+    "a failed draft must offer Retry draft or Edit take manually",
+  );
+  console.log("studio: draft failed without a local engine and offers a recovery action");
   await studio.getByRole("button", { name: "Review", exact: true }).click();
   await studio.getByLabel("Status for b1").selectOption("bungled");
   // Reread starts the prompter clock at once. Freeze page time so the check
