@@ -122,7 +122,8 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
     - [x] Opus fixes U01–U11 and Sol A06 (codex luna) `b5ecba1`: `KeyN`/`KeyR` codes, key presses keep focus, transport wraps at 360 px with hints hidden, Stop endpoint captured before the async stop at marker precision, "Last beat." in the live region, Home ignored while recording, Next tick test (Red 7.75 vs 4.25), Thai marker test, `aria-keyshortcuts`, 44 px coarse buttons, one key listener, Next/Retry resume the prompter. Evidence: 400 tests, tsc, eslint, e2e PASS (worker run).
     - [x] Opus round 2: ACCEPT (U01–U11 resolved). Orchestrator fixed four Minor points `1ae1190`: transport centred without a transform (full width before wrapping), Reset disabled while recording, a repeated "Last beat." is spoken again, the Thai marker test takes its offset from the segmenter (Red tests first).
     - [x] Sol round 2: REJECT (A03 partial, B01 Major: normalization keeps no upload identity; A07 partial and two test gaps Minor). Fix: one immutable upload identity per upload (deepseek flash).
-    - [~] Sol B01/A03 fixes, then the gate and Sol round 3.
+    - [x] Sol B01/A03 and Minor fixes (deepseek flash) `80ddabb`: `takes/<takeId>.<uploadId>.upload`, commit or delete the new file, the earlier upload removed only after the commit, normalization publishes only when its upload is current; integer microsecond endpoints; mapped-times and refusal tests. Evidence: 1,312 tests, tsc and eslint exit 0.
+    - [~] Gate and Sol round 3.
 
 ## Phase S4: A draft cut appears after Stop
 _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
