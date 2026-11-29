@@ -11,6 +11,7 @@ import type {
   SequenceItem,
   SequenceState,
   SetParagraphBreakOperation,
+  SwapOperation,
   Target,
 } from "./types";
 
@@ -218,6 +219,106 @@ function restoreOp(state: SequenceState, targets: Target[], opId: string): Apply
   return result(state, normalize(nodes, opId));
 }
 
+/** Replaces open whole-item spans with the item bounds, then joins the spans. */
+function finiteSpans(spans: Span[], item: Clip | Removed): Span[] {
+  const [from, to] = rangeSpan(item);
+  return mergeSpans(
+    spans.map(([start, end]) => [start === -Infinity ? from : start, end === Infinity ? to : end] as Span),
+  );
+}
+
+/** The source spans of the ranged items that a target group names. */
+function sourceSpans(groups: Map<string, Span[]>, items: SequenceItem[]): Span[] {
+  return mergeSpans(
+    [...groups].flatMap(([id, spans]) => {
+      const item = items.find((candidate) => candidate.id === id);
+      return item !== undefined && isRanged(item) ? finiteSpans(spans, item) : [];
+    }),
+  );
+}
+
+/** True when one span of each sorted list shares source seconds. */
+function overlaps(left: Span[], right: Span[]): boolean {
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    if (left[i]![0] < right[j]![1] && right[j]![0] < left[i]![1]) return true;
+    if (left[i]![1] <= right[j]![1]) i += 1;
+    else j += 1;
+  }
+  return false;
+}
+
+/** Splits one ranged item into the selected and the untouched pieces, in order. */
+function pushSplit(
+  nodes: Node[],
+  item: Clip | Removed,
+  spans: Span[],
+  selected: "clip" | "removed",
+): void {
+  const [itemFrom, itemTo] = rangeSpan(item);
+  const other = selected === "clip" ? "removed" : "clip";
+  let cursor = itemFrom;
+  let first = true;
+  const push = (from: number, to: number, kind: "clip" | "removed"): void => {
+    const base = { id: item.id, inSeconds: toSeconds(from), outSeconds: toSeconds(to) };
+    nodes.push({
+      item: kind === "clip" ? { kind: "clip", ...base } : { kind: "removed", ...base },
+      fresh: !first,
+    });
+    first = false;
+  };
+  for (const [start, end] of spans) {
+    if (start > cursor) push(cursor, start, other);
+    push(start, end, selected);
+    cursor = end;
+  }
+  if (cursor < itemTo) push(cursor, itemTo, other);
+}
+
+/**
+ * Restores the alternative and cuts the kept attempt in one step (spec D9).
+ * Both lists are checked against the input state before any piece changes.
+ */
+function swapOp(state: SequenceState, op: SwapOperation, opId: string): ApplyResult {
+  if (op.restore.length === 0 && op.cut.length === 0) {
+    return refuse("A swap needs at least one restore or cut target.");
+  }
+  const restoreGroups =
+    op.restore.length === 0
+      ? new Map<string, Span[]>()
+      : groupTargets(state.items, op.restore, RESTORE_KINDS, RESTORE_KINDS);
+  if (typeof restoreGroups === "string") return refuse(restoreGroups);
+  const cutGroups =
+    op.cut.length === 0
+      ? new Map<string, Span[]>()
+      : groupTargets(state.items, op.cut, CUT_RANGES, CUT_WHOLE);
+  if (typeof cutGroups === "string") return refuse(cutGroups);
+
+  if (overlaps(sourceSpans(restoreGroups, state.items), sourceSpans(cutGroups, state.items))) {
+    return refuse("The restore and cut targets overlap.");
+  }
+
+  const nodes: Node[] = [];
+  for (const item of state.items) {
+    const restore = restoreGroups.get(item.id);
+    const cut = cutGroups.get(item.id);
+    if (restore === undefined && cut === undefined) {
+      nodes.push({ item: { ...item }, fresh: false });
+      continue;
+    }
+    if (restore !== undefined) {
+      if (!isRemoved(item)) return refuse(`A restore can only target a removed range, not item ${item.id}.`);
+      pushSplit(nodes, item, finiteSpans(restore, item), "clip");
+      continue;
+    }
+    if (item.kind === "gap") continue;
+    if (!isClip(item)) return refuse(`A cut cannot target removed range ${item.id}.`);
+    pushSplit(nodes, item, finiteSpans(cut ?? [], item), "removed");
+  }
+  return result(state, normalize(nodes, opId));
+}
+
 /** Finds the node index of a point. A point with a time splits its clip first. */
 function resolvePoint(nodes: Node[], point: Exclude<Point, null>): number | string {
   const index = nodes.findIndex(({ item }) => item.id === point.itemId);
@@ -359,6 +460,8 @@ export function apply(state: SequenceState, op: EditOperation, opId: string): Ap
       return cutOp(state, op.targets, opId);
     case "restore":
       return restoreOp(state, op.targets, opId);
+    case "swap":
+      return swapOp(state, op, opId);
     case "move":
       return moveOp(state, op, opId);
     case "insertGap":

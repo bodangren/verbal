@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { apply, fold, isNormalized, type LogEntry, type Operation, type OperationRequest, type SourceWord } from "@verbal/sequence";
+import { apply, fold, isNormalized, type LogEntry, type Operation, type OperationRequest, type SourceWord, type Target } from "@verbal/sequence";
 import { ProjectError, type ProjectErrorCode } from "./errors";
 import {
   LINKED_SOURCE_CHANGED_MESSAGE,
@@ -115,6 +115,22 @@ function cutRequest(
     sequenceId,
     expectedRevision,
     op: { kind: "cut", targets: [{ itemId: clipId, inSeconds, outSeconds }] },
+  };
+}
+
+function swapRequest(
+  sequenceId: string,
+  expectedRevision: number,
+  opId: string,
+  restore: Target[],
+  cut: Target[],
+  card?: { takeId: string; scriptRevision: string; beatId: string },
+): OperationRequest {
+  return {
+    opId,
+    sequenceId,
+    expectedRevision,
+    op: { kind: "swap", restore, cut, ...(card === undefined ? {} : { card }) },
   };
 }
 
@@ -459,6 +475,140 @@ describe("ProjectDb.applyOperation", () => {
       expect(outcome.view.undo).toEqual({ label: 'cut "three"' });
       expect(outcome.view.redo).toBeNull();
       expect(operationCount(root)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("deletes the Keep row of a cut that carries a card", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      db.recordKeepDecision(
+        {
+          takeId: "take-1",
+          scriptRevision: "rev-1",
+          beatId: "b0",
+          rangesFingerprint: "fp-1",
+        },
+        NOW,
+      );
+
+      const outcome = db.applyOperation(
+        {
+          opId: "op-cut",
+          sequenceId,
+          expectedRevision: 0,
+          op: {
+            kind: "cut",
+            targets: [{ itemId: `${sequenceId}:c0`, inSeconds: 2, outSeconds: 3 }],
+            card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+          },
+        },
+        "Cut beat 1",
+      );
+
+      expect(outcome.status).toBe(200);
+      expect(db.reviewDecisions("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("deletes the Keep row of a swap, and Undo does not bring it back", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      const cut = db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), "cut");
+      expect(cut.status).toBe(200);
+      if (cut.status !== 200) throw new Error("the cut must succeed");
+      db.recordKeepDecision(
+        {
+          takeId: "take-1",
+          scriptRevision: "rev-1",
+          beatId: "b0",
+          rangesFingerprint: "fp-1",
+        },
+        NOW,
+      );
+
+      const swap = db.applyOperation(
+        swapRequest(
+          sequenceId,
+          1,
+          "op-swap",
+          [{ itemId: "op-cut:1", inSeconds: 2, outSeconds: 3 }],
+          [{ itemId: "op-cut:2", inSeconds: 3, outSeconds: 5 }],
+          { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+        ),
+        "Swap beat 1",
+      );
+      expect(swap.status).toBe(200);
+      expect(db.reviewDecisions("take-1")).toEqual([]);
+
+      const undo = db.applyOperation(
+        { opId: "op-undo", sequenceId, expectedRevision: 2, op: { kind: "undo" } },
+        null,
+      );
+      expect(undo.status).toBe(200);
+      expect(db.reviewDecisions("take-1")).toEqual([]);
+
+      const redo = db.applyOperation(
+        { opId: "op-redo", sequenceId, expectedRevision: 3, op: { kind: "redo" } },
+        null,
+      );
+      expect(redo.status).toBe(200);
+      expect(db.reviewDecisions("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rolls the operation back when deleting the Keep row fails", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      const cut = db.applyOperation(cutRequest(sequenceId, 0, "op-cut"), "cut");
+      expect(cut.status).toBe(200);
+      db.recordKeepDecision(
+        {
+          takeId: "take-1",
+          scriptRevision: "rev-1",
+          beatId: "b0",
+          rangesFingerprint: "fp-1",
+        },
+        NOW,
+      );
+
+      const trigger = raw(root);
+      try {
+        trigger.exec(
+          "CREATE TRIGGER fail_keep_delete BEFORE DELETE ON review_decisions BEGIN SELECT RAISE(ABORT, 'injected keep delete failure'); END;",
+        );
+      } finally {
+        trigger.close();
+      }
+
+      expect(() =>
+        db.applyOperation(
+          swapRequest(
+            sequenceId,
+            1,
+            "op-swap",
+            [{ itemId: "op-cut:1", inSeconds: 2, outSeconds: 3 }],
+            [{ itemId: "op-cut:2", inSeconds: 3, outSeconds: 5 }],
+            { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+          ),
+          "Swap beat 1",
+        ),
+      ).toThrow(/injected keep delete failure/);
+
+      expect(db.view().revision).toBe(1);
+      expect(operationCount(root)).toBe(1);
+      expect(db.reviewDecisions("take-1")).toHaveLength(1);
     } finally {
       db.close();
     }

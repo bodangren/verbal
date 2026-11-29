@@ -92,6 +92,37 @@ describe("validateOperation accepts each kind", () => {
     });
   });
 
+  it("accepts a swap with one empty list and a card, and drops extra keys", () => {
+    const card = { takeId: "take-1", scriptRevision: "rev-1", beatId: "b2" };
+    expect(
+      validateOperation({
+        kind: "swap",
+        restore: [],
+        cut: [{ itemId: "c1", inSeconds: 1, outSeconds: 2, junk: 1 }],
+        card: { ...card, junk: 1 },
+        junk: 1,
+      }),
+    ).toEqual({
+      ok: true,
+      op: {
+        kind: "swap",
+        restore: [],
+        cut: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
+        card,
+      },
+    });
+  });
+
+  it("accepts a cut with a card", () => {
+    const card = { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" };
+    expect(
+      validateOperation({ kind: "cut", targets: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }], card }),
+    ).toEqual({
+      ok: true,
+      op: { kind: "cut", targets: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }], card },
+    });
+  });
+
   it("accepts undo and redo with no fields", () => {
     expect(validateOperation({ kind: "undo" })).toEqual({ ok: true, op: { kind: "undo" } });
     expect(validateOperation({ kind: "redo" })).toEqual({ ok: true, op: { kind: "redo" } });
@@ -154,6 +185,41 @@ describe("validateOperation refusals", () => {
         targets: [{ itemId: "c1", inSeconds: 0, outSeconds: Number.POSITIVE_INFINITY }],
       }),
       "outSeconds",
+    );
+  });
+
+  it("refuses a swap with a missing or non-array list and an empty cut list on a cut", () => {
+    expectRefusal(validateOperation({ kind: "swap", cut: [] }), "restore");
+    expectRefusal(validateOperation({ kind: "swap", restore: [], cut: "no" }), "cut");
+    expectRefusal(validateOperation({ kind: "swap", restore: [], cut: [{}] }), "itemId");
+    expectRefusal(
+      validateOperation({ kind: "cut", targets: [], card: { takeId: "t", scriptRevision: "r", beatId: "b0" } }),
+      "targets",
+    );
+  });
+
+  it("refuses a card that is not an object or misses a field", () => {
+    expectRefusal(
+      validateOperation({ kind: "cut", targets: [{ itemId: "c1" }], card: "take-1" }),
+      "card",
+    );
+    expectRefusal(
+      validateOperation({
+        kind: "swap",
+        restore: [{ itemId: "r1" }],
+        cut: [],
+        card: { takeId: "take-1", scriptRevision: "rev-1" },
+      }),
+      "beatId",
+    );
+    expectRefusal(
+      validateOperation({
+        kind: "swap",
+        restore: [{ itemId: "r1" }],
+        cut: [],
+        card: { takeId: "", scriptRevision: "rev-1", beatId: "b0" },
+      }),
+      "takeId",
     );
   });
 

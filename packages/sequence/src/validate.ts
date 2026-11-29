@@ -1,5 +1,6 @@
 import {
   MAX_GAP_SECONDS,
+  type CardIdentity,
   type Operation,
   type OperationRequest,
   type Point,
@@ -63,9 +64,13 @@ function target(value: unknown): Checked<Target> {
   return { ok: true, value: { itemId, ...range.value } };
 }
 
-function targets(value: unknown): Checked<Target[]> {
-  if (!Array.isArray(value)) return refuse("targets must be an array");
-  if (value.length === 0) return refuse("targets must not be empty");
+function targetList(
+  value: unknown,
+  field: string,
+  allowEmpty: boolean,
+): Checked<Target[]> {
+  if (!Array.isArray(value)) return refuse(`${field} must be an array`);
+  if (!allowEmpty && value.length === 0) return refuse(`${field} must not be empty`);
   const result: Target[] = [];
   for (const entry of value) {
     const checked = target(entry);
@@ -73,6 +78,25 @@ function targets(value: unknown): Checked<Target[]> {
     result.push(checked.value);
   }
   return { ok: true, value: result };
+}
+
+function targets(value: unknown): Checked<Target[]> {
+  return targetList(value, "targets", false);
+}
+
+/** Checks the optional card identity Swap and Cut carry (spec D9). */
+function card(value: unknown): Checked<CardIdentity | undefined> {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (!isRecord(value)) return refuse("card must be an object");
+  const takeId = value.takeId;
+  if (!isText(takeId)) return refuse("card.takeId must be a non-empty string");
+  const scriptRevision = value.scriptRevision;
+  if (!isText(scriptRevision)) {
+    return refuse("card.scriptRevision must be a non-empty string");
+  }
+  const beatId = value.beatId;
+  if (!isText(beatId)) return refuse("card.beatId must be a non-empty string");
+  return { ok: true, value: { takeId, scriptRevision, beatId } };
 }
 
 function point(value: unknown, field: string): Checked<Point> {
@@ -98,12 +122,38 @@ export function validateOperation(value: unknown): { ok: true; op: Operation } |
     case "cut": {
       const list = targets(value.targets);
       if (!list.ok) return list;
-      return { ok: true, op: { kind: "cut", targets: list.value } };
+      const identity = card(value.card);
+      if (!identity.ok) return identity;
+      return {
+        ok: true,
+        op: {
+          kind: "cut",
+          targets: list.value,
+          ...(identity.value === undefined ? {} : { card: identity.value }),
+        },
+      };
     }
     case "restore": {
       const list = targets(value.targets);
       if (!list.ok) return list;
       return { ok: true, op: { kind: "restore", targets: list.value } };
+    }
+    case "swap": {
+      const restore = targetList(value.restore, "restore", true);
+      if (!restore.ok) return restore;
+      const cut = targetList(value.cut, "cut", true);
+      if (!cut.ok) return cut;
+      const identity = card(value.card);
+      if (!identity.ok) return identity;
+      return {
+        ok: true,
+        op: {
+          kind: "swap",
+          restore: restore.value,
+          cut: cut.value,
+          ...(identity.value === undefined ? {} : { card: identity.value }),
+        },
+      };
     }
     case "move": {
       const list = targets(value.targets);

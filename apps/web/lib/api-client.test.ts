@@ -346,6 +346,25 @@ describe("sequence endpoints", () => {
     expect(result).toEqual({ ok: true, view: { sequenceId: "seq_1", revision: 3 } });
   });
 
+  it("posts a swap with its card identity", async () => {
+    fetchMock.mockResolvedValue(reply({ sequenceId: "seq_1", revision: 3 }));
+    const swap: SequenceOperationRequest = {
+      ...operationBody,
+      expectedRevision: 1,
+      op: {
+        kind: "swap",
+        restore: [{ itemId: "seq_1:r1", inSeconds: 2, outSeconds: 3 }],
+        cut: [{ itemId: "seq_1:c0", inSeconds: 4, outSeconds: 5 }],
+        card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b2" },
+      },
+    };
+
+    await api.postSequenceOperation(swap);
+
+    expect(lastCall()).toMatchObject({ url: "/api/sequence/ops", method: "POST" });
+    expect(JSON.parse(String(lastCall().body))).toEqual(swap);
+  });
+
   it("returns a stale revision as a value", async () => {
     fetchMock.mockResolvedValue(reply({ code: "stale-revision", revision: 4 }, 409));
     const result = await api.postSequenceOperation(operationBody);

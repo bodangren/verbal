@@ -9,6 +9,7 @@ import {
   LINKED_SOURCE_CHANGED_MESSAGE,
   LINKED_SOURCE_MISSING_MESSAGE,
   OLD_PROJECT_MESSAGE,
+  ProjectDb,
   type SequenceView,
 } from "@verbal/core/project-db";
 import type { Operation, Removed } from "@verbal/sequence";
@@ -276,6 +277,87 @@ describe("POST /api/sequence/ops", () => {
     expect(typeof (result.body as { message?: unknown }).message).toBe("string");
   });
 
+  it("applies a swap and deletes the card's Keep row in the same step", async () => {
+    const view = await currentView();
+    const cutOpId = randomUUID();
+    const cut = await api.post(
+      opBody({
+        opId: cutOpId,
+        op: { kind: "cut", targets: [{ itemId: clipIdOf(view), inSeconds: 2, outSeconds: 3 }] },
+      }),
+    );
+    expect(cut.status).toBe(200);
+    const afterCut = cut.body as SequenceView;
+
+    const db = project.open();
+    try {
+      db.addTake({
+        id: "take-1",
+        uploadPath: "assets/takes/take-1.webm",
+        scriptJson: '[{"beatId":"b0","text":"alpha"}]',
+        language: "en",
+        recordedSeconds: 10,
+      });
+      db.recordKeepDecision({
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beatId: "b0",
+        rangesFingerprint: "fp-1",
+      });
+    } finally {
+      db.close();
+    }
+
+    const result = await api.post(
+      opBody({
+        expectedRevision: 1,
+        op: {
+          kind: "swap",
+          restore: [{ itemId: `${cutOpId}:1`, inSeconds: 2, outSeconds: 3 }],
+          cut: [{ itemId: `${cutOpId}:2`, inSeconds: 3, outSeconds: 5 }],
+          card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+        },
+      }),
+    );
+
+    expect(result.status).toBe(200);
+    const swapped = result.body as SequenceView;
+    expect(swapped.revision).toBe(2);
+    expect(swapped.undo).toEqual({ label: "Swap beat 1" });
+    expect(afterCut.revision).toBe(1);
+    const after = ProjectDb.open(project.root);
+    try {
+      expect(after.reviewDecisions("take-1")).toEqual([]);
+    } finally {
+      after.close();
+    }
+  });
+
+  it("refuses a malformed swap body", async () => {
+    const missingList = await api.post(opBody({ op: { kind: "swap", cut: [] } as unknown as Operation }));
+    expect(missingList.status).toBe(422);
+    expect(missingList.body).toMatchObject({ code: "invalid-operation" });
+
+    const bothEmpty = await api.post(
+      opBody({ op: { kind: "swap", restore: [], cut: [] } }),
+    );
+    expect(bothEmpty.status).toBe(422);
+    expect(bothEmpty.body).toMatchObject({ code: "invalid-operation" });
+
+    const badCard = await api.post(
+      opBody({
+        op: {
+          kind: "swap",
+          restore: [],
+          cut: [{ itemId: "op-cut:2", inSeconds: 3, outSeconds: 5 }],
+          card: { takeId: "take-1" },
+        } as unknown as Operation,
+      }),
+    );
+    expect(badCard.status).toBe(422);
+    expect(badCard.body).toMatchObject({ code: "invalid-operation" });
+  });
+
   it("refuses an undo with nothing to undo", async () => {
     const result = await api.post(opBody({ op: { kind: "undo" } }));
 
@@ -520,6 +602,25 @@ describe("describeOperation", () => {
       });
       expect(label).toBe('cut "alpha beta gamma …"');
     });
+  });
+
+  it("labels a swap and a cut from the card's beat, one-based", async () => {
+    const view = await currentView();
+    expect(
+      describeOperation(view, {
+        kind: "swap",
+        restore: [],
+        cut: [],
+        card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b2" },
+      }),
+    ).toBe("Swap beat 3");
+    expect(
+      describeOperation(view, {
+        kind: "cut",
+        targets: [],
+        card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+      }),
+    ).toBe("Cut beat 1");
   });
 
   it("labels a move with the words in its targets", () => {

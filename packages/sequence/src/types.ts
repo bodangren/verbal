@@ -64,10 +64,31 @@ export type Point = { itemId: ItemId; atSeconds: number } | { itemId: ItemId } |
  */
 export type Target = { itemId: ItemId; inSeconds: number; outSeconds: number } | { itemId: ItemId };
 
-export type CutOperation = { kind: "cut"; targets: Target[] };
+/**
+ * The stable identity of a review card (spec D9): the take, the script
+ * snapshot and the beat. Swap and Cut carry it in their payload.
+ */
+export type CardIdentity = {
+  takeId: string;
+  scriptRevision: string;
+  beatId: string;
+};
+
+export type CutOperation = { kind: "cut"; targets: Target[]; card?: CardIdentity };
 
 /** One operation that turns removed ranges back into clips, as one undo step. */
 export type RestoreOperation = { kind: "restore"; targets: Target[] };
+
+/**
+ * Restores an alternative attempt and cuts the kept attempt in one step
+ * (spec D9). Both lists refer to the input state.
+ */
+export type SwapOperation = {
+  kind: "swap";
+  restore: Target[];
+  cut: Target[];
+  card?: CardIdentity;
+};
 export type MoveOperation = { kind: "move"; targets: Target[]; to: Point };
 export type InsertGapOperation = { kind: "insertGap"; at: Point; seconds: number };
 export type SetParagraphBreakOperation = { kind: "setParagraphBreak"; atSeconds: number; on: boolean };
@@ -78,6 +99,7 @@ export type RedoOperation = { kind: "redo" };
 export type EditOperation =
   | CutOperation
   | RestoreOperation
+  | SwapOperation
   | MoveOperation
   | InsertGapOperation
   | SetParagraphBreakOperation;

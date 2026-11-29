@@ -69,9 +69,24 @@ function quotedWords(texts: readonly string[]): string {
 }
 
 /** `cut "alpha beta"`, or the verb alone when no word falls in the ranges. */
-function editLabel(kind: "cut" | "move" | "restore", texts: readonly string[]): string {
+function editLabel(
+  kind: "cut" | "move" | "restore" | "swap",
+  texts: readonly string[],
+): string {
   if (texts.length === 0) return kind;
   return `${kind} "${quotedWords(texts)}"`;
+}
+
+/** A card's beat number for people, one-based, or null for an unknown id. */
+function beatNumberOf(beatId: string): number | null {
+  const match = /^b(\d+)$/.exec(beatId);
+  return match === null ? null : Number(match[1]) + 1;
+}
+
+/** `Swap beat 3` or `Cut beat 3`; null when the card id is not a beat id. */
+function cardLabel(kind: "Swap" | "Cut", beatId: string): string | null {
+  const number = beatNumberOf(beatId);
+  return number === null ? null : `${kind} beat ${number}`;
 }
 
 /**
@@ -82,10 +97,25 @@ function editLabel(kind: "cut" | "move" | "restore", texts: readonly string[]): 
  */
 export function describeOperation(view: SequenceView, op: Operation): string | null {
   switch (op.kind) {
-    case "cut":
+    case "cut": {
+      const fromCard = op.card === undefined ? null : cardLabel("Cut", op.card.beatId);
+      if (fromCard !== null) return fromCard;
+      return editLabel(
+        "cut",
+        op.targets.flatMap((target) => targetWords(view, target)),
+      );
+    }
+    case "swap": {
+      const fromCard = op.card === undefined ? null : cardLabel("Swap", op.card.beatId);
+      if (fromCard !== null) return fromCard;
+      return editLabel(
+        "swap",
+        op.cut.flatMap((target) => targetWords(view, target)),
+      );
+    }
     case "move":
       return editLabel(
-        op.kind,
+        "move",
         op.targets.flatMap((target) => targetWords(view, target)),
       );
     case "restore":

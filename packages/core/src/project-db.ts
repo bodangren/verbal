@@ -1787,6 +1787,13 @@ export class ProjectDb {
           this.db.exec("COMMIT");
           return { status: 422, code: result.code, message: result.message };
         }
+        if ((op.kind === "cut" || op.kind === "swap") && op.card !== undefined) {
+          this.deleteKeepDecision(
+            op.card.takeId,
+            op.card.scriptRevision,
+            op.card.beatId,
+          );
+        }
         this.db.exec("COMMIT");
         return { status: 200, view: this.viewUnlocked() };
       }
