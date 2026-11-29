@@ -25,7 +25,6 @@ const e2eFiles = walk(path.join(repoRoot, "tools/e2e"), ".mjs");
 const ALLOWED_CLASSES = new Set([
   "playback--collapsed", // PlaybackScreen: player collapsed by the user.
   "is-error", // StatusBar: the job message is an error.
-  "is-dimmed", // Teleprompter: a beat outside the reading window.
   "entry--project", // ProjectBrowser: a project row, not a folder row.
   "entry--current", // ProjectBrowser: the open project row.
 ]);

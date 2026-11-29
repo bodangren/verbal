@@ -2128,10 +2128,6 @@ dialog.dialog::backdrop {
   margin: 0 0 0.55em;
 }
 
-.teleprompter__beat.is-dimmed {
-  opacity: 0.35;
-}
-
 .teleprompter__guide {
   position: absolute;
   left: 0;

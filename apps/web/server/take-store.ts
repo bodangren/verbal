@@ -49,11 +49,6 @@ export function isTakeUploadPath(value: string, takeId: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uploadId);
 }
 
-/** The word-timestamped transcript for a take id. */
-export function takeTranscriptPath(root: string, takeId: string): string {
-  return path.join(root, TAKES_DIR, `${takeId}.transcript.json`);
-}
-
 function isNotFound(error: unknown): boolean {
   return (
     typeof error === "object" &&

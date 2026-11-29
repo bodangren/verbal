@@ -21,7 +21,6 @@ export type TeleprompterProps = {
   mirror: boolean;
   playing: boolean;
   reducedMotion?: boolean;
-  dimmedBeatIds?: readonly string[];
   onTogglePlay: () => void;
   onWpmChange: (wpm: number) => void;
   onFontSizeChange: (size: number) => void;
@@ -46,7 +45,6 @@ export function Teleprompter({
   mirror,
   playing,
   reducedMotion = false,
-  dimmedBeatIds = [],
   onTogglePlay,
   onWpmChange,
   onFontSizeChange,
@@ -94,7 +92,6 @@ export function Teleprompter({
     if (beatsRef.current) observer?.observe(beatsRef.current);
     return () => observer?.disconnect();
   }, [beatsKey, size]);
-  const dimmed = new Set(dimmedBeatIds);
   const fallback = reducedMotion
     ? lineForWord(offsetWords, WORDS_PER_LINE) * size * LINE_HEIGHT_EM
     : offsetPixels(offsetWords, size);
@@ -180,12 +177,7 @@ export function Teleprompter({
           style={{ transform: `translateY(-${shift}px)` }}
         >
           {beats.map((beat) => (
-            <p
-              key={beat.id}
-              className={`teleprompter__beat${dimmed.has(beat.id) ? " is-dimmed" : ""}`}
-              data-beat-id={beat.id}
-              data-dimmed={dimmed.has(beat.id) ? "true" : "false"}
-            >
+            <p key={beat.id} className="teleprompter__beat" data-beat-id={beat.id}>
               {beat.text}
             </p>
           ))}

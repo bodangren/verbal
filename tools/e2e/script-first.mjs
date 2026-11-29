@@ -1,8 +1,15 @@
 import { execFileSync, spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import {
+  alignEnvelopes,
+  attemptEvidence,
+  rmsEnvelope,
+  speechRegions,
+} from "./script-first-evidence.mjs";
 
 /**
  * The real-engine acceptance walkthrough (spec track-level acceptance).
@@ -16,7 +23,8 @@ import { chromium } from "playwright-core";
 const REPO = process.cwd();
 const THAI_DIR = "/home/daniebo/.cache/verbal-s1/thai";
 const ENGLISH_DIR = "/home/daniebo/.cache/verbal-crime";
-const ENGINE_ROOT = path.join(os.homedir(), ".local", "share", "verbal");
+const ENGINE_ROOT =
+  process.env.E2E_ENGINE_ROOT ?? path.join(os.homedir(), ".local", "share", "verbal");
 const CHROME = process.env.E2E_CHROME ?? "/usr/bin/google-chrome";
 const SCREENSHOT_DIR = path.join(os.homedir(), ".cache", "verbal-e2e-media");
 const PORT_BASE = Number(process.env.E2E_DRAFT_PORT ?? 3240);
@@ -59,6 +67,21 @@ async function until(check, message, timeoutMs = 15000, intervalMs = 100) {
 
 function ffmpeg(args) {
   execFileSync("ffmpeg", ["-v", "error", "-y", ...args], { stdio: ["ignore", "ignore", "pipe"] });
+}
+
+/** Mono 16 kHz PCM samples from any media file. */
+function pcmSamples(file) {
+  const buffer = execFileSync(
+    "ffmpeg",
+    ["-v", "error", "-i", file, "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+    { maxBuffer: 256 * 1024 * 1024 },
+  );
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  const samples = new Float32Array(Math.floor(buffer.byteLength / 2));
+  for (let index = 0; index < samples.length; index += 1) {
+    samples[index] = view.getInt16(index * 2, true) / 32768;
+  }
+  return samples;
 }
 
 function probeDuration(file) {
@@ -204,7 +227,9 @@ function renderWav(workspace, pieces) {
     } else {
       ffmpeg([
         "-ss", piece.start.toFixed(3), "-t", (piece.end - piece.start).toFixed(3),
-        "-i", piece.source, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", out,
+        "-i", piece.source, "-vn", "-ac", "1", "-ar", "16000",
+        ...(piece.gain === undefined ? [] : ["-af", `volume=${piece.gain}`]),
+        "-c:a", "pcm_s16le", out,
       ]);
     }
     parts.push(out);
@@ -270,6 +295,23 @@ function buildThaiFixture(workspace) {
       { key: "N", label: "b3" },
       { key: "N", label: "b5" },
     ],
+    firstBeat: { start: rendered.starts.b0 },
+    retried: {
+      beatId: "b1",
+      spoiled: {
+        start: rendered.starts.spoiled,
+        end: rendered.starts.spoiled + (spoiled.end - spoiled.start),
+      },
+      good: {
+        start: rendered.starts.good,
+        end: rendered.starts.good + (good.piece.end - good.piece.start),
+      },
+    },
+    alignRanges: [
+      { start: rendered.starts.b0, end: rendered.starts.b0 + (b0.piece.end - b0.piece.start) },
+      { start: rendered.starts.good, end: rendered.starts.good + (good.piece.end - good.piece.start) },
+      { start: rendered.starts.b5, end: rendered.starts.b5 + (b5.piece.end - b5.piece.start) },
+    ],
     starts: rendered.starts,
     durationSeconds: rendered.durationSeconds,
     audioPath: rendered.audioPath,
@@ -286,15 +328,15 @@ function buildEnglishFixture(workspace) {
     spans.push(span);
     cursor = span.last + 1;
   }
-  // Whisper's word timestamps drift at short sentences and merge a short
-  // leading word across a marker. The security sentence carries the wrong
-  // number; the umbrella is read twice and is the final beat, with a padded
-  // start so its leading "A" lands inside the retry interval.
+  // The security sentence carries the wrong number. The umbrella sentence is
+  // read twice: the first attempt plays its stale leading word, and the retry
+  // plays the whole sentence.
   const scriptLines = [ENGLISH_BEATS[1], ENGLISH_BEATS[3]];
   const b0 = spans[1];
   const b1 = spans[3];
   const spoiled = { first: b1.first, last: b1.first };
   const pad = 0.2;
+  const goodPad = 0.05;
   const padded = (span, label, startPad = pad) => ({
     kind: "cut",
     source,
@@ -303,13 +345,38 @@ function buildEnglishFixture(workspace) {
     label,
   });
 
+  // The cached English word times run early for the umbrella sentence, so its
+  // span also covers the tail of "A figure." The walkthrough plays exactly the
+  // sentence, so cut the good attempt from the last speech region inside the
+  // cached span instead of from the stale word bounds.
+  const sourceSpeech = speechRegions(rmsEnvelope(pcmSamples(source), 160), 0.01, {
+    thresholdRatio: 0.02,
+  });
+  const inside = sourceSpeech.filter(
+    (region) => region.end > words[b1.first].start && region.start < words[b1.last].end,
+  );
+  assert(inside.length > 0, "no speech region inside the umbrella sentence");
+  const spoken = inside[inside.length - 1];
+  const good = {
+    kind: "cut",
+    source,
+    start: Math.max(0, spoken.start - goodPad),
+    end: spoken.end + pad,
+    label: "good",
+    gain: 8,
+  };
+
   const pieces = [
     silence("lead", LEAD_SECONDS),
     padded(b0, "b0"), silence("gap-b0", 1.5),
     padded(spoiled, "spoiled"), silence("gap-spoiled", 2.0),
-    padded(b1, "good", 0.8),
+    good,
   ];
   const rendered = renderWav(workspace, pieces);
+  const b0Seconds = words[b0.last].end - words[b0.first].start + 2 * pad;
+  const b0Start = rendered.starts.b0 + pad;
+  const b0End = rendered.starts.b0 + b0Seconds;
+  const b0Mid = (b0Start + b0End) / 2;
   return {
     language: "en",
     scriptText: scriptLines.join("\n"),
@@ -318,6 +385,28 @@ function buildEnglishFixture(workspace) {
       { key: "N", label: "spoiled" },
       { key: "R", label: "good" },
     ],
+    firstBeat: { start: rendered.starts.b0 + pad },
+    // Two disjoint halves of the wrong-number sentence locate the recording.
+    // The short umbrella sentence alone is too easy to match at a shifted
+    // offset, so it is not used to find the alignment.
+    alignRanges: [
+      { start: b0Start, end: b0Mid - 0.1 },
+      { start: b0Mid + 0.1, end: b0End },
+    ],
+    retried: {
+      beatId: "b1",
+      spoiled: {
+        start: rendered.starts.spoiled + pad,
+        end:
+          rendered.starts.spoiled +
+          pad +
+          (words[spoiled.last].end - words[spoiled.first].start),
+      },
+      good: {
+        start: rendered.starts.good + goodPad,
+        end: rendered.starts.good + (good.end - good.start),
+      },
+    },
     starts: rendered.starts,
     durationSeconds: rendered.durationSeconds,
     audioPath: rendered.audioPath,
@@ -502,6 +591,9 @@ async function runLanguage(language, port) {
     await page.getByRole("button", { name: "Record", exact: true }).click();
     const studio = page.getByRole("dialog", { name: "Studio" });
     await studio.waitFor({ timeout: 20000 });
+    // The Studio auto-starts its preview, and Chrome's fake audio file starts
+    // with that first stream. The file keeps running when the preview stops.
+    const studioOpenWall = Date.now();
     await studio.getByRole("textbox", { name: "Script" }).fill(fixture.scriptText);
 
     // Stop the auto-started preview so the fake audio device opens at Record,
@@ -526,29 +618,11 @@ async function runLanguage(language, port) {
 
     const recordWall = Date.now();
     await studio.getByRole("button", { name: "Record", exact: true }).click();
-    const countdown = studio.locator('div[role="status"][aria-live="assertive"]');
-    const countdownSeen = [];
-    let countdownWall = 0;
-    for (let attempt = 0; attempt < 300 && countdownWall === 0; attempt += 1) {
-      const text = await countdown.textContent().catch(() => null);
-      const value = text === null ? "" : text.trim();
-      if (value !== "" && countdownSeen.at(-1) !== value) countdownSeen.push(value);
-      if (value === "3" && countdownWall === 0) countdownWall = Date.now();
-      await sleep(20);
-    }
-    assert(countdownWall > 0, "the countdown did not start");
-    try {
-      await page.locator('[data-recording-started="true"]').waitFor({ timeout: 20000 });
-    } catch (error) {
-      console.log("studio text:", ((await studio.textContent()) ?? "").slice(0, 600));
-      console.log("countdown seen:", countdownSeen.join(","));
-      console.log("page errors:", errors.join(" | "));
-      throw error;
-    }
+    await page.locator('[data-recording-started="true"]').waitFor({ timeout: 30000 });
     const recordingWall = Date.now();
-    const measuredOffset = (recordingWall - countdownWall) / 1000;
-    const offset = measuredOffset >= 2.5 && measuredOffset <= 4.5 ? measuredOffset : 3.1;
-    console.log(`[${language}] recording started, audio offset ${offset.toFixed(2)}s`);
+    // The fixture audio has been playing since the Studio's first preview.
+    const offset = (recordingWall - studioOpenWall) / 1000;
+    console.log(`[${language}] recording started, press offset ${offset.toFixed(2)}s`);
 
     let checkedJump = false;
     for (const press of fixture.presses) {
@@ -602,6 +676,131 @@ async function runLanguage(language, port) {
     );
     const cardsReadyWall = Date.now();
     console.log(`[${language}] cards: ${(await cards.locator(".review-card__reasons").allTextContents()).join(" | ")}`);
+
+    // S6-A01: prove the recording outcomes from stored data. These reads are
+    // not user actions, so none of them goes through act().
+    const db = new DatabaseSync(path.join(projectRoot, "project.db"), { readOnly: true });
+    let take;
+    let sourceRow;
+    let markers;
+    try {
+      take = db.prepare("SELECT id, recorded_seconds, source_id FROM takes LIMIT 1").get();
+      sourceRow =
+        take === undefined || take.source_id === null
+          ? undefined
+          : db.prepare("SELECT path FROM sources WHERE id = ?").get(take.source_id);
+      markers = db
+        .prepare("SELECT seq, kind, beat_id, attempt, recorded_seconds FROM take_markers ORDER BY seq")
+        .all();
+    } finally {
+      db.close();
+    }
+    assert(take !== undefined, "the take was not stored");
+    assert(sourceRow !== undefined, "the take's source was not stored");
+    const expectedMarkers = fixture.presses.length + 1;
+    assert(
+      markers.length === expectedMarkers,
+      `expected ${expectedMarkers} markers (start + ${fixture.presses.length} keys), got ${markers.length}: ${JSON.stringify(markers)}`,
+    );
+    const retryMarker = markers.find((marker) => marker.kind === "retry");
+    assert(
+      retryMarker !== undefined &&
+        retryMarker.beat_id === fixture.retried.beatId &&
+        retryMarker.attempt === 2,
+      `expected a Retry marker for ${fixture.retried.beatId} attempt 2, got ${JSON.stringify(retryMarker)}`,
+    );
+
+    const sequence = await api(
+      base,
+      "GET",
+      `/api/sequence?root=${encodeURIComponent(projectRoot)}`,
+    );
+    const items = sequence.items;
+
+    // Align the rendered fixture WAV to the recorded source audio with an
+    // amplitude-envelope correlation over independent speech windows. Nothing
+    // from the sequence, the chosen attempt or the ASR word times is used.
+    const frameSamples = 160;
+    const frameSeconds = 0.01;
+    const sourceFile = path.join(projectRoot, String(sourceRow.path));
+    assert(existsSync(sourceFile), `the recorded source is missing: ${sourceFile}`);
+    const fixtureEnvelope = rmsEnvelope(pcmSamples(fixture.audioPath), frameSamples);
+    const sourceEnvelope = rmsEnvelope(pcmSamples(sourceFile), frameSamples);
+    const fixtureSpeech = speechRegions(fixtureEnvelope, frameSeconds, {
+      thresholdRatio: 0.02,
+    });
+    const regionsInside = (range) =>
+      fixtureSpeech.filter((region) => region.end > range.start && region.start < range.end);
+    // Each planned speech span is one independent, non-repeated window. The
+    // whole span (words and their pauses) is a distinctive envelope pattern.
+    const windows = fixture.alignRanges.map((range) => {
+      const regions = regionsInside(range);
+      assert(
+        regions.length > 0,
+        `no speech energy in the alignment range ${range.start}-${range.end}`,
+      );
+      return range;
+    });
+    const alignment = alignEnvelopes({
+      source: sourceEnvelope,
+      fixture: fixtureEnvelope,
+      frameSeconds,
+      windows,
+      minScore: 0.6,
+      minMargin: 0.05,
+      separationSeconds: 1,
+    });
+    const alignmentOffset = alignment.offsetSeconds;
+    const toSource = (region) => [region.start - alignmentOffset, region.end - alignmentOffset];
+    const spoiledRegions = regionsInside(fixture.retried.spoiled).map(toSource);
+    const goodRegions = regionsInside(fixture.retried.good).map(toSource);
+    assert(spoiledRegions.length > 0, "no spoiled speech energy in its planned range");
+    assert(goodRegions.length > 0, "no good speech energy in its planned range");
+    const evidence = attemptEvidence({ spoiledRegions, goodRegions, items });
+    console.log(
+      `[${language}] independent alignment: offset ${alignmentOffset.toFixed(3)}s from ${alignment.windows
+        .map(
+          (window) =>
+            `${window.startSeconds}-${window.endSeconds}s score ${window.score.toFixed(2)} (second ${window.secondScore.toFixed(2)})`,
+        )
+        .join("; ")}`,
+    );
+    console.log(
+      `[${language}] speech evidence: spoiled ${evidence.spoiled.total.toFixed(3)}s, ${(evidence.spoiled.removedRatio * 100).toFixed(1)}% removed / ${(evidence.spoiled.keptRatio * 100).toFixed(1)}% kept; good ${evidence.good.total.toFixed(3)}s, ${(evidence.good.keptRatio * 100).toFixed(1)}% kept / ${(evidence.good.removedRatio * 100).toFixed(1)}% removed`,
+    );
+    assert(evidence.ok, `attempt evidence failed: ${evidence.failures.join("; ")}`);
+
+    const cardsBody = await api(
+      base,
+      "GET",
+      `/api/takes/cards?root=${encodeURIComponent(projectRoot)}&takeId=${encodeURIComponent(take.id)}`,
+    );
+    const numberCards = cardsBody.cards.filter(
+      (card) =>
+        card.open === true && Array.isArray(card.reasons) && card.reasons.includes("number"),
+    );
+    assert(
+      numberCards.length === 1,
+      `expected one open number card, got ${numberCards.length}: ${JSON.stringify(cardsBody.cards)}`,
+    );
+    const numberCard = numberCards[0];
+    console.log(
+      `[${language}] markers: ${markers.map((marker) => `${marker.kind}:${marker.beat_id}#${marker.attempt}@${Number(marker.recorded_seconds).toFixed(2)}s`).join(" | ")}`,
+    );
+    console.log(
+      `[${language}] plan: firstBeat ${JSON.stringify(fixture.firstBeat)} retried ${JSON.stringify(fixture.retried)}`,
+    );
+    console.log(
+      `[${language}] stored: ${markers.length} markers (Retry ${retryMarker.beat_id} attempt ${retryMarker.attempt} at ${Number(retryMarker.recorded_seconds).toFixed(2)}s); card Beat ${numberCard.beatIndex + 1} reasons ${numberCard.reasons.join(", ")}`,
+    );
+    console.log(
+      `[${language}] draft items: ${items.map((item) => (item.kind === "gap" ? `gap:${Number(item.seconds).toFixed(2)}` : `${item.kind}:${item.inSeconds.toFixed(2)}-${item.outSeconds.toFixed(2)}`)).join(" | ")}`,
+    );
+    const numberCardDom = page.locator(".review-card").filter({ hasText: "Wrong number" });
+    assert(
+      (await numberCardDom.count()) === 1,
+      "expected exactly one card showing the Wrong number reason",
+    );
 
     // 360 px: the page stays one viewport tall, the card list is scrolled into
     // view, and every card action is visible and reachable at its centre.
@@ -660,7 +859,7 @@ async function runLanguage(language, port) {
     );
 
     // Resolve the required card with Cut: a wrong number should not be kept.
-    const cutButton = cards.getByRole("button", { name: "Cut", exact: true });
+    const cutButton = numberCardDom.getByRole("button", { name: "Cut", exact: true });
     assert((await cutButton.count()) === 1, "the wrong-number card must offer Cut");
     await act("Cut (wrong-number card)", () => cutButton.click());
     const decided = cards.locator(".review-cards__decided");
@@ -669,13 +868,18 @@ async function runLanguage(language, port) {
       ((await decided.textContent()) ?? "").toLowerCase().includes("cut"),
       "the decided card should say it was cut",
     );
-    await until(
+    const cutView = await until(
       async () => {
         const view = await api(base, "GET", `/api/sequence?root=${encodeURIComponent(projectRoot)}`);
-        return typeof view.undo?.label === "string" && view.undo.label.startsWith("Cut beat");
+        return typeof view.undo?.label === "string" && view.undo.label.startsWith("Cut beat")
+          ? view
+          : null;
       },
       "the card cut did not reach the sequence",
       30000,
+    );
+    console.log(
+      `[${language}] final items: ${cutView.items.map((item) => (item.kind === "gap" ? `gap:${Number(item.seconds).toFixed(2)}` : `${item.kind}:${item.inSeconds.toFixed(2)}-${item.outSeconds.toFixed(2)}`)).join(" | ")}`,
     );
 
     await act("Export mode", () =>
@@ -740,14 +944,18 @@ async function runLanguage(language, port) {
   }
 }
 
-if (BUILD) {
-  execFileSync("npm", ["run", "build"], { stdio: "inherit" });
-}
-
 const missing = engineMissing();
 if (missing.length > 0) {
-  console.log(`skipped: no local engine (missing ${missing.join(", ")})`);
+  console.log(`script-first: SKIPPED (no local engine: ${missing.join(", ")})`);
+  if (process.env.E2E_REQUIRE_ENGINE === "1") {
+    console.error("script-first: FAIL (E2E_REQUIRE_ENGINE=1 and no local engine)");
+    process.exit(1);
+  }
   process.exit(0);
+}
+
+if (BUILD) {
+  execFileSync("npm", ["run", "build"], { stdio: "inherit" });
 }
 
 const requested = process.env.E2E_DRAFT_LANG;
@@ -757,7 +965,12 @@ for (const [index, language] of languages.entries()) {
   results.push(await runLanguage(language, PORT_BASE + index));
 }
 
-console.log("script-first: PASS");
+const completed = results.map((result) => result.language).sort().join(",");
+if (results.length !== 2 || completed !== "en,th") {
+  console.error(`script-first: FAIL (partial run: ${completed || "none"}; both th and en are required)`);
+  process.exit(1);
+}
+console.log("script-first: PASS (th, en)");
 for (const result of results) {
   console.log(
     `${result.language}: ${result.actions.length} actions after Stop (${result.actions.join(", ")}), 360 px ${result.screenshot}`,

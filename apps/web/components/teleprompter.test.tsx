@@ -135,14 +135,4 @@ describe("Teleprompter", () => {
     expect(props.onReset).toHaveBeenCalledTimes(1);
   });
 
-  it("dims marked beats", () => {
-    setup({ dimmedBeatIds: ["b1"] });
-
-    const beats = screen
-      .getByTestId("prompter-beats")
-      .querySelectorAll("[data-beat-id]");
-
-    expect(beats[0]?.getAttribute("data-dimmed")).toBe("false");
-    expect(beats[1]?.getAttribute("data-dimmed")).toBe("true");
-  });
 });
