@@ -34,7 +34,9 @@
 - [x] Task: `storyboard-example.mjs` reads the saved document, keeps locked scenes, logs "skipped N locked scenes: …"; a test shows a hand edit surviving an agent rebuild. Evidence: `~/.agents/skills/verbal-video/scripts/{storyboard-example.mjs,storyboard-example.test.mjs}`, `SKILL.md`, `references/api.md`; seven merge tests pass, 13 combined CLI tests pass, offline dry-run and syntax checks pass. The merge keeps exact locked scenes, including unmatched ones; 409 stops the save.
 - [~] Task: Phase 3 gate and Sol read-only review of the card; fix every finding
     - [x] Sol round 1 on `4e68333`: ACCEPT WITH FIXES. High: first scene starts at frame zero but reports the anchor time; leading words are absent or shifted. Medium: a save response can overwrite text entered while saving. No other material findings.
-    - [ ] Fix both findings with regression tests after the current gate finishes; repeat gate and Sol review.
+    - [x] Phase 3 gate on `4e68333`: 2,703 tests passed, 7 skipped; typecheck, lint, build, both browser walkthroughs and 25 skill tests passed.
+    - [x] Fix both findings `0b20252`: first frame-rounded slice starts at zero; leading word links resolve. A save adopts the new version and preserves newer text. Evidence: four Red failures, 62 targeted tests pass; full worker gate 2,707 tests pass, 7 skipped.
+    - [~] Repeat final gate and Sol review on committed fixes.
 
 ## Backlog (after the Top 3)
 
