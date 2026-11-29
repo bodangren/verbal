@@ -25,9 +25,9 @@ export function takeMediaPath(root: string, takeId: string): string {
   return path.join(root, TAKES_DIR, `${takeId}.mp4`);
 }
 
-/** The raw upload of a take, relative to the project root. It is kept for retry. */
-export function takeUploadRelativePath(takeId: string): string {
-  return path.join(TAKES_DIR, `${takeId}.upload`);
+/** The raw upload of one upload attempt, relative to the project root. It is kept for retry. */
+export function takeUploadRelativePath(takeId: string, uploadId: string): string {
+  return path.join(TAKES_DIR, `${takeId}.${uploadId}.upload`);
 }
 
 /** The word-timestamped transcript for a take id. */

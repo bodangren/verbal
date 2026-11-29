@@ -11,7 +11,7 @@ import {
   type JobRegistry,
 } from "@verbal/core";
 import { ProjectDb, type NewTakeMarker, type ProjectLanguage, type TakeUpload } from "@verbal/core/project-db";
-import { attemptIntervals, mapMarkerTimes, splitBeats, validateMarkers } from "@verbal/takes";
+import { attemptIntervals, mapMarkerTimes, splitBeats, validateMarkers, type MappedMarker } from "@verbal/takes";
 import { failure } from "./api-errors";
 import { takeLanguage } from "./asr-resolve";
 import { PayloadTooLargeError } from "./http";
@@ -89,8 +89,19 @@ export function normalizeTakeId(value: unknown): string {
   return value;
 }
 
-export function uploadedTakePath(root: string, takeId: string): string {
-  return path.join(root, takeUploadRelativePath(takeId));
+/**
+ * True when this job's upload is still the take's own upload (spec S3-B01).
+ *
+ * The check runs under the project lock, before the job publishes anything.
+ */
+function uploadIsCurrent(root: string, takeId: string, uploadPath: string): boolean {
+  const db = ProjectDb.open(root);
+  try {
+    const take = db.take(takeId);
+    return take !== null && take.uploadPath === uploadPath;
+  } finally {
+    db.close();
+  }
 }
 
 export function normalizedTakePath(root: string, takeId: string): string {
@@ -98,18 +109,34 @@ export function normalizedTakePath(root: string, takeId: string): string {
 }
 
 /**
- * Maps the stored markers onto the probed source and records a refusal (spec D2).
+ * Maps the stored markers onto the probed source (spec D2).
  *
- * The take keeps its original recording times. A marker list that no longer
- * fits the source records a one-sentence draft error, which a retry cannot fix.
+ * The take keeps its original recording times. Callers use this after
+ * normalization, when the probed duration is known.
  */
-function recordMappedMarkers(db: ProjectDb, takeId: string, probedDuration: number): void {
+export function mappedMarkerTimes(
+  db: ProjectDb,
+  takeId: string,
+  probedDuration: number,
+): MappedMarker[] {
   const take = db.take(takeId);
   if (take === null) {
-    return;
+    return [];
   }
-  const mapped = mapMarkerTimes(db.markers(takeId), take.recordedSeconds, probedDuration);
-  const check = attemptIntervals(mapped, probedDuration);
+  return mapMarkerTimes(db.markers(takeId), take.recordedSeconds, probedDuration);
+}
+
+/**
+ * Maps the stored markers onto the probed source and records a refusal (spec D2).
+ *
+ * A marker list that no longer fits the source records a one-sentence draft
+ * error, which a retry cannot fix.
+ */
+function recordMappedMarkers(db: ProjectDb, takeId: string, probedDuration: number): void {
+  const check = attemptIntervals(
+    mappedMarkerTimes(db, takeId, probedDuration),
+    probedDuration,
+  );
   if (!check.ok) {
     db.recordDraftError(takeId, check.reason);
   }
@@ -310,17 +337,21 @@ export function createTakeApi(overrides: TakeApiDeps) {
         await openProject(fs, root);
         await nodeFs.mkdir(path.join(root, TAKES_DIR), { recursive: true });
 
-        const uploadPath = uploadedTakePath(root, takeId);
+        const uploadId = randomUUID();
+        const uploadRelativePath = takeUploadRelativePath(takeId, uploadId);
+        const uploadPath = path.join(root, uploadRelativePath);
 
-        // The upload file and the take commit under one lock. A refused marker
-        // list keeps the upload and its reason together in one transaction.
+        // The upload file and the take commit under one lock. A failed commit
+        // removes the new file, so the earlier take and its file stay intact.
         await withProjectLock(root, async () => {
           await writeRecording(input.dataBase64, uploadPath);
           const db = ProjectDb.open(root);
+          let previousUploadPath: string | null = null;
           try {
+            previousUploadPath = db.take(takeId)?.uploadPath ?? null;
             const take = {
               id: takeId,
-              uploadPath: takeUploadRelativePath(takeId),
+              uploadPath: uploadRelativePath,
               scriptJson: snapshot,
               language,
               recordedSeconds,
@@ -330,8 +361,15 @@ export function createTakeApi(overrides: TakeApiDeps) {
                 ? { take, markers: parsedMarkers.ok ? parsedMarkers.markers : [] }
                 : { take, error: refusal };
             db.recordTakeUpload(record, now);
+          } catch (error) {
+            await nodeFs.unlink(uploadPath).catch(() => undefined);
+            throw error;
           } finally {
             db.close();
+          }
+          // Only after the commit may the replaced upload go.
+          if (previousUploadPath !== null && previousUploadPath !== uploadRelativePath) {
+            await nodeFs.unlink(path.join(root, previousUploadPath)).catch(() => undefined);
           }
         });
 
@@ -355,7 +393,10 @@ export function createTakeApi(overrides: TakeApiDeps) {
             durationSeconds: duration,
             onOutput: async () => {
               try {
-                await withProjectLock(root, async () => {
+                const published = await withProjectLock(root, async () => {
+                  if (!uploadIsCurrent(root, takeId, uploadRelativePath)) {
+                    return false;
+                  }
                   const registered = await register(root, outputPath, {
                     mode: "copy",
                     probe: overrides.probe,
@@ -373,7 +414,13 @@ export function createTakeApi(overrides: TakeApiDeps) {
                   } finally {
                     db.close();
                   }
+                  return true;
                 });
+                if (!published) {
+                  // A later upload replaced this one; publish nothing.
+                  await nodeFs.unlink(outputPath).catch(() => undefined);
+                  return;
+                }
                 // Both saves succeeded; move the new file over the canonical path.
                 await fs.rename(outputPath, canonicalPath).catch((error: unknown) => {
                   // A normalize that produced no output leaves nothing to rename.

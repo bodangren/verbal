@@ -20,7 +20,7 @@ import {
   type RegisterProjectMediaOptions,
   type RegisterProjectMediaResult,
 } from "./project-sources";
-import { createTakeApi, normalizeTakeId, uploadedTakePath } from "./take-api";
+import { createTakeApi, mappedMarkerTimes, normalizeTakeId } from "./take-api";
 import { addTake, readTakes, takeMediaPath } from "./take-store";
 import { withProjectLock } from "./project-lock";
 import { makeTestProject } from "./test-project";
@@ -127,6 +127,28 @@ async function freshProject(): Promise<string> {
   return makeTestProject({ parent, name: "Take" }).root;
 }
 
+/** The upload file the take row names now. */
+function uploadPathOf(root: string, takeId: string): string {
+  const db = ProjectDb.open(root);
+  try {
+    const take = db.take(takeId);
+    if (take === null) {
+      throw new Error(`take ${takeId} is missing`);
+    }
+    return path.join(root, take.uploadPath);
+  } finally {
+    db.close();
+  }
+}
+
+/** The upload files of one take, oldest name first. */
+async function uploadFiles(root: string, takeId: string): Promise<string[]> {
+  const names = await readdir(path.join(root, "takes")).catch(() => [] as string[]);
+  return names
+    .filter((name) => name.startsWith(`${takeId}.`) && name.endsWith(".upload"))
+    .sort();
+}
+
 async function setup(options: {
   env?: Readonly<Record<string, string | undefined>>;
   probe?: MediaProbe;
@@ -174,7 +196,7 @@ describe("take api", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
 
     expect(normalized).toHaveLength(1);
-    expect(normalized[0]?.inputPath).toBe(uploadedTakePath(root, "take-1"));
+    expect(normalized[0]?.inputPath).toBe(uploadPathOf(root, "take-1"));
 
     expect((await readTakes(nodeFileSystem, root)).takes).toEqual([
       {
@@ -188,7 +210,7 @@ describe("take api", () => {
     expect((await openProject(nodeFileSystem, root)).media).toEqual({
       assetPath: `assets/sources/${hash}.mp4`,
     });
-    expect(await readFile(uploadedTakePath(root, "take-1"), "utf8")).toBe("recorded bytes");
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("recorded bytes");
   });
 
   it("stores the take, its snapshot, language and markers in project.db", async () => {
@@ -216,7 +238,7 @@ describe("take api", () => {
     try {
       const take = db.take("take-1");
       expect(take).toMatchObject({
-        uploadPath: "takes/take-1.upload",
+        uploadPath: expect.stringMatching(/^takes\/take-1\.[0-9a-f-]{36}\.upload$/),
         language: "th",
         recordedSeconds: 12,
         draftStep: "uploaded",
@@ -275,12 +297,12 @@ describe("take api", () => {
     expect(response.status).toBe(422);
     const reason = (response.body as { error?: string }).error;
     expect(reason).toMatch(/unknown beat/);
-    expect(await readFile(uploadedTakePath(root, "take-1"), "utf8")).toBe("bad markers");
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("bad markers");
 
     const db = ProjectDb.open(root);
     try {
       expect(db.take("take-1")).toMatchObject({
-        uploadPath: "takes/take-1.upload",
+        uploadPath: expect.stringMatching(/^takes\/take-1\.[0-9a-f-]{36}\.upload$/),
         draftStep: "uploaded",
         draftError: reason,
         language: "en",
@@ -308,7 +330,7 @@ describe("take api", () => {
 
     expect(response.status).toBe(422);
     expect((response.body as { error?: string }).error).toMatch(/before the recording ends/);
-    expect(await readFile(uploadedTakePath(root, "take-1"), "utf8")).toBe("bad markers");
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("bad markers");
 
     const db = ProjectDb.open(root);
     try {
@@ -346,6 +368,9 @@ describe("take api", () => {
     try {
       expect(db.take("take-1")?.draftError).toBeNull();
       expect(db.markers("take-1").map((marker) => marker.recordedSeconds)).toEqual([0, 6]);
+      expect(mappedMarkerTimes(db, "take-1", 24).map((marker) => marker.sourceSeconds)).toEqual([
+        0, 12,
+      ]);
     } finally {
       db.close();
     }
@@ -364,7 +389,8 @@ describe("take api", () => {
         script: "First beat.\nSecond beat.",
         markers: [
           { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
-          { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 99.9999999 },
+          { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 50 },
+          { kind: "retry", beatId: "b1", attempt: 2, recordedSeconds: 50.000001 },
         ],
       }),
       dataBase64: Buffer.from("recorded bytes").toString("base64"),
@@ -377,7 +403,7 @@ describe("take api", () => {
     try {
       const take = db.take("take-1");
       expect(take?.draftError).toMatch(/microsecond/);
-      expect(db.markers("take-1")[1]?.recordedSeconds).toBe(99.9999999);
+      expect(db.markers("take-1")[2]?.recordedSeconds).toBe(50.000001);
     } finally {
       db.close();
     }
@@ -436,10 +462,184 @@ describe("take api", () => {
     } finally {
       db.close();
     }
-    const file = await readFile(uploadedTakePath(root, "take-1"), "utf8");
+    const file = await readFile(uploadPathOf(root, "take-1"), "utf8");
     const holdsA = stored.length === 2 && stored[1]?.recordedSeconds === 3;
     expect(file).toBe(holdsA ? bytesA : bytesB);
     expect(stored.map((marker) => marker.recordedSeconds)).toEqual(holdsA ? [0, 3] : [0, 4]);
+  });
+
+  it("publishes only the latest upload when two normalizations overlap", async () => {
+    const root = await freshProject();
+    const pending: Array<{ outputPath: string; run: () => Promise<void> }> = [];
+    let jobCount = 0;
+    const api = createTakeApi({
+      registry: {
+        create: async (kind: JobKind) => jobRecord(`job-${++jobCount}`, kind),
+      } as unknown as JobRegistry,
+      now: NOW,
+      probe,
+      runNormalize: async (input) => {
+        const index = pending.length + 1;
+        pending.push({
+          outputPath: input.outputPath,
+          run: async () => {
+            await writeFile(input.outputPath, `normalized ${index}`);
+            await input.onOutput?.(input.outputPath);
+          },
+        });
+      },
+    });
+    const markersA = [
+      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 3 },
+    ];
+    const markersB = [
+      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 4 },
+    ];
+
+    const first = await api.upload({
+      root,
+      ...uploadBody("take-1", { script: "One.\nTwo.", markers: markersA }),
+      dataBase64: Buffer.from("bytes A").toString("base64"),
+    });
+    const second = await api.upload({
+      root,
+      ...uploadBody("take-1", { script: "One.\nTwo.", markers: markersB }),
+      dataBase64: Buffer.from("bytes B").toString("base64"),
+    });
+    expect([first.status, second.status]).toEqual([202, 202]);
+    expect(pending).toHaveLength(2);
+
+    await pending[0]!.run();
+    expect((await readTakes(nodeFileSystem, root)).takes).toEqual([]);
+    await expect(readFile(path.join(root, "takes", "take-1.mp4"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readdir(path.join(root, "assets", "sources"))).toEqual([]);
+    await expect(readFile(pending[0]!.outputPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+    await pending[1]!.run();
+    const takes = (await readTakes(nodeFileSystem, root)).takes;
+    expect(takes).toHaveLength(1);
+    expect(takes[0]?.id).toBe("take-1");
+    expect(await readFile(path.join(root, "takes", "take-1.mp4"), "utf8")).toBe("normalized 2");
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.markers("take-1").map((marker) => marker.recordedSeconds)).toEqual([0, 4]);
+      expect(db.take("take-1")?.draftError).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("leaves the earlier take and upload when a re-upload cannot commit", async () => {
+    const { api, root } = await setup({ runNormalize: async () => undefined });
+
+    const first = await api.upload({
+      root,
+      ...uploadBody("take-1", { script: "One.\nTwo." }),
+      dataBase64: Buffer.from("first bytes").toString("base64"),
+    });
+    expect(first.status).toBe(202);
+    const before = ProjectDb.open(root);
+    let beforeTake;
+    let beforeMarkers;
+    try {
+      beforeTake = before.take("take-1");
+      beforeMarkers = before.markers("take-1");
+    } finally {
+      before.close();
+    }
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("first bytes");
+
+    const raw = new DatabaseSync(path.join(root, "project.db"));
+    try {
+      raw.exec(
+        "CREATE TRIGGER fail_marker BEFORE INSERT ON take_markers BEGIN SELECT RAISE(ABORT, 'injected marker failure'); END;",
+      );
+    } finally {
+      raw.close();
+    }
+
+    const second = await api.upload({
+      root,
+      ...uploadBody("take-1", {
+        script: "One.\nTwo.",
+        markers: [
+          { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+          { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 3 },
+        ],
+      }),
+      dataBase64: Buffer.from("second bytes").toString("base64"),
+    });
+    expect(second.status).toBe(500);
+
+    const after = ProjectDb.open(root);
+    try {
+      expect(after.take("take-1")).toEqual(beforeTake);
+      expect(after.markers("take-1")).toEqual(beforeMarkers);
+    } finally {
+      after.close();
+    }
+    const files = await uploadFiles(root, "take-1");
+    expect(files).toHaveLength(1);
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("first bytes");
+  });
+
+  it("refuses a wrong attempt number and keeps the upload", async () => {
+    const { api, root } = await setup();
+
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1", {
+        script: "First beat.\nSecond beat.",
+        markers: [
+          { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+          { kind: "next", beatId: "b1", attempt: 2, recordedSeconds: 3 },
+        ],
+      }),
+      dataBase64: Buffer.from("wrong attempt").toString("base64"),
+    });
+
+    expect(response.status).toBe(422);
+    expect((response.body as { error?: string }).error).toMatch(/attempt 1/);
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("wrong attempt");
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.take("take-1")).toMatchObject({ draftError: expect.stringMatching(/attempt 1/) });
+      expect(db.markers("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a marker time that does not increase and keeps the upload", async () => {
+    const { api, root } = await setup();
+
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1", {
+        script: "First beat.\nSecond beat.",
+        markers: [
+          { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+          { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 3 },
+          { kind: "retry", beatId: "b1", attempt: 2, recordedSeconds: 3 },
+        ],
+      }),
+      dataBase64: Buffer.from("same time").toString("base64"),
+    });
+
+    expect(response.status).toBe(422);
+    expect((response.body as { error?: string }).error).toMatch(/increase/);
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("same time");
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.take("take-1")).toMatchObject({ draftError: expect.stringMatching(/increase/) });
+      expect(db.markers("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
   });
 
   it("keeps the upload when normalization fails", async () => {
@@ -453,7 +653,7 @@ describe("take api", () => {
 
     expect(response.status).toBe(202);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(await readFile(uploadedTakePath(root, "take-1"), "utf8")).toBe("kept bytes");
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("kept bytes");
     await expect(readFile(path.join(root, "takes", "take-1.mp4"))).rejects.toMatchObject({
       code: "ENOENT",
     });
@@ -474,7 +674,7 @@ describe("take api", () => {
     expect(response.status).toBe(422);
     const reason = (response.body as { error?: string }).error;
     expect(reason).toMatch(/attempt/);
-    expect(await readFile(uploadedTakePath(root, "take-1"), "utf8")).toBe("bad markers");
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("bad markers");
 
     const db = ProjectDb.open(root);
     try {
@@ -496,7 +696,7 @@ describe("take api", () => {
 
     expect(response.status).toBe(422);
     expect((response.body as { error?: string }).error).toMatch(/list/);
-    expect(await readFile(uploadedTakePath(root, "take-1"), "utf8")).toBe("bad markers");
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("bad markers");
   });
 
   it("rejects a body that is not valid base64", async () => {
@@ -510,9 +710,7 @@ describe("take api", () => {
       });
       expect(response.status).toBe(400);
     }
-    await expect(readFile(uploadedTakePath(root, "take-1"))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
+    expect(await uploadFiles(root, "take-1")).toEqual([]);
     expect((await readTakes(nodeFileSystem, root)).takes).toEqual([]);
   });
 
@@ -582,7 +780,7 @@ describe("take api", () => {
 
     expect(response.status).toBe(422);
     expect((response.body as { error?: string }).error).toMatch(/10,000|10000/);
-    expect(await readFile(uploadedTakePath(root, "take-1"), "utf8")).toBe("many markers");
+    expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("many markers");
     const db = ProjectDb.open(root);
     try {
       expect(db.take("take-1")).toMatchObject({ draftError: expect.any(String) });
@@ -656,9 +854,7 @@ describe("take api", () => {
     });
 
     expect(response.status).toBe(413);
-    await expect(readFile(uploadedTakePath(root, "take-big"))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
+    expect(await uploadFiles(root, "take-big")).toEqual([]);
   });
 
   it("writes the decoded recording to a temporary file before the rename", async () => {
@@ -684,8 +880,8 @@ describe("take api", () => {
     expect(response.status).toBe(202);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(seen?.equals(bytes)).toBe(true);
-    const leftovers = (await readdir(path.dirname(uploadedTakePath(root, "take-stream")))).filter(
-      (name) => name.endsWith(".part"),
+    const leftovers = (await readdir(path.join(root, "takes"))).filter((name) =>
+      name.endsWith(".part"),
     );
     expect(leftovers).toEqual([]);
   });

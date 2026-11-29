@@ -22,8 +22,10 @@ export type AttemptIntervalCheck =
   | { ok: true; unmarked: boolean; intervals: AttemptInterval[] }
   | { ok: false; reason: string };
 
-/** The time precision of the sequence, in seconds: one microsecond. */
-const MINIMUM_INTERVAL_SECONDS = 1 / SEQUENCE_MICROSECONDS;
+/** Rounds seconds to whole microseconds, as the sequence does. */
+function toMicroseconds(value: number): number {
+  return Math.round(value * SEQUENCE_MICROSECONDS);
+}
 
 function refuse(reason: string): { ok: false; reason: string } {
   return { ok: false, reason };
@@ -168,18 +170,24 @@ export function attemptIntervals(
     return { ok: true, unmarked: true, intervals: [] };
   }
 
+  const sourceUs = toMicroseconds(probedDuration);
   const intervals: AttemptInterval[] = [];
   for (let index = 0; index < mapped.length; index += 1) {
     const start = mapped[index]!.sourceSeconds;
     const next = mapped[index + 1];
     const end = next === undefined ? probedDuration : next.sourceSeconds;
-    if (!Number.isFinite(start) || start < 0 || start >= probedDuration) {
+    if (!Number.isFinite(start)) {
       return refuse("A mapped marker lies outside the source.");
     }
-    if (end > probedDuration) {
+    const startUs = toMicroseconds(start);
+    const endUs = toMicroseconds(end);
+    if (startUs < 0 || startUs >= sourceUs) {
+      return refuse("A mapped marker lies outside the source.");
+    }
+    if (endUs > sourceUs) {
       return refuse("A mapped marker lies past the source end.");
     }
-    if (end - start < MINIMUM_INTERVAL_SECONDS) {
+    if (endUs - startUs < 1) {
       return refuse("A mapped attempt is shorter than one microsecond.");
     }
     intervals.push({ start, end });

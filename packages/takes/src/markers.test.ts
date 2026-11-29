@@ -234,10 +234,10 @@ describe("attemptIntervals", () => {
     });
   });
 
-  it("refuses an interval below one microsecond", () => {
+  it("refuses endpoints that round to the same microsecond", () => {
     const mapped = [
       { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5 },
-      { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5.0000009 },
+      { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5.0000004 },
     ];
     const result = attemptIntervals(mapped, 10);
     expect(result.ok).toBe(false);
@@ -245,7 +245,19 @@ describe("attemptIntervals", () => {
     expect(result.reason).toMatch(/microsecond/);
   });
 
-  it("accepts the smallest representable interval of one microsecond", () => {
+  it("accepts endpoints that round to the next microsecond", () => {
+    const mapped = [
+      { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5.0000004 },
+      { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5.0000006 },
+    ];
+    const result = attemptIntervals(mapped, 10);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.intervals[0]?.start).toBeCloseTo(5.0000004, 9);
+    expect(result.intervals[0]?.end).toBeCloseTo(5.0000006, 9);
+  });
+
+  it("accepts a whole microsecond interval", () => {
     const mapped = [
       { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5 },
       { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5.000001 },
