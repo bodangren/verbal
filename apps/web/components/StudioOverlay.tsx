@@ -24,6 +24,10 @@ export type StudioCapture = {
   state: StudioTakeState;
   countdown: number | null;
   elapsedSeconds: number;
+  markers: readonly { kind: "start" | "next" | "retry"; beatId: string; attempt: number; recordedSeconds: number }[];
+  markerAnnouncement: string;
+  onNextBeat: () => void;
+  onRetryBeat: () => void;
   cameraAvailable: boolean;
   previewing: boolean;
   cameras: readonly StudioDevice[];
@@ -130,6 +134,7 @@ export function StudioOverlay({
   onLanguageSave,
 }: StudioOverlayProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const stopButtonRef = useRef<HTMLButtonElement>(null);
   const [scriptOpen, setScriptOpen] = useState(() => script.trim() === "");
 
   useEffect(() => {
@@ -140,11 +145,29 @@ export function StudioOverlay({
     function handleKey(event: KeyboardEvent) {
       if (event.key === "Escape") {
         onClose();
+        return;
+      }
+      const target = event.target;
+      const editable = target instanceof HTMLElement && (
+        target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)
+      );
+      if (
+        capture.state !== "recording" || event.repeat || event.ctrlKey || event.altKey ||
+        event.metaKey || editable
+      ) return;
+      if (event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        capture.onNextBeat();
+        stopButtonRef.current?.focus();
+      } else if (event.key.toLowerCase() === "r") {
+        event.preventDefault();
+        capture.onRetryBeat();
+        stopButtonRef.current?.focus();
       }
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [onClose]);
+  }, [onClose, capture]);
 
   const busy = capture.state === "countdown" || capture.state === "uploading";
 
@@ -237,6 +260,7 @@ export function StudioOverlay({
 
       <div className="studio-overlay__transport">
         <button
+          ref={stopButtonRef}
           type="button"
           className="button button--primary"
           onClick={capture.state === "recording" ? capture.onStop : capture.onStart}
@@ -248,6 +272,19 @@ export function StudioOverlay({
               ? "Saving…"
               : "Record"}
         </button>
+        {capture.state === "recording" && (
+          <>
+            <button type="button" className="button button--ghost" onClick={() => {
+              capture.onNextBeat();
+              stopButtonRef.current?.focus();
+            }}>Next beat <kbd>N</kbd></button>
+            <button type="button" className="button button--ghost" onClick={() => {
+              capture.onRetryBeat();
+              stopButtonRef.current?.focus();
+            }}>Retry beat <kbd>R</kbd></button>
+          </>
+        )}
+        <span className="sr-only" role="status" aria-live="polite">{capture.markerAnnouncement}</span>
         <span className="muted">{formatElapsed(capture.elapsedSeconds)}</span>
         {capture.state === "recording" && <span className="muted">Recording</span>}
         {capture.state === "uploading" && <span className="muted">Saving take…</span>}

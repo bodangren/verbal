@@ -14,6 +14,10 @@ function capture(overrides: Partial<StudioCapture> = {}): StudioCapture {
     state: "idle",
     countdown: null,
     elapsedSeconds: 0,
+    markers: [],
+    markerAnnouncement: "",
+    onNextBeat: vi.fn(),
+    onRetryBeat: vi.fn(),
     cameraAvailable: true,
     previewing: true,
     cameras: [{ deviceId: "cam-1", label: "Face Camera" }],
@@ -128,6 +132,8 @@ describe("StudioOverlay", () => {
 
   it("records and stops", () => {
     const idle = setup();
+    expect(screen.queryByRole("button", { name: /Next beat/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Retry beat/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Record" }));
     expect(idle.capture.onStart).toHaveBeenCalledTimes(1);
 
@@ -138,10 +144,27 @@ describe("StudioOverlay", () => {
     expect(screen.getByText("0:05")).toBeTruthy();
   });
 
+  it("offers Next and Retry only while recording and routes allowed keys", () => {
+    const props = setup({ capture: capture({ state: "recording" }) });
+    fireEvent.keyDown(window, { key: "N" });
+    fireEvent.keyDown(window, { key: "r" });
+    fireEvent.keyDown(window, { key: "n", repeat: true });
+    fireEvent.keyDown(window, { key: "r", ctrlKey: true });
+    expect(props.capture.onNextBeat).toHaveBeenCalledTimes(1);
+    expect(props.capture.onRetryBeat).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Stop" }));
+    expect(screen.getByRole("button", { name: /Next beat/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Retry beat/ })).toBeTruthy();
+    expect(screen.getByText("", { selector: '[aria-live="polite"]' })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Script" }), { key: "n" });
+    expect(props.capture.onNextBeat).toHaveBeenCalledTimes(1);
+  });
+
   it("shows the countdown and disables Record while busy", () => {
     setup({ capture: capture({ state: "countdown", countdown: 2 }) });
 
-    expect(screen.getByRole("status").textContent).toBe("2");
+    expect(screen.getByText("2").getAttribute("aria-live")).toBe("assertive");
     const button = screen.getByRole("button", { name: "Record" }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
   });

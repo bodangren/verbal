@@ -86,8 +86,43 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
+
+function installRecorderEnvironment() {
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: vi.fn(async () => ({ getTracks: () => [] } as unknown as MediaStream)),
+      enumerateDevices: vi.fn(async () => []),
+    },
+  });
+  class FakeMediaRecorder {
+    static isTypeSupported(): boolean { return true; }
+    state = "inactive";
+    ondataavailable: ((event: { data: Blob }) => void) | null = null;
+    onstop: (() => void) | null = null;
+    start(): void { this.state = "recording"; }
+    stop(): void {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob(["take"]) });
+      this.onstop?.();
+    }
+  }
+  vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+}
+
+async function beginRecording(result: { current: StudioController }) {
+  if (!vi.isFakeTimers()) vi.useFakeTimers();
+  installRecorderEnvironment();
+  act(() => result.current.capture.onStart());
+  await act(async () => {
+    for (let index = 0; index < 6; index += 1) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(3000);
+  });
+  expect(result.current.capture.state).toBe("recording");
+}
 
 describe("useStudio", () => {
   it("loads the take list when the project root changes", async () => {
@@ -218,6 +253,172 @@ describe("useStudio", () => {
     expect(deps.setMessage).toHaveBeenCalledWith("Take saved");
     expect(deps.setJob).toHaveBeenCalled();
     expect(result.current.capture.state).toBe("idle");
+  });
+
+  it("records start, next, and retry markers while recording", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [] } as unknown as MediaStream)),
+        enumerateDevices: vi.fn(async () => []),
+      },
+    });
+    class FakeMediaRecorder {
+      static isTypeSupported(): boolean { return true; }
+      state = "inactive";
+      ondataavailable: ((event: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      start(): void { this.state = "recording"; }
+      stop(): void { this.state = "inactive"; this.onstop?.(); }
+    }
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    const { result } = renderHook(() =>
+      useStudio(makeDeps({ script: "First.\nSecond." })),
+    );
+    act(() => result.current.capture.onStart());
+    await act(async () => {
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(3000);
+      await Promise.resolve();
+    });
+    expect(result.current.markers).toEqual([
+      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+    ]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    act(() => {
+      result.current.capture.onNextBeat();
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    act(() => result.current.capture.onRetryBeat());
+    expect(result.current.markers).toEqual([
+      { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+      { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: expect.any(Number) },
+      { kind: "retry", beatId: "b1", attempt: 2, recordedSeconds: expect.any(Number) },
+    ]);
+    expect(result.current.markers[2]!.recordedSeconds).toBeGreaterThanOrEqual(0.25);
+    expect(result.current.prompter.offsetWords).toBe(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(result.current.prompter.offsetWords).toBeGreaterThanOrEqual(1);
+    const count = result.current.markers.length;
+    act(() => result.current.capture.onRetryBeat());
+    expect(result.current.markers).toHaveLength(count);
+    act(() => result.current.capture.onNextBeat());
+    expect(result.current.markers).toHaveLength(count);
+  });
+
+  it("keeps a null project language for the upload task to resolve", async () => {
+    const { result } = renderHook(() =>
+      useStudio(makeDeps({ language: null, script: "Fixed take text." })),
+    );
+    await beginRecording(result);
+    expect(result.current.takeScript).toBe("Fixed take text.");
+    expect(result.current.takeLanguage).toBeNull();
+  });
+
+  it("keeps a Retry jump when the running prompter clock ticks", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { result } = renderHook(() =>
+      useStudio(makeDeps({ script: "One two three four.\nFive six." })),
+    );
+    await beginRecording(result);
+    now = 3000;
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(result.current.prompter.offsetWords).toBeGreaterThan(4);
+    act(() => result.current.capture.onRetryBeat());
+    expect(result.current.prompter.offsetWords).toBe(0);
+    now += 100;
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(result.current.prompter.offsetWords).toBeCloseTo(0.25);
+  });
+
+  it("accepts rapid Retry presses only after 0.25 seconds", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { result } = renderHook(() => useStudio(makeDeps()));
+    await beginRecording(result);
+    now = 100;
+    act(() => result.current.capture.onRetryBeat());
+    now = 200;
+    act(() => result.current.capture.onRetryBeat());
+    now = 300;
+    act(() => result.current.capture.onRetryBeat());
+    expect(result.current.markers).toHaveLength(2);
+    now = 550;
+    act(() => result.current.capture.onRetryBeat());
+    expect(result.current.markers).toHaveLength(3);
+  });
+
+  it("does not add markers during countdown, upload, or after Stop", async () => {
+    vi.useFakeTimers();
+    installRecorderEnvironment();
+    vi.stubGlobal("FileReader", class {
+      result = "data:video/webm;base64,dGFrZQ==";
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(): void { this.onload?.(); }
+    });
+    api.uploadTake.mockResolvedValue(doneJob("job-1"));
+    api.listTakes.mockResolvedValue({ takes: [takeFixture] });
+    api.getProject.mockResolvedValue(projectFixture);
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { result } = renderHook(() => useStudio(makeDeps()));
+    act(() => result.current.capture.onStart());
+    await act(async () => {
+      for (let index = 0; index < 6; index += 1) await Promise.resolve();
+    });
+    expect(result.current.capture.state).toBe("countdown");
+    const noMarkers = result.current.markers;
+    act(() => result.current.capture.onNextBeat());
+    expect(result.current.markers).toBe(noMarkers);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(result.current.capture.state).toBe("recording");
+    now = 300;
+    act(() => result.current.capture.onRetryBeat());
+    const recordedMarkers = result.current.markers;
+    act(() => result.current.capture.onStop());
+    expect(result.current.capture.state).toBe("uploading");
+    act(() => result.current.capture.onRetryBeat());
+    expect(result.current.markers).toBe(recordedMarkers);
+    await act(async () => {
+      for (let index = 0; index < 12; index += 1) await Promise.resolve();
+    });
+    expect(result.current.capture.state).toBe("idle");
+    act(() => result.current.capture.onNextBeat());
+    expect(result.current.markers).toBe(recordedMarkers);
+  });
+
+  it("ignores Next on the final beat and announces Last beat.", async () => {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const deps = makeDeps({ script: "One beat." });
+    const { result } = renderHook(() => useStudio(deps));
+    await beginRecording(result);
+    now = 250;
+    act(() => result.current.capture.onNextBeat());
+    expect(result.current.markers).toHaveLength(1);
+    expect(deps.setMessage).toHaveBeenCalledWith("Last beat.");
+  });
+
+  it("keeps a playing prompter at the Reread beat after the next tick", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { result } = renderHook(() =>
+      useStudio(makeDeps({ script: "One two three four.\nFive six." })),
+    );
+    act(() => result.current.onTogglePlay());
+    now = 4000;
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(result.current.prompter.offsetWords).toBeGreaterThan(4);
+    act(() => result.current.onReread("b1"));
+    expect(result.current.prompter.offsetWords).toBe(4);
+    now = 4100;
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(result.current.prompter.offsetWords).toBeCloseTo(4.25);
   });
 
   async function openReview(result: { current: StudioController }) {

@@ -33,6 +33,13 @@ import {
 } from "../lib/api-client";
 
 export type PaneId = "browser" | "ingest" | "edit" | "deliver";
+export const MIN_ATTEMPT_SECONDS = 0.25;
+export type StudioMarker = {
+  kind: "start" | "next" | "retry";
+  beatId: string;
+  attempt: number;
+  recordedSeconds: number;
+};
 
 /** The page-level values and callbacks the Studio reads and mutates. */
 export type StudioDeps = {
@@ -67,6 +74,9 @@ export type StudioDeps = {
 export type StudioController = {
   videoRef: RefObject<HTMLVideoElement | null>;
   capture: StudioCapture;
+  markers: readonly StudioMarker[];
+  takeScript: string | null;
+  takeLanguage: ProjectLanguage | null;
   review: { takeId: string; alignment: TakeAlignment } | null;
   reviewing: boolean;
   reviewLlm: TakeReviewLlm;
@@ -134,6 +144,7 @@ export function useStudio(deps: StudioDeps): StudioController {
     pollJob,
     guard,
   } = deps;
+  const scriptBeats = splitBeats(script);
 
   // Prompter.
   const [prompterOffset, setPrompterOffset] = useState(0);
@@ -147,6 +158,15 @@ export function useStudio(deps: StudioDeps): StudioController {
   const [takeState, setTakeState] = useState<StudioTakeState>("idle");
   const [countdown, setCountdown] = useState<number | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [markers, setMarkers] = useState<StudioMarker[]>([]);
+  const [takeScript, setTakeScript] = useState<string | null>(null);
+  const [takeLanguage, setTakeLanguage] = useState<ProjectLanguage | null>(null);
+  const [lastMarkerAnnouncement, setLastMarkerAnnouncement] = useState("");
+  const markersRef = useRef<StudioMarker[]>([]);
+  const markerBeatRef = useRef(0);
+  const markerAttemptRef = useRef(1);
+  const takeBeatsRef = useRef(scriptBeats);
+  const clockBaseRef = useRef({ words: 0, at: 0 });
   const [takes, setTakes] = useState<StudioTake[]>([]);
   const [cameras, setCameras] = useState<StudioDevice[]>([]);
   const [microphones, setMicrophones] = useState<StudioDevice[]>([]);
@@ -180,8 +200,6 @@ export function useStudio(deps: StudioDeps): StudioController {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
-  const scriptBeats = splitBeats(script);
-
   // A steady clock advances the prompter. The offset at the start of a run is
   // captured so a tick never resets the elapsed time.
   useEffect(() => {
@@ -189,10 +207,11 @@ export function useStudio(deps: StudioDeps): StudioController {
       return;
     }
 
-    const start = { words: prompterOffset, at: performance.now() };
+    clockBaseRef.current = { words: prompterOffset, at: performance.now() };
     const handle = setInterval(() => {
-      const elapsed = (performance.now() - start.at) / 1000;
-      setPrompterOffset(advanceWords(start.words, prompterWpm, elapsed));
+      const base = clockBaseRef.current;
+      const elapsed = (performance.now() - base.at) / 1000;
+      setPrompterOffset(advanceWords(base.words, prompterWpm, elapsed));
     }, 100);
 
     return () => clearInterval(handle);
@@ -380,10 +399,50 @@ export function useStudio(deps: StudioDeps): StudioController {
       );
       recorderRef.current = recorder;
       takeStartRef.current = performance.now();
+      setTakeScript(script);
+      setTakeLanguage(deps.language ?? null);
+      takeBeatsRef.current = splitBeats(script);
+      const firstBeat = takeBeatsRef.current[0];
+      const initial = firstBeat === undefined
+        ? []
+        : [{ kind: "start" as const, beatId: firstBeat.id, attempt: 1, recordedSeconds: 0 }];
+      markersRef.current = initial;
+      setMarkers(initial);
+      markerBeatRef.current = 0;
+      markerAttemptRef.current = 1;
+      setLastMarkerAnnouncement("");
       setElapsedSeconds(0);
       setTakeState("recording");
       setPrompterPlaying(true);
     });
+  }
+
+  function addMarker(kind: "next" | "retry") {
+    if (takeState !== "recording" || takeStartRef.current === null) return;
+    const beatIndex = kind === "next" ? markerBeatRef.current + 1 : markerBeatRef.current;
+    const beat = takeBeatsRef.current[beatIndex];
+    if (beat === undefined) {
+      if (kind === "next") setMessage("Last beat.");
+      return;
+    }
+    const recordedSeconds = (performance.now() - takeStartRef.current) / 1000;
+    const previous = markersRef.current.at(-1);
+    if (previous !== undefined && recordedSeconds - previous.recordedSeconds < MIN_ATTEMPT_SECONDS) return;
+    const attempt = kind === "next" ? 1 : markerAttemptRef.current + 1;
+    const marker = { kind, beatId: beat.id, attempt, recordedSeconds };
+    const nextMarkers = [...markersRef.current, marker];
+    markersRef.current = nextMarkers;
+    markerBeatRef.current = beatIndex;
+    markerAttemptRef.current = attempt;
+    setMarkers(nextMarkers);
+    const offset = takeBeatsRef.current.slice(0, beatIndex).reduce((sum, item) => sum + item.wordCount, 0);
+    resetPrompterClock(offset);
+    setLastMarkerAnnouncement(`Beat ${beatIndex + 1}, attempt ${attempt}.`);
+  }
+
+  function resetPrompterClock(offset: number) {
+    setPrompterOffset(offset);
+    clockBaseRef.current = { words: offset, at: performance.now() };
   }
 
   function stopTake() {
@@ -457,7 +516,7 @@ export function useStudio(deps: StudioDeps): StudioController {
     const offset = scriptBeats
       .slice(0, Math.max(0, beatIndex))
       .reduce((sum, beat) => sum + beat.wordCount, 0);
-    setPrompterOffset(offset);
+    resetPrompterClock(offset);
     setPrompterPlaying(true);
     setRereadTarget(beatId);
     setMessage(`Reread from ${beatId}`);
@@ -622,6 +681,10 @@ export function useStudio(deps: StudioDeps): StudioController {
     state: takeState,
     countdown,
     elapsedSeconds,
+    markers,
+    markerAnnouncement: lastMarkerAnnouncement,
+    onNextBeat: () => addMarker("next"),
+    onRetryBeat: () => addMarker("retry"),
     cameraAvailable,
     previewing,
     cameras,
@@ -671,6 +734,9 @@ export function useStudio(deps: StudioDeps): StudioController {
   return {
     videoRef,
     capture,
+    markers,
+    takeScript,
+    takeLanguage,
     review,
     reviewing,
     reviewLlm,
