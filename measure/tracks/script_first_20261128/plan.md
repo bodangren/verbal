@@ -105,11 +105,12 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
 ## Phase S3: Retry a beat while recording
 _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
 
-- [~] Task: Next and Retry markers in the Studio
+- [x] Task: Next and Retry markers in the Studio `722e74b`
+    Evidence: codex luna; start/next/retry markers on `performance.now()` from recorder start, 0.25 s minimum, "Last beat.", transport buttons and `N`/`R`, focus back on Stop, live region; clock base in a ref reset with each jump (Red: base reset removed → 7.75 instead of 0.25); Reread reset too (pre-existing bug, Red 10.25 instead of 4.25); take language kept as the project language (null stays null); 389 tests, tsc and eslint exit 0, e2e PASS.
     - [ ] Files: `apps/web/hooks/use-studio.ts`, `apps/web/hooks/use-studio.test.tsx`, `apps/web/components/StudioOverlay.tsx`, `apps/web/components/StudioHost.tsx`, `apps/web/components/Teleprompter.tsx`, `apps/web/components/teleprompter.test.tsx`, `apps/web/lib/capture-recorder.ts` and its test (only if media timing changes).
     - [ ] Buttons and keys `N` and `R`; marker list and prompter clock change together; ignore repeat, modified keys, editable targets, zero-length duplicates, countdown, upload and Stop; the live region; focus stays on Stop.
     - [ ] Tests: rapid Retry presses, presses during the countdown, a jump while the clock runs, Stop focus.
-- [ ] Task: Store the take, its script snapshot and its markers
+- [~] Task: Store the take, its script snapshot and its markers
     - [ ] Files: `apps/web/server/take-api.ts`, `apps/web/server/take-api.test.ts`, `apps/web/server/take-store.ts`, `apps/web/server/take-store.test.ts`, `apps/web/pages/api/takes.ts`, `apps/web/server/takes-route-config.test.ts`, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
     - [ ] Validation of original times against the recorded duration, then the D2 map, then validation of mapped intervals against the source. Tests: reported and probed durations differ; unknown beat ID; wrong attempt number; markers at Stop.
 - [ ] Task: Measure - User Manual Verification 'Phase S3: Retry a beat while recording' (Protocol in workflow.md)
