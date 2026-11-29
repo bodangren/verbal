@@ -114,8 +114,9 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
     Evidence: deepseek flash; pure `packages/takes/src/markers.ts` (validation before mapping, linear map, attempt intervals, 1 ms precision; 22 tests); upload carries markers, script, language, recorded seconds; server stores the take and markers in `project.db` (legacy `takes.json` kept until S6); NULL language stores `VERBAL_ASR_LANGUAGE` (`th`/`en`) or `auto`; invalid markers keep the upload, store the reason, answer 422; 985 tests, tsc and eslint exit 0. S4 note: keep the `.upload` file after a failed normalize.
     - [ ] Files: `apps/web/server/take-api.ts`, `apps/web/server/take-api.test.ts`, `apps/web/server/take-store.ts`, `apps/web/server/take-store.test.ts`, `apps/web/pages/api/takes.ts`, `apps/web/server/takes-route-config.test.ts`, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
     - [ ] Validation of original times against the recorded duration, then the D2 map, then validation of mapped intervals against the source. Tests: reported and probed durations differ; unknown beat ID; wrong attempt number; markers at Stop.
-- [~] Task: Measure - User Manual Verification 'Phase S3: Retry a beat while recording' (Protocol in workflow.md)
-    - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (markers module, server); Opus acceptance (Studio).
+- [x] Task: Measure - User Manual Verification 'Phase S3: Retry a beat while recording' (Protocol in workflow.md)
+    Evidence: Opus accepted (round 2), Sol accepted (round 4); gate below; report in the git note of the checkpoint; manual steps offered to Daniel (no gate waits on them).
+    - [x] Gate: `npm run check`, `npm run e2e`; Sol acceptance (markers module, server); Opus acceptance (Studio).
     - [x] Sol round 1: REJECT (A01 mapping not connected, A02 unmarked takes, A03 atomicity, A04 upload deleted, A05 malformed markers lose the upload, A06 Stop clock; A07–A09 Minor). Spec: D2 Stop clock and precision, D5 unmarked takes, upload retention. Fixes: deepseek flash (server, module); A06 with the Opus findings.
     - [x] Opus round 1: ACCEPT WITH FIXES (U01 Thai keyboard codes, U02 key press steals focus, U03 transport at 360 px; U04–U11 Minor). Decisions: Home does nothing while recording; Next and Retry resume the prompter like Reread. Fixes with Sol A06: codex luna.
     - [x] Sol fixes A01–A05, A07–A09 (deepseek flash) `d691cf1`: mapped-marker check after normalization, `isUnmarked`, `recordTakeUpload` in one transaction with the file written under the lock, upload kept, malformed markers through the refusal path, microsecond precision, one `takeLanguage` policy, limits and base64 check. Evidence: 1,249 tests, tsc and eslint exit 0.
@@ -124,7 +125,8 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
     - [x] Sol round 2: REJECT (A03 partial, B01 Major: normalization keeps no upload identity; A07 partial and two test gaps Minor). Fix: one immutable upload identity per upload (deepseek flash).
     - [x] Sol B01/A03 and Minor fixes (deepseek flash) `80ddabb`: `takes/<takeId>.<uploadId>.upload`, commit or delete the new file, the earlier upload removed only after the commit, normalization publishes only when its upload is current; integer microsecond endpoints; mapped-times and refusal tests. Evidence: 1,312 tests, tsc and eslint exit 0.
     - [x] Sol round 3: REJECT (A03, A07 resolved; B01 partial; C01 Major: final rename outside the lock; three Minor). Fixes (deepseek flash) `bf29861`: rename inside the identity-checked lock (race test Red 'normalized 1' vs 'normalized 2'), database open inside the cleanup, `isTakeUploadPath` before deleting, superseded runs report no output path. Evidence: 1,319 tests, tsc and eslint exit 0.
-    - [~] Gate and Sol round 4.
+    - [x] Sol round 4: ACCEPT (B01, C01 and the Minor points resolved).
+    - [x] Gate: `npm run check` 2,334 passed, 3 skipped; `npm run e2e` PASS.
 
 ## Phase S4: A draft cut appears after Stop
 _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
