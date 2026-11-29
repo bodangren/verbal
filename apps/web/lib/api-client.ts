@@ -177,15 +177,79 @@ export function freezeMaster(root: string): Promise<{
   }>("/api/cleanup/freeze", { root });
 }
 
-export function getStoryboard(root: string): Promise<StoryboardDocument> {
-  return request<StoryboardDocument>(`/api/storyboard?root=${encodeURIComponent(root)}`);
+export type StoryboardSnapshot = {
+  document: StoryboardDocument;
+  version: string;
+};
+
+export class StoryboardConflictError extends Error {
+  readonly current: StoryboardSnapshot;
+
+  constructor(current: StoryboardSnapshot) {
+    super("The storyboard changed since it was loaded.");
+    this.name = "StoryboardConflictError";
+    this.current = current;
+  }
 }
 
-export function saveStoryboard(
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const STORYBOARD_VERSION_PATTERN = /^[0-9a-f]{64}$/;
+
+function storyboardSnapshot(data: unknown): StoryboardSnapshot {
+  const record = bodyRecord(data);
+  if (
+    isRecord(record.document) &&
+    typeof record.version === "string" &&
+    STORYBOARD_VERSION_PATTERN.test(record.version)
+  ) {
+    return {
+      document: record.document as unknown as StoryboardDocument,
+      version: record.version,
+    };
+  }
+
+  throw new Error("The storyboard response is missing its document or version.");
+}
+
+export function getStoryboard(root: string): Promise<StoryboardSnapshot> {
+  return request<unknown>(`/api/storyboard?root=${encodeURIComponent(root)}`).then(
+    storyboardSnapshot,
+  );
+}
+
+export async function saveStoryboard(
   root: string,
   document: StoryboardDocument,
-): Promise<StoryboardDocument> {
-  return putJson<StoryboardDocument>("/api/storyboard", { root, document });
+  expectedVersion: string,
+): Promise<StoryboardSnapshot> {
+  const response = await fetch("/api/storyboard", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ root, document, expectedVersion }),
+  });
+  const data: unknown = await response.json().catch(() => ({}));
+  const record = bodyRecord(data);
+
+  if (
+    response.status === 409 &&
+    isRecord(record.document) &&
+    typeof record.version === "string" &&
+    STORYBOARD_VERSION_PATTERN.test(record.version)
+  ) {
+    throw new StoryboardConflictError({
+      document: record.document as unknown as StoryboardDocument,
+      version: record.version,
+    });
+  }
+  if (!response.ok) {
+    const message = typeof record.error === "string" ? record.error : `HTTP ${response.status}`;
+    throw new Error(message);
+  }
+
+  return storyboardSnapshot(data);
 }
 
 export function previewStoryboard(body: {

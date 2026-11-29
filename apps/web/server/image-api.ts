@@ -5,6 +5,7 @@ import type { AssetStore } from "@verbal/compose";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { requireCurrentProject } from "./project-guard";
+import { withProjectLock } from "./project-lock";
 import { readStoryboard } from "./storyboard-api";
 import { asRecord, requireAbsolutePath } from "./validation";
 
@@ -77,23 +78,29 @@ export async function generateSceneImage(
       createdAt: deps.now().toISOString(),
     });
 
-    const scenes = storyboard.scenes.map((entry, position) =>
-      position === index ? { ...entry, assetId: record.id } : entry,
-    );
-    const document: StoryboardDocument = { ...storyboard, scenes };
-
-    await writeFileAtomic(
-      deps.fs,
-      projectPaths(root).storyboard,
-      serializeStoryboard(document),
-    );
+    // Commit against the document on disk, so a save that landed while the
+    // image generated is kept. The short read and write share the project lock.
+    const saved = await withProjectLock(root, async () => {
+      const current = await readStoryboard(deps.fs, root);
+      if (!current.scenes.some((entry) => entry.id === sceneId)) {
+        return current;
+      }
+      const next: StoryboardDocument = {
+        ...current,
+        scenes: current.scenes.map((entry) =>
+          entry.id === sceneId ? { ...entry, assetId: record.id } : entry,
+        ),
+      };
+      await writeFileAtomic(deps.fs, projectPaths(root).storyboard, serializeStoryboard(next));
+      return next;
+    });
 
     return {
       status: 200,
       body: {
         assetId: record.id,
         cost: deps.provider.estimateCost(request),
-        document,
+        document: saved,
       },
     };
   } catch (error) {

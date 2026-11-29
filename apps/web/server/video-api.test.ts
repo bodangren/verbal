@@ -119,6 +119,58 @@ describe("generateSceneVideo", () => {
     expect(saved.scenes[0]?.assetId).toBe(assetId);
   });
 
+  it("keeps a storyboard save that lands while the clip generates", async () => {
+    const { fs, root, registry, assets, provider } = await setup();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const record = {
+      id: "a".repeat(64),
+      mediaType: "video/mp4",
+      source: "generated" as const,
+      prompt: "a clip",
+      model: "fake-video",
+      createdAt: now().toISOString(),
+    };
+    const runJob = vi.fn(async () => {
+      await gate;
+      return record;
+    });
+
+    const response = await generateSceneVideo(
+      { fs, registry, assets, provider, now, runJob },
+      { root, sceneId: "v1", prompt: "a clip", durationSeconds: 4 },
+    );
+    expect(response.status).toBe(202);
+    await vi.waitFor(() => expect(runJob).toHaveBeenCalled());
+
+    await fs.writeFileDurable(
+      projectPaths(root).storyboard,
+      JSON.stringify({
+        schemaVersion: 1,
+        scenes: [
+          ...STORYBOARD.scenes,
+          {
+            id: "s2",
+            anchor: { startWordId: "w2", endWordId: "w2" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      }),
+    );
+    release();
+
+    await vi.waitFor(() => {
+      const saved = JSON.parse(fs.files.get(projectPaths(root).storyboard) ?? "{}") as {
+        scenes: { id: string; assetId?: string }[];
+      };
+      expect(saved.scenes.map((scene) => scene.id)).toEqual(["v1", "s2"]);
+      expect(saved.scenes[0]?.assetId).toBe(record.id);
+    });
+  });
+
   it("rejects an unknown scene", async () => {
     const { fs, root, registry, assets, provider } = await setup();
 

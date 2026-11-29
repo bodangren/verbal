@@ -151,8 +151,13 @@ async function prepareFixture() {
   await api("PUT", "/api/transcript", { root: tourRoot, document: transcript });
 
   if (SCENARIO === "export") {
+    const emptyStoryboard = await api(
+      "GET",
+      `/api/storyboard?root=${encodeURIComponent(tourRoot)}`,
+    );
     await api("PUT", "/api/storyboard", {
       root: tourRoot,
+      expectedVersion: emptyStoryboard.version,
       document: {
         schemaVersion: 1,
         scenes: transcript.segments.map((segment, index) => ({

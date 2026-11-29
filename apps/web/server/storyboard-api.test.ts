@@ -18,6 +18,7 @@ import { JobRegistry, createMemoryJobStore, type FileSystem } from "@verbal/core
 import { LINKED_SOURCE_CHANGED_MESSAGE, ProjectDb } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
 import type { SlideManifest, SlideRenderer } from "@verbal/compose";
+import { serializeStoryboard, type StoryboardDocument } from "@verbal/storyboard";
 import { ExportError, type MediaInfo } from "@verbal/media";
 import { createStoryboardApi, startStoryboardExport } from "./storyboard-api";
 import {
@@ -52,7 +53,7 @@ const BRAND = {
   loudnessLufs: -16,
 };
 
-const STORYBOARD = {
+const STORYBOARD: StoryboardDocument = {
   schemaVersion: 1,
   scenes: [
     {
@@ -62,6 +63,18 @@ const STORYBOARD = {
       layer: "speaker-inset",
       template: "title",
       props: { title: "Hello" },
+    },
+  ],
+};
+
+const OTHER_STORYBOARD: StoryboardDocument = {
+  schemaVersion: 1,
+  scenes: [
+    {
+      id: "s1",
+      anchor: { startWordId: "w0", endWordId: "w0" },
+      visual: "talk",
+      layer: "full-frame",
     },
   ],
 };
@@ -135,6 +148,21 @@ function out(root: string, name: string): string {
 
 function saveStoryboard(root: string, document: unknown): Promise<void> {
   return writeFile(path.join(root, "storyboard.json"), JSON.stringify(document));
+}
+
+type StoryboardApi = ReturnType<typeof createStoryboardApi>;
+
+/** Saves through the API with the version the server currently holds. */
+async function saveVersioned(
+  api: StoryboardApi,
+  root: string,
+  document: unknown,
+  expectedVersion?: string,
+) {
+  const version =
+    expectedVersion ??
+    ((await api.load({ root })).body as { version: string }).version;
+  return api.save({ root, document, expectedVersion: version });
 }
 
 function editProject(project: TestProject, op: Operation): void {
@@ -228,29 +256,117 @@ function concatWritingRun(fs: DiskFs) {
 }
 
 describe("storyboard document API", () => {
-  it("loads an empty storyboard when none exists", async () => {
+  it("loads an empty storyboard and its version when none exists", async () => {
     const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
 
     const response = await api.load({ root: root });
 
     expect(response.status).toBe(200);
-    expect(response.body).toEqual({ schemaVersion: 1, scenes: [] });
+    expect(response.body).toEqual({
+      document: { schemaVersion: 1, scenes: [] },
+      version: createHash("sha256")
+        .update(serializeStoryboard({ schemaVersion: 1, scenes: [] }))
+        .digest("hex"),
+    });
   });
 
-  it("saves and reloads a storyboard", async () => {
+  it("saves and reloads a storyboard with a stable version", async () => {
+    const { fs, root } = seeded();
+    const api = createStoryboardApi({ fs });
+    const emptyVersion = (
+      (await api.load({ root })).body as { version: string }
+    ).version;
+
+    const saved = await api.save({
+      root,
+      document: STORYBOARD,
+      expectedVersion: emptyVersion,
+    });
+
+    expect(saved.status).toBe(200);
+    const version = (saved.body as { version: string }).version;
+    expect(version).toMatch(/^[0-9a-f]{64}$/);
+    expect(version).not.toBe(emptyVersion);
+    expect(saved.body).toMatchObject({ document: STORYBOARD, version });
+    expect(await api.load({ root })).toMatchObject({
+      status: 200,
+      body: { document: STORYBOARD, version },
+    });
+    const raw = await readFile(path.join(root, "storyboard.json"), "utf8");
+    expect(raw).toBe(serializeStoryboard(STORYBOARD));
+  });
+
+  it("answers 409 for a stale expectedVersion and writes nothing", async () => {
+    const { fs, root } = seeded();
+    const api = createStoryboardApi({ fs });
+    const emptyVersion = (
+      (await api.load({ root })).body as { version: string }
+    ).version;
+    const first = await api.save({
+      root,
+      document: STORYBOARD,
+      expectedVersion: emptyVersion,
+    });
+    const currentVersion = (first.body as { version: string }).version;
+
+    const stale = await api.save({
+      root,
+      document: OTHER_STORYBOARD,
+      expectedVersion: emptyVersion,
+    });
+
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({
+      code: "stale-version",
+      document: STORYBOARD,
+      version: currentVersion,
+    });
+    const raw = await readFile(path.join(root, "storyboard.json"), "utf8");
+    expect(raw).toBe(serializeStoryboard(STORYBOARD));
+  });
+
+  it("refuses a missing or malformed expectedVersion and writes nothing", async () => {
     const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
 
-    expect((await api.save({ root: root, document: STORYBOARD })).status).toBe(200);
-    expect((await api.load({ root: root })).body).toEqual(STORYBOARD);
+    for (const expectedVersion of [undefined, "", "abc", "A".repeat(64)]) {
+      const response = await api.save({
+        root,
+        document: STORYBOARD,
+        expectedVersion,
+      });
+
+      expect(response.status).toBe(400);
+    }
+    await expect(readFile(path.join(root, "storyboard.json"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 
-  it("rejects an invalid storyboard", async () => {
+  it("lets only one of two same-version writers win", async () => {
+    const { fs, root } = seeded();
+    const api = createStoryboardApi({ fs });
+    const emptyVersion = (
+      (await api.load({ root })).body as { version: string }
+    ).version;
+
+    const responses = await Promise.all([
+      api.save({ root, document: STORYBOARD, expectedVersion: emptyVersion }),
+      api.save({ root, document: OTHER_STORYBOARD, expectedVersion: emptyVersion }),
+    ]);
+
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+    const winner = responses.find((response) => response.status === 200);
+    const raw = await readFile(path.join(root, "storyboard.json"), "utf8");
+    expect(raw).toBe(serializeStoryboard((winner?.body as { document: unknown }).document as never));
+  });
+
+  it("rejects an invalid storyboard after a matching version", async () => {
     const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
 
-    expect((await api.save({ root: root, document: { scenes: [] } })).status).toBe(400);
+    expect((await saveVersioned(api, root, { scenes: [] })).status).toBe(400);
   });
 
   it("rejects a relative root", async () => {
@@ -267,7 +383,11 @@ describe("storyboard document API", () => {
     try {
       const api = createStoryboardApi();
 
-      const response = await api.save({ root, document: { schemaVersion: 1, scenes: [] } });
+      const response = await api.save({
+        root,
+        document: { schemaVersion: 1, scenes: [] },
+        expectedVersion: "0".repeat(64),
+      });
 
       expect(response.status).toBe(410);
       expect(response.body).toMatchObject({ code: "old-project" });
@@ -286,7 +406,11 @@ describe("storyboard document API", () => {
     try {
       const api = createStoryboardApi();
 
-      const response = await api.save({ root, document: { schemaVersion: 1, scenes: [] } });
+      const response = await api.save({
+        root,
+        document: { schemaVersion: 1, scenes: [] },
+        expectedVersion: "0".repeat(64),
+      });
 
       expect(response.status).toBe(404);
     } finally {
@@ -299,7 +423,7 @@ describe("storyboard preview API", () => {
   it("plans a fast preview with placeholders", async () => {
     const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
-    await api.save({ root: root, document: STORYBOARD });
+    await saveVersioned(api, root, STORYBOARD);
 
     const response = await api.preview({
       root: root,
@@ -314,7 +438,7 @@ describe("storyboard preview API", () => {
   it("plans renders on the full tier", async () => {
     const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
-    await api.save({ root: root, document: STORYBOARD });
+    await saveVersioned(api, root, STORYBOARD);
 
     const response = await api.preview({ root: root, tier: "full" });
 
@@ -333,19 +457,16 @@ describe("storyboard preview API", () => {
       words: sampleWords(["สวัสดี", "hello", "world"]),
     });
     const api = createStoryboardApi({ fs });
-    await api.save({
-      root,
-      document: {
-        schemaVersion: 1,
-        scenes: [
-          {
-            id: "t1",
-            anchor: { startWordId: "w0", endWordId: "w2" },
-            visual: "talk",
-            layer: "full-frame",
-          },
-        ],
-      },
+    await saveVersioned(api, root, {
+      schemaVersion: 1,
+      scenes: [
+        {
+          id: "t1",
+          anchor: { startWordId: "w0", endWordId: "w2" },
+          visual: "talk",
+          layer: "full-frame",
+        },
+      ],
     });
 
     const response = await api.preview({ root, tier: "fast" });
@@ -378,19 +499,16 @@ describe("storyboard preview API", () => {
       targets: [{ itemId: clipId(project), inSeconds: 1, outSeconds: 2 }],
     });
     const api = createStoryboardApi({ fs });
-    await api.save({
-      root,
-      document: {
-        schemaVersion: 1,
-        scenes: [
-          {
-            id: "t1",
-            anchor: { startWordId: "w0", endWordId: "w3" },
-            visual: "talk",
-            layer: "full-frame",
-          },
-        ],
-      },
+    await saveVersioned(api, root, {
+      schemaVersion: 1,
+      scenes: [
+        {
+          id: "t1",
+          anchor: { startWordId: "w0", endWordId: "w3" },
+          visual: "talk",
+          layer: "full-frame",
+        },
+      ],
     });
 
     const response = await api.preview({ root, tier: "fast" });
@@ -410,7 +528,7 @@ describe("storyboard preview API", () => {
   it("reports the compiled play time of a slide scene, as the export plays it", async () => {
     const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
-    await api.save({ root: root, document: STORYBOARD });
+    await saveVersioned(api, root, STORYBOARD);
 
     const response = await api.preview({ root: root, tier: "fast" });
 

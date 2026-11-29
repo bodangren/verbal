@@ -134,8 +134,13 @@ try {
   console.log("server: ready");
 
   await api("POST", "/api/projects", { root: projectRoot, name: "Walkthrough" });
+  const emptyStoryboard = await api(
+    "GET",
+    `/api/storyboard?root=${encodeURIComponent(projectRoot)}`,
+  );
   await api("PUT", "/api/storyboard", {
     root: projectRoot,
+    expectedVersion: emptyStoryboard.version,
     document: {
       schemaVersion: 1,
       scenes: [

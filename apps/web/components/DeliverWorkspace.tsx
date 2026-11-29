@@ -27,6 +27,8 @@ import {
   getStoryboard,
   previewStoryboard,
   saveStoryboard as saveStoryboardApi,
+  StoryboardConflictError,
+  type StoryboardSnapshot,
 } from "../lib/api-client";
 import { useJob, useJobActions } from "../hooks/use-job";
 import { StoryboardPreview } from "./StoryboardPreview";
@@ -93,6 +95,8 @@ export function DeliverWorkspace({
   const { setJob, pollJob } = useJobActions();
   const [dismissedWarning, setDismissedWarning] = useState<string | null>(null);
   const [storyboardText, setStoryboardText] = useState("");
+  const [storyboardVersion, setStoryboardVersion] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<StoryboardSnapshot | null>(null);
   const [tier, setTier] = useState<PreviewTier>("fast");
   const [plan, setPlan] = useState<PreviewPlan | null>(null);
   const [patchText, setPatchText] = useState("");
@@ -118,6 +122,16 @@ export function DeliverWorkspace({
   const [requestError, setRequestError] = useState<ErrorCopy | null>(null);
   const brandTitleProjectRef = useRef<string | null>(null);
   const outputPathRootRef = useRef<string | null>(null);
+  const rootRef = useRef(root);
+
+  /** A reply for this root must be dropped once another project is open. */
+  function isStaleRoot(targetRoot: string): boolean {
+    return rootRef.current !== targetRoot;
+  }
+
+  useEffect(() => {
+    rootRef.current = root;
+  }, [root]);
 
   // Load the storyboard for the open project, and restore the fast preview so
   // Deliver is not empty after a reload. The fast tier never starts a render.
@@ -128,24 +142,28 @@ export function DeliverWorkspace({
 
     let cancelled = false;
     void (async () => {
+      setStoryboardVersion(null);
+      setConflict(null);
       try {
-        const storyboard = await getStoryboard(root);
+        const snapshot = await getStoryboard(root);
         if (cancelled) {
           return;
         }
-        setStoryboardText(JSON.stringify(storyboard, null, 2));
+        setStoryboardText(JSON.stringify(snapshot.document, null, 2));
+        setStoryboardVersion(snapshot.version);
         setPlan(null);
-        if (storyboard.scenes.length > 0) {
+        if (snapshot.document.scenes.length > 0) {
           setTier("fast");
           try {
-            setPlan(
-              await previewStoryboard({
-                root,
-                tier: "fast",
-                version: 1,
-                geometry: GEOMETRY,
-              }),
-            );
+            const next = await previewStoryboard({
+              root,
+              tier: "fast",
+              version: 1,
+              geometry: GEOMETRY,
+            });
+            if (!cancelled) {
+              setPlan(next);
+            }
           } catch {
             // The Render Preview button stays as the way to try again.
           }
@@ -203,15 +221,71 @@ export function DeliverWorkspace({
     }
   }, [storyboardText]);
 
+  /**
+   * Saves the local document with the version the user loaded.
+   *
+   * A conflict keeps the local text and the old version, so a later save still
+   * conflicts until the user reloads or tells us what to do.
+   */
+  async function persistStoryboard(
+    document: ReturnType<typeof parseStoryboard>,
+    successMessage: string,
+  ): Promise<boolean> {
+    if (storyboardVersion === null) {
+      throw new Error("The storyboard is still loading. Try again in a moment.");
+    }
+    const targetRoot = root;
+
+    try {
+      const saved = await saveStoryboardApi(targetRoot, document, storyboardVersion);
+      if (isStaleRoot(targetRoot)) {
+        return false;
+      }
+      setStoryboardText(JSON.stringify(saved.document, null, 2));
+      setStoryboardVersion(saved.version);
+      setConflict(null);
+      setMessage(successMessage);
+      return true;
+    } catch (cause) {
+      if (isStaleRoot(targetRoot)) {
+        return false;
+      }
+      if (cause instanceof StoryboardConflictError) {
+        setConflict(cause.current);
+        setMessage(null);
+        return false;
+      }
+      throw cause;
+    }
+  }
+
+  function reloadStoryboard() {
+    return guard(async () => {
+      const targetRoot = root;
+      const snapshot = await getStoryboard(targetRoot);
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
+      setStoryboardText(JSON.stringify(snapshot.document, null, 2));
+      setStoryboardVersion(snapshot.version);
+      setConflict(null);
+      setMessage("Storyboard reloaded");
+    });
+  }
+
   function preview(nextTier: PreviewTier) {
     return guard(async () => {
+      const targetRoot = root;
       setTier(nextTier);
       const next = await previewStoryboard({
-        root,
+        root: targetRoot,
         tier: nextTier,
         version: (plan?.version ?? 0) + 1,
         geometry: GEOMETRY,
       });
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
       setPlan(next);
     });
   }
@@ -224,23 +298,20 @@ export function DeliverWorkspace({
       }
 
       const document = storyboardFromTranscript(transcript);
-      const saved = await saveStoryboardApi(root, document);
-      setStoryboardText(JSON.stringify(saved, null, 2));
-      setMessage(
-        `Created ${saved.scenes.length} ${
-          saved.scenes.length === 1 ? "scene" : "scenes"
-        } from the transcript`,
-      );
-      await preview("full");
+      const created =
+        `Created ${document.scenes.length} ${
+          document.scenes.length === 1 ? "scene" : "scenes"
+        } from the transcript`;
+      if (await persistStoryboard(document, created)) {
+        await preview("full");
+      }
     });
   }
 
   function saveStoryboard() {
     return guard(async () => {
       const document = parseStoryboard(storyboardText);
-      const saved = await saveStoryboardApi(root, document);
-      setStoryboardText(JSON.stringify(saved, null, 2));
-      setMessage("Storyboard saved");
+      await persistStoryboard(document, "Storyboard saved");
     });
   }
 
@@ -280,16 +351,16 @@ export function DeliverWorkspace({
     return guard(async () => {
       const document = parseStoryboard(storyboardText);
       const next = applyAcceptedPatches(document, patches, accepted);
-      const saved = await saveStoryboardApi(root, next);
-      setStoryboardText(JSON.stringify(saved, null, 2));
-      setPatches([]);
-      setAccepted([]);
-      setMessage("Patches applied");
+      if (await persistStoryboard(next, "Patches applied")) {
+        setPatches([]);
+        setAccepted([]);
+      }
     });
   }
 
   function exportStoryboard() {
     return guard(async () => {
+      const targetRoot = root;
       setRequestError(null);
       setMessage(null);
       if (sequenceId === null || revision === null) {
@@ -301,7 +372,7 @@ export function DeliverWorkspace({
         return;
       }
       const record = await exportStoryboardApi({
-        root,
+        root: targetRoot,
         sequenceId,
         revision,
         outputPath,
@@ -320,11 +391,14 @@ export function DeliverWorkspace({
         setMessage("Export failed");
         return null;
       });
-      if (record === null) {
+      if (record === null || isStaleRoot(targetRoot)) {
         return;
       }
       setJob(record);
       const finished = await pollJob(record.id);
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
       const result = finished.result as { outputPath?: string } | null;
       if (result?.outputPath !== undefined) {
         setOutputPath(result.outputPath);
@@ -334,7 +408,11 @@ export function DeliverWorkspace({
 
   function estimateImage() {
     return guard(async () => {
-      const result = await estimateImageApi(root, imageSceneId, imagePrompt);
+      const targetRoot = root;
+      const result = await estimateImageApi(targetRoot, imageSceneId, imagePrompt);
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
       setImageCost(result.estimate);
       setMessage(`Estimated cost: $${result.estimate.toFixed(2)} (${result.provider})`);
     });
@@ -342,8 +420,15 @@ export function DeliverWorkspace({
 
   function generateImage() {
     return guard(async () => {
-      const result = await generateImageApi(root, imageSceneId, imagePrompt);
-      setStoryboardText(JSON.stringify(result.document, null, 2));
+      const targetRoot = root;
+      const result = await generateImageApi(targetRoot, imageSceneId, imagePrompt);
+      const snapshot = await getStoryboard(targetRoot);
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
+      setStoryboardText(JSON.stringify(snapshot.document, null, 2));
+      setStoryboardVersion(snapshot.version);
+      setConflict(null);
       setImageCost(result.cost);
       setMessage(
         `Generated image ${result.assetId.slice(0, 8)} for $${result.cost.toFixed(2)}`,
@@ -353,7 +438,16 @@ export function DeliverWorkspace({
 
   function estimateVideo() {
     return guard(async () => {
-      const result = await estimateVideoApi(root, videoSceneId, videoPrompt, videoSeconds);
+      const targetRoot = root;
+      const result = await estimateVideoApi(
+        targetRoot,
+        videoSceneId,
+        videoPrompt,
+        videoSeconds,
+      );
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
       setVideoCost(result.estimate);
       setMessage(`Estimated clip cost: $${result.estimate.toFixed(2)} (${result.provider})`);
     });
@@ -361,12 +455,24 @@ export function DeliverWorkspace({
 
   function generateVideo() {
     return guard(async () => {
-      const record = await generateVideoApi(root, videoSceneId, videoPrompt, videoSeconds);
+      const targetRoot = root;
+      const record = await generateVideoApi(targetRoot, videoSceneId, videoPrompt, videoSeconds);
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
       setJob(record);
       await pollJob(record.id);
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
 
-      const storyboard = await getStoryboard(root);
-      setStoryboardText(JSON.stringify(storyboard, null, 2));
+      const snapshot = await getStoryboard(targetRoot);
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
+      setStoryboardText(JSON.stringify(snapshot.document, null, 2));
+      setStoryboardVersion(snapshot.version);
+      setConflict(null);
       setMessage("Clip generated");
     });
   }
@@ -398,6 +504,18 @@ export function DeliverWorkspace({
             <PaneAlert
               message={sourceWarning}
               onDismiss={() => setDismissedWarning(sourceWarning)}
+            />
+          )}
+
+          {conflict !== null && (
+            <PaneAlert
+              message="The storyboard changed since it was loaded. Your draft is still here."
+              detail="Save again would conflict. Reload the saved storyboard to continue from it."
+              action={{
+                label: "Reload Storyboard",
+                onClick: () => void reloadStoryboard(),
+              }}
+              onDismiss={() => setConflict(null)}
             />
           )}
 

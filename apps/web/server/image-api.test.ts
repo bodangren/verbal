@@ -113,6 +113,55 @@ describe("generateSceneImage", () => {
     expect(saved.scenes[0]?.assetId).toBe(body.assetId);
   });
 
+  it("keeps a storyboard save that lands while the image generates", async () => {
+    const { fs, root, assets, provider } = await setup();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    provider.generate = vi.fn(async () => {
+      await gate;
+      return {
+        data: Uint8Array.from([9, 9, 9]),
+        mediaType: "image/png",
+        model: "fake-image",
+        prompt: "a diagram",
+      };
+    });
+
+    const pending = generateSceneImage(
+      { fs, assets, provider, now },
+      { root, sceneId: "g1", prompt: "a diagram" },
+    );
+    await vi.waitFor(() => expect(provider.generate).toHaveBeenCalled());
+
+    await fs.writeFileDurable(
+      projectPaths(root).storyboard,
+      JSON.stringify({
+        schemaVersion: 1,
+        scenes: [
+          ...STORYBOARD.scenes,
+          {
+            id: "s2",
+            anchor: { startWordId: "w2", endWordId: "w2" },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      }),
+    );
+    release();
+
+    const response = await pending;
+    expect(response.status).toBe(200);
+    const body = response.body as { assetId: string };
+    const saved = JSON.parse(fs.files.get(projectPaths(root).storyboard) ?? "{}") as {
+      scenes: { id: string; assetId?: string }[];
+    };
+    expect(saved.scenes.map((scene) => scene.id)).toEqual(["g1", "s2"]);
+    expect(saved.scenes[0]?.assetId).toBe(body.assetId);
+  });
+
   it("rejects an unknown scene", async () => {
     const { fs, root, assets, provider } = await setup();
 

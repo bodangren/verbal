@@ -539,8 +539,14 @@ async function runLanguage(language, port) {
     await waitForServer(base);
     await api(base, "POST", "/api/projects", { root: projectRoot, name });
     await api(base, "PATCH", "/api/projects", { root: projectRoot, language });
+    const emptyStoryboard = await api(
+      base,
+      "GET",
+      `/api/storyboard?root=${encodeURIComponent(projectRoot)}`,
+    );
     await api(base, "PUT", "/api/storyboard", {
       root: projectRoot,
+      expectedVersion: emptyStoryboard.version,
       document: {
         schemaVersion: 1,
         scenes: [

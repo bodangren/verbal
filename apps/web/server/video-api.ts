@@ -5,6 +5,7 @@ import type { AssetRecord, AssetStore } from "@verbal/compose";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { requireCurrentProject } from "./project-guard";
+import { withProjectLock } from "./project-lock";
 import { readStoryboard } from "./storyboard-api";
 import { asRecord, requireAbsolutePath } from "./validation";
 import { runVideoJob } from "./video-job";
@@ -98,17 +99,19 @@ export async function generateSceneVideo(
         return;
       }
 
-      const current = await readStoryboard(deps.fs, root);
-      const scenes = current.scenes.map((entry) =>
-        entry.id === sceneId ? { ...entry, assetId: record.id } : entry,
-      );
-      const document: StoryboardDocument = { ...current, scenes };
-
-      await writeFileAtomic(
-        deps.fs,
-        projectPaths(root).storyboard,
-        serializeStoryboard(document),
-      );
+      await withProjectLock(root, async () => {
+        const latest = await readStoryboard(deps.fs, root);
+        if (!latest.scenes.some((entry) => entry.id === sceneId)) {
+          return;
+        }
+        const next: StoryboardDocument = {
+          ...latest,
+          scenes: latest.scenes.map((entry) =>
+            entry.id === sceneId ? { ...entry, assetId: record.id } : entry,
+          ),
+        };
+        await writeFileAtomic(deps.fs, projectPaths(root).storyboard, serializeStoryboard(next));
+      });
     })().catch(() => undefined);
 
     return { status: 202, body: job };

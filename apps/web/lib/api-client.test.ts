@@ -37,8 +37,15 @@ describe("GET endpoints", () => {
     await api.getCleanup("/p/x");
     expect(lastCall().url).toBe("/api/cleanup?root=%2Fp%2Fx");
 
-    await api.getStoryboard("/p/x");
+    fetchMock.mockResolvedValue(
+      reply({ document: { schemaVersion: 1, scenes: [] }, version: "a".repeat(64) }),
+    );
+    const storyboard = await api.getStoryboard("/p/x");
     expect(lastCall().url).toBe("/api/storyboard?root=%2Fp%2Fx");
+    expect(storyboard).toEqual({
+      document: { schemaVersion: 1, scenes: [] },
+      version: "a".repeat(64),
+    });
 
     await api.getScript("/p/x");
     expect(lastCall().url).toBe("/api/script?root=%2Fp%2Fx");
@@ -186,8 +193,21 @@ describe("POST and PUT endpoints", () => {
     expect(lastCall()).toMatchObject({ url: "/api/script", method: "PUT" });
     expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p", script: "hello" });
 
-    await api.saveStoryboard("/p", { schemaVersion: 1, scenes: [] });
+    fetchMock.mockResolvedValue(
+      reply({ document: { schemaVersion: 1, scenes: [] }, version: "b".repeat(64) }),
+    );
+    const saved = await api.saveStoryboard(
+      "/p",
+      { schemaVersion: 1, scenes: [] },
+      "a".repeat(64),
+    );
     expect(lastCall()).toMatchObject({ url: "/api/storyboard", method: "PUT" });
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      root: "/p",
+      document: { schemaVersion: 1, scenes: [] },
+      expectedVersion: "a".repeat(64),
+    });
+    expect(saved.version).toBe("b".repeat(64));
   });
 
   it("freezes the master and previews the storyboard", async () => {
@@ -335,6 +355,35 @@ describe("error mapping", () => {
     await expect(
       api.uploadTake({ root: "/p", takeId: "t", durationSeconds: 1, recordedSeconds: 1, script: "Hi.", language: "auto", markers: [], dataBase64: "x" }),
     ).rejects.toThrow("upload 500");
+  });
+});
+
+describe("storyboard versions", () => {
+  it("refuses a storyboard answer without a versioned snapshot", async () => {
+    fetchMock.mockResolvedValue(reply({ schemaVersion: 1, scenes: [] }));
+    await expect(api.getStoryboard("/p")).rejects.toThrow(/document or version/);
+
+    fetchMock.mockResolvedValue(
+      reply({ document: { schemaVersion: 1, scenes: [] }, version: "" }),
+    );
+    await expect(api.getStoryboard("/p")).rejects.toThrow(/document or version/);
+  });
+
+  it("maps a stale save to the current snapshot", async () => {
+    const current = {
+      document: { schemaVersion: 1, scenes: [] },
+      version: "c".repeat(64),
+    };
+    fetchMock.mockResolvedValue(reply(current, 409));
+
+    const attempt = api.saveStoryboard(
+      "/p",
+      { schemaVersion: 1, scenes: [] },
+      "a".repeat(64),
+    );
+
+    await expect(attempt).rejects.toBeInstanceOf(api.StoryboardConflictError);
+    await expect(attempt).rejects.toMatchObject({ current });
   });
 });
 

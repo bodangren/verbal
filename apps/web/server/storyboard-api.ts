@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";
@@ -65,6 +66,7 @@ import {
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { requireCurrentProject } from "./project-guard";
+import { withProjectLock } from "./project-lock";
 import { rendererDependenciesInstalled, resolveRendererPath } from "./remotion-renderer";
 import { runStoryboardExport } from "./storyboard-export";
 import { resolvePropCues } from "./prop-cues";
@@ -90,6 +92,27 @@ export async function readStoryboard(fs: FileSystem, root: string): Promise<Stor
     }
     throw error;
   }
+}
+
+export type StoryboardSnapshot = {
+  document: StoryboardDocument;
+  version: string;
+};
+
+const VERSION_PATTERN = /^[0-9a-f]{64}$/;
+
+/** SHA-256 of the exact serialized document bytes this API reads and writes. */
+export function storyboardVersion(document: StoryboardDocument): string {
+  return createHash("sha256").update(serializeStoryboard(document)).digest("hex");
+}
+
+/** Reads the document and the version of its serialized form. */
+export async function readStoryboardSnapshot(
+  fs: FileSystem,
+  root: string,
+): Promise<StoryboardSnapshot> {
+  const document = await readStoryboard(fs, root);
+  return { document, version: storyboardVersion(document) };
 }
 
 function parseGeometry(value: unknown): PreviewGeometry {
@@ -232,7 +255,7 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
     async load(input: unknown): Promise<ApiResponse> {
       try {
         const root = requireAbsolutePath(asRecord(input).root, "root");
-        return { status: 200, body: await readStoryboard(fs, root) };
+        return { status: 200, body: await readStoryboardSnapshot(fs, root) };
       } catch (error) {
         return failure(error);
       }
@@ -242,13 +265,51 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
       try {
         const body = asRecord(input);
         const root = requireAbsolutePath(body.root, "root");
+        const expectedVersion = body.expectedVersion;
+        if (
+          typeof expectedVersion !== "string" ||
+          !VERSION_PATTERN.test(expectedVersion)
+        ) {
+          return {
+            status: 400,
+            body: {
+              code: "invalid-version",
+              error: "expectedVersion must be a 64-character lowercase sha256",
+            },
+          };
+        }
         const guard = await requireCurrentProject(root);
         if (guard !== null) {
           return guard;
         }
-        const document = validateStoryboard(body.document);
-        await writeFileAtomic(fs, projectPaths(root).storyboard, serializeStoryboard(document));
-        return { status: 200, body: document };
+
+        const outcome = await withProjectLock(root, async () => {
+          const current = await readStoryboardSnapshot(fs, root);
+          if (current.version !== expectedVersion) {
+            return { conflict: true as const, current };
+          }
+          const document = validateStoryboard(body.document);
+          const serialized = serializeStoryboard(document);
+          const version = createHash("sha256").update(serialized).digest("hex");
+          await writeFileAtomic(fs, projectPaths(root).storyboard, serialized);
+          return { conflict: false as const, document, version };
+        });
+
+        if (outcome.conflict) {
+          return {
+            status: 409,
+            body: {
+              code: "stale-version",
+              error: "storyboard changed since it was read",
+              document: outcome.current.document,
+              version: outcome.current.version,
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: { document: outcome.document, version: outcome.version },
+        };
       } catch (error) {
         return failure(error);
       }

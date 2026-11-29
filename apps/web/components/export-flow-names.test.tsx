@@ -81,16 +81,18 @@ function job(overrides: Record<string, unknown> = {}) {
 describe("Export flow names and busy state", () => {
   let current: Record<string, unknown>;
   let exportReply: Response | Promise<Response> | null;
+  let saveStoryboardReply: Response | null;
 
   beforeEach(() => {
     cleanup();
     window.localStorage.clear();
     current = job();
     exportReply = null;
+    saveStoryboardReply = null;
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: unknown) => {
+      vi.fn(async (input: unknown, init?: RequestInit) => {
         const url = String(input);
 
         if (url.startsWith("/api/fs/list")) {
@@ -130,7 +132,10 @@ describe("Export flow names and busy state", () => {
           return reply(preview());
         }
         if (url.startsWith("/api/storyboard")) {
-          return reply(storyboard());
+          if (init?.method === "PUT" && saveStoryboardReply !== null) {
+            return saveStoryboardReply;
+          }
+          return reply({ document: storyboard(), version: "d".repeat(64) });
         }
         if (url.startsWith("/api/jobs/")) {
           return reply(current);
@@ -375,5 +380,36 @@ describe("Export flow names and busy state", () => {
       { timeout: 3000 },
     );
     expect(screen.getAllByRole("status")).toHaveLength(1);
+  });
+
+  it("keeps the draft and offers a reload after a stale storyboard save", async () => {
+    await openExport();
+    fireEvent.click(screen.getByText("Advanced: Storyboard Document"));
+    const editor = screen.getByLabelText("Storyboard JSON") as HTMLTextAreaElement;
+    const draft = JSON.stringify({ schemaVersion: 1, scenes: [] }, null, 2);
+    fireEvent.change(editor, { target: { value: draft } });
+
+    saveStoryboardReply = reply(
+      {
+        code: "stale-version",
+        error: "storyboard changed since it was read",
+        document: storyboard(),
+        version: "e".repeat(64),
+      },
+      409,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save Storyboard" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain(
+        "The storyboard changed since it was loaded. Your draft is still here.",
+      ),
+    );
+    expect(editor.value).toBe(draft);
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload Storyboard" }));
+
+    await waitFor(() => expect(editor.value).toContain('"s1"'));
+    expect(screen.queryByRole("button", { name: "Reload Storyboard" })).toBeNull();
   });
 });

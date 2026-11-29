@@ -124,7 +124,7 @@ describe("Export cards", () => {
           });
         }
         if (url.startsWith("/api/storyboard")) {
-          return reply(storyboard());
+          return reply({ document: storyboard(), version: "d".repeat(64) });
         }
         if (url.startsWith("/api/jobs/")) {
           return reply(job("done", { outputPath: "/exports/Demo.mp4" }));

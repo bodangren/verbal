@@ -88,7 +88,10 @@ describe("skip link to the project browser", () => {
           return reply(sequenceView());
         }
         if (url.startsWith("/api/storyboard")) {
-          return reply({ schemaVersion: 1, scenes: [] });
+          return reply({
+            document: { schemaVersion: 1, scenes: [] },
+            version: "d".repeat(64),
+          });
         }
         if (url.startsWith("/api/script")) {
           return reply({ script: "" });
