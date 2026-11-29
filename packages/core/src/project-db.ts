@@ -18,8 +18,10 @@ import {
   project,
   toTranscriptDocument,
   type LogEntry,
+  type EditOperation,
   type OperationRequest,
   type ProjectedWord,
+  type RefusalCode,
   type SequenceItem,
   type SequenceState,
   type SourceWord,
@@ -180,6 +182,23 @@ export type ApplyOutcome =
       code: "invalid-operation" | "nothing-to-undo" | "nothing-to-redo" | "no-source";
       message: string;
     };
+
+export type DraftOperationBuilder = (
+  state: SequenceState,
+) => { opId: string; op: EditOperation; label: string } | null;
+
+export type DraftApplyInput = {
+  takeId: string;
+  sequenceId: string;
+  expectedRevision: number;
+  transcriptVersion: number;
+  steps: DraftOperationBuilder[];
+};
+
+export type DraftApplyOutcome =
+  | { status: 200; firstRevision: number; lastRevision: number; replayed?: true }
+  | { status: 409; code: "stale-revision"; revision: number }
+  | { status: 422; code: "draft-refused"; message: string };
 
 /** A freeze record for an export. */
 export type FreezeRow = {
@@ -528,6 +547,7 @@ function mapProjectRow(row: Row): ProjectRow {
     createdAt: readText(row, "created_at"),
     activeSourceId: readNullableText(row, "active_source_id"),
   };
+
 }
 
 function mapSourceRow(row: Row): SourceRow {
@@ -1379,12 +1399,19 @@ export class ProjectDb {
           state = parseState(readText(target, "state_json"));
         }
       } else {
-        const applied = apply(parseState(sequence.state_json), op, request.opId);
-        if (!applied.ok) {
+        const result = this.applyEditOperation(
+          sequence,
+          op,
+          request.opId,
+          label,
+          now,
+        );
+        if (!result.ok) {
           this.db.exec("COMMIT");
-          return { status: 422, code: applied.code, message: applied.message };
+          return { status: 422, code: result.code, message: result.message };
         }
-        state = applied.state;
+        this.db.exec("COMMIT");
+        return { status: 200, view: this.viewUnlocked() };
       }
 
       const revision = sequence.revision + 1;
@@ -1414,6 +1441,132 @@ export class ProjectDb {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  applyDraft(input: DraftApplyInput, now: () => Date = () => new Date()): DraftApplyOutcome {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const take = this.take(input.takeId);
+      if (!take) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "The take does not exist." };
+      }
+      if (input.steps.length > 2) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "A draft can contain at most two steps." };
+      }
+      if (take.draftStep === "drafted") {
+        this.db.exec("COMMIT");
+        return {
+          status: 200,
+          firstRevision: take.draftFirstRevision ?? 0,
+          lastRevision: take.draftLastRevision ?? 0,
+          replayed: true,
+        };
+      }
+      if (take.draftStep !== "transcribed") {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "The take is not ready for drafting." };
+      }
+      const sequence = this.sequence(input.sequenceId);
+      if (!sequence) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "The sequence does not exist." };
+      }
+      if (sequence.revision !== 0) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "The source has edits, so the draft was not applied." };
+      }
+      let state = parseState(sequence.state_json);
+      const first = input.steps[0]?.(state) ?? null;
+      if (first && this.statement("SELECT revision FROM operations WHERE op_id = ?").get(first.opId)) {
+        this.db.exec("COMMIT");
+        return {
+          status: 200,
+          firstRevision: take.draftFirstRevision ?? 0,
+          lastRevision: take.draftLastRevision ?? sequence.revision,
+          replayed: true,
+        };
+      }
+      if (sequence.revision !== input.expectedRevision) {
+        this.db.exec("COMMIT");
+        return { status: 409, code: "stale-revision", revision: sequence.revision };
+      }
+      const source = this.source(sequence.source_id);
+      if (!source) throw new Error(`sequence ${sequence.id} has no source`);
+      if (take.sourceId !== source.id) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "draft-refused", message: "The sequence does not belong to this take." };
+      }
+      let revision = sequence.revision;
+      let firstRevision: number | null = null;
+      for (const [index, build] of input.steps.entries()) {
+        const step = index === 0 ? first : build(state);
+        if (!step) continue;
+        const known = this.statement("SELECT revision FROM operations WHERE op_id = ?").get(step.opId);
+        if (known) {
+          const saved = this.statement("SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?").get(sequence.id, readNumber(known, "revision"));
+          if (saved) state = parseState(readText(saved, "state_json"));
+          revision = Math.max(revision, readNumber(known, "revision"));
+          continue;
+        }
+        const applied = this.applyEditOperation(
+          { ...sequence, revision, state_json: JSON.stringify(state) },
+          step.op,
+          step.opId,
+          step.label,
+          now,
+        );
+        if (!applied.ok) {
+          this.db.exec("ROLLBACK");
+          return { status: 422, code: "draft-refused", message: applied.message };
+        }
+        state = applied.state;
+        revision = applied.revision;
+        firstRevision ??= revision;
+      }
+      firstRevision ??= revision;
+      this.statement(
+        `UPDATE takes SET draft_transcript_version = ?, draft_first_revision = ?,
+         draft_last_revision = ?, draft_step = 'drafted', draft_error = NULL WHERE id = ?`,
+      ).run(input.transcriptVersion, firstRevision, revision, input.takeId);
+      this.db.exec("COMMIT");
+      return { status: 200, firstRevision, lastRevision: revision };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private applyEditOperation(
+    sequence: { id: string; revision: number; state_json: string },
+    op: EditOperation,
+    opId: string,
+    label: string | null,
+    now: () => Date,
+  ): { ok: true; state: SequenceState; revision: number } | { ok: false; code: RefusalCode; message: string } {
+    const applied = apply(parseState(sequence.state_json), op, opId);
+    if (!applied.ok) return applied;
+    const revision = sequence.revision + 1;
+    const createdAt = now().toISOString();
+    this.statement(
+      `INSERT INTO operations
+         (sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at)
+       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+    ).run(
+      sequence.id,
+      revision,
+      opId,
+      op.kind,
+      JSON.stringify(op),
+      label,
+      JSON.stringify(applied.state),
+      createdAt,
+    );
+    this.statement(
+      "UPDATE sequences SET revision = ?, state_json = ?, updated_at = ? WHERE id = ?",
+    ).run(revision, JSON.stringify(applied.state), createdAt, sequence.id);
+    return { ok: true, state: applied.state, revision };
   }
 
   /** Reads the stored state of one revision. Null when the revision does not exist. */
