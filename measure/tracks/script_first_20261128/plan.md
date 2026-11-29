@@ -67,7 +67,8 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
     - [x] Gate after the fixes: `npm run check` 2,141 passed, 3 skipped; `npm run e2e` PASS.
     - [x] Sol acceptance round 2: REJECT (8 resolved, 4 partial; new B01–B04 Major, B05 Minor). Fixes: numbers proved only by a whole spoken number of equal value, number-only beats, Thai `เอ็ด`/`สิบ` rules, trailing-space separators (claude haiku, `71e4dbf`); reduced-motion jump (orchestrator, `bdadf16`).
         Evidence: `npm run check` 2,153 passed, 3 skipped; `npm run e2e` PASS, beat 2 to guide 0.22 px in both motion modes; Thai results unchanged.
-    - [~] Sol acceptance round 3.
+    - [x] Sol acceptance round 3: ACCEPT WITH FIXES (8 resolved, A07 partial; C01 Major: Thai implicit ten `หนึ่งร้อยสิบ`; two Minor points). No further architecture change needed.
+    - [~] Fix C01 and the two Minor points (claude haiku); then the gate and the Phase S1 checkpoint.
     - [x] Spec: D3, D6 and NFR5 updated for A02–A11 (orchestrator).
 - [ ] Task: Measure - User Manual Verification 'Phase S1: Align Thai and English scripts correctly' (Protocol in workflow.md)
 
