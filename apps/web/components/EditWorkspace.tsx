@@ -223,6 +223,7 @@ export function EditWorkspace({
   const reviewCards = useReviewCards({
     root,
     revision: editing.revision,
+    sequenceId: editing.sequenceId,
     queueIdle: () => !editing.dirty,
     applyPrepared: editing.applyPrepared,
     onRevised: () => editing.reload(root),

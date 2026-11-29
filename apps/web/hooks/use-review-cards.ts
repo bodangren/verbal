@@ -13,6 +13,7 @@ import type { IntentOptions } from "./use-sequence";
 export type ReviewCardsDeps = {
   root: string;
   revision: number | null;
+  sequenceId: string | null;
   queueIdle: () => boolean;
   applyPrepared: (op: Operation, subject: string, options?: IntentOptions) => void;
   onRevised: () => void | Promise<void>;
@@ -50,7 +51,7 @@ function bindingOf(result: TakeCardsResult): Binding {
 
 /** Reads review cards for the take whose source Edit shows, bound to its revision. */
 export function useReviewCards(deps: ReviewCardsDeps): ReviewCardsController {
-  const { root, revision, queueIdle, applyPrepared } = deps;
+  const { root, revision, sequenceId, queueIdle, applyPrepared } = deps;
   const [takeId, setTakeId] = useState<string | null>(null);
   const [cards, setCards] = useState<Card[]>([]);
   const [hasDraft, setHasDraft] = useState(false);
@@ -96,7 +97,8 @@ export function useReviewCards(deps: ReviewCardsDeps): ReviewCardsController {
         if (
           token !== loadRef.current ||
           sourceRef.current !== view.sourceId ||
-          result.sourceId !== view.sourceId
+          result.sourceId !== view.sourceId ||
+          result.sequenceId !== sequenceId
         ) return;
         bindingRef.current = bindingOf(result);
         setBinding(bindingRef.current);
@@ -107,7 +109,7 @@ export function useReviewCards(deps: ReviewCardsDeps): ReviewCardsController {
         // The next revision change retries the load.
       }
     })();
-  }, [root, revision]);
+  }, [root, revision, sequenceId]);
 
   const reloadCards = useCallback(async (source: string | null) => {
     const current = bindingRef.current;

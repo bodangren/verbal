@@ -49,6 +49,7 @@ function makeDeps(overrides: Partial<ReviewCardsDeps> = {}): ReviewCardsDeps {
   return {
     root: "/p",
     revision: 1,
+    sequenceId: "seq-1",
     queueIdle: () => true,
     applyPrepared: vi.fn<(op: unknown, subject: string, options?: IntentOptions) => void>(),
     onRevised: vi.fn(async () => undefined),
@@ -196,6 +197,36 @@ describe("useReviewCards", () => {
     expect(result.current.announcement).toBe("The draft changed. Check the card again.");
     expect(api.getTakeCards.mock.calls.length).toBeGreaterThan(before);
     expect(result.current.cards).toHaveLength(1);
+  });
+
+  it("reloads on a sequence change at the same revision and ignores a late old response", async () => {
+    const deferred: Record<string, (value: unknown) => void> = {};
+    api.getTakeCards.mockImplementation((_root: string, takeId: string) =>
+      new Promise((resolve) => { deferred[`${takeId}:${api.getTakeCards.mock.calls.length}`] = resolve; }),
+    );
+    const deps = makeDeps();
+    const { result, rerender } = renderHook((props: ReviewCardsDeps) => useReviewCards(props), {
+      initialProps: deps,
+    });
+
+    await waitFor(() => expect(Object.keys(deferred).length).toBe(1));
+    const firstKey = Object.keys(deferred)[0]!;
+    expect(result.current.cards).toEqual([]);
+
+    rerender({ ...deps, sequenceId: "seq-2" });
+    await waitFor(() => expect(Object.keys(deferred).length).toBe(2));
+    const secondKey = Object.keys(deferred).find((key) => key !== firstKey)!;
+
+    await act(async () => {
+      deferred[secondKey]!(cardsResult({ sequenceId: "seq-2", cards: [] }));
+    });
+    await waitFor(() => expect(api.getTakeCards).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      deferred[firstKey]!(cardsResult({ sequenceId: "seq-1", cards: [card] }));
+    });
+
+    expect(result.current.cards).toEqual([]);
+    expect(result.current.takeId).toBe("take-1");
   });
 
   it("shows nothing when no take owns the active source", async () => {
