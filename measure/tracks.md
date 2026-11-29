@@ -35,9 +35,9 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
   *Status: Complete. Sol accepted round 2 on `e697d35`; 2,707 application tests, both walkthroughs and 25 skill tests pass. Pointing links and comments, fast video checks and 1.84 s single-scene render, locked/disabled scenes and guarded saves. Captions and the sound set remain backlog items.*
   *Link: [./tracks/openfilm_ideas_20261129](./tracks/openfilm_ideas_20261129/)*
 
-- [ ] **Track: Voice Clone Preview and Punch-In** [created: 2026-11-29]
+- [~] **Track: Voice Clone Preview and Punch-In** [created: 2026-11-29]
   *Focus: Before recording, an animatic of the planned video in the creator's cloned voice (slides and templates on their cues, camera placeholders); after recording, punch-in fixes of words and short phrases with an automatic cutaway (Daniel, 2026-11-29).*
-  *Status: Queued after Script-First. Spec and plan written; Sol spec review first.*
+  *Status: In progress. Phase V0: Sol spec review.*
   *Link: [./tracks/voice_clone_20261129](./tracks/voice_clone_20261129/)*
 
 - [x] **Track: Range Sequence Foundation** [created: 2026-11-28] [completed: 2026-11-28]

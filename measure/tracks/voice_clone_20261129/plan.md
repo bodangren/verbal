@@ -1,6 +1,6 @@
 # Plan: Voice Clone Preview and Punch-In
 
-**Status:** QUEUED (starts after `script_first_20261128`)
+**Status:** IN PROGRESS (Phase V0)
 **Created:** 2026-11-29
 **Spec:** [spec.md](./spec.md)
 **Check command:** inner loop `npx vitest run --changed HEAD~1` (or `--since-last-run`); every phase ends with the full `npm run check` through the heavy lock; the UX gate and `npm run e2e` at V3 and V4 (orchestrator).
@@ -17,7 +17,7 @@ The worker and model rules of `script_first_20261128/plan.md` apply. In addition
 
 ## Phase V0: Spec review
 
-- [ ] Task: Independent spec review, fix every finding (Sol)
+- [~] Task: Independent spec review, fix every finding (Sol)
     - [ ] Sol reviews `spec.md` and this plan against the code and the finished Script-First contracts (report-only); the orchestrator fixes each finding and records the rounds in `spec-review.md`.
 
 ## Phase V1: A speech provider with cost and cache
