@@ -55,7 +55,7 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
 - [~] Task: Number and name check (D6)
     - [ ] Files: `packages/takes/src/numbers.ts` (new), `packages/takes/src/numbers.test.ts` (new), `packages/takes/src/align.ts`, `packages/takes/src/align-thai.test.ts`, `packages/takes/src/index.ts`.
     - [ ] The supported number forms; every row of the D6 contract table; final fixture: Take A beat 5 `bungled` with `number`, the other 17 unchanged.
-- [ ] Task: Thai word counts and the prompter jump
+- [~] Task: Thai word counts and the prompter jump
     - [ ] Files: `packages/takes/src/beats.ts`, `packages/takes/src/beats.test.ts`, `apps/web/hooks/use-studio.ts`, `apps/web/hooks/use-studio.test.tsx`, `apps/web/components/Teleprompter.tsx`, `apps/web/components/teleprompter.test.tsx`, `apps/web/components/StudioOverlay.tsx`, `apps/web/components/IngestWorkspace.tsx`, `apps/web/pages/index.tsx` (callers of the changed exports only).
 - [ ] Task: Measure - User Manual Verification 'Phase S1: Align Thai and English scripts correctly' (Protocol in workflow.md)
 
