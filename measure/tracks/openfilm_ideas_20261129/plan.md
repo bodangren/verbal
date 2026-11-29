@@ -19,11 +19,11 @@
 - [x] Task: `GET /api/resolve` on `computeSceneSlices`, brand cards, `xywh` passed through; route tests. `e06ce6d`. Evidence: 109 related tests pass, typecheck, lint and formatting pass. Clip identity comes from played ranges. Duplicate query values are refused. The resolver uses the current planned export and default brand/fps; custom settings must match on each call. Source probe differences can change a boundary by less than one frame.
 - [x] Task: `api.mjs resolve <link>` in the `verbal-video` skill, and the skill tells agents to answer with links. Evidence: `~/.agents/skills/verbal-video/scripts/api.mjs`, `scripts/api.test.mjs`, `SKILL.md`, `references/api.md`; six Node tests pass, syntax and usage checks pass. The CLI uses the local resolver and accepts the same export settings.
 - [x] Task: Load `packages/storyboard/src/comments.ts` from `<project>/comments.json`; a comment anchored by link resolves to its scene and word. `bba0248`. Evidence: 36 comments and resolver tests pass, typecheck, lint and formatting pass. Missing comments return an empty list; stale anchors keep their comment and an unresolved result. Canonical numeric selectors and shared export settings validation apply to comments.
-- [~] Task: Phase 1 gate — `npm run check` through the heavy lock.
+- [x] Task: Phase 1 gate — `npm run check` through the heavy lock. Evidence: 2,661 tests pass, 6 skipped; typecheck, lint and build pass on `a3039c7`.
 
 ## Phase 2: Fast look
 
-- [ ] Task: `verify.sh`: `blackdetect`, `freezedetect`, loudness gap to -16 LUFS, `--json`, one exit code; the handoff section of the skill lists these lines
+- [~] Task: `verify.sh`: `blackdetect`, `freezedetect`, loudness gap to -16 LUFS, `--json`, one exit code; the handoff section of the skill lists these lines
 - [ ] Task: `look scene <id> [cueWordId|seconds]`: one Remotion frame for that scene through the slide cache, prints the PNG path; time to first picture recorded
 
 ## Phase 3: Human layer

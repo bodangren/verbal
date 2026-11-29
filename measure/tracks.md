@@ -32,7 +32,7 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
 
 - [~] **Track: OpenFilm Ideas (Top 3)** [created: 2026-11-29]
   *Focus: Pointing links and `GET /api/resolve` (paste "link#t=22.4 + one line" and the agent edits that scene or word); a fast look (black, freeze and loudness-gap checks in `verify.sh`, one-scene frames before export); a human layer (`locked`/`disabled` scenes, 409 on a stale storyboard write). Backlog: .vtt captions, a CC0 sound set (PM, 2026-11-29).*
-  *Status: In progress. Phase 1: link parse and format. Light gates.*
+  *Status: In progress. Phase 1 complete (2,661 tests pass); Phase 2: video verification and single-scene preview. Light gates.*
   *Link: [./tracks/openfilm_ideas_20261129](./tracks/openfilm_ideas_20261129/)*
 
 - [ ] **Track: Voice Clone Preview and Punch-In** [created: 2026-11-29]
