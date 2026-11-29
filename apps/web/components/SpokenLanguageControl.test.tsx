@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectLanguage } from "@verbal/core/project-db";
@@ -41,7 +42,7 @@ describe("SpokenLanguageControl", () => {
 
   it("uses the checked selector from the stylesheet", () => {
     render(<SpokenLanguageControl value="th" onSave={vi.fn()} />);
-    const source = readFileSync("apps/web/styles/globals.css", "utf8");
+    const source = readFileSync(join(__dirname, "..", "styles", "globals.css"), "utf8");
     expect(source).toMatch(/\.segmented__option\[aria-checked="true"\]/);
     expect(screen.getByRole("radio", { name: "Thai" }).getAttribute("aria-checked")).toBe("true");
     expect(source).toMatch(/\.segmented__option:disabled,[\s\S]*?\.segmented__option\[aria-disabled="true"\]\s*\{\s*color:\s*var\(--text-tertiary\);\s*cursor:\s*not-allowed;/);

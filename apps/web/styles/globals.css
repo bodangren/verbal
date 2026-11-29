@@ -933,6 +933,13 @@ h2 {
   color: var(--text-tertiary);
 }
 
+/* A checked option stays readable while it is disabled (for example during a recording). */
+.segmented__option[aria-checked="true"]:disabled,
+.segmented__option[aria-checked="true"][aria-disabled="true"] {
+  color: var(--on-primary);
+  opacity: 0.75;
+}
+
 .workspace {
   background: var(--surface);
   display: flex;

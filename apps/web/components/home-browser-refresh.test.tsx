@@ -179,7 +179,7 @@ describe("Home browser summaries", () => {
         if (url.startsWith("/api/projects")) {
           const target = new URL(url, "http://localhost").searchParams.get("root");
           if (target !== null) requestedRoots.push(target);
-          if (failProjectLoad) return reply({ error: "Unable to open project." }, 500);
+          if (failProjectLoad && target === ROOT) return reply({ error: "Unable to open project." }, 500);
           if (target === ROOT && slowOpen !== null) return slowOpen;
           return reply({ ...project(), id: target === "/projects/other" ? "p2" : "p1", name: target === "/projects/other" ? "Other" : "Demo", language: target === "/projects/other" ? "en" : "th" });
         }
@@ -297,12 +297,20 @@ describe("Home browser summaries", () => {
     expect(lists).toBeGreaterThan(afterTranscribe);
   });
 
-  it("shows a project load error without showing the unset-language hint", async () => {
+  it("keeps the open project and its language when another project fails to open", async () => {
+    showSecondProject = true;
     failProjectLoad = true;
     render(<Home />);
-    await screen.findByTitle("Open Demo");
+    await screen.findByTitle("Open Other");
+    fireEvent.click(screen.getByTitle("Open Other"));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Other", level: 1 })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Ingest" }));
+    await waitFor(() => expect(screen.getByRole("radio", { name: "English" }).getAttribute("aria-checked")).toBe("true"));
     fireEvent.click(screen.getByTitle("Open Demo"));
-    expect(await screen.findByText("Could not load the spoken language. Try again.")).toBeTruthy();
+    await waitFor(() => expect(requestedRoots).toContain(ROOT));
+    expect((await screen.findAllByText(/Unable to open project/)).length).toBeGreaterThan(0);
+    expect(screen.getByRole("heading", { name: "Other", level: 1 })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "English" }).getAttribute("aria-checked")).toBe("true");
     expect(screen.queryByText("Not set. Transcription uses the system setting.")).toBeNull();
   });
 

@@ -141,6 +141,7 @@ function HomePage() {
 
   const [root, setRoot] = useState("");
   const projectLanguage = useProjectLanguage();
+  const openRequestRef = useRef(0);
   const [project, setProject] = useState<ProjectDocument | null>(null);
   const editing = useSequence(root === "" ? null : root);
   const { undo: undoEdit, redo: redoEdit } = editing;
@@ -252,18 +253,13 @@ function HomePage() {
   }
 
   /** Opens a project by path, for callers that already know which one. */
+  // The open project stays until the new one loads; only the latest open wins.
   function openProjectAt(target: string) {
-    selectRoot(target);
-    setProject(null);
+    const request = ++openRequestRef.current;
     return guard(async () => {
-      let opened: ProjectWithLanguage;
-      try {
-        opened = await getProject(target);
-      } catch (cause) {
-        projectLanguage.failLoad(target);
-        throw cause;
-      }
-      if (!projectLanguage.isCurrent(target)) return;
+      const opened = await getProject(target);
+      if (request !== openRequestRef.current) return;
+      selectRoot(target);
       await loadProjectFiles(opened, target);
       changeMode(opened.media === undefined ? "ingest" : "edit");
       setTranscribeFailure(null);
