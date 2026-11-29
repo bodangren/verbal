@@ -186,6 +186,8 @@ _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
 - [~] Task: Measure - User Manual Verification 'Phase S5: Review cards for judgment calls' (Protocol in workflow.md)
     - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (only reviewer).
     - [x] Sol round 1: REJECT (A01 Critical: queued card ops keep stale targets; A02–A06 High: cards for the wrong source, no server card ownership check, Keep outside the queue and revision check, Swap/Cut miss restored material, Play covers part of an attempt; A07–A11 Medium). D9 now binds decisions to the reviewed revision and states the reason rule. Fixes: deepseek flash (server and pure), hy4 flash free (client).
+    - [x] Round 1 fixes: server and pure (deepseek flash) `59d334b`: card ownership, script revision, drafted take, open card and the offered targets checked in the decision transaction; Keep with `sequenceId`/`expectedRevision` (409); beat material across all attempts; playback ranges; `selectedAttempt` from the history; the reason rule; a real-planner skipped beat. Client (hy4 flash free) `5757a93`: `applyPrepared` bound to the reviewed revision without retry, stale sources dropped, Keep after the queue is idle, Play over `playback`, radios keyed by the full identity, Shift rejected, the endpoint kept with the stop timer, the Decided line from `selectedAttempt`. Evidence: 1,943 server and 488 client tests, tsc, eslint, e2e PASS.
+    - [~] Gate and Sol round 2.
 
 ## Phase S6: Retire the manual take path
 _Story ref: spec.md#story-s6-retire-the-manual-take-path_
