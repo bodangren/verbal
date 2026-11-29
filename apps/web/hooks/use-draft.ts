@@ -178,10 +178,8 @@ export function statusFromStored(stored: StoredDraftState): DraftTakeStatus {
     origin: "stored" as const,
   };
   if (stored.step === "drafted") {
-    const noCuts =
-      typeof stored.firstRevision === "number" &&
-      typeof stored.lastRevision === "number" &&
-      stored.firstRevision === stored.lastRevision;
+    // A draft applies only at revision 0, so (0, 0) means no cuts; one cut is (1, 1).
+    const noCuts = stored.firstRevision === 0 && stored.lastRevision === 0;
     return {
       ...base,
       state: "drafted",

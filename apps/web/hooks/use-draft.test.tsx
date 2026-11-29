@@ -787,6 +787,17 @@ describe("useDraft", () => {
             lastRevision: 2,
           },
         },
+        {
+          id: "take-one-cut",
+          draft: {
+            step: "drafted",
+            error: null,
+            code: null,
+            sourceId: "src_3",
+            firstRevision: 1,
+            lastRevision: 1,
+          },
+        },
       ]);
     });
 
@@ -796,6 +807,11 @@ describe("useDraft", () => {
       ready: true,
     });
     expect(result.current.statuses["take-cut"]).toMatchObject({
+      state: "drafted",
+      message: null,
+    });
+    // One applied cut also has equal revisions (1, 1); only (0, 0) means no cuts.
+    expect(result.current.statuses["take-one-cut"]).toMatchObject({
       state: "drafted",
       message: null,
     });

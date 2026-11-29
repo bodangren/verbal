@@ -292,7 +292,7 @@ export type TakeDraftState = {
   error: string | null;
   code: string | null;
   sourceId: string | null;
-  /** The revision before and after the draft; equal means no cuts. */
+  /** The first and last draft revisions; both 0 means the draft applied no cuts. */
   firstRevision?: number | null;
   lastRevision?: number | null;
 };
