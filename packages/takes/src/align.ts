@@ -1,6 +1,6 @@
 import type { Beat } from "./beats";
-import { extractNames, extractNumbers } from "./numbers";
-import { tokenize } from "./tokens";
+import { extractNames, type NumberSpan, numberSpans } from "./numbers";
+import { REPEAT_MARK, type Token, tokenize } from "./tokens";
 
 export type TakeWord = {
   text: string;
@@ -38,23 +38,50 @@ export type AlignOptions = {
   checkNumbersAndNames?: boolean;
 };
 
-/** True when one script value has no unused spoken value. */
-function hasMissingNumber(
-  scriptValues: readonly number[],
-  spokenValues: readonly number[],
-): boolean {
-  const remaining = [...spokenValues];
+/** Score cells that one alignment pass accepts (NFR5). */
+const MAX_SCORE_CELLS = 25_000_000;
+/** Most tokens that one side joins into one token of the other side. */
+const MAX_JOIN = 4;
+const MATCH = 2;
+const MISMATCH = -1;
+const GAP = -1;
+/** Below an exact match, so an exact one-to-one match wins a tie. */
+const JOIN = 1;
 
-  for (const value of scriptValues) {
-    const index = remaining.indexOf(value);
-    if (index === -1) {
-      return true;
-    }
-    remaining.splice(index, 1);
-  }
+const CELL_EXACT = 0;
+const CELL_MISMATCH = 1;
+const CELL_SCRIPT_GAP = 2;
+const CELL_TAKE_GAP = 3;
+/** CELL_SCRIPT_JOIN + (k - 2): k script tokens join one take token. */
+const CELL_SCRIPT_JOIN = 4;
+/** CELL_TAKE_JOIN + (k - 2): one script token joins k take tokens. */
+const CELL_TAKE_JOIN = 7;
+/** A complete number expression on both sides, with the same value. */
+const CELL_NUMBER = 10;
 
-  return false;
-}
+const THAI_SCRIPT = /\p{Script=Thai}/u;
+const TRAILING_PUNCTUATION = /[^\s\p{L}\p{M}\p{N}-]+$/u;
+
+type StepKind = "exact" | "mismatch" | "join" | "number" | "gap";
+
+type ScriptToken = {
+  norm: string;
+  beat: number;
+};
+
+type TakeToken = {
+  norm: string;
+  word: number;
+};
+
+/** Script tokens [scriptStart, scriptEnd) against take tokens [takeStart, takeEnd). */
+type Step = {
+  scriptStart: number;
+  scriptEnd: number;
+  takeStart: number;
+  takeEnd: number;
+  kind: StepKind;
+};
 
 /** True when one script name is absent from the spoken passage. */
 function hasMissingName(
@@ -70,6 +97,11 @@ function hasMissingName(
   return scriptNames.some((name) => !spokenNorms.has(name));
 }
 
+/** Thai has no case, so the name check skips Thai text. */
+function skipsNameCheck(text: string, language: string | undefined): boolean {
+  return language === "th" || (language === undefined && THAI_SCRIPT.test(text));
+}
+
 /** Lower case, drop punctuation and apostrophes, keep letters and digits. */
 export function normalizeToken(text: string): string {
   return tokenize(text)
@@ -77,118 +109,228 @@ export function normalizeToken(text: string): string {
     .join(" ");
 }
 
-type ScriptUnit = {
-  norm: string;
-  beat: number;
-  /** Script tokens this unit covers. */
-  count: number;
-};
-
-type TakeUnit = {
-  norm: string;
-  firstWord: number;
-  lastWord: number;
-};
-
-const MIN_RUN = 2;
-const MAX_RUN = 4;
-
-/**
- * Merges runs of two to four units whose joined norm is a target norm.
- *
- * The scan is greedy and longest first, so the result is deterministic.
- */
-function mergeRuns<T extends { norm: string }>(
-  units: readonly T[],
-  targets: ReadonlySet<string>,
-  canJoin: (run: readonly T[]) => boolean,
-  join: (run: readonly T[]) => T,
-): T[] {
-  const merged: T[] = [];
-  let index = 0;
-
-  while (index < units.length) {
-    let joined = false;
-    for (let length = Math.min(MAX_RUN, units.length - index); length >= MIN_RUN; length -= 1) {
-      const run = units.slice(index, index + length);
-      if (targets.has(run.map((unit) => unit.norm).join("")) && canJoin(run)) {
-        merged.push(join(run));
-        index += length;
-        joined = true;
-        break;
-      }
-    }
-
-    if (!joined) {
-      merged.push(units[index]!);
-      index += 1;
-    }
-  }
-
-  return merged;
+function trailingPunctuation(text: string): string | undefined {
+  return TRAILING_PUNCTUATION.exec(text)?.[0];
 }
 
-type Pair = {
-  script: number;
-  take: number | null;
-};
+/**
+ * Tokens of the take words, each with its word index.
+ *
+ * A word that is only the repeat mark repeats the last token. Punctuation at
+ * the end of one word marks the first token of the next word.
+ */
+function takeTokens(words: readonly TakeWord[], language: string | undefined): (TakeToken & { token: Token })[] {
+  const entries: (TakeToken & { token: Token })[] = [];
+
+  words.forEach((word, index) => {
+    const tokens = tokenize(word.text, language);
+    if (tokens.length === 0) {
+      const previous = entries[entries.length - 1];
+      if (word.text.trim() === REPEAT_MARK && previous !== undefined) {
+        entries.push({
+          norm: previous.norm,
+          word: index,
+          token: { text: previous.token.text, norm: previous.norm },
+        });
+      }
+      return;
+    }
+
+    const before = index > 0 ? trailingPunctuation(words[index - 1]!.text) : undefined;
+    tokens.forEach((token, position) => {
+      const separator = position === 0 ? (token.separator ?? before) : token.separator;
+      const marked = separator === undefined ? token : { ...token, separator };
+      entries.push({ norm: token.norm, word: index, token: marked });
+    });
+  });
+
+  return entries;
+}
+
+/** The number expression that ends at each token index, keyed by that exclusive end. */
+function spansByEnd(spans: readonly NumberSpan[]): Map<number, NumberSpan> {
+  return new Map(spans.map((span) => [span.end, span]));
+}
 
 /**
- * Needleman-Wunsch over script and take tokens.
+ * The norm of each run of up to four tokens that ends before each index.
  *
- * A match scores +1, a mismatch -1, and a gap -1. The result lists every
- * script token with the take index it aligned to, or null for a script gap.
+ * `joins[end][k]` joins the k tokens before `end`, when `sameGroup` accepts them.
  */
-function alignTokens(script: readonly string[], take: readonly string[]): Pair[] {
+function joinsEndingAt<T extends { norm: string }>(
+  tokens: readonly T[],
+  sameGroup: (run: readonly T[]) => boolean,
+): (string | undefined)[][] {
+  return Array.from({ length: tokens.length + 1 }, (_, end) => {
+    const row: (string | undefined)[] = [];
+    for (let k = 2; k <= MAX_JOIN && k <= end; k += 1) {
+      const run = tokens.slice(end - k, end);
+      if (sameGroup(run)) {
+        row[k] = run.map((token) => token.norm).join("");
+      }
+    }
+    return row;
+  });
+}
+
+/**
+ * Aligns script tokens with take tokens by Needleman-Wunsch.
+ *
+ * A match scores +2, a mismatch -1 and a gap -1. A run of two to four tokens
+ * on one side that joins to one token on the other side scores +1. A complete
+ * number expression that matches a number expression of the same value on the
+ * other side scores +2 for the whole expression. The result lists the steps in
+ * text order.
+ */
+function alignTokens(
+  script: readonly ScriptToken[],
+  take: readonly TakeToken[],
+  scriptNumbers: ReadonlyMap<number, NumberSpan>,
+  takeNumbers: ReadonlyMap<number, NumberSpan>,
+): Step[] {
+  const rows = script.length + 1;
   const width = take.length + 1;
-  const score: number[][] = Array.from({ length: script.length + 1 }, () =>
-    new Array<number>(width).fill(0),
-  );
-
-  for (let row = 1; row <= script.length; row += 1) {
-    score[row]![0] = -row;
-  }
-  for (let column = 1; column <= take.length; column += 1) {
-    score[0]![column] = -column;
+  const cells = rows * width;
+  if (cells > MAX_SCORE_CELLS) {
+    throw new Error(
+      "Alignment input exceeds 25,000,000 score cells; align a shorter part of the take.",
+    );
   }
 
-  for (let row = 1; row <= script.length; row += 1) {
-    for (let column = 1; column <= take.length; column += 1) {
-      const match = script[row - 1] === take[column - 1] ? 1 : -1;
-      score[row]![column] = Math.max(
-        score[row - 1]![column - 1]! + match,
-        score[row - 1]![column]! - 1,
-        score[row]![column - 1]! - 1,
-      );
+  const scriptJoin = joinsEndingAt(script, (run) => run.every((token) => token.beat === run[0]!.beat));
+  const takeJoin = joinsEndingAt(take, () => true);
+  const score = new Int32Array(cells);
+  const back = new Uint8Array(cells);
+
+  for (let row = 1; row < rows; row += 1) {
+    score[row * width] = GAP * row;
+    back[row * width] = CELL_SCRIPT_GAP;
+  }
+  for (let column = 1; column < width; column += 1) {
+    score[column] = GAP * column;
+    back[column] = CELL_TAKE_GAP;
+  }
+
+  for (let row = 1; row < rows; row += 1) {
+    const scriptNorm = script[row - 1]!.norm;
+    for (let column = 1; column < width; column += 1) {
+      const cell = row * width + column;
+      const takeNorm = take[column - 1]!.norm;
+      const exact = scriptNorm === takeNorm;
+
+      let best = score[cell - width - 1]! + (exact ? MATCH : MISMATCH);
+      let code = exact ? CELL_EXACT : CELL_MISMATCH;
+
+      for (let k = 2; k <= MAX_JOIN && k <= row; k += 1) {
+        if (scriptJoin[row]?.[k] === takeNorm) {
+          const value = score[(row - k) * width + column - 1]! + JOIN;
+          if (value > best) {
+            best = value;
+            code = CELL_SCRIPT_JOIN + k - 2;
+          }
+        }
+      }
+      for (let k = 2; k <= MAX_JOIN && k <= column; k += 1) {
+        if (takeJoin[column]?.[k] === scriptNorm) {
+          const value = score[(row - 1) * width + column - k]! + JOIN;
+          if (value > best) {
+            best = value;
+            code = CELL_TAKE_JOIN + k - 2;
+          }
+        }
+      }
+
+      const scriptSpan = scriptNumbers.get(row);
+      const takeSpan = takeNumbers.get(column);
+      if (scriptSpan !== undefined && takeSpan !== undefined && scriptSpan.value === takeSpan.value) {
+        const value =
+          score[scriptSpan.start * width + takeSpan.start]! + MATCH;
+        if (value > best) {
+          best = value;
+          code = CELL_NUMBER;
+        }
+      }
+
+      const up = score[cell - width]! + GAP;
+      if (up > best) {
+        best = up;
+        code = CELL_SCRIPT_GAP;
+      }
+      const left = score[cell - 1]! + GAP;
+      if (left > best) {
+        best = left;
+        code = CELL_TAKE_GAP;
+      }
+
+      score[cell] = best;
+      back[cell] = code;
     }
   }
 
-  const pairs: Pair[] = [];
+  const steps: Step[] = [];
   let row = script.length;
   let column = take.length;
 
   while (row > 0 || column > 0) {
-    if (row > 0 && column > 0) {
-      const match = script[row - 1] === take[column - 1] ? 1 : -1;
-      if (score[row]![column] === score[row - 1]![column - 1]! + match) {
-        pairs.unshift({ script: row - 1, take: column - 1 });
-        row -= 1;
-        column -= 1;
-        continue;
-      }
-    }
+    const code = back[row * width + column]!;
 
-    if (row > 0 && (column === 0 || score[row]![column] === score[row - 1]![column]! - 1)) {
-      pairs.unshift({ script: row - 1, take: null });
+    if (code === CELL_TAKE_GAP) {
+      steps.push({ scriptStart: row, scriptEnd: row, takeStart: column - 1, takeEnd: column, kind: "gap" });
+      column -= 1;
+    } else if (code === CELL_SCRIPT_GAP) {
+      steps.push({ scriptStart: row - 1, scriptEnd: row, takeStart: column, takeEnd: column, kind: "gap" });
       row -= 1;
-      continue;
+    } else if (code === CELL_NUMBER) {
+      const scriptSpan = scriptNumbers.get(row)!;
+      const takeSpan = takeNumbers.get(column)!;
+      steps.push({
+        scriptStart: scriptSpan.start,
+        scriptEnd: row,
+        takeStart: takeSpan.start,
+        takeEnd: column,
+        kind: "number",
+      });
+      row = scriptSpan.start;
+      column = takeSpan.start;
+    } else if (code >= CELL_TAKE_JOIN) {
+      const k = code - CELL_TAKE_JOIN + 2;
+      steps.push({ scriptStart: row - 1, scriptEnd: row, takeStart: column - k, takeEnd: column, kind: "join" });
+      row -= 1;
+      column -= k;
+    } else if (code >= CELL_SCRIPT_JOIN) {
+      const k = code - CELL_SCRIPT_JOIN + 2;
+      steps.push({ scriptStart: row - k, scriptEnd: row, takeStart: column - 1, takeEnd: column, kind: "join" });
+      row -= k;
+      column -= 1;
+    } else {
+      steps.push({
+        scriptStart: row - 1,
+        scriptEnd: row,
+        takeStart: column - 1,
+        takeEnd: column,
+        kind: code === CELL_EXACT ? "exact" : "mismatch",
+      });
+      row -= 1;
+      column -= 1;
     }
-
-    // A take word with no script token is not part of a script pair.
-    column -= 1;
   }
 
-  return pairs;
+  return steps.reverse();
+}
+
+/** The beat with the most matched tokens in one word. A tie goes to the later beat. */
+function ownerOf(counts: ReadonlyMap<number, number>): number | undefined {
+  let owner: number | undefined;
+  let best = 0;
+
+  for (const [beat, count] of counts) {
+    if (count > best || (count === best && owner !== undefined && beat > owner)) {
+      owner = beat;
+      best = count;
+    }
+  }
+
+  return owner;
 }
 
 /**
@@ -207,67 +349,84 @@ export function alignTake(
     return { beats: [] };
   }
 
-  const scriptTokens: ScriptUnit[] = [];
+  const scriptTokens: ScriptToken[] = [];
+  const scriptNumberSpans: NumberSpan[] = [];
+  const tokenCounts = beats.map(() => 0);
   beats.forEach((beat, beatIndex) => {
-    for (const token of tokenize(beat.text, options.language)) {
-      scriptTokens.push({ norm: token.norm, beat: beatIndex, count: 1 });
+    const tokens = tokenize(beat.text, options.language);
+    const offset = scriptTokens.length;
+    for (const span of numberSpans(tokens)) {
+      scriptNumberSpans.push({ start: offset + span.start, end: offset + span.end, value: span.value });
     }
+    for (const token of tokens) {
+      scriptTokens.push({ norm: token.norm, beat: beatIndex });
+    }
+    tokenCounts[beatIndex] = tokens.length;
   });
 
-  const takeTokens: TakeUnit[] = [];
-  words.forEach((word, wordIndex) => {
-    for (const token of tokenize(word.text, options.language)) {
-      takeTokens.push({ norm: token.norm, firstWord: wordIndex, lastWord: wordIndex });
-    }
-  });
+  const takeEntries = takeTokens(words, options.language);
+  const takeTokenList: TakeToken[] = takeEntries.map((entry) => ({ norm: entry.norm, word: entry.word }));
+  const takeNumberSpans = numberSpans(takeEntries.map((entry) => entry.token));
 
-  const takeUnits = mergeRuns(
-    takeTokens,
-    new Set(scriptTokens.map((unit) => unit.norm)),
-    () => true,
-    (run) => ({
-      norm: run.map((unit) => unit.norm).join(""),
-      firstWord: run[0]!.firstWord,
-      lastWord: run[run.length - 1]!.lastWord,
-    }),
-  );
-  const scriptUnits = mergeRuns(
+  const steps = alignTokens(
     scriptTokens,
-    new Set(takeUnits.map((unit) => unit.norm)),
-    (run) => run.every((unit) => unit.beat === run[0]!.beat),
-    (run) => ({
-      norm: run.map((unit) => unit.norm).join(""),
-      beat: run[0]!.beat,
-      count: run.reduce((total, unit) => total + unit.count, 0),
-    }),
+    takeTokenList,
+    spansByEnd(scriptNumberSpans),
+    spansByEnd(takeNumberSpans),
   );
 
-  const pairs = alignTokens(
-    scriptUnits.map((unit) => unit.norm),
-    takeUnits.map((unit) => unit.norm),
-  );
-  const matchedByBeat = new Map<number, { covered: number; firstWord: number; lastWord: number }>();
+  const tallies = words.map(() => new Map<number, number>());
+  for (const step of steps) {
+    if (!isMatched(step)) {
+      continue;
+    }
+    const beat = scriptTokens[step.scriptStart]!.beat;
+    for (let token = step.takeStart; token < step.takeEnd; token += 1) {
+      const counts = tallies[takeTokenList[token]!.word]!;
+      counts.set(beat, (counts.get(beat) ?? 0) + 1);
+    }
+  }
+  const owners = tallies.map(ownerOf);
 
-  for (const pair of pairs) {
-    if (pair.take === null) {
+  type Claim = { covered: number; firstWord: number; lastWord: number };
+  const claims = new Map<number, Claim>();
+  const countedKind: (StepKind | undefined)[] = scriptTokens.map(() => undefined);
+
+  for (const step of steps) {
+    if (!isMatched(step)) {
       continue;
     }
-    const scriptUnit = scriptUnits[pair.script];
-    const takeUnit = takeUnits[pair.take];
-    if (scriptUnit === undefined || takeUnit === undefined || scriptUnit.norm !== takeUnit.norm) {
+    const beat = scriptTokens[step.scriptStart]!.beat;
+    const takeWords: number[] = [];
+    for (let token = step.takeStart; token < step.takeEnd; token += 1) {
+      takeWords.push(takeTokenList[token]!.word);
+    }
+    if (takeWords.some((word) => owners[word] !== beat)) {
       continue;
     }
-    const current = matchedByBeat.get(scriptUnit.beat);
-    matchedByBeat.set(scriptUnit.beat, {
-      covered: (current?.covered ?? 0) + scriptUnit.count,
-      firstWord: Math.min(current?.firstWord ?? Infinity, takeUnit.firstWord),
-      lastWord: Math.max(current?.lastWord ?? -1, takeUnit.lastWord),
-    });
+
+    const claim = claims.get(beat) ?? { covered: 0, firstWord: Infinity, lastWord: -1 };
+    for (let token = step.scriptStart; token < step.scriptEnd; token += 1) {
+      countedKind[token] = step.kind;
+    }
+    claim.covered += step.scriptEnd - step.scriptStart;
+    claim.firstWord = Math.min(claim.firstWord, ...takeWords);
+    claim.lastWord = Math.max(claim.lastWord, ...takeWords);
+    claims.set(beat, claim);
   }
 
-  const tokenCounts = beats.map(() => 0);
-  for (const unit of scriptTokens) {
-    tokenCounts[unit.beat] = (tokenCounts[unit.beat] ?? 0) + 1;
+  const missingNumber = new Set<number>();
+  for (const span of scriptNumberSpans) {
+    let allCounted = true;
+    for (let token = span.start; token < span.end; token += 1) {
+      const kind = countedKind[token];
+      if (kind !== "exact" && kind !== "number") {
+        allCounted = false;
+      }
+    }
+    if (!allCounted) {
+      missingNumber.add(scriptTokens[span.start]!.beat);
+    }
   }
 
   const result: BeatAlignment[] = [];
@@ -275,7 +434,7 @@ export function alignTake(
 
   for (let index = 0; index < beats.length; index += 1) {
     const beat = beats[index]!;
-    const matched = matchedByBeat.get(index);
+    const claim = claims.get(index);
     const tokenCount = tokenCounts[index] ?? 0;
     let status: BeatStatus;
     let coverage = 0;
@@ -284,28 +443,26 @@ export function alignTake(
     let spoken: string[] = [];
     const reasons: BeatReason[] = [];
 
-    if (matched !== undefined) {
-      coverage = tokenCount === 0 ? 0 : matched.covered / tokenCount;
-      const first = matched.firstWord;
-      const last = matched.lastWord;
-      const span = words.slice(first, last + 1);
-      spoken = span.map((word) => word.text);
+    if (claim !== undefined) {
+      coverage = tokenCount === 0 ? 0 : claim.covered / tokenCount;
+      const first = claim.firstWord;
+      const last = claim.lastWord;
+      spoken = words.slice(first, last + 1).map((word) => word.text);
       startSeconds = words[first]?.start ?? null;
       endSeconds = words[last]?.end ?? null;
       status = coverage >= 0.85 ? "good" : "bungled";
       cursor = last + 1;
 
       if (options.checkNumbersAndNames !== false) {
-        const passageText = spoken.join(" ");
-        const scriptValues = extractNumbers(beat.text, options.language);
-        const spokenValues = extractNumbers(passageText, options.language);
-        if (hasMissingNumber(scriptValues, spokenValues)) {
+        if (missingNumber.has(index)) {
           reasons.push("number");
         }
 
-        const scriptNames = extractNames(beat.text, options.language);
-        if (hasMissingName(scriptNames, passageText, options.language)) {
-          reasons.push("name");
+        if (!skipsNameCheck(beat.text, options.language)) {
+          const scriptNames = extractNames(beat.text, options.language);
+          if (hasMissingName(scriptNames, spoken.join(" "), options.language)) {
+            reasons.push("name");
+          }
         }
 
         if (reasons.length > 0) {
@@ -315,9 +472,9 @@ export function alignTake(
     } else {
       let nextMatched = words.length;
       for (let later = index + 1; later < beats.length; later += 1) {
-        const laterMatch = matchedByBeat.get(later);
-        if (laterMatch !== undefined) {
-          nextMatched = laterMatch.firstWord;
+        const laterClaim = claims.get(later);
+        if (laterClaim !== undefined) {
+          nextMatched = laterClaim.firstWord;
           break;
         }
       }
@@ -351,4 +508,8 @@ export function alignTake(
   }
 
   return { beats: result };
+}
+
+function isMatched(step: Step): boolean {
+  return step.kind === "exact" || step.kind === "join" || step.kind === "number";
 }

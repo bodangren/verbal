@@ -107,17 +107,86 @@ describe("alignTake", () => {
 
     expect(alignment.beats[0]?.status).toBe("good");
   });
+
+  it("keeps an exact one-to-one match when a take word joins two beats' tokens", () => {
+    const alignment = alignTake(splitBeats("Ice. Cream. Icecream."), words("ice", "cream", "icecream"));
+
+    expect(alignment.beats.map((beat) => beat.status)).toEqual(["good", "good", "good"]);
+    expect(alignment.beats.map((beat) => beat.coverage)).toEqual([1, 1, 1]);
+  });
+
+  it("gives a take word that holds two beats to the later beat", () => {
+    const alignment = alignTake(splitBeats("Hello. World."), words("Hello world"));
+    const [first, second] = alignment.beats;
+
+    expect(first?.status).toBe("skipped");
+    expect(first?.startSeconds).toBeNull();
+    expect(second?.status).toBe("good");
+    expect(second?.startSeconds).toBe(0);
+    expect(second?.endSeconds).toBe(1);
+  });
+
+  it("joins up to four take words into one script token", () => {
+    const alignment = alignTake(splitBeats("Alpha beta gamma delta."), words("alphabetagammadelta"));
+
+    expect(alignment.beats[0]?.status).toBe("good");
+    expect(alignment.beats[0]?.coverage).toBe(1);
+  });
+
+  it("does not join five take words into one script token", () => {
+    const alignment = alignTake(
+      splitBeats("Alpha beta gamma delta epsilon."),
+      words("alpha", "beta", "gamma", "delta", "epsilon"),
+    );
+    const joined = alignTake(splitBeats("Alpha beta gamma delta epsilon."), words("alphabetagammadeltaepsilon"));
+
+    expect(alignment.beats[0]?.status).toBe("good");
+    expect(joined.beats[0]?.coverage).toBe(0);
+    expect(joined.beats[0]?.status).not.toBe("good");
+  });
+
+  it("reads a take word that is only the repeat mark as a repeat of the last token", () => {
+    const alignment = alignTake(
+      splitBeats("วันนี้อากาศดีๆ", "th"),
+      [
+        { text: "วันนี้", start: 0, end: 0.5 },
+        { text: "อากาศ", start: 0.5, end: 1 },
+        { text: "ดี", start: 1, end: 1.5 },
+        { text: "ๆ", start: 1.5, end: 2 },
+      ],
+      { language: "th" },
+    );
+
+    expect(alignment.beats[0]?.status).toBe("good");
+    expect(alignment.beats[0]?.endSeconds).toBe(2);
+  });
+
+  it("aligns a long take with its script", () => {
+    const texts = Array.from({ length: 2000 }, (_, index) => `word${index}`);
+    const alignment = alignTake(splitBeats(`${texts.join(" ")}.`), words(...texts));
+
+    expect(alignment.beats[0]?.status).toBe("good");
+    expect(alignment.beats[0]?.coverage).toBe(1);
+  });
+
+  it("refuses an alignment above 25,000,000 score cells", () => {
+    const script = Array.from({ length: 5001 }, (_, index) => `w${index}`).join(" ");
+    const spoken = Array.from({ length: 5000 }, (_, index) => `x${index}`);
+
+    expect(() => alignTake(splitBeats(script), words(...spoken))).toThrow(/25,000,000/);
+  });
 });
 
-function oneBeat(script: string, spoken: string, language: string) {
-  return alignTake(splitBeats(script), words(spoken), { language }).beats[0]!;
+/** Aligns one script sentence with one spoken sentence. Each space starts a new word. */
+function beatFor(script: string, spoken: string, language: string) {
+  return alignTake(splitBeats(script, language), words(...spoken.split(" ")), { language }).beats[0]!;
 }
 
 describe("alignTake number and name checks", () => {
   it("marks a different Thai number bungled with a number reason", () => {
-    const beat = oneBeat(
+    const beat = beatFor(
       "ทริปนี้เราใช้เงินทั้งหมดประมาณห้าพันบาทต่อคนทุกคน",
-      "ทริปนี้เราใช้เงินทั้งหมดประมาณสามพันบาทต่อคนทุกคน",
+      "ทริปนี้ เราใช้เงินทั้งหมดประมาณ สามพัน บาทต่อคน ทุกคน",
       "th",
     );
 
@@ -126,9 +195,9 @@ describe("alignTake number and name checks", () => {
   });
 
   it("matches a Thai number word against digits", () => {
-    const beat = oneBeat(
+    const beat = beatFor(
       "ทริปนี้เราใช้เงินทั้งหมดประมาณห้าพันบาทต่อคนทุกคน",
-      "ทริปนี้เราใช้เงินทั้งหมดประมาณ 5,000 บาทต่อคนทุกคน",
+      "ทริปนี้ เราใช้เงินทั้งหมดประมาณ 5,000 บาท ต่อคน ทุกคน",
       "th",
     );
 
@@ -137,9 +206,9 @@ describe("alignTake number and name checks", () => {
   });
 
   it("matches Thai digits against Arabic digits", () => {
-    const beat = oneBeat(
+    const beat = beatFor(
       "ทริปนี้เราใช้เงินทั้งหมดประมาณ๕๐๐๐บาทต่อคนทุกคน",
-      "ทริปนี้เราใช้เงินทั้งหมดประมาณ5000บาทต่อคนทุกคน",
+      "ทริปนี้ เราใช้เงินทั้งหมดประมาณ 5000 บาท ต่อคน ทุกคน",
       "th",
     );
 
@@ -148,7 +217,7 @@ describe("alignTake number and name checks", () => {
   });
 
   it("marks a different English number bungled with a number reason", () => {
-    const beat = oneBeat(
+    const beat = beatFor(
       "the budget for the whole trip is five thousand baht for each person",
       "the budget for the whole trip is three thousand baht for each person",
       "en",
@@ -158,8 +227,8 @@ describe("alignTake number and name checks", () => {
     expect(beat.reasons).toEqual(["number"]);
   });
 
-  it("matches an English number word against digits", () => {
-    const beat = oneBeat(
+  it("matches an English number expression against digits", () => {
+    const beat = beatFor(
       "the budget for the whole trip is about five thousand baht for each person here",
       "the budget for the whole trip is about 5000 baht for each person here",
       "en",
@@ -169,8 +238,16 @@ describe("alignTake number and name checks", () => {
     expect(beat.reasons).toBeUndefined();
   });
 
+  it("matches a short beat of only number words against digits", () => {
+    const beat = beatFor("Five thousand baht.", "5000 baht", "en");
+
+    expect(beat.status).toBe("good");
+    expect(beat.coverage).toBe(1);
+    expect(beat.reasons).toBeUndefined();
+  });
+
   it("marks a missing number bungled with a number reason", () => {
-    const beat = oneBeat(
+    const beat = beatFor(
       "the budget for the whole trip is 5,000 baht per person",
       "the budget for the whole trip is baht per person",
       "en",
@@ -180,8 +257,19 @@ describe("alignTake number and name checks", () => {
     expect(beat.reasons).toEqual(["number"]);
   });
 
+  it("marks exchanged quantities bungled with a number reason", () => {
+    const beat = beatFor(
+      "We bought 5 tickets and 3 meals for the whole group of friends on the trip today.",
+      "We bought 3 tickets and 5 meals for the whole group of friends on the trip today.",
+      "en",
+    );
+
+    expect(beat.status).toBe("bungled");
+    expect(beat.reasons).toEqual(["number"]);
+  });
+
   it("marks a different name bungled with a name reason", () => {
-    const beat = oneBeat(
+    const beat = beatFor(
       "we went to Bangkok for the meeting today with our team",
       "we went to Chiang Mai for the meeting today with our team",
       "en",
@@ -192,7 +280,7 @@ describe("alignTake number and name checks", () => {
   });
 
   it("matches a name spoken without a capital", () => {
-    const beat = oneBeat(
+    const beat = beatFor(
       "we fly to Bangkok early with our team",
       "we fly to bangkok early with our team",
       "en",
@@ -203,14 +291,24 @@ describe("alignTake number and name checks", () => {
   });
 
   it("skips a sentence-initial capital", () => {
-    const beat = oneBeat("Today we start", "today we start", "en");
+    const beat = beatFor("Today we start", "today we start", "en");
 
     expect(beat.status).toBe("good");
     expect(beat.reasons).toBeUndefined();
   });
 
+  it("skips the name check for Thai text", () => {
+    const script = "ทริปนี้เราไป Bangkok กับเพื่อนสนิททุกคน";
+    const spoken = "ทริปนี้ เราไป กับ เพื่อนสนิท ทุกคน";
+
+    expect(beatFor(script, spoken, "th").reasons).toBeUndefined();
+    expect(
+      alignTake(splitBeats(script), words(...spoken.split(" "))).beats[0]?.reasons,
+    ).toBeUndefined();
+  });
+
   it("gives no number reason for a clock form", () => {
-    const beat = oneBeat(
+    const beat = beatFor(
       "we met at the station near the market at 2:14 in the afternoon today",
       "we met at the station near the market at two fourteen in the afternoon today",
       "en",
@@ -221,19 +319,19 @@ describe("alignTake number and name checks", () => {
   });
 
   it("gives no number reason for a dotted clock time", () => {
-    const beat = oneBeat("two fourteen A.M.", "2.14 a.m.", "en");
+    const beat = beatFor("two fourteen A.M.", "2.14 a.m.", "en");
 
     expect(beat.reasons ?? []).not.toContain("number");
   });
 
   it("gives no number reason for a year read in two parts", () => {
-    const beat = oneBeat("in nineteen ninety-eight", "in 1998", "en");
+    const beat = beatFor("in nineteen ninety-eight", "in 1998", "en");
 
     expect(beat.reasons ?? []).not.toContain("number");
   });
 
   it("gives no number reason for a Thai digit-by-digit year", () => {
-    const beat = oneBeat("ปี หนึ่ง เก้า เก้า แปด", "ปี 1998", "th");
+    const beat = beatFor("ปี หนึ่ง เก้า เก้า แปด", "ปี 1998", "th");
 
     expect(beat.reasons ?? []).not.toContain("number");
   });

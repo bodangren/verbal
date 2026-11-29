@@ -117,6 +117,40 @@ describe("extractNumbers order and forms", () => {
   });
 });
 
+describe("extractNumbers punctuation and English composition", () => {
+  it("ends a number expression at punctuation", () => {
+    expect(numbers("five, three", "en")).toEqual([5, 3]);
+  });
+
+  it("reads scales in descending order", () => {
+    expect(numbers("one million two thousand", "en")).toEqual([1002000]);
+    expect(numbers("one hundred thousand", "en")).toEqual([100000]);
+  });
+
+  it("gives no value for scales out of order", () => {
+    expect(numbers("one thousand two million", "en")).toEqual([]);
+    expect(numbers("one million one million", "en")).toEqual([]);
+  });
+});
+
+describe("extractNumbers Thai composition", () => {
+  it("reads a multiplier before ล้าน", () => {
+    expect(numbers("หนึ่งร้อยล้าน", "th")).toEqual([100000000]);
+  });
+
+  it("reads ล้านล้าน", () => {
+    expect(numbers("หนึ่งล้านล้าน", "th")).toEqual([1000000000000]);
+  });
+
+  it("gives no value for a bare digit before a multiplier", () => {
+    expect(numbers("ห้าหนึ่งร้อย", "th")).toEqual([]);
+  });
+
+  it("gives no value for เอ็ด without สิบ", () => {
+    expect(numbers("เอ็ด", "th")).toEqual([]);
+  });
+});
+
 describe("extractNames", () => {
   it("returns a name with a capital first letter", () => {
     expect(extractNames("we fly to Bangkok today", "en")).toEqual(["bangkok"]);

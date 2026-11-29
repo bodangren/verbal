@@ -80,6 +80,17 @@ describe("tokenize Thai", () => {
   });
 });
 
+describe("tokenize punctuation before a token", () => {
+  it("keeps the punctuation before a token", () => {
+    expect(tokenize("five, three")[1]).toEqual({ text: "three", norm: "three", separator: ", " });
+  });
+
+  it("does not mark a space or a hyphen as punctuation", () => {
+    expect(tokenize("twenty-five")[1]).toEqual({ text: "five", norm: "five" });
+    expect(tokenize("five three")[1]).toEqual({ text: "three", norm: "three" });
+  });
+});
+
 describe("tokenize empty input", () => {
   it("returns no tokens for an empty string", () => {
     expect(tokenize("")).toEqual([]);
