@@ -45,6 +45,7 @@ export type StoryboardErrorCode =
   | "unknown-anchor"
   | "invalid-anchor"
   | "unknown-scene"
+  | "invalid-link"
   | "invalid-patch"
   | "unknown-version";
 

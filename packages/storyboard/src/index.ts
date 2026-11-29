@@ -6,6 +6,7 @@ export * from "./comments";
 export * from "./feedback";
 export * from "./from-transcript";
 export * from "./history";
+export * from "./link";
 export * from "./parse";
 export * from "./patches";
 export * from "./types";
