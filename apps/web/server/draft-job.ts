@@ -106,13 +106,13 @@ export const REGISTER_FAILED_MESSAGE = "Source registration failed, so retry the
 export const TRANSCRIBE_FAILED_MESSAGE = "Transcription failed, so retry the take.";
 export const NO_SPEECH_MESSAGE = "The recording has no speech, so retry the take.";
 export const NO_LOCAL_ENGINE_MESSAGE =
-  "No local speech engine is installed, so install one or edit the take by hand.";
+  "No local speech engine is installed, so install one or edit the take manually.";
 /** A retry cannot fix an unsupported detected language until the project changes. */
 export const DETECTION_FAILED_MESSAGE =
-  "Speech detection did not return Thai or English, so set the project language or edit the take by hand.";
+  "Speech detection did not return Thai or English, so set the project language or edit the take manually.";
 export const MARKERS_INVALID_MESSAGE =
-  "The stored markers are not valid, so edit the take by hand.";
-export const SCRIPT_INVALID_MESSAGE = "The take's script is not valid, so edit the take by hand.";
+  "The stored markers are not valid, so edit the take manually.";
+export const SCRIPT_INVALID_MESSAGE = "The take's script is not valid, so edit the take manually.";
 export const SKIPPED_MESSAGE = "The source is already used by another take, so no draft was made.";
 export const NO_CUTS_MESSAGE = "The take needs no cuts.";
 
@@ -288,15 +288,21 @@ export async function runDraftJob(
     result = await runPipeline(deps, input);
   } catch (error) {
     const message = `The draft stopped: ${messageOf(error)}`;
-    result = await failTake(
-      openDb,
-      input.root,
-      input.takeId,
-      input.uploadPath,
-      null,
-      message,
-      "unknown",
-    );
+    try {
+      result = await failTake(
+        openDb,
+        input.root,
+        input.takeId,
+        input.uploadPath,
+        null,
+        message,
+        "unknown",
+      );
+    } catch {
+      // Storing the failure failed too (for example the database is gone).
+      // The job still completes with a terminal failed result.
+      result = failure(null, message, "unknown");
+    }
   }
 
   try {
@@ -325,11 +331,14 @@ async function runPipeline(deps: DraftJobDeps, input: DraftJobInput): Promise<Dr
   }
   if (initial.draftStep === "drafted") {
     await nodeFs.unlink(path.join(root, uploadPath)).catch(() => undefined);
+    const firstRevision = initial.draftFirstRevision ?? 0;
+    const lastRevision = initial.draftLastRevision ?? 0;
     return {
       status: "drafted",
       sourceId: initial.sourceId ?? "",
-      firstRevision: initial.draftFirstRevision ?? 0,
-      lastRevision: initial.draftLastRevision ?? 0,
+      firstRevision,
+      lastRevision,
+      ...(firstRevision === 0 && lastRevision === 0 ? { message: NO_CUTS_MESSAGE } : {}),
     };
   }
   if (initial.draftStep === "skipped") {
@@ -337,11 +346,11 @@ async function runPipeline(deps: DraftJobDeps, input: DraftJobInput): Promise<Dr
     return { status: "skipped", sourceId: initial.sourceId ?? "", message: SKIPPED_MESSAGE };
   }
 
-  // A stored failure that came before registration drafts only when it is a
-  // normalization failure. The stored machine code decides, not the sentence.
+  // A stored failure that came before registration never retries when its
+  // machine code says a retry cannot fix it. The code decides, not the sentence.
   if (initial.draftStep === "uploaded" && initial.draftError !== null) {
     const code = initial.draftErrorCode ?? "unknown";
-    if (code !== "normalize") {
+    if (code === "markers" || code === "detection" || code === "script") {
       return failure("uploaded", initial.draftError, code);
     }
   }
@@ -366,11 +375,18 @@ async function runPipeline(deps: DraftJobDeps, input: DraftJobInput): Promise<Dr
 
   let step = initial.draftStep as DraftPipelineStep;
   const projectLanguage = readProjectLanguage(openDb, root);
+  const language = takeLanguageOf(initial, projectLanguage);
   const rewind = rewindTarget(openDb, root, initial, projectLanguage);
   if (rewind !== null) {
     const db = openDb(root);
     try {
-      db.rewindTake(takeId, rewind);
+      // A retry after a detection failure stores the corrected language with
+      // the rewind, so a later failure cannot fall back to `auto`.
+      db.rewindTake(
+        takeId,
+        rewind,
+        language === initial.language ? {} : { language },
+      );
     } finally {
       db.close();
     }
@@ -396,7 +412,7 @@ async function runPipeline(deps: DraftJobDeps, input: DraftJobInput): Promise<Dr
       continue;
     }
     if (step === "registered") {
-      const transcribed = await transcribeStep(deps, input, openDb, takeLanguageOf(initial, projectLanguage));
+      const transcribed = await transcribeStep(deps, input, openDb, language);
       if (transcribed !== "transcribed") return transcribed;
       step = "transcribed";
       continue;
@@ -854,6 +870,11 @@ export async function startDraft(
     runningDrafts.delete(key);
     throw error;
   }
+}
+
+/** True while a draft job runs for this take and upload generation. */
+export function isDraftRunning(root: string, takeId: string, uploadPath: string): boolean {
+  return runningDrafts.has(draftKey(root, takeId, uploadPath));
 }
 
 /**

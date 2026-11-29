@@ -30,7 +30,12 @@ import {
   type RegisterProjectMediaResult,
 } from "./project-sources";
 import { isTakeUploadPath, readTakes, TAKES_DIR, takeUploadRelativePath } from "./take-store";
-import { createDraftJobDeps, startDraft, type DraftTranscript } from "./draft-job";
+import {
+  createDraftJobDeps,
+  isDraftRunning,
+  startDraft,
+  type DraftTranscript,
+} from "./draft-job";
 import { asRecord, requireAbsolutePath } from "./validation";
 
 /** A 30-minute 1080p WebM is well under this; it is a guard, not a target. */
@@ -118,7 +123,7 @@ type MarkerRead = { ok: true; markers: NewTakeMarker[] } | { ok: false; reason: 
  * Reads the markers of an untrusted upload body.
  *
  * A malformed list is a refusal reason, not an error: the take and the upload
- * stay, so the creator can retry or edit by hand (spec "Failures that a retry
+ * stay, so the creator can retry or edit manually (spec "Failures that a retry
  * cannot fix").
  */
 function readMarkers(value: unknown): MarkerRead {
@@ -237,6 +242,7 @@ export function createTakeApi(overrides: TakeApiDeps) {
             error: row.draftError,
             code: row.draftErrorCode,
             sourceId: row.sourceId,
+            running: isDraftRunning(root, row.id, row.uploadPath),
           });
           const rows = new Map(db.listTakes().map((row) => [row.id, row]));
           const listed = new Set<string>();

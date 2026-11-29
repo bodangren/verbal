@@ -1463,7 +1463,11 @@ export class ProjectDb {
    * longer has (spec "Step commits"). A retry calls this when a stored artifact
    * is missing.
    */
-  rewindTake(takeId: string, step: DraftStep): TakeRow {
+  rewindTake(
+    takeId: string,
+    step: DraftStep,
+    options: { language?: ProjectLanguage } = {},
+  ): TakeRow {
     const id = requireText(takeId, "takeId");
     const cleared: Record<"uploaded" | "normalized" | "registered" | "transcribed", string> = {
       uploaded:
@@ -1479,6 +1483,16 @@ export class ProjectDb {
         "invalid-document",
         "a take rewinds to uploaded, normalized, registered or transcribed",
       );
+    }
+    if (options.language !== undefined) {
+      if (!isProjectLanguage(options.language)) {
+        throw new ProjectError("invalid-document", "language must be th, en or auto");
+      }
+      this.statement(
+        `UPDATE takes SET draft_step = ?, draft_error = NULL, draft_error_code = NULL,
+           language = ?, ${cleared[step]} WHERE id = ?`,
+      ).run(step, options.language, id);
+      return this.takeOrFail(id);
     }
     this.statement(
       `UPDATE takes SET draft_step = ?, draft_error = NULL, draft_error_code = NULL, ${cleared[step]} WHERE id = ?`,

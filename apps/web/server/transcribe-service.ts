@@ -102,7 +102,7 @@ export type LocalTranscript = {
 
 /** One sentence for a machine with no local engine for the take (spec D4). */
 export const NO_LOCAL_ENGINE_MESSAGE =
-  "No local speech engine is installed, so install one or edit the take by hand.";
+  "No local speech engine is installed, so install one or edit the take manually.";
 
 /**
  * Transcribes one media file with a local engine only (spec D4).

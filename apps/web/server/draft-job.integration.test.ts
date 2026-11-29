@@ -59,7 +59,7 @@ import {
 } from "./draft-fixtures";
 import { runNormalizeJob } from "./normalize-job";
 import { createTakeApi } from "./take-api";
-import { resolveSystemAsr } from "./transcribe-service";
+import { createTranscribeService, resolveSystemAsr } from "./transcribe-service";
 
 const SCRATCH = process.env.TMPDIR ?? os.tmpdir();
 const REAL_ASR = process.env.VERBAL_REAL_ASR === "1";
@@ -263,6 +263,15 @@ function mappedRange(
 }
 
 /** How much of [from, to) the removed ranges cover. */
+/** The inserted pause in source seconds. */
+function mappedPause(
+  stored: StoredDraft,
+  pause: { start: number; end: number },
+): { start: number; end: number } {
+  const scale = stored.sourceDuration / stored.take.recordedSeconds;
+  return { start: pause.start * scale, end: pause.end * scale };
+}
+
 /** Every gap between two consecutive words of the planned attempts. */
 function wordGaps(attempts: readonly { words: readonly { start: number; end: number }[] }[]): Array<{
   start: number;
@@ -348,7 +357,8 @@ draftSuite("real draft job", () => {
         const numberBeat = planned.decisions.find((decision) => decision.beatId === thai.numberBeatId);
         expect(numberBeat?.reasons).toContain("number");
 
-        // Each pause cut leaves about 0.3 s of its word gap.
+        // Each pause cut leaves about 0.3 s of its word gap, including the one
+        // cut inside the inserted 1.5 s pause.
         const pauseRanges = operationRanges(run.root, stored.sequenceId, `draft:${run.takeId}:pauses`);
         expect(pauseRanges.length).toBeGreaterThan(0);
         const gaps = wordGaps(planned.buildAttempts);
@@ -361,18 +371,32 @@ draftSuite("real draft job", () => {
           expect(remaining).toBeGreaterThan(0.25);
           expect(remaining).toBeLessThan(0.35);
         }
+        const inserted = mappedPause(stored, thai.pause);
+        const insideInserted = pauseRanges.filter(
+          (target) => target.start >= inserted.start - 0.2 && target.end <= inserted.end + 0.2,
+        );
+        expect(insideInserted).toHaveLength(1);
+        const insertedGap = gaps.find(
+          (candidate) =>
+            candidate.start <= insideInserted[0]!.start + 0.02 &&
+            candidate.end >= insideInserted[0]!.end - 0.02,
+        )!;
+        const insertedRemaining =
+          insertedGap.end - insertedGap.start - (insideInserted[0]!.end - insideInserted[0]!.start);
+        expect(insertedRemaining).toBeCloseTo(0.3, 1);
 
-        // A later transcription, against the applied draft, changes no draft state.
+        // A later transcription through the service, against the applied draft,
+        // changes no draft state.
         db.activateTakeSource(run.takeId);
+        db.setProjectLanguage("th");
         const revision = db.view().revision;
         const items = db.view().items;
         const draft = db.take(run.takeId)!;
-        const added = db.addTranscriptVersion(stored.sourceId, {
-          engine: "fake-asr",
-          language: "th",
-          words: stored.transcript.words.map((word, index) => ({ id: `w${index}`, ...word })),
-        });
-        expect(added.version).toBe(stored.transcript.version + 1);
+        const words = await createTranscribeService().transcribeNow(run.root);
+        expect(words).toBeGreaterThan(0);
+        expect(db.latestTranscript(stored.sourceId)?.version).toBe(
+          stored.transcript.version + 1,
+        );
         expect(db.take(run.takeId)).toMatchObject({
           draftStep: "drafted",
           draftTranscriptVersion: draft.draftTranscriptVersion,
@@ -447,7 +471,8 @@ draftSuite("real draft job", () => {
         const numberBeat = planned.decisions.find((decision) => decision.beatId === english.numberBeatId);
         expect(numberBeat?.reasons).toContain("number");
 
-        // Each pause cut leaves about 0.3 s of its word gap.
+        // Each pause cut leaves about 0.3 s of its word gap, including the one
+        // cut inside the inserted 1.5 s pause.
         const pauseRanges = operationRanges(run.root, stored.sequenceId, `draft:${run.takeId}:pauses`);
         expect(pauseRanges.length).toBeGreaterThan(0);
         const gaps = wordGaps(planned.buildAttempts);
@@ -460,18 +485,32 @@ draftSuite("real draft job", () => {
           expect(remaining).toBeGreaterThan(0.25);
           expect(remaining).toBeLessThan(0.35);
         }
+        const inserted = mappedPause(stored, english.pause);
+        const insideInserted = pauseRanges.filter(
+          (target) => target.start >= inserted.start - 0.2 && target.end <= inserted.end + 0.2,
+        );
+        expect(insideInserted).toHaveLength(1);
+        const insertedGap = gaps.find(
+          (candidate) =>
+            candidate.start <= insideInserted[0]!.start + 0.02 &&
+            candidate.end >= insideInserted[0]!.end - 0.02,
+        )!;
+        const insertedRemaining =
+          insertedGap.end - insertedGap.start - (insideInserted[0]!.end - insideInserted[0]!.start);
+        expect(insertedRemaining).toBeCloseTo(0.3, 1);
 
-        // A later transcription, against the applied draft, changes no draft state.
+        // A later transcription through the service, against the applied draft,
+        // changes no draft state.
         db.activateTakeSource(run.takeId);
+        db.setProjectLanguage("en");
         const revision = db.view().revision;
         const items = db.view().items;
         const draft = db.take(run.takeId)!;
-        const added = db.addTranscriptVersion(stored.sourceId, {
-          engine: "fake-asr",
-          language: "en",
-          words: stored.transcript.words.map((word, index) => ({ id: `w${index}`, ...word })),
-        });
-        expect(added.version).toBe(stored.transcript.version + 1);
+        const words = await createTranscribeService().transcribeNow(run.root);
+        expect(words).toBeGreaterThan(0);
+        expect(db.latestTranscript(stored.sourceId)?.version).toBe(
+          stored.transcript.version + 1,
+        );
         expect(db.view().revision).toBe(revision);
         expect(db.view().items).toEqual(items);
         expect(db.take(run.takeId)?.draftTranscriptVersion).toBe(draft.draftTranscriptVersion);

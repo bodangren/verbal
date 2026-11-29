@@ -13,13 +13,19 @@ export type SampleSpan = {
 };
 
 export type SpeechRegion = {
-  /** Samples handed to the decoder: the region plus its padding. */
+  /**
+   * The decode span: the speech region plus `REGION_PADDING_SECONDS` on each
+   * side. The padding keeps a word edge at the region boundary inside the
+   * decoded audio; these samples are not a word-assignment boundary.
+   */
   decodeStart: number;
   decodeEnd: number;
   /**
-   * Words whose midpoint falls in [keepStart, keepEnd) are kept. The first
-   * emitted region is open at the window start, and the last emitted region
-   * is open at the window end, so no word at a window seam is cut.
+   * The word-assignment bounds: a word whose midpoint falls in
+   * [keepStart, keepEnd) belongs to this region. These are the open outer
+   * window edges and the middles of the silence runs, not the padded decode
+   * edges, so two neighbours split a silence between them and no word at a
+   * window seam is lost.
    */
   keepStart: number;
   keepEnd: number;

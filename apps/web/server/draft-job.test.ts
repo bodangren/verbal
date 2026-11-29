@@ -357,6 +357,13 @@ describe("runDraftJob", () => {
       lastRevision: 0,
       message: "The take needs no cuts.",
     });
+    const replay = await startDraft(project, "take-1", uploadPath, recordedSeconds);
+    expect(replay).toMatchObject({
+      status: "drafted",
+      firstRevision: 0,
+      lastRevision: 0,
+      message: "The take needs no cuts.",
+    });
     expect(takeRow(project, "take-1")).toMatchObject({ draftStep: "drafted", draftFirstRevision: 0 });
     const db = ProjectDb.open(project.root);
     try {
@@ -827,6 +834,103 @@ describe("draft lifecycle", () => {
     const job = await retryDraft(project.deps, project.root, "take-1");
     await waitForJob(project.registry, job.id);
     expect(calls).toEqual(["auto", "en"]);
+    expect(project.registry.get(job.id)?.result).toMatchObject({ status: "drafted" });
+  });
+
+  it("keeps the corrected language when a retry transcription fails", async () => {
+    const calls: string[] = [];
+    let phase = 0;
+    const project = await makeProject({
+      transcribe: async ({ language }) => {
+        calls.push(language);
+        if (phase === 0) {
+          return { engine: "fake-asr", language: "fr", words: WORDS };
+        }
+        if (phase === 1) {
+          throw new AiError("request-failed", "engine crashed");
+        }
+        return { engine: "fake-asr", language: "en", words: WORDS };
+      },
+    });
+    const setProject = ProjectDb.open(project.root);
+    setProject.setProjectLanguage("en");
+    setProject.close();
+    const take = await addTake(project, { takeId: "take-1", language: "auto" });
+
+    const first = await startDraft(project, "take-1", take.uploadPath, take.recordedSeconds);
+    expect(first).toMatchObject({ status: "failed", reason: "detection" });
+
+    phase = 1;
+    const retry = await retryDraft(project.deps, project.root, "take-1");
+    await waitForJob(project.registry, retry.id);
+    expect(project.registry.get(retry.id)?.result).toMatchObject({ status: "failed" });
+    expect(calls).toEqual(["auto", "en"]);
+    expect(takeRow(project, "take-1")).toMatchObject({ language: "en" });
+
+    phase = 2;
+    const again = await retryDraft(project.deps, project.root, "take-1");
+    await waitForJob(project.registry, again.id);
+    expect(calls).toEqual(["auto", "en", "en"]);
+    expect(project.registry.get(again.id)?.result).toMatchObject({ status: "drafted" });
+  });
+
+  it("completes the job when storing the failure also throws", async () => {
+    let databaseDown = false;
+    const project = await makeProject({
+      onStepCommitted: (step) => {
+        if (step === "normalized") {
+          databaseDown = true;
+          throw new Error("boom");
+        }
+      },
+    });
+    const baseOpen = project.deps.openDb;
+    project.deps.openDb = (root) => {
+      if (databaseDown) throw new Error("database unavailable");
+      return baseOpen === undefined ? ProjectDb.open(root) : baseOpen(root);
+    };
+    const take = await addTake(project, { takeId: "take-1" });
+
+    const job = await project.registry.create("capture");
+    const result = await runDraftJob(project.deps, {
+      jobId: job.id,
+      root: project.root,
+      takeId: "take-1",
+      uploadPath: take.uploadPath,
+      recordedSeconds: take.recordedSeconds,
+    });
+    const finished = await waitForJob(project.registry, job.id);
+
+    expect(result).toMatchObject({ status: "failed", reason: "unknown" });
+    expect(finished.status).toBe("done");
+    expect(finished.result).toMatchObject({ status: "failed", reason: "unknown" });
+  });
+
+  it("retries an unexpected failure at the uploaded step", async () => {
+    const project = await makeProject();
+    const take = await addTake(project, { takeId: "take-1" });
+    const raw = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      raw.exec("ALTER TABLE take_markers RENAME TO take_markers_broken");
+    } finally {
+      raw.close();
+    }
+
+    const broken = await startDraft(project, "take-1", take.uploadPath, take.recordedSeconds);
+    expect(broken).toMatchObject({ status: "failed", reason: "unknown" });
+    expect(takeRow(project, "take-1")).toMatchObject({
+      draftStep: "uploaded",
+      draftErrorCode: "unknown",
+    });
+
+    const fix = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      fix.exec("ALTER TABLE take_markers_broken RENAME TO take_markers");
+    } finally {
+      fix.close();
+    }
+    const job = await retryDraft(project.deps, project.root, "take-1");
+    await waitForJob(project.registry, job.id);
     expect(project.registry.get(job.id)?.result).toMatchObject({ status: "drafted" });
   });
 

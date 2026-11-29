@@ -243,6 +243,48 @@ describe("take api", () => {
     expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("recorded bytes");
   });
 
+  it("reports whether a draft job is running for a take", async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reached = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const { api, root, registry } = await setup({
+      transcribe: async () => {
+        entered();
+        await gate;
+        throw new AiError("not-configured", "no engine");
+      },
+    });
+
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1"),
+      dataBase64: Buffer.from("recorded bytes").toString("base64"),
+    });
+    await reached;
+
+    const runningOf = async (): Promise<boolean> => {
+      const list = await api.list({ root });
+      const entries = (list.body as { takes: Array<Record<string, unknown>> }).takes;
+      const entry = entries.find((candidate) => candidate["id"] === "take-1");
+      return (entry?.["draft"] as { running?: boolean } | undefined)?.running === true;
+    };
+
+    expect(await runningOf()).toBe(true);
+    release();
+    await waitForJob(registry, (response.body as JobRecord).id);
+    expect(await runningOf()).toBe(false);
+
+    // A persisted running job from before a restart does not mark the take.
+    const stale = await registry.create("capture");
+    await registry.start(stale.id);
+    expect(await runningOf()).toBe(false);
+  });
+
   it("lists a take that failed before registration", async () => {
     const { api, root } = await setup();
     const db = ProjectDb.open(root);
@@ -274,6 +316,7 @@ describe("take api", () => {
             error: "The markers must be a list.",
             code: "markers",
             sourceId: null,
+            running: false,
           },
         }),
       ]),
@@ -297,9 +340,10 @@ describe("take api", () => {
       id: "take-1",
       draft: {
         step: "registered",
-        error: "No local speech engine is installed, so install one or edit the take by hand.",
+        error: "No local speech engine is installed, so install one or edit the take manually.",
         code: "engine",
         sourceId: expect.any(String),
+        running: false,
       },
     });
     const db = ProjectDb.open(root);
@@ -374,7 +418,7 @@ describe("take api", () => {
         language: "th",
         recordedSeconds: 12,
         draftStep: "registered",
-        draftError: "No local speech engine is installed, so install one or edit the take by hand.",
+        draftError: "No local speech engine is installed, so install one or edit the take manually.",
         scriptRevision: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
       expect(JSON.parse(take?.scriptJson ?? "")).toEqual([
