@@ -172,3 +172,4 @@
 ## Video Recipe
 
 - **Use the `verbal-video` skill for every video made with Verbal** (`~/.agents/skills/verbal-video/`). Add each new lesson to it after the video; it holds the narration, score, storyboard-cue, export, verification and handoff recipe.
+- **A worker route can stop mid-task even when `ra-quota` shows GO** (2026-11-29): `openai/gpt-6-luna` ended a session with "Token Plan usage limit (2056)" while `codex` showed GO. Check the working tree (nothing was written), then give the same brief to another approved route.
