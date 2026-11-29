@@ -29,8 +29,8 @@
 
 ## Phase 3: Human layer
 
-- [~] Task: `locked` and `disabled` scene flags in types, validation, preview and export
-- [ ] Task: `expectedVersion` on `PUT /api/storyboard` with 409 and the current document; client and route tests
+- [x] Task: `locked` and `disabled` scene flags in types, validation, preview and export. `017313a`. Evidence: 421 tests pass, 2 skipped; typecheck and lint pass. Disabled scenes keep their speech and render as talk in preview/export. Resolver omits disabled cues; look refuses disabled slides. Locked flag persists for the next rebuild task.
+- [~] Task: `expectedVersion` on `PUT /api/storyboard` with 409 and the current document; client and route tests
 - [ ] Task: `storyboard-example.mjs` reads the saved document, keeps locked scenes, logs "skipped N locked scenes: …"; a test shows a hand edit surviving an agent rebuild
 - [ ] Task: Sol read-only review of the card; fix every finding
 
