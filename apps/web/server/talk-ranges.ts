@@ -96,6 +96,24 @@ function wordPosition(
   return base + Math.max(0, toMicroseconds(entry.start) - toMicroseconds(item.inSeconds));
 }
 
+/** One projected word and its output position in whole microseconds. */
+export type WordPosition = {
+  entry: ProjectedWord;
+  positionUs: number;
+};
+
+/** The output position of every projected word, in whole microseconds. */
+export function wordPositions(
+  state: SequenceState,
+  projection: readonly ProjectedWord[],
+): WordPosition[] {
+  const offsets = itemOffsets(state);
+  return projection.map((entry) => ({
+    entry,
+    positionUs: wordPosition(entry, state, offsets),
+  }));
+}
+
 /** One scene's slice of the timeline, as a frame range at the export rate. */
 type SceneBounds = { id: string; startUs: number; startFrame: number; endFrame: number };
 

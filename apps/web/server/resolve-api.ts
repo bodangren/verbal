@@ -1,0 +1,688 @@
+import { nodeFileSystem, type FileSystem } from "@verbal/core";
+import { ProjectDb } from "@verbal/core/project-db";
+import { planAssembly, validateBrandKit, type BrandKit } from "@verbal/compose";
+import {
+  formatLink,
+  parseLink,
+  StoryboardError,
+  type LinkGeometry,
+  type LinkTarget,
+  type Scene,
+  type StoryboardDocument,
+} from "@verbal/storyboard";
+import {
+  compileSequence,
+  compiledDuration,
+  project,
+  toTranscriptDocument,
+  type SequenceState,
+  type SourceWord,
+} from "@verbal/sequence";
+import { failure } from "./api-errors";
+import type { ApiResponse } from "./jobs-api";
+import { cueSecondsInSlice } from "./prop-cues";
+import {
+  assertExportable,
+  readProjectSequence,
+  readStoryboard,
+  type ProjectSequence,
+  type SequenceAt,
+} from "./storyboard-api";
+import { computeSceneSlices, wordPositions, type SceneSlice } from "./talk-ranges";
+import { requireAbsolutePath } from "./validation";
+
+const MICROSECONDS = 1_000_000;
+const DEFAULT_FPS = 30;
+const DEFAULT_BRAND_LOUDNESS = -16;
+
+export type ResolveSceneResponse = {
+  t: number;
+  sceneId: string;
+  sceneIndex: number;
+  sceneStart: number;
+  sceneEnd: number;
+  wordIds: string[];
+  sequenceItemId: string | null;
+  cueWordIds: string[];
+  link: string;
+};
+
+export type ResolveBrandResponse = {
+  brand: "title" | "outro";
+  t: number;
+  start: number;
+  end: number;
+  link: string;
+};
+
+export type ResolveQuery = {
+  root: unknown;
+  t?: unknown;
+  scene?: unknown;
+  word?: unknown;
+  xywh?: unknown;
+  brand?: unknown;
+  includeBrand?: unknown;
+  fps?: unknown;
+};
+
+export type ResolveApiDeps = {
+  fs: FileSystem;
+  readProject?: (root: string, at?: SequenceAt) => ProjectSequence;
+};
+
+type SceneStep = {
+  kind: "scene";
+  sceneId: string;
+  sceneIndex: number;
+  startUs: number;
+  endUs: number;
+  slice: SceneSlice;
+};
+
+type BrandStep = {
+  kind: "brand";
+  brand: "title" | "outro";
+  startUs: number;
+  endUs: number;
+};
+
+type PlannedStep = SceneStep | BrandStep;
+
+type WordOccurrence = {
+  docId: string;
+  sourceId: string;
+  itemId: string;
+  positionUs: number;
+  sceneIndex: number;
+};
+
+type ClipPlay = {
+  itemId: string;
+  startUs: number;
+  endUs: number;
+  inUs: number;
+  outUs: number;
+};
+
+type ScenePlan = {
+  scene: Scene;
+  slice: SceneSlice;
+  sceneIndex: number;
+};
+
+function toMicroseconds(seconds: number): number {
+  return Math.round(seconds * MICROSECONDS);
+}
+
+function singleValue(value: unknown, field: string): unknown {
+  if (Array.isArray(value)) {
+    throw new StoryboardError("invalid-link", `${field} must be a single value`);
+  }
+  return value;
+}
+
+function sliceDurationSeconds(items: SceneSlice["items"]): number {
+  return items.reduce(
+    (sum, item) =>
+      sum + (item.kind === "video" ? item.endSeconds - item.startSeconds : item.durationSeconds),
+    0,
+  );
+}
+
+function defaultBrand(projectName: string): BrandKit {
+  return {
+    title: { text: projectName },
+    outro: { text: "" },
+    contact: { name: "" },
+    lowerThird: { name: "" },
+    loudnessLufs: DEFAULT_BRAND_LOUDNESS,
+  };
+}
+
+function readProjectName(root: string): string {
+  const db = ProjectDb.open(root);
+  try {
+    return db.project().name;
+  } finally {
+    db.close();
+  }
+}
+
+function readBrand(value: unknown, projectName: string): BrandKit {
+  if (value === undefined || value === null || value === "") {
+    return defaultBrand(projectName);
+  }
+
+  let parsed: unknown = value;
+  if (typeof value === "string") {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      throw new StoryboardError("invalid-link", "brand must be valid JSON");
+    }
+  }
+
+  return validateBrandKit(parsed);
+}
+
+function readIncludeBrand(value: unknown): boolean {
+  if (value === undefined || value === null || value === "") {
+    return true;
+  }
+  if (value === true || value === "true") {
+    return true;
+  }
+  if (value === false || value === "false") {
+    return false;
+  }
+  throw new StoryboardError("invalid-link", "includeBrand must be true or false");
+}
+
+function readFps(value: unknown): number {
+  if (value === undefined || value === null || value === "") {
+    return DEFAULT_FPS;
+  }
+  const fps = typeof value === "number" ? value : Number(String(value));
+  if (!Number.isFinite(fps) || fps <= 0) {
+    throw new StoryboardError("invalid-link", "fps must be a finite positive number");
+  }
+  return fps;
+}
+
+function parseSelector(
+  query: ResolveQuery,
+  root: string,
+): {
+  target: LinkTarget;
+  geometry?: LinkGeometry;
+} {
+  const selectors: [string, unknown][] = [];
+  if (query.t !== undefined && query.t !== null) selectors.push(["t", query.t]);
+  if (query.scene !== undefined && query.scene !== null) selectors.push(["scene", query.scene]);
+  if (query.word !== undefined && query.word !== null) selectors.push(["word", query.word]);
+
+  if (selectors.length !== 1) {
+    throw new StoryboardError("invalid-link", "resolve needs exactly one of t, scene, or word");
+  }
+
+  const [key, value] = selectors[0]!;
+  const raw = typeof value === "string" ? value : String(value);
+  const encoded = key === "t" ? raw : encodeURIComponent(raw);
+  let candidate = `verbal:${encodeURIComponent(root)}#${key}=${encoded}`;
+  if (query.xywh !== undefined && query.xywh !== null) {
+    candidate += `&xywh=${String(query.xywh)}`;
+  }
+
+  const parsed = parseLink(candidate);
+  return parsed.geometry === undefined
+    ? { target: parsed.target }
+    : { target: parsed.target, geometry: parsed.geometry };
+}
+
+function collectCueWordIds(value: unknown, found: Set<string>): void {
+  if (Array.isArray(value)) {
+    value.forEach((child) => collectCueWordIds(child, found));
+    return;
+  }
+  if (typeof value !== "object" || value === null) {
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.cueWordId === "string") {
+    found.add(record.cueWordId);
+  }
+  Object.values(record).forEach((child) => collectCueWordIds(child, found));
+}
+
+function cueWordIdsFor(scene: Scene, slice: SceneSlice, words: readonly SourceWord[]): string[] {
+  const ids = new Set<string>();
+  collectCueWordIds(scene.props ?? {}, ids);
+  const starts = new Map(words.map((word) => [word.id, word.start] as const));
+  return [...ids].filter((id) => {
+    const start = starts.get(id);
+    return start !== undefined && cueSecondsInSlice(slice.items, start) !== null;
+  });
+}
+
+function wordIdsFor(occurrences: readonly WordOccurrence[], sceneIndex: number): string[] {
+  return occurrences.filter((entry) => entry.sceneIndex === sceneIndex).map((entry) => entry.docId);
+}
+
+/**
+ * The played clips in sequence order, with their exact output and source
+ * microsecond ranges.
+ *
+ * This follows `compileSequence`: removed items and zero-length items play
+ * nothing, so they take no output space. Touching clips stay separate here,
+ * which keeps their identities even when the compiler merges their ranges.
+ */
+function clipPlays(state: SequenceState): ClipPlay[] {
+  const plays: ClipPlay[] = [];
+  let outputUs = 0;
+
+  for (const item of state.items) {
+    if (item.kind === "removed") {
+      continue;
+    }
+    if (item.kind === "gap") {
+      const durationUs = toMicroseconds(item.seconds);
+      if (durationUs >= 1) {
+        outputUs += durationUs;
+      }
+      continue;
+    }
+
+    const inUs = toMicroseconds(item.inSeconds);
+    const outUs = toMicroseconds(item.outSeconds);
+    if (outUs - inUs < 1) {
+      continue;
+    }
+    plays.push({
+      itemId: item.id,
+      startUs: outputUs,
+      endUs: outputUs + (outUs - inUs),
+      inUs,
+      outUs,
+    });
+    outputUs += outUs - inUs;
+  }
+
+  return plays;
+}
+
+/** The source position of the video frame at an output time inside one scene. */
+function playedVideoAt(step: SceneStep, tUs: number): { sourceSeconds: number } | null {
+  const offsetSeconds = (tUs - step.startUs) / MICROSECONDS;
+  let played = 0;
+
+  for (const item of step.slice.items) {
+    const duration =
+      item.kind === "video" ? item.endSeconds - item.startSeconds : item.durationSeconds;
+    if (offsetSeconds >= played && offsetSeconds < played + duration) {
+      return item.kind === "video"
+        ? { sourceSeconds: item.startSeconds + (offsetSeconds - played) }
+        : null;
+    }
+    played += duration;
+  }
+
+  return null;
+}
+
+function clipDistance(clip: ClipPlay, sequenceUs: number): number {
+  if (sequenceUs < clip.startUs) return clip.startUs - sequenceUs;
+  if (sequenceUs >= clip.endUs) return sequenceUs - clip.endUs + 1;
+  return 0;
+}
+
+/** Maps a played source interval to the clip occurrence that owns its output position. */
+function clipAt(
+  clips: readonly ClipPlay[],
+  sequenceUs: number,
+  sourceSeconds: number,
+): string | null {
+  const sourceUs = toMicroseconds(sourceSeconds);
+  const containing = clips.find((clip) => sequenceUs >= clip.startUs && sequenceUs < clip.endUs);
+  if (containing !== undefined && sourceUs >= containing.inUs && sourceUs < containing.outUs) {
+    return containing.itemId;
+  }
+
+  const matches = clips.filter((clip) => sourceUs >= clip.inUs && sourceUs < clip.outUs);
+  if (matches.length === 0) {
+    return null;
+  }
+  return matches.reduce((best, candidate) =>
+    clipDistance(candidate, sequenceUs) < clipDistance(best, sequenceUs) ? candidate : best,
+  ).itemId;
+}
+
+function sequenceItemAt(step: SceneStep, tUs: number, clips: readonly ClipPlay[]): string | null {
+  const played = playedVideoAt(step, tUs);
+  if (played === null) {
+    return null;
+  }
+
+  const sequenceUs = step.slice.startUs + (tUs - step.startUs);
+  return clipAt(clips, sequenceUs, played.sourceSeconds);
+}
+
+/** The output time of a word, kept inside the scene whose frame range holds it. */
+function wordTimeUs(step: SceneStep, occurrence: WordOccurrence): number {
+  const rawUs = occurrence.positionUs - step.slice.startUs;
+  const latestUs = Math.max(0, step.endUs - step.startUs - 1);
+  return step.startUs + Math.min(Math.max(rawUs, 0), latestUs);
+}
+
+function sceneResponse(input: {
+  root: string;
+  step: SceneStep;
+  tUs: number;
+  target: LinkTarget;
+  geometry?: LinkGeometry;
+  occurrences: readonly WordOccurrence[];
+  clips: readonly ClipPlay[];
+  cueWordIds: readonly string[];
+}): ResolveSceneResponse {
+  const { root, step, tUs, target, geometry, occurrences, clips, cueWordIds } = input;
+  const t = tUs / MICROSECONDS;
+  return {
+    t,
+    sceneId: step.sceneId,
+    sceneIndex: step.sceneIndex,
+    sceneStart: step.startUs / MICROSECONDS,
+    sceneEnd: step.endUs / MICROSECONDS,
+    wordIds: wordIdsFor(occurrences, step.sceneIndex),
+    sequenceItemId: sequenceItemAt(step, tUs, clips),
+    cueWordIds: [...cueWordIds],
+    link: formatLink({
+      root,
+      target,
+      ...(geometry === undefined ? {} : { geometry }),
+    }),
+  };
+}
+
+function brandResponse(input: {
+  root: string;
+  step: BrandStep;
+  tUs: number;
+  geometry?: LinkGeometry;
+}): ResolveBrandResponse {
+  const { root, step, tUs, geometry } = input;
+  const t = tUs / MICROSECONDS;
+  return {
+    brand: step.brand,
+    t,
+    start: step.startUs / MICROSECONDS,
+    end: step.endUs / MICROSECONDS,
+    link: formatLink({
+      root,
+      target: { kind: "time", seconds: t },
+      ...(geometry === undefined ? {} : { geometry }),
+    }),
+  };
+}
+
+function buildPlan(input: {
+  storyboard: StoryboardDocument;
+  slices: ReturnType<typeof computeSceneSlices>;
+  brand: BrandKit;
+  includeBrand: boolean;
+}): { steps: PlannedStep[]; scenes: ScenePlan[] } {
+  const { storyboard, slices, brand, includeBrand } = input;
+  const byId = new Map(storyboard.scenes.map((scene) => [scene.id, scene] as const));
+  const scenes: ScenePlan[] = [];
+  const assemblyScenes: { sceneId: string; startSeconds: number; endSeconds: number }[] = [];
+
+  slices.forEach((slice) => {
+    const scene = byId.get(slice.id);
+    if (scene === undefined || slice.items.length === 0) {
+      return;
+    }
+    const duration = sliceDurationSeconds(slice.items);
+    if (!Number.isFinite(duration) || duration <= 0) {
+      return;
+    }
+    scenes.push({ scene, slice, sceneIndex: scenes.length });
+    assemblyScenes.push({ sceneId: scene.id, startSeconds: 0, endSeconds: duration });
+  });
+
+  if (assemblyScenes.length === 0) {
+    return { steps: [], scenes: [] };
+  }
+
+  const plan = planAssembly({ scenes: assemblyScenes, brand, includeBrand });
+  const bySceneId = new Map(scenes.map((entry) => [entry.scene.id, entry] as const));
+  const steps: PlannedStep[] = [];
+  let elapsedUs = 0;
+
+  for (const step of plan) {
+    const endUs = elapsedUs + toMicroseconds(step.durationSeconds);
+    if (step.kind === "brand") {
+      steps.push({ kind: "brand", brand: step.role, startUs: elapsedUs, endUs });
+    } else {
+      const entry = bySceneId.get(step.sceneId);
+      if (entry !== undefined) {
+        steps.push({
+          kind: "scene",
+          sceneId: entry.scene.id,
+          sceneIndex: entry.sceneIndex,
+          startUs: elapsedUs,
+          endUs,
+          slice: entry.slice,
+        });
+      }
+    }
+    elapsedUs = endUs;
+  }
+
+  return { steps, scenes };
+}
+
+function wordOccurrences(
+  slices: ReturnType<typeof computeSceneSlices>,
+  scenes: readonly ScenePlan[],
+  state: SequenceState,
+  words: readonly SourceWord[],
+): WordOccurrence[] {
+  const projection = project(state, words);
+  const documentWords = toTranscriptDocument(state, projection).document.words;
+  const positions = wordPositions(state, projection);
+  const sequenceTotalUs = toMicroseconds(compiledDuration(compileSequence(state)));
+  const sceneIndexBySlice = new Map(
+    scenes.map((entry) => [entry.slice.id, entry.sceneIndex] as const),
+  );
+  const sliceEndUs = (index: number): number =>
+    index + 1 < slices.length ? (slices[index + 1]?.startUs ?? sequenceTotalUs) : sequenceTotalUs;
+
+  const occurrences: WordOccurrence[] = [];
+  positions.forEach(({ entry, positionUs }, index) => {
+    const docWord = documentWords[index];
+    if (entry.state !== "kept" || entry.itemId === null || docWord === undefined) {
+      return;
+    }
+    const sliceIndex = slices.findIndex(
+      (slice, candidate) => positionUs >= slice.startUs && positionUs < sliceEndUs(candidate),
+    );
+    if (sliceIndex < 0) {
+      return;
+    }
+    const slice = slices[sliceIndex]!;
+    const sceneIndex = sceneIndexBySlice.get(slice.id);
+    if (sceneIndex === undefined) {
+      return;
+    }
+    occurrences.push({
+      docId: docWord.id,
+      sourceId: entry.wordId,
+      itemId: entry.itemId,
+      positionUs,
+      sceneIndex,
+    });
+  });
+
+  return occurrences;
+}
+
+/**
+ * Read-only pointing-link resolver for one project root.
+ *
+ * `t` is output seconds of the export, brand cards included. A root alone
+ * resolves the current planned export, not an arbitrary past export: brand
+ * settings are not persisted. Without overrides the default brand applies (the
+ * project name as the title, no outro). A caller with a custom brand or frame
+ * rate must pass the same `brand` and `fps` on every later resolve. The scene
+ * list comes from `computeSceneSlices`.
+ */
+export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
+  const fs = overrides.fs ?? nodeFileSystem;
+  const readProject = overrides.readProject ?? readProjectSequence;
+
+  return {
+    async get(query: ResolveQuery): Promise<ApiResponse> {
+      try {
+        const root = requireAbsolutePath(singleValue(query.root, "root"), "root");
+        const t = singleValue(query.t, "t");
+        const scene = singleValue(query.scene, "scene");
+        const word = singleValue(query.word, "word");
+        const xywh = singleValue(query.xywh, "xywh");
+        const selector = parseSelector({ root, t, scene, word, xywh }, root);
+        const fps = readFps(singleValue(query.fps, "fps"));
+        const includeBrand = readIncludeBrand(singleValue(query.includeBrand, "includeBrand"));
+
+        const loaded = readProject(root);
+        if (!loaded.snapshot.ok) {
+          return loaded.snapshot.response;
+        }
+        const { state, words } = loaded.snapshot.snapshot;
+        const storyboard = await readStoryboard(fs, root);
+        for (const scene of storyboard.scenes) {
+          assertExportable(scene);
+        }
+
+        const brand = readBrand(singleValue(query.brand, "brand"), readProjectName(root));
+        const anchors = storyboard.scenes.map((scene) => ({
+          id: scene.id,
+          startWordId: scene.anchor.startWordId,
+          endWordId: scene.anchor.endWordId,
+        }));
+        const slices = computeSceneSlices({ state, words, scenes: anchors, fps });
+        const { steps, scenes } = buildPlan({
+          storyboard,
+          slices,
+          brand,
+          includeBrand,
+        });
+
+        if (steps.length === 0) {
+          return {
+            status: 404,
+            body: { code: "no-scenes", error: "storyboard has no renderable scenes" },
+          };
+        }
+
+        const occurrences = wordOccurrences(slices, scenes, state, words);
+        const clips = clipPlays(state);
+
+        if (selector.target.kind === "time") {
+          const tUs = toMicroseconds(selector.target.seconds);
+          const step = steps.find((candidate) => tUs >= candidate.startUs && tUs < candidate.endUs);
+          if (step === undefined) {
+            return {
+              status: 404,
+              body: {
+                code: "out-of-range",
+                error: `time ${selector.target.seconds} is outside the exported video`,
+              },
+            };
+          }
+          if (step.kind === "brand") {
+            return {
+              status: 200,
+              body: brandResponse({
+                root,
+                step,
+                tUs,
+                ...(selector.geometry === undefined ? {} : { geometry: selector.geometry }),
+              }),
+            };
+          }
+          const cueWordIds = cueWordIdsFor(
+            scenes.find((entry) => entry.sceneIndex === step.sceneIndex)!.scene,
+            step.slice,
+            words,
+          );
+          return {
+            status: 200,
+            body: sceneResponse({
+              root,
+              step,
+              tUs,
+              target: { kind: "time", seconds: tUs / MICROSECONDS },
+              ...(selector.geometry === undefined ? {} : { geometry: selector.geometry }),
+              occurrences,
+              clips,
+              cueWordIds,
+            }),
+          };
+        }
+
+        if (selector.target.kind === "scene") {
+          const sceneId = selector.target.sceneId;
+          const step = steps.find(
+            (candidate) => candidate.kind === "scene" && candidate.sceneId === sceneId,
+          );
+          if (step === undefined || step.kind !== "scene") {
+            return {
+              status: 404,
+              body: {
+                code: "unknown-scene",
+                error: `unknown scene: ${sceneId}`,
+              },
+            };
+          }
+          const cueWordIds = cueWordIdsFor(
+            scenes.find((entry) => entry.sceneIndex === step.sceneIndex)!.scene,
+            step.slice,
+            words,
+          );
+          return {
+            status: 200,
+            body: sceneResponse({
+              root,
+              step,
+              tUs: step.startUs,
+              target: { kind: "scene", sceneId },
+              ...(selector.geometry === undefined ? {} : { geometry: selector.geometry }),
+              occurrences,
+              clips,
+              cueWordIds,
+            }),
+          };
+        }
+
+        const wordId = selector.target.wordId;
+        const occurrence =
+          occurrences.find((entry) => entry.docId === wordId) ??
+          occurrences.find((entry) => entry.sourceId === wordId);
+        if (occurrence === undefined) {
+          return {
+            status: 404,
+            body: { code: "unknown-word", error: `word does not play in the export: ${wordId}` },
+          };
+        }
+        const step = steps.find(
+          (candidate) =>
+            candidate.kind === "scene" && candidate.sceneIndex === occurrence.sceneIndex,
+        );
+        if (step === undefined || step.kind !== "scene") {
+          return {
+            status: 404,
+            body: { code: "unknown-word", error: `word does not play in the export: ${wordId}` },
+          };
+        }
+        const cueWordIds = cueWordIdsFor(
+          scenes.find((entry) => entry.sceneIndex === step.sceneIndex)!.scene,
+          step.slice,
+          words,
+        );
+        return {
+          status: 200,
+          body: sceneResponse({
+            root,
+            step,
+            tUs: wordTimeUs(step, occurrence),
+            target: { kind: "word", wordId },
+            ...(selector.geometry === undefined ? {} : { geometry: selector.geometry }),
+            occurrences,
+            clips,
+            cueWordIds,
+          }),
+        };
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+}
