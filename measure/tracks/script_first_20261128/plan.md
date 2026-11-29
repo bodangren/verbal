@@ -206,4 +206,5 @@ _Story ref: spec.md#story-s6-retire-the-manual-take-path_
 - [~] Task: Measure - User Manual Verification 'Phase S6: Retire the manual take path' (Protocol in workflow.md)
     - [~] Gate: `npm run check`, `npm run e2e`, `npm run e2e:draft`; Sol acceptance of S6 and the track (only reviewer).
     - [x] Sol round 1: ACCEPT WITH FIXES (S6-A01 Major: the walkthrough does not assert the wrong-number reason, the stored Retry marker or the kept attempt; A02 `dimmedBeatIds` left in the Teleprompter; A03 a skipped run prints PASS; A04 unused `takeTranscriptPath`). Removal, action count, local-only runs, the two-beat English fixture and `contain: paint` pass. Fixes: deepseek flash.
+    - [x] Gate on `c1a8ad2` before the fixes: `npm run check` 2,557 passed, 6 skipped; `npm run e2e` PASS. The `e2e:draft` step ran on the worker's in-progress script and failed its new kept-attempt check (Thai: planned good attempt 4.91–8.67 s, kept 1.80–5.54 s); the worker must show whether this is a time-base mismatch or a product defect.
     - [~] Round 1 fixes, then the gate.
