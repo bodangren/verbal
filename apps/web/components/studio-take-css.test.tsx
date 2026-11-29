@@ -30,5 +30,7 @@ describe("studio take row CSS", () => {
     expect(badge).toContain("border-left: 3px");
     expect(badge).toContain("text-transform: uppercase");
     expect(badge).toContain("var(--font-mono)");
+    expect(badge).toContain("var(--text-secondary)");
+    expect(badge).not.toContain("var(--muted-foreground)");
   });
 });

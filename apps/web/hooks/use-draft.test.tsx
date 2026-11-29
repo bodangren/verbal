@@ -433,6 +433,110 @@ describe("useDraft", () => {
     expect(result.current.statuses["take-1"]).toMatchObject({ manual: true, retryable: true });
   });
 
+  it("uses running to tell a live draft from a stopped one", () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useDraft(deps));
+
+    act(() => {
+      result.current.syncStored([
+        { id: "take-running", draft: {
+          step: "registered", error: null, code: null, sourceId: "src_1", running: true,
+        } },
+        { id: "take-stopped", draft: {
+          step: "registered", error: null, code: null, sourceId: "src_1", running: false,
+        } },
+        { id: "take-no-source", draft: {
+          step: "uploaded", error: null, code: null, sourceId: null, running: false,
+        } },
+      ]);
+    });
+
+    expect(result.current.statuses["take-running"]).toMatchObject({
+      state: "drafting", pending: true,
+    });
+    expect(result.current.statuses["take-stopped"]).toMatchObject({
+      state: "failed",
+      message: "The draft stopped. Retry the take.",
+      retryable: true,
+      manual: true,
+      pending: false,
+    });
+    expect(result.current.statuses["take-no-source"]).toMatchObject({
+      state: "failed", manual: false, pending: false,
+    });
+  });
+
+  it("keeps a drafted result's message and announces it", async () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.handleResult("take-1", done({
+        status: "drafted",
+        sourceId: "src_draft",
+        firstRevision: 1,
+        lastRevision: 1,
+        message: "The take needs no cuts.",
+      }));
+    });
+
+    expect(result.current.statuses["take-1"]).toMatchObject({
+      state: "drafted", message: "The take needs no cuts.",
+    });
+    expect(announcementOf(result.current.announcement)).toBe(
+      "Draft ready. The take needs no cuts.",
+    );
+  });
+
+  it("keeps the earlier manual state when a retry does not finish", async () => {
+    const deps = makeDeps();
+    deps.pollJob.mockResolvedValueOnce({
+      ...done("job-2"), status: "failed", error: "retry refused",
+    });
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.handleResult("take-1", done({
+        status: "failed",
+        step: "registered",
+        message: "Source registration failed, so retry the take.",
+        reason: "register",
+        retryable: true,
+      }));
+    });
+    await act(async () => {
+      await result.current.retry("take-1");
+    });
+
+    expect(result.current.statuses["take-1"]).toMatchObject({
+      state: "failed",
+      manual: true,
+      sourceId: null,
+      message: "retry refused",
+      pending: false,
+    });
+  });
+
+  it("does not open Edit when the project changes during the source read", async () => {
+    const deps = makeDeps();
+    api.getSequence
+      .mockResolvedValueOnce({ sourceId: "src_old" })
+      .mockImplementationOnce(async () => {
+        deps.rootRef.current = "/other";
+        return { sourceId: "src_old" };
+      });
+    const { result } = renderHook(() => useDraft(deps));
+
+    await act(async () => {
+      await result.current.rememberOrigin();
+      await result.current.handleResult("take-1", done(drafted()));
+    });
+
+    expect(api.openTakeDraft).not.toHaveBeenCalled();
+    expect(deps.onOpenEdit).not.toHaveBeenCalled();
+    expect(result.current.statuses["take-1"]).toMatchObject({ ready: true });
+  });
+
   it("shows a stored non-final step as drafting and keeps stored origins separate", async () => {
     const deps = makeDeps();
     const { result } = renderHook(() => useDraft(deps));
@@ -440,7 +544,7 @@ describe("useDraft", () => {
     act(() => {
       result.current.syncStored([{
         id: "take-running",
-        draft: { step: "registered", error: null, code: null, sourceId: "src_1" },
+        draft: { step: "registered", error: null, code: null, sourceId: "src_1", running: true },
       }]);
     });
     expect(result.current.statuses["take-running"]).toMatchObject({

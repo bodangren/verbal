@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -313,9 +313,9 @@ describe("StudioOverlay", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Script" }));
     expect(screen.getByText("DRAFT READY")).toBeTruthy();
-    expect(screen.getAllByRole("status").map((element) => element.textContent)).toContain(
-      "Draft ready.",
-    );
+    expect(
+      screen.getAllByRole("status").map((element) => element.textContent?.replace(/\u200b/g, "")),
+    ).toContain("Draft ready.");
     fireEvent.click(screen.getByRole("button", { name: "Open in Edit, take-1.mp4" }));
     expect(props.capture.onOpenDraft).toHaveBeenCalledWith("take-1");
   });
@@ -391,13 +391,13 @@ describe("StudioOverlay", () => {
     expect(props.capture.onRetryDraft).not.toHaveBeenCalled();
   });
 
-  it("opens the Takes and script panels when a panel request arrives", () => {
+  it("opens the Takes and script panels when a panel request arrives", async () => {
     setup({
       panelRequest: 1,
       capture: capture({ takes: [draftTake(baseDraft({ state: "failed", message: "Failed." }))] }),
     });
 
-    expect(screen.getByRole("textbox", { name: "Script" })).toBeTruthy();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Script" })).toBeTruthy());
     expect(screen.getByText(/Draft failed\. Failed\./)).toBeTruthy();
   });
 
@@ -406,6 +406,92 @@ describe("StudioOverlay", () => {
 
     expect(screen.getByText("Transcribing…")).toBeTruthy();
     expect(screen.queryByText("Saving take…")).toBeNull();
+  });
+
+  it("closes the Script panel after a failed draft opens it", async () => {
+    const { rerender } = render(
+      <StudioOverlay {...makeProps({
+        panelRequest: 1,
+        capture: capture({ takes: [draftTake(baseDraft({
+          state: "failed", message: "Draft failed.", manual: true,
+        }))] }),
+      })} />,
+    );
+    const scriptButton = screen.getByRole("button", { name: "Script" });
+    await waitFor(() => expect(scriptButton.getAttribute("aria-expanded")).toBe("true"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Close Script" }));
+
+    expect(screen.queryByRole("textbox", { name: "Script" })).toBeNull();
+    expect(scriptButton.getAttribute("aria-expanded")).toBe("false");
+
+    rerender(<StudioOverlay {...makeProps({ panelRequest: 2 })} />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Script" }).getAttribute("aria-expanded")).toBe("true"),
+    );
+  });
+
+  it("keeps one live region while draft and marker text change", async () => {
+    const props = makeProps({
+      capture: capture({ draftAnnouncement: { text: "Draft ready.", seq: 1 } }),
+    });
+    const { rerender } = render(<StudioOverlay {...props} />);
+    const region = screen.getAllByRole("status").find((element) =>
+      element.getAttribute("aria-live") === "polite",
+    );
+    expect(region?.textContent).toContain("Draft ready.");
+
+    rerender(<StudioOverlay {...makeProps({
+      capture: capture({
+        state: "recording",
+        markerAnnouncement: "Beat 2, attempt 1.",
+        draftAnnouncement: { text: "Draft ready.", seq: 2 },
+      }),
+    })} />);
+    const afterDraft = screen.getAllByRole("status").find((element) =>
+      element.getAttribute("aria-live") === "polite",
+    );
+    expect(afterDraft).toBe(region);
+    expect(afterDraft?.textContent).toContain("Beat 2, attempt 1.");
+
+    rerender(<StudioOverlay {...makeProps({
+      capture: capture({ draftAnnouncement: { text: "Draft ready.", seq: 2 } }),
+    })} />);
+    const afterMarker = screen.getAllByRole("status").find((element) =>
+      element.getAttribute("aria-live") === "polite",
+    );
+    expect(afterMarker).toBe(region);
+    expect(afterMarker?.textContent).toContain("Draft ready.");
+  });
+
+  it("shows a drafted result's message in the row", () => {
+    setup({
+      capture: capture({
+        takes: [draftTake(baseDraft({
+          state: "drafted",
+          sourceId: "src_draft",
+          message: "The take needs no cuts.",
+        }))],
+      }),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    expect(screen.getByText("The take needs no cuts.")).toBeTruthy();
+  });
+
+  it("hides Edit take manually when the failed take has no source", () => {
+    setup({
+      capture: capture({
+        takes: [draftTake(baseDraft({
+          state: "failed",
+          message: "The take's script is not valid, so edit the take manually.",
+          manual: true,
+        }))],
+      }),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    expect(screen.queryByRole("button", { name: /Edit take manually/ })).toBeNull();
   });
 
   it("shows the message for a reused source without an action", () => {

@@ -1,5 +1,5 @@
 import { StudioOverlay } from "./StudioOverlay";
-import { useStudio, type StudioDeps } from "../hooks/use-studio";
+import { jobMessageFor, useStudio, type StudioDeps } from "../hooks/use-studio";
 import { useJob } from "../hooks/use-job";
 
 /**
@@ -32,7 +32,7 @@ export function StudioHost({ deps }: { deps: StudioDeps }) {
       reducedMotion={deps.reducedMotion}
       videoRef={studio.videoRef}
       capture={studio.capture}
-      jobMessage={job?.message ?? undefined}
+      jobMessage={jobMessageFor(job, studio.capture.jobId ?? null)}
       panelRequest={studio.capture.panelRequest}
       review={studio.review}
       reviewing={studio.reviewing}

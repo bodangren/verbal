@@ -2265,7 +2265,7 @@ dialog.dialog::backdrop {
   font-size: 0.85em;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--muted-foreground);
+  color: var(--text-secondary);
 }
 
 /* Take review: script beats against the take's coverage. */

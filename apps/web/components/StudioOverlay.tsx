@@ -30,6 +30,7 @@ export type StudioCapture = {
   elapsedSeconds: number;
   markers: readonly { kind: "start" | "next" | "retry"; beatId: string; attempt: number; recordedSeconds: number }[];
   markerAnnouncement: string;
+  jobId?: string;
   draftAnnouncement?: DraftAnnouncement;
   panelRequest?: number;
   onNextBeat: () => void;
@@ -150,8 +151,15 @@ export function StudioOverlay({
   const captureRef = useRef(capture);
   const onCloseRef = useRef(onClose);
   const [scriptOpened, setScriptOpened] = useState(() => script.trim() === "");
-  const scriptOpen = scriptOpened || (panelRequest ?? 0) > 0;
-  const takesOpen = (panelRequest ?? 0) > 0;
+  const [takesOpen, setTakesOpen] = useState(false);
+
+  useEffect(() => {
+    if (panelRequest === undefined || panelRequest === 0) return;
+    queueMicrotask(() => {
+      setScriptOpened(true);
+      setTakesOpen(true);
+    });
+  }, [panelRequest]);
 
   useLayoutEffect(() => {
     captureRef.current = capture;
@@ -193,9 +201,11 @@ export function StudioOverlay({
 
   const busy = capture.state === "countdown" || capture.state === "uploading";
   const draftText = capture.draftAnnouncement?.text ?? "";
-  const announcement = capture.state === "recording"
+  const rawAnnouncement = capture.state === "recording"
     ? capture.markerAnnouncement
     : draftText || capture.markerAnnouncement;
+  const repeatMark = (capture.draftAnnouncement?.seq ?? 0) % 2 === 0 ? "" : "\u200b";
+  const announcement = rawAnnouncement + repeatMark;
 
   return (
     <div
@@ -239,7 +249,7 @@ export function StudioOverlay({
         <button
           type="button"
           className="button button--ghost"
-          aria-expanded={scriptOpen}
+          aria-expanded={scriptOpened}
           aria-controls="studio-script"
           onClick={() => setScriptOpened((open) => !open)}
         >
@@ -311,12 +321,7 @@ export function StudioOverlay({
             }}>Retry beat <kbd aria-hidden="true">R</kbd></button>
           </>
         )}
-        <span
-          key={capture.draftAnnouncement?.seq ?? 0}
-          className="sr-only"
-          role="status"
-          aria-live="polite"
-        >
+        <span className="sr-only" role="status" aria-live="polite">
           {announcement}
         </span>
         <span className="muted">{formatElapsed(capture.elapsedSeconds)}</span>
@@ -333,7 +338,7 @@ export function StudioOverlay({
         )}
       </div>
 
-      {scriptOpen && (
+      {scriptOpened && (
         <aside id="studio-script" className="studio-overlay__script" aria-label="Script panel">
           <div className="studio__head">
             <h3>Script</h3>
@@ -410,6 +415,11 @@ export function StudioOverlay({
                     draft.retryable ||
                     (draft.detection && (language === "th" || language === "en"))
                   );
+                  const hasSource = draft !== undefined && (
+                    draft.sourceId !== null ||
+                    draft.step === "registered" ||
+                    draft.step === "transcribed"
+                  );
                   const badge = draft === undefined
                     ? null
                     : draft.pending
@@ -426,6 +436,9 @@ export function StudioOverlay({
                       <div className="studio-overlay__take-details">
                         {badge !== null && (
                           <span className="studio-overlay__badge">{badge}</span>
+                        )}
+                        {draft?.state === "drafted" && draft.message !== null && (
+                          <span className="muted">{draft.message}</span>
                         )}
                         {draft?.state === "drafted" && draft.ready && (
                           <button
@@ -457,7 +470,7 @@ export function StudioOverlay({
                                 {draft.pending ? "Drafting…" : "Retry draft"}
                               </button>
                             )}
-                            {draft.manual && (
+                            {draft.manual && hasSource && (
                               <button
                                 type="button"
                                 className="button button--ghost"

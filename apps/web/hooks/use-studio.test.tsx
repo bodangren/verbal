@@ -3,7 +3,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { splitBeats } from "@verbal/takes";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { JobRecord } from "@verbal/core/browser";
-import { useStudio, type StudioController, type StudioDeps } from "./use-studio";
+import { jobMessageFor, useStudio, type StudioController, type StudioDeps } from "./use-studio";
 
 const api = vi.hoisted(() => ({
   listTakes: vi.fn(),
@@ -757,6 +757,34 @@ describe("useStudio", () => {
 
     expect(api.retryTakeDraft).toHaveBeenCalledWith("/p", takeId);
     await waitFor(() => expect(deps.onOpenEdit).toHaveBeenCalledWith(takeId));
+  });
+
+  it("shows only the take's own job message, capitalised", () => {
+    const job = { ...doneJob("job-1"), message: "transcribing" };
+    expect(jobMessageFor(job, "job-1")).toBe("Transcribing");
+    expect(jobMessageFor(job, "job-2")).toBeUndefined();
+    expect(jobMessageFor({ ...job, message: null }, "job-1")).toBeUndefined();
+  });
+
+  it("stops refreshing when a stored draft is no longer running", async () => {
+    vi.useFakeTimers();
+    api.listTakes.mockResolvedValue({
+      takes: [{
+        ...takeFixture,
+        draft: { step: "registered", error: null, code: null, sourceId: "src_1", running: false },
+      }],
+    });
+    renderHook(() => useStudio(makeDeps()));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const calls = api.listTakes.mock.calls.length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+
+    expect(api.listTakes).toHaveBeenCalledTimes(calls);
   });
 
   it("does not open another project's Edit or overwrite its takes after Stop", async () => {

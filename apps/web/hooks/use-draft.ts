@@ -27,11 +27,17 @@ const FAILURE_REASONS: readonly string[] = [
 ];
 
 /** The stored draft state the take list returns from `project.db`. */
-export type StoredDraftState = TakeDraftState;
+export type StoredDraftState = TakeDraftState & { running?: boolean };
 
 /** The result the draft job writes on the finished capture job. */
 export type DraftResult =
-  | { status: "drafted"; sourceId: string; firstRevision: number; lastRevision: number }
+  | {
+      status: "drafted";
+      sourceId: string;
+      firstRevision: number;
+      lastRevision: number;
+      message?: string;
+    }
   | { status: "skipped"; sourceId: string; message: string }
   | { status: "superseded" }
   | {
@@ -75,13 +81,15 @@ export function readDraftResult(value: unknown): DraftResult | null {
     if (
       typeof record.sourceId !== "string" ||
       typeof record.firstRevision !== "number" ||
-      typeof record.lastRevision !== "number"
+      typeof record.lastRevision !== "number" ||
+      (record.message !== undefined && typeof record.message !== "string")
     ) return null;
     return {
       status: "drafted",
       sourceId: record.sourceId,
       firstRevision: record.firstRevision,
       lastRevision: record.lastRevision,
+      message: typeof record.message === "string" ? record.message : undefined,
     };
   }
   if (record.status === "skipped") {
@@ -158,6 +166,10 @@ export function statusFromStored(stored: StoredDraftState): DraftTakeStatus {
     return { ...base, state: "skipped", message: stored.error, step: null, retryable: false,
       detection: false, manual: false, pending: false };
   }
+  if (stored.running === true) {
+    return { ...base, state: "drafting", message: null, step: stored.step, retryable: false,
+      detection: false, manual: false, pending: true };
+  }
   if (stored.error !== null) {
     const manual = stored.sourceId !== null || !isRetryableReason(reason) ||
       stored.step === "registered" || stored.step === "transcribed";
@@ -165,8 +177,9 @@ export function statusFromStored(stored: StoredDraftState): DraftTakeStatus {
       retryable: isRetryableReason(reason), detection: reason === "detection", manual,
       pending: false };
   }
-  return { ...base, state: "drafting", message: null, step: stored.step, retryable: false,
-    detection: false, manual: false, pending: true };
+  return { ...base, state: "failed", message: "The draft stopped. Retry the take.",
+    step: stored.step, retryable: true, detection: false,
+    manual: stored.sourceId !== null, pending: false };
 }
 
 /**
@@ -224,19 +237,19 @@ export function useDraft(deps: UseDraftDeps) {
           [takeId]: {
             state: "drafted",
             sourceId: result.sourceId,
-            message: null,
+            message: result.message ?? null,
             step: null,
             lastRevision: result.lastRevision,
             retryable: false,
             detection: false,
             manual: false,
-            ready: !unchanged,
+            ready: !unchanged || (origin !== null && origin.root !== rootRef.current),
             pending: false,
             origin: "live",
           },
         }));
-        emit("Draft ready.");
-        if (unchanged) {
+        emit(result.message === undefined ? "Draft ready." : `Draft ready. ${result.message}`);
+        if (unchanged && origin !== null && origin.root === rootRef.current) {
           await openDraft(takeId);
         }
         return result;
@@ -308,22 +321,25 @@ export function useDraft(deps: UseDraftDeps) {
         const finished = await pollJob(job.id);
         if (finished.status !== "done") {
           const message = finished.error ?? "The retry did not finish.";
-          setStatuses((current) => ({
-            ...current,
-            [takeId]: {
-              state: "failed",
-              sourceId: null,
-              message,
-              step: null,
-              lastRevision: null,
-              retryable: true,
-              detection: false,
-              manual: false,
-              ready: false,
-              pending: false,
-              origin: "live",
-            },
-          }));
+          setStatuses((current) => {
+            const previous = current[takeId];
+            return {
+              ...current,
+              [takeId]: {
+                state: "failed",
+                sourceId: previous?.sourceId ?? null,
+                message,
+                step: previous?.step ?? null,
+                lastRevision: null,
+                retryable: previous?.retryable ?? true,
+                detection: false,
+                manual: previous?.manual ?? false,
+                ready: false,
+                pending: false,
+                origin: "live",
+              },
+            };
+          });
           emit(`Draft failed. ${message}`);
           return;
         }

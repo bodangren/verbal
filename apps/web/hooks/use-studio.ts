@@ -43,6 +43,17 @@ export type StudioMarker = {
   recordedSeconds: number;
 };
 
+/** The current take's job message, capitalised, or nothing for another job. */
+export function jobMessageFor(
+  job: JobRecord | null,
+  takeJobId: string | null,
+): string | undefined {
+  if (job === null || job.id !== takeJobId || job.message === null || job.message === "") {
+    return undefined;
+  }
+  return job.message.charAt(0).toUpperCase() + job.message.slice(1);
+}
+
 /** The page-level values and callbacks the Studio reads and mutates. */
 export type StudioDeps = {
   /** Whether the Studio is open; Home owns the visibility switch. */
@@ -206,6 +217,7 @@ export function useStudio(deps: StudioDeps): StudioController {
   } | null>(null);
   const [rendering, setRendering] = useState(false);
   const [panelRequest, setPanelRequest] = useState(0);
+  const [takeJobId, setTakeJobId] = useState<string | null>(null);
 
   const recorderRef = useRef<CaptureRecorder | null>(null);
   const takeStartRef = useRef<number | null>(null);
@@ -525,6 +537,7 @@ export function useStudio(deps: StudioDeps): StudioController {
           dataBase64,
         });
         setJob(job);
+        setTakeJobId(job.id);
         const finished = await pollJob(job.id);
         if (finished.status !== "done") {
           throw new Error(finished.error ?? `normalize ${finished.status}`);
@@ -752,6 +765,7 @@ export function useStudio(deps: StudioDeps): StudioController {
     elapsedSeconds,
     markers,
     markerAnnouncement: lastMarkerAnnouncement,
+    jobId: takeJobId ?? undefined,
     draftAnnouncement: draft.announcement,
     panelRequest,
     onRetryDraft: (takeId) => void guard(async () => {
