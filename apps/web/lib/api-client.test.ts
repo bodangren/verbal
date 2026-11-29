@@ -76,6 +76,31 @@ describe("GET endpoints", () => {
   });
 });
 
+describe("take cards", () => {
+  it("reads the cards of a take and posts a Keep", async () => {
+    const body = { takeId: "take-1", cards: [] };
+    fetchMock.mockResolvedValue(reply(body));
+
+    expect(await api.getTakeCards("/p/x", "take-1")).toEqual(body);
+    expect(lastCall()).toMatchObject({
+      url: "/api/takes/cards?root=%2Fp%2Fx&takeId=take-1",
+      method: "GET",
+    });
+
+    fetchMock.mockResolvedValue(reply(body));
+    expect(
+      await api.keepCard("/p/x", { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" }),
+    ).toEqual(body);
+    expect(lastCall()).toMatchObject({ url: "/api/takes/cards", method: "POST" });
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      root: "/p/x",
+      takeId: "take-1",
+      scriptRevision: "rev-1",
+      beatId: "b0",
+    });
+  });
+});
+
 describe("POST and PUT endpoints", () => {
   it("creates a project", async () => {
     await api.createProject("/p/new", "New");

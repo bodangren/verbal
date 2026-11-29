@@ -1507,6 +1507,28 @@ export class ProjectDb {
   }
 
   /**
+   * Reads the current state and the whole operation log of one source's
+   * sequence, or null when the source has no sequence. The take's source need
+   * not be the active source.
+   */
+  sequenceHistory(sourceId: string): {
+    sequenceId: string;
+    revision: number;
+    state: SequenceState;
+    log: LogEntry[];
+  } | null {
+    const id = requireText(sourceId, "sourceId");
+    const sequence = this.sequenceForSource(id);
+    if (!sequence) return null;
+    return {
+      sequenceId: sequence.id,
+      revision: sequence.revision,
+      state: parseState(sequence.state_json),
+      log: this.logEntries(sequence.id),
+    };
+  }
+
+  /**
    * Makes a take's stored source the active source (spec S4 "open Edit").
    *
    * It touches only `active_source_id`: no source row, sequence or file changes.

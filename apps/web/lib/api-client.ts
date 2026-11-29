@@ -6,7 +6,7 @@ import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose"
 import type { MediaInfo } from "@verbal/media";
 import type { ExportPresetId } from "@verbal/media/presets";
 import type { StoryboardDocument } from "@verbal/storyboard";
-import type { BeatProposal, TakeMarker } from "@verbal/takes";
+import type { BeatProposal, Card, TakeMarker } from "@verbal/takes";
 import type { FsListing } from "../server/fs-api";
 import type { StudioTake } from "../components/StudioOverlay";
 
@@ -326,6 +326,29 @@ export function openTakeDraft(
     takeId,
     action: "open",
     ...(expectedActiveSourceId === undefined ? {} : { expectedActiveSourceId }),
+  });
+}
+
+/** The cards of one take, each with its Keep, Swap and Cut choices (spec D9). */
+export type TakeCardsResult = { takeId: string; cards: Card[] };
+
+/** Reads the review cards of one take; a later transcription does not change them. */
+export function getTakeCards(root: string, takeId: string): Promise<TakeCardsResult> {
+  return request<TakeCardsResult>(
+    `/api/takes/cards?root=${encodeURIComponent(root)}&takeId=${encodeURIComponent(takeId)}`,
+  );
+}
+
+/** Stores a Keep for one open card with the beat's current fingerprint. */
+export function keepCard(
+  root: string,
+  card: { takeId: string; scriptRevision: string; beatId: string },
+): Promise<TakeCardsResult> {
+  return postJson<TakeCardsResult>("/api/takes/cards", {
+    root,
+    takeId: card.takeId,
+    scriptRevision: card.scriptRevision,
+    beatId: card.beatId,
   });
 }
 

@@ -1,0 +1,528 @@
+import { describe, expect, it } from "vitest";
+import {
+  apply,
+  createSequence,
+  type SequenceState,
+} from "@verbal/sequence";
+import type { TakeWord } from "./align";
+import { buildAttempts, type Attempt, type MarkedInterval } from "./attempts";
+import { splitBeats } from "./beats";
+import type { BeatDecision } from "./choose";
+import { attemptCutStep, pauseCutStep, planDraft, type DraftPlan } from "./draft";
+import { deriveCards, rangesFingerprint, type CardPlan, type EffectiveCardOp } from "./cards";
+import type { LogEntry } from "@verbal/sequence";
+
+type TakeSpec = { beatId: string; words: string[] };
+
+/** Lays each take out in its own 10 s interval, one word every half second. */
+function layout(script: string, takes: TakeSpec[], language = "en") {
+  const beats = splitBeats(script, language);
+  const words: TakeWord[] = [];
+  const intervals: MarkedInterval[] = [];
+
+  takes.forEach((take, index) => {
+    const base = index * 10;
+    const attempt = intervals.filter((item) => item.beatId === take.beatId).length + 1;
+    intervals.push({ beatId: take.beatId, attempt, start: base, end: base + 10 });
+    take.words.forEach((text, position) => {
+      const start = base + position * 0.5;
+      words.push({ text, start, end: start + 0.4 });
+    });
+  });
+
+  const sourceSeconds = takes.length * 10;
+  const input = { beats, words, sourceSeconds, intervals, language };
+  const attempts = buildAttempts(input);
+  const plan = planDraft(input);
+  return { beats, words, intervals, attempts, plan, sourceSeconds };
+}
+
+function accepted(result: ReturnType<typeof apply>): SequenceState {
+  if (!result.ok) throw new Error(`Refused: ${result.message}`);
+  return result.state;
+}
+
+/** Applies the draft's attempt cut and pause cut, in order. */
+function drafted(plan: DraftPlan, sourceSeconds: number): SequenceState {
+  let state = createSequence("seq", "src", sourceSeconds);
+  for (const build of [
+    attemptCutStep("take-1", plan.attemptRanges),
+    pauseCutStep("take-1", plan.pauseRanges),
+  ]) {
+    const step = build(state);
+    if (step !== null) state = accepted(apply(state, step.op, step.opId));
+  }
+  return state;
+}
+
+function cardPlan(
+  plan: DraftPlan,
+  attempts: readonly Attempt[],
+  takeId = "take-1",
+  scriptRevision = "rev-1",
+): CardPlan {
+  return { takeId, scriptRevision, beats: plan.beats, attempts };
+}
+
+/** Walks the log as `history.fold` does, and keeps the carded edits that are effective. */
+function effectiveCardOps(log: readonly LogEntry[]): EffectiveCardOp[] {
+  const effective: LogEntry[] = [];
+  const redo: LogEntry[] = [];
+  for (const entry of log) {
+    if (entry.op.kind === "undo") {
+      const undone = effective.pop();
+      if (undone !== undefined) redo.push(undone);
+      continue;
+    }
+    if (entry.op.kind === "redo") {
+      const redone = redo.pop();
+      if (redone !== undefined) effective.push(redone);
+      continue;
+    }
+    effective.push(entry);
+    redo.length = 0;
+  }
+  return effective.flatMap(({ op }) =>
+    (op.kind === "cut" || op.kind === "swap") && op.card !== undefined
+      ? [{ kind: op.kind, card: op.card }]
+      : [],
+  );
+}
+
+const twoGoodTakes: TakeSpec[] = [
+  { beatId: "b0", words: ["Hello", "there"] },
+  { beatId: "b0", words: ["Hello", "there"] },
+  { beatId: "b1", words: ["Goodbye", "now"] },
+];
+
+describe("deriveCards", () => {
+  it("shows one card per beat with a reason, in beat order", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+
+    const cards = deriveCards({
+      plan: cardPlan(plan, attempts),
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    });
+
+    expect(cards.map((card) => card.id.beatId)).toEqual(["b0"]);
+    expect(cards[0]).toMatchObject({
+      id: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+      beatIndex: 0,
+      reasons: ["two-good-attempts"],
+      open: true,
+      closedBy: null,
+    });
+    expect(cards[0]!.options.keep).toBe(true);
+  });
+
+  it("gives no card to a beat with one clear good attempt", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+
+    const cards = deriveCards({
+      plan: cardPlan(plan, attempts),
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    });
+
+    expect(cards.some((card) => card.id.beatId === "b1")).toBe(false);
+  });
+
+  it("shows every reason that applies", () => {
+    const { plan, attempts, sourceSeconds } = layout("We fly to Bangkok at five thousand dollars.", [
+      { beatId: "b0", words: ["We", "fly", "to", "Chiang", "Mai", "at", "three", "thousand", "dollars"] },
+    ]);
+    const state = drafted(plan, sourceSeconds);
+
+    const cards = deriveCards({
+      plan: cardPlan(plan, attempts),
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    });
+
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.reasons).toEqual(["no-good-attempt", "number", "name"]);
+  });
+
+  it("shows a number reason for a Thai take", () => {
+    const { plan, attempts, sourceSeconds } = layout("ราคาห้าพันบาท", [
+      { beatId: "b0", words: ["ราคา", "สามพัน", "บาท"] },
+    ], "th");
+    const state = drafted(plan, sourceSeconds);
+
+    const cards = deriveCards({
+      plan: cardPlan(plan, attempts),
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    });
+
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.reasons).toContain("number");
+  });
+
+  it("closes a card with a Keep row whose fingerprint matches", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+    const planWithCards = cardPlan(plan, attempts);
+    const decision = planWithCards.beats[0]!;
+    const fingerprint = rangesFingerprint(
+      [{ start: decision.kept!.start, end: decision.kept!.end }],
+      state,
+    );
+
+    const cards = deriveCards({
+      plan: planWithCards,
+      state,
+      effectiveCardOps: [],
+      keepRows: [{
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beatId: "b0",
+        rangesFingerprint: fingerprint,
+      }],
+    });
+
+    expect(cards[0]).toMatchObject({ open: false, closedBy: "keep" });
+  });
+
+  it("keeps a Keep closed when a manual edit changes another beat", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+    const planWithCards = cardPlan(plan, attempts);
+    const b0 = planWithCards.beats[0]!;
+    const fingerprint = rangesFingerprint(
+      [{ start: b0.kept!.start, end: b0.kept!.end }],
+      state,
+    );
+    const b1 = planWithCards.beats[1]!;
+    const edited = accepted(
+      apply(state, {
+        kind: "cut",
+        targets: [{
+          itemId: state.items.find(
+            (item) =>
+              item.kind === "clip" &&
+              item.inSeconds <= b1.kept!.start &&
+              item.outSeconds >= b1.kept!.end,
+          )!.id,
+          inSeconds: b1.kept!.start + 0.5,
+          outSeconds: b1.kept!.start + 0.6,
+        }],
+      }, "manual"),
+    );
+
+    const cards = deriveCards({
+      plan: planWithCards,
+      state: edited,
+      effectiveCardOps: [],
+      keepRows: [{
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beatId: "b0",
+        rangesFingerprint: fingerprint,
+      }],
+    });
+
+    expect(cards[0]).toMatchObject({ open: false, closedBy: "keep" });
+  });
+
+  it("reopens a Keep when a manual edit changes the beat's kept ranges", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+    const planWithCards = cardPlan(plan, attempts);
+    const b0 = planWithCards.beats[0]!;
+    const fingerprint = rangesFingerprint(
+      [{ start: b0.kept!.start, end: b0.kept!.end }],
+      state,
+    );
+    const clip = state.items.find(
+      (item) =>
+        item.kind === "clip" &&
+        item.inSeconds <= b0.kept!.start &&
+        item.outSeconds >= b0.kept!.end,
+    );
+    if (clip === undefined) throw new Error("no clip for the kept extent");
+    const edited = accepted(
+      apply(state, {
+        kind: "cut",
+        targets: [{ itemId: clip.id, inSeconds: b0.kept!.start + 0.2, outSeconds: b0.kept!.start + 0.4 }],
+      }, "manual"),
+    );
+
+    const cards = deriveCards({
+      plan: planWithCards,
+      state: edited,
+      effectiveCardOps: [],
+      keepRows: [{
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beatId: "b0",
+        rangesFingerprint: fingerprint,
+      }],
+    });
+
+    expect(cards[0]).toMatchObject({ open: true, closedBy: null });
+  });
+
+  it("offers a swap per other usable attempt with valid targets", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+    const cards = deriveCards({
+      plan: cardPlan(plan, attempts),
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    });
+
+    const swap = cards[0]!.options.swap;
+    expect(swap).toHaveLength(1);
+    expect(swap[0]).toMatchObject({ attemptIndex: 1, status: "good" });
+    expect(swap[0]!.restore.length).toBeGreaterThan(0);
+    expect(swap[0]!.cut.length).toBeGreaterThan(0);
+
+    const result = apply(state, {
+      kind: "swap",
+      restore: swap[0]!.restore,
+      cut: swap[0]!.cut,
+    }, "op-swap");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.state.items).not.toEqual(state.items);
+  });
+
+  it("closes with an effective swap, reopens on undo, closes on redo", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+    const planWithCards = cardPlan(plan, attempts);
+    const card = deriveCards({
+      plan: planWithCards,
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    })[0]!;
+    const swapOp = {
+      kind: "swap" as const,
+      restore: card.options.swap[0]!.restore,
+      cut: card.options.swap[0]!.cut,
+      card: card.id,
+    };
+    const swapped = accepted(apply(state, swapOp, "op-swap"));
+    const swapEntry: LogEntry = { seq: 1, opId: "op-swap", op: swapOp, label: "Swap beat 1" };
+    const undoEntry: LogEntry = { seq: 2, opId: "op-undo", op: { kind: "undo" }, label: null };
+    const redoEntry: LogEntry = { seq: 3, opId: "op-redo", op: { kind: "redo" }, label: null };
+
+    expect(deriveCards({
+      plan: planWithCards,
+      state: swapped,
+      effectiveCardOps: effectiveCardOps([swapEntry]),
+      keepRows: [],
+    })[0]).toMatchObject({ open: false, closedBy: "swap" });
+
+    const undone = deriveCards({
+      plan: planWithCards,
+      state,
+      effectiveCardOps: effectiveCardOps([swapEntry, undoEntry]),
+      keepRows: [],
+    });
+    expect(undone[0]).toMatchObject({ open: true, closedBy: null });
+
+    expect(deriveCards({
+      plan: planWithCards,
+      state: swapped,
+      effectiveCardOps: effectiveCardOps([swapEntry, undoEntry, redoEntry]),
+      keepRows: [],
+    })[0]).toMatchObject({ open: false, closedBy: "swap" });
+  });
+
+  it("runs Keep, manual edit, Swap, Undo and Redo as closed, open, closed, open, closed", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+    const planWithCards = cardPlan(plan, attempts);
+    const decision = planWithCards.beats[0]!;
+    const fingerprint = rangesFingerprint(
+      [{ start: decision.kept!.start, end: decision.kept!.end }],
+      state,
+    );
+    const keepRows = [{
+      takeId: "take-1",
+      scriptRevision: "rev-1",
+      beatId: "b0",
+      rangesFingerprint: fingerprint,
+    }];
+
+    const kept = deriveCards({ plan: planWithCards, state, effectiveCardOps: [], keepRows })[0]!;
+    expect(kept).toMatchObject({ open: false, closedBy: "keep" });
+
+    const clip = state.items.find(
+      (item) =>
+        item.kind === "clip" &&
+        item.inSeconds <= decision.kept!.start &&
+        item.outSeconds >= decision.kept!.end,
+    );
+    if (clip === undefined) throw new Error("no clip for the kept extent");
+    const edited = accepted(
+      apply(state, {
+        kind: "cut",
+        targets: [{ itemId: clip.id, inSeconds: decision.kept!.start + 0.2, outSeconds: decision.kept!.start + 0.4 }],
+      }, "manual"),
+    );
+    const opened = deriveCards({
+      plan: planWithCards, state: edited, effectiveCardOps: [], keepRows,
+    })[0]!;
+    expect(opened).toMatchObject({ open: true, closedBy: null });
+
+    // The store deletes the Keep row when the swap commits.
+    const swap = opened.options.swap[0]!;
+    const swapOp = {
+      kind: "swap" as const,
+      restore: swap.restore,
+      cut: swap.cut,
+      card: opened.id,
+    };
+    const swapped = accepted(apply(edited, swapOp, "op-swap"));
+    const entry: LogEntry = { seq: 1, opId: "op-swap", op: swapOp, label: "Swap beat 1" };
+    const swapCards = deriveCards({
+      plan: planWithCards,
+      state: swapped,
+      effectiveCardOps: effectiveCardOps([entry]),
+      keepRows: [],
+    })[0]!;
+    expect(swapCards).toMatchObject({ open: false, closedBy: "swap" });
+
+    const undoEntry: LogEntry = { seq: 2, opId: "op-undo", op: { kind: "undo" }, label: null };
+    expect(deriveCards({
+      plan: planWithCards,
+      state: edited,
+      effectiveCardOps: effectiveCardOps([entry, undoEntry]),
+      keepRows: [],
+    })[0]).toMatchObject({ open: true, closedBy: null });
+
+    const redoEntry: LogEntry = { seq: 3, opId: "op-redo", op: { kind: "redo" }, label: null };
+    expect(deriveCards({
+      plan: planWithCards,
+      state: swapped,
+      effectiveCardOps: effectiveCardOps([entry, undoEntry, redoEntry]),
+      keepRows: [],
+    })[0]).toMatchObject({ open: false, closedBy: "swap" });
+  });
+
+  it("offers Keep only to a skipped beat without recorded material", () => {
+    const decision: BeatDecision = {
+      beatId: "b0",
+      beatIndex: 0,
+      attempt: null,
+      kept: null,
+      reasons: ["skipped"],
+    };
+    const unusable = attemptOf({ text: "", start: 0, end: 0, usable: false });
+    const state = createSequence("s", "src", 10);
+
+    const cards = deriveCards({
+      plan: { takeId: "take-1", scriptRevision: "rev-1", beats: [decision], attempts: [unusable] },
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    });
+
+    expect(cards[0]!.options).toMatchObject({ keep: true, swap: [], cut: null });
+    expect(rangesFingerprint([], state)).toBe("none");
+  });
+
+  it("offers Swap to a skipped beat that has speech", () => {
+    const decision: BeatDecision = {
+      beatId: "b0",
+      beatIndex: 0,
+      attempt: null,
+      kept: null,
+      reasons: ["skipped"],
+    };
+    const withSpeech = attemptOf({ text: "Hello", start: 1, end: 1.4, usable: true });
+    const state: SequenceState = {
+      sequenceId: "s",
+      sourceId: "src",
+      sourceDurationSeconds: 10,
+      items: [
+        { kind: "removed", id: "r", inSeconds: 0, outSeconds: 4 },
+        { kind: "clip", id: "c", inSeconds: 4, outSeconds: 10 },
+      ],
+      paragraphBreaks: [],
+    };
+
+    const cards = deriveCards({
+      plan: {
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beats: [decision],
+        attempts: [withSpeech],
+      },
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    });
+
+    expect(cards[0]!.options.swap).toHaveLength(1);
+    expect(cards[0]!.options.swap[0]!.restore.length).toBeGreaterThan(0);
+    expect(cards[0]!.options.cut).toBeNull();
+  });
+
+  it("does not offer an attempt whose swap lists are both empty", () => {
+    const decision: BeatDecision = {
+      beatId: "b0",
+      beatIndex: 0,
+      attempt: null,
+      kept: null,
+      reasons: ["skipped"],
+    };
+    const withSpeech = attemptOf({ text: "Hello", start: 0.2, end: 0.6, usable: true });
+    const state = createSequence("s", "src", 10);
+
+    const cards = deriveCards({
+      plan: {
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beats: [decision],
+        attempts: [withSpeech],
+      },
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    });
+
+    expect(cards[0]!.options).toMatchObject({ keep: true, swap: [], cut: null });
+  });
+});
+
+function attemptOf(input: {
+  text: string;
+  start: number;
+  end: number;
+  usable: boolean;
+}): Attempt {
+  const words = input.text === "" ? [] : [{ text: input.text, start: input.start, end: input.end }];
+  return {
+    beatId: "b0",
+    beatIndex: 0,
+    attempt: 1,
+    start: input.start,
+    end: input.end,
+    bounds: { start: 0, end: 4 },
+    words,
+    usable: input.usable,
+    alignment: {
+      beatId: "b0",
+      index: 0,
+      status: input.usable ? "good" : "skipped",
+      coverage: input.usable ? 1 : 0,
+      confidence: input.usable ? 1 : 0,
+      startSeconds: input.usable ? input.start : null,
+      endSeconds: input.usable ? input.end : null,
+      spokeText: input.text,
+    },
+  };
+}
