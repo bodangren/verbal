@@ -59,7 +59,7 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
 - [x] Task: Thai word counts and the prompter jump `b20f50e`
     Evidence: codex luna; `countWords`/`splitBeats` use `tokenize` (Thai detected by script); `rereadBeat` Thai jump test; English `well-known don't` = 3 (test); WPM read as "words per minute" by screen readers (orchestrator fixed the markup to `sr-only` text); 119 tests in 9 files, eslint exit 0. Open: the prompter line model assumes 8 words per line, which is short for Thai (tech debt).
     - [ ] Files: `packages/takes/src/beats.ts`, `packages/takes/src/beats.test.ts`, `apps/web/hooks/use-studio.ts`, `apps/web/hooks/use-studio.test.tsx`, `apps/web/components/Teleprompter.tsx`, `apps/web/components/teleprompter.test.tsx`, `apps/web/components/StudioOverlay.tsx`, `apps/web/components/IngestWorkspace.tsx`, `apps/web/pages/index.tsx` (callers of the changed exports only).
-- [~] Task: Fix the Sol S1 acceptance findings (round 1: REJECT, 7 Major, 5 Minor)
+- [x] Task: Fix the Sol S1 acceptance findings (round 1: REJECT, 7 Major, 5 Minor)
     - [x] Aligner and numbers: A02 concatenation inside the alignment, A03 number units and realistic tests, A04 one owner per take word, A05 numbers compared in aligned order, A06 punctuation ends a number, A07 strict composition, A08–A10, A12 size limit (claude haiku). `2cfd37b`
         Evidence: Red per finding recorded; 147 tests in the finish set; Thai results unchanged (Take B beat 3 = 1.0, Take A beat 5 `bungled` with `number`). D3/D6 amended: number step inside the alignment (a unit before alignment lowered Take A beat 5 to 0.82).
     - [x] Prompter: A01 jump from the rendered beat position, browser check in the e2e walkthrough (codex luna; orchestrator fixed the offset-parent frame, the per-tick re-measure, and froze the page clock for the check). `b234508`
@@ -68,9 +68,11 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
     - [x] Sol acceptance round 2: REJECT (8 resolved, 4 partial; new B01–B04 Major, B05 Minor). Fixes: numbers proved only by a whole spoken number of equal value, number-only beats, Thai `เอ็ด`/`สิบ` rules, trailing-space separators (claude haiku, `71e4dbf`); reduced-motion jump (orchestrator, `bdadf16`).
         Evidence: `npm run check` 2,153 passed, 3 skipped; `npm run e2e` PASS, beat 2 to guide 0.22 px in both motion modes; Thai results unchanged.
     - [x] Sol acceptance round 3: ACCEPT WITH FIXES (8 resolved, A07 partial; C01 Major: Thai implicit ten `หนึ่งร้อยสิบ`; two Minor points). No further architecture change needed.
-    - [~] Fix C01 and the two Minor points (claude haiku); then the gate and the Phase S1 checkpoint.
+    - [x] Fix C01 and the two Minor points (claude haiku). `c1bddb8`
+        Evidence: `npm run check` 2,158 passed, 3 skipped; `npm run e2e` PASS (beat 2 to guide 0.22 px, both motion modes); 18 Thai results unchanged.
     - [x] Spec: D3, D6 and NFR5 updated for A02–A11 (orchestrator).
-- [ ] Task: Measure - User Manual Verification 'Phase S1: Align Thai and English scripts correctly' (Protocol in workflow.md)
+- [x] Task: Measure - User Manual Verification 'Phase S1: Align Thai and English scripts correctly' (Protocol in workflow.md)
+    Evidence: Sol acceptance (round 3 ACCEPT WITH FIXES, fixes applied); gate above; verification report in the git note of the checkpoint commit; manual steps offered to Daniel (no gate waits on them).
 
 ## Phase S2: Store the spoken language per project
 _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
