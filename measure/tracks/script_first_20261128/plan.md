@@ -128,7 +128,7 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
     - [x] Sol round 4: ACCEPT (B01, C01 and the Minor points resolved).
     - [x] Gate: `npm run check` 2,334 passed, 3 skipped; `npm run e2e` PASS.
 
-## Phase S4: A draft cut appears after Stop
+## Phase S4: A draft cut appears after Stop [checkpoint: 89bc458]
 _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
 
 - [x] Task: Attempts, choice and pauses (pure) `4b7c6d3`
@@ -171,7 +171,7 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
 ## Phase S5: Review cards for judgment calls
 _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
 
-- [ ] Task: The `swap` operation
+- [~] Task: The `swap` operation
     - [ ] Files: `packages/sequence/src/types.ts`, `apply.ts`, `history.ts`, `validate.ts` and their tests; `apps/web/server/sequence-api.ts`, `apps/web/server/sequence-api.test.ts`, `apps/web/hooks/use-sequence.ts` and its test (if its operation contract changes), `apps/web/lib/api-client.ts` and its test.
     - [ ] Restore targets are the alternative's kept extent without its pause ranges; cut targets are the beat's kept material; both against one input state; one validation before any change; one normalization; the card identity in the payload; the Keep row deleted in the same transaction. Tests: neighbouring clips, partial removed ranges, invalid targets, exact restoration by Undo and Redo.
 - [ ] Task: Cards derived from the take and the sequence
