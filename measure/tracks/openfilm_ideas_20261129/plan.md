@@ -23,8 +23,8 @@
 
 ## Phase 2: Fast look
 
-- [~] Task: `verify.sh`: `blackdetect`, `freezedetect`, loudness gap to -16 LUFS, `--json`, one exit code; the handoff section of the skill lists these lines
-- [ ] Task: `look scene <id> [cueWordId|seconds]`: one Remotion frame for that scene through the slide cache, prints the PNG path; time to first picture recorded
+- [x] Task: `verify.sh`: `blackdetect`, `freezedetect`, loudness gap to -16 LUFS, `--json`, one exit code; the handoff section of the skill lists these lines. Evidence: `~/.agents/skills/verbal-video/scripts/{verify.sh,verify-report.py,verify.test.mjs}`, `SKILL.md`, `references/sound.md`. 12 tests pass (including real healthy, black and frozen clips); syntax check passes. Exit 0 pass, 1 review, 2 failure. Fresh per-run evidence preserves earlier files; freeze to end of video reports the full duration.
+- [~] Task: `look scene <id> [cueWordId|seconds]`: one Remotion frame for that scene through the slide cache, prints the PNG path; time to first picture recorded
 
 ## Phase 3: Human layer
 
