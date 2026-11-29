@@ -188,6 +188,7 @@ export function StudioOverlay({
       aria-modal="true"
       aria-label="Studio"
       tabIndex={-1}
+      data-recording-started={capture.state === "recording" ? "true" : undefined}
     >
       <video
         ref={videoRef}

@@ -2381,6 +2381,10 @@ dialog.dialog::backdrop {
 
   /* One column: browser strip, stage, then the inspector below the stage. */
   .workspace {
+    /* The stacked workspace is the scroll container. Paint containment keeps
+       its scroll content out of the document's scrollable overflow, so the
+       page stays one viewport tall below the status bar. */
+    contain: paint;
     flex-direction: column;
     overflow-y: auto;
     scroll-padding-bottom: var(--edit-toolbar-height);

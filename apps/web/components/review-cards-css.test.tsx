@@ -15,6 +15,15 @@ describe("review card CSS", () => {
     expect(rule(".review-cards")).toContain("overflow-wrap: anywhere");
   });
 
+  it("isolates the stacked workspace so its scroll content cannot grow the document", () => {
+    const narrow = css.slice(
+      css.indexOf("@media (max-width: 900px)"),
+      css.indexOf("@media (max-width: 600px)"),
+    );
+    const workspace = narrow.match(/\.workspace\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(workspace).toContain("contain: paint");
+  });
+
   it("wraps card actions at narrow widths", () => {
     const narrow = css.slice(
       css.indexOf("@media (max-width: 900px)"),
