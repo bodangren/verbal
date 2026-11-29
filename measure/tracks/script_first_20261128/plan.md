@@ -179,10 +179,12 @@ _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
     Evidence: deepseek flash; pure `cards.ts` (`deriveCards`, `rangesFingerprint`; reasons in beat order; Keep/Swap/Cut closing through Keep rows and the effective history; swap targets valid for `apply`); `review-cards.ts` rebuilds the plan from the draft transcript version; `GET`/`POST /api/takes/cards`; client `getTakeCards`, `keepCard`; the sequence Keep → manual edit → Swap → Undo → Redo gives closed, open, closed, open, closed; 1,965 tests, tsc and eslint exit 0.
     - [ ] Files: `packages/takes/src/cards.ts` (new), `packages/takes/src/cards.test.ts` (new), `packages/takes/src/index.ts`, the card route and decision rows in `apps/web/server/sequence-api.ts` and its test, `packages/core/src/project-db.ts` and its test.
     - [ ] Test Keep → manual edit → Swap → Undo → Redo. Stable identity; all reasons; Keep rows with the ranges fingerprint; Swap and Cut through the effective history; Undo reopens; a manual edit invalidates Keep; a skipped beat without recorded material offers Keep only, and a skipped beat with speech (no kept span after clamping) offers Swap or Cut; derived from the draft transcript version.
-- [~] Task: The card list in the Edit view
+- [x] Task: The card list in the Edit view `fcc6b24`
+    Evidence: hy4 flash free; `ReviewCards.tsx` and `use-review-cards.ts` in the Edit inspector (open cards first in beat order, plain reasons, Keep/Swap/Cut by button and `K`/`S`/`X` only with focus in the list, attempt picker with Play, a Decided group, the empty state, a polite live region, wraps at narrow widths); card Swap/Cut through `use-sequence.applyPrepared` (queue, save state, retry once on a stale revision, failure reloads the cards); attempt playback stops on a timer and on `timeupdate`; 483 tests, tsc, eslint, e2e PASS.
     - [ ] Files: `apps/web/components/ReviewCards.tsx` (new), its test, the Edit view and its test (named by `grep` at dispatch), `apps/web/lib/api-client.ts`.
     - [ ] Keep, Swap, Cut by button and by `K`, `S`, `X` only while focus is in the card list; play each attempt; the empty state.
-- [ ] Task: Measure - User Manual Verification 'Phase S5: Review cards for judgment calls' (Protocol in workflow.md)
+- [~] Task: Measure - User Manual Verification 'Phase S5: Review cards for judgment calls' (Protocol in workflow.md)
+    - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (only reviewer).
 
 ## Phase S6: Retire the manual take path
 _Story ref: spec.md#story-s6-retire-the-manual-take-path_
