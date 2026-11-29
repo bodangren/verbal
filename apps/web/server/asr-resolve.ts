@@ -1,5 +1,8 @@
 import path from "node:path";
 
+/** The stored language of a project. Null marks a migrated project. */
+export type AsrProjectLanguage = "th" | "en" | "auto" | null;
+
 export type AsrResolution =
   | { mode: "cloud"; language?: string }
   | { mode: "none"; missing: "binary" | "model" | "both" }
@@ -23,6 +26,10 @@ export type AsrResolveInput = {
   exists: (filePath: string) => boolean;
   list: (dir: string) => readonly string[];
   onPath: (name: string) => boolean;
+  /** The project's stored language. Null marks a migrated project. */
+  projectLanguage?: AsrProjectLanguage;
+  /** True when the caller never allows a paid cloud service. */
+  localOnly?: boolean;
 };
 
 const MODEL_TIERS = ["large", "medium", "small", "base"];
@@ -74,42 +81,61 @@ function missingOf(binary: string | undefined, model: string | undefined) {
   return binary === undefined ? ("binary" as const) : ("model" as const);
 }
 
+/** The language the local engine should use for this project. */
+function requestedLanguage(
+  projectLanguage: AsrProjectLanguage,
+  envLanguage: string | undefined,
+): string {
+  if (projectLanguage !== null) {
+    return projectLanguage;
+  }
+  if (envLanguage === undefined) {
+    return "auto";
+  }
+  return envLanguage.toLowerCase();
+}
+
+/** The language a cloud provider receives, or undefined for detection. */
+function cloudLanguageOf(
+  projectLanguage: AsrProjectLanguage,
+  envLanguage: string | undefined,
+): string | undefined {
+  if (projectLanguage === "th" || projectLanguage === "en") {
+    return projectLanguage;
+  }
+  if (projectLanguage === "auto") {
+    return undefined;
+  }
+  const lowered = envLanguage?.toLowerCase();
+  return lowered === undefined || lowered === "auto" ? undefined : lowered;
+}
+
 /**
  * Chooses the speech engine before any audio is read.
  *
  * Local first keeps audio on the machine. A cloud key is used only when the
- * user has no local engine and did not ask for local mode explicitly.
+ * user has no local engine, did not ask for local mode explicitly, and did not
+ * ask for local-only. An explicit project language overrides the environment.
  */
 export function resolveAsr(input: AsrResolveInput): AsrResolution {
   const { dataDir, env, exists, list, onPath } = input;
+  const projectLanguage = input.projectLanguage ?? null;
+  const localOnly = input.localOnly === true;
 
-  const requestedLanguage = set(env.VERBAL_ASR_LANGUAGE);
-  const normalizedLanguage = requestedLanguage?.toLowerCase();
-  const cloudLanguage =
-    normalizedLanguage === undefined || normalizedLanguage === "auto"
-      ? undefined
-      : normalizedLanguage;
+  const envLanguage = set(env.VERBAL_ASR_LANGUAGE);
+  const language = requestedLanguage(projectLanguage, envLanguage);
+  const cloudLanguage = cloudLanguageOf(projectLanguage, envLanguage);
   const cloud = (): AsrResolution => ({
     mode: "cloud",
     ...(cloudLanguage === undefined ? {} : { language: cloudLanguage }),
   });
 
-  if (set(env.VERBAL_ASR) === "cloud") {
+  if (!localOnly && set(env.VERBAL_ASR) === "cloud") {
     return cloud();
   }
 
   const explicitLocal = set(env.VERBAL_ASR) === "local";
   const models = path.join(dataDir, "models");
-  const language = requestedLanguage ?? "auto";
-  const typhoonAllowed =
-    requestedLanguage === undefined || requestedLanguage.toLowerCase() === "th";
-
-  // Typhoon is a better Thai engine. An explicit non-Thai language needs
-  // whisper, so the resolver never runs Thai on an English request.
-  const typhoonDir = typhoonAllowed ? completeTyphoonModel(dataDir, env, exists) : undefined;
-  if (typhoonDir !== undefined) {
-    return { mode: "typhoon", modelDir: typhoonDir, language: "th" };
-  }
 
   const configuredBinary = set(env.VERBAL_WHISPER_BIN);
   const installedBinary = path.join(dataDir, "bin", "whisper-cli");
@@ -133,20 +159,48 @@ export function resolveAsr(input: AsrResolveInput): AsrResolution {
     }
   }
 
-  if (binary !== undefined && modelPath !== undefined) {
-    const fileName = configuredModel !== undefined && modelPath === configuredModel
-      ? path.basename(configuredModel)
-      : path.basename(modelPath);
+  const localResolution = (binaryPath: string, chosenModel: string): AsrResolution => {
+    const fileName =
+      configuredModel !== undefined && chosenModel === configuredModel
+        ? path.basename(configuredModel)
+        : path.basename(chosenModel);
     return {
       mode: "local",
-      binary,
-      modelPath,
+      binary: binaryPath,
+      modelPath: chosenModel,
       modelName: modelNameOf(fileName),
       language,
     };
+  };
+
+  const typhoonDir = completeTyphoonModel(dataDir, env, exists);
+  const typhoonResolution = (modelDir: string): AsrResolution => ({
+    mode: "typhoon",
+    modelDir,
+    language: "th",
+  });
+
+  if (language === "th") {
+    if (typhoonDir !== undefined) {
+      return typhoonResolution(typhoonDir);
+    }
+    if (binary !== undefined && modelPath !== undefined) {
+      return localResolution(binary, modelPath);
+    }
+  } else if (language === "auto") {
+    // Detection first keeps the environment setting out of the engine choice.
+    if (binary !== undefined && modelPath !== undefined) {
+      return localResolution(binary, modelPath);
+    }
+    if (typhoonDir !== undefined) {
+      return typhoonResolution(typhoonDir);
+    }
+  } else if (binary !== undefined && modelPath !== undefined) {
+    // An explicit English or other language never runs on Typhoon.
+    return localResolution(binary, modelPath);
   }
 
-  if (!explicitLocal && set(env.OPENAI_API_KEY) !== undefined) {
+  if (!localOnly && !explicitLocal && set(env.OPENAI_API_KEY) !== undefined) {
     return cloud();
   }
 

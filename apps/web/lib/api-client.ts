@@ -1,5 +1,5 @@
 import type { JobRecord, ProjectDocument } from "@verbal/core/browser";
-import type { SequenceView } from "@verbal/core/project-db";
+import type { ProjectLanguage, SequenceView } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
 import type { CleanupProposal } from "@verbal/cleanup";
 import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose";
@@ -41,14 +41,35 @@ function postJson<T>(url: string, body: unknown): Promise<T> {
   });
 }
 
+function patchJson<T>(url: string, body: unknown): Promise<T> {
+  return request<T>(url, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/** A project document with its stored spoken language. */
+export type ProjectWithLanguage = ProjectDocument & {
+  language: ProjectLanguage | null;
+};
+
 /** Opens the project at `root`, which is also what the browser rows pass in. */
-export function getProject(root: string): Promise<ProjectDocument> {
-  return request<ProjectDocument>(`/api/projects?root=${encodeURIComponent(root)}`);
+export function getProject(root: string): Promise<ProjectWithLanguage> {
+  return request<ProjectWithLanguage>(`/api/projects?root=${encodeURIComponent(root)}`);
 }
 
 /** Creates a project folder inside the browsed folder. */
-export function createProject(root: string, name: string): Promise<ProjectDocument> {
-  return postJson<ProjectDocument>("/api/projects", { root, name });
+export function createProject(root: string, name: string): Promise<ProjectWithLanguage> {
+  return postJson<ProjectWithLanguage>("/api/projects", { root, name });
+}
+
+/** Stores the spoken language of the project. */
+export function setProjectLanguage(
+  root: string,
+  language: ProjectLanguage,
+): Promise<{ language: ProjectLanguage }> {
+  return patchJson<{ language: ProjectLanguage }>("/api/projects", { root, language });
 }
 
 /** Copies a chosen file into the open project. */

@@ -1,4 +1,5 @@
 import type { SpokenWord, TranscriptionProvider } from "@verbal/ai";
+import type { ProjectLanguage } from "@verbal/core/project-db";
 import { writeFileAtomic, type FileSystem } from "@verbal/core";
 import path from "node:path";
 import { takeMediaPath, takeTranscriptPath } from "./take-store";
@@ -75,20 +76,24 @@ export async function readTakeTranscript(
 
 export type TakeTranscriptDeps = {
   fs: FileSystem;
-  provider: TranscriptionProvider;
+  /** The language the project stores for this take. */
+  projectLanguage: ProjectLanguage | null;
+  /** Builds the provider for that language, as the transcription service does. */
+  providerFor: (projectLanguage: ProjectLanguage | null) => TranscriptionProvider;
 };
 
 /**
  * Transcribes one take and stores its word timestamps beside the media.
  *
- * The provider is injected so local and cloud ASR use the same path and the
- * tests never touch a network.
+ * The provider resolver is injected so local and cloud ASR use the same path
+ * and the tests never touch a network.
  */
 export async function transcribeTake(
   deps: TakeTranscriptDeps,
   input: { root: string; takeId: string },
 ): Promise<TakeTranscript> {
-  const result = await deps.provider.transcribe({
+  const provider = deps.providerFor(deps.projectLanguage);
+  const result = await provider.transcribe({
     filePath: takeMediaPath(input.root, input.takeId),
   });
   await saveTakeTranscript(deps.fs, input.root, input.takeId, result.words);

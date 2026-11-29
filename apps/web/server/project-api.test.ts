@@ -93,4 +93,37 @@ describe("project API", () => {
     expect(response.status).toBe(410);
     expect(response.body).toEqual({ code: "old-project", error: OLD_PROJECT_MESSAGE });
   });
+
+  it("opens a project with its stored language", async () => {
+    const api = createProjectApi();
+    const root = path.join(tempRoot(), "demo");
+    await api.create({ root, name: "Demo" });
+
+    const response = await api.open({ root });
+
+    expect(response.body).toMatchObject({ language: "auto" });
+  });
+
+  it("stores the project language and returns it on the next open", async () => {
+    const api = createProjectApi();
+    const root = path.join(tempRoot(), "demo");
+    await api.create({ root, name: "Demo" });
+
+    const response = await api.setLanguage({ root, language: "th" });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ language: "th" });
+    expect((await api.open({ root })).body).toMatchObject({ language: "th" });
+  });
+
+  it("refuses an unknown project language", async () => {
+    const api = createProjectApi();
+    const root = path.join(tempRoot(), "demo");
+    await api.create({ root, name: "Demo" });
+
+    const response = await api.setLanguage({ root, language: "fr" });
+
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual({ error: "language must be th, en or auto" });
+  });
 });

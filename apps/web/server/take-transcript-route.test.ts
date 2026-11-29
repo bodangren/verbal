@@ -2,10 +2,44 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import takeTranscriptHandler from "../pages/api/take-transcript";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { EventEmitter } from "node:events";
+import { makeTestProject } from "./test-project";
+
+const hoisted = vi.hoisted(() => ({
+  providerRoots: [] as string[],
+  runCalls: [] as unknown[],
+  provider: {
+    id: "fake",
+    transcribe: async () => ({
+      text: "hello",
+      language: "th",
+      words: [{ text: "hello", start: 0, end: 0.5 }],
+    }),
+  },
+}));
+
+vi.mock("./registry", () => ({
+  getJobRegistry: async () => ({
+    create: async () => ({ id: "job-1", kind: "transcribe", status: "queued", progress: 0 }),
+  }),
+}));
+vi.mock("./transcribe-job", () => ({
+  runTranscriptionJob: async (input: unknown) => {
+    hoisted.runCalls.push(input);
+  },
+}));
+vi.mock("./transcribe-service", () => ({
+  createTranscribeService: () => ({
+    provider: (root: string) => {
+      hoisted.providerRoots.push(root);
+      return hoisted.provider;
+    },
+  }),
+}));
+
+import takeTranscriptHandler from "../pages/api/take-transcript";
 
 const parents: string[] = [];
 
@@ -78,5 +112,27 @@ describe("POST /api/take-transcript project guard", () => {
     await takeTranscriptHandler(request("POST", { root, takeId: "take-1" }), res);
 
     expect(res.statusCode).toBe(404);
+  });
+});
+
+describe("POST /api/take-transcript project resolver", () => {
+  it("passes the project root to the resolver and starts one job", async () => {
+    const project = makeTestProject();
+    try {
+      hoisted.providerRoots.length = 0;
+      hoisted.runCalls.length = 0;
+      const res = response();
+
+      await takeTranscriptHandler(
+        request("POST", { root: project.root, takeId: "take-1" }),
+        res,
+      );
+
+      expect(res.statusCode).toBe(202);
+      expect(hoisted.providerRoots).toEqual([project.root]);
+      expect(hoisted.runCalls).toHaveLength(1);
+    } finally {
+      project.cleanup();
+    }
   });
 });

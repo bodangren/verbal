@@ -29,8 +29,10 @@ afterEach(() => {
 
 describe("GET endpoints", () => {
   it("reads the project, transcript, cleanup, storyboard, script and takes", async () => {
-    await api.getProject("/p/x");
+    fetchMock.mockResolvedValue(reply({ language: "en" }));
+    const project = await api.getProject("/p/x");
     expect(lastCall()).toMatchObject({ url: "/api/projects?root=%2Fp%2Fx", method: "GET" });
+    expect(project.language).toBe("en");
 
     await api.getCleanup("/p/x");
     expect(lastCall().url).toBe("/api/cleanup?root=%2Fp%2Fx");
@@ -79,6 +81,16 @@ describe("POST and PUT endpoints", () => {
     await api.createProject("/p/new", "New");
     expect(lastCall()).toMatchObject({ url: "/api/projects", method: "POST" });
     expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p/new", name: "New" });
+  });
+
+  it("sets the project language with PATCH", async () => {
+    fetchMock.mockResolvedValue(reply({ language: "th" }));
+
+    const result = await api.setProjectLanguage("/p/x", "th");
+
+    expect(lastCall()).toMatchObject({ url: "/api/projects", method: "PATCH" });
+    expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p/x", language: "th" });
+    expect(result).toEqual({ language: "th" });
   });
 
   it("imports and probes media", async () => {

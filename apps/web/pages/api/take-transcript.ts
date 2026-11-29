@@ -44,7 +44,7 @@ export default async function handler(
 
       const registry = await getJobRegistry();
       const service = createTranscribeService();
-      const provider = service.provider();
+      const provider = service.provider(root);
       const job = await registry.create("transcribe");
 
       void runTranscriptionJob({

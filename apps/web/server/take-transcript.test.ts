@@ -56,12 +56,36 @@ describe("take transcript", () => {
     } as unknown as TranscriptionProvider;
 
     const result = await transcribeTake(
-      { fs: nodeFileSystem, provider },
+      { fs: nodeFileSystem, projectLanguage: null, providerFor: () => provider },
       { root, takeId: "take-1" },
     );
 
     expect(paths).toEqual([path.join(root, "takes", "take-1.mp4")]);
     expect(result).toEqual({ words });
     expect(await readTakeTranscript(nodeFileSystem, root, "take-1")).toEqual({ words });
+  });
+
+  it("uses the project language to resolve the take provider", async () => {
+    const root = await tempRoot();
+    const languages: Array<"th" | "en" | "auto" | null> = [];
+    const provider = {
+      id: "fake",
+      transcribe: async () => ({ text: "hello", language: "th", words }),
+    } as unknown as TranscriptionProvider;
+
+    const result = await transcribeTake(
+      {
+        fs: nodeFileSystem,
+        projectLanguage: "th",
+        providerFor: (language) => {
+          languages.push(language);
+          return provider;
+        },
+      },
+      { root, takeId: "take-1" },
+    );
+
+    expect(languages).toEqual(["th"]);
+    expect(result).toEqual({ words });
   });
 });

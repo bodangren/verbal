@@ -14,7 +14,7 @@ import {
   type JobRecord,
   type JobRegistry,
 } from "@verbal/core";
-import { ProjectDb } from "@verbal/core/project-db";
+import { ProjectDb, type ProjectLanguage } from "@verbal/core/project-db";
 import { resolveAsr, type AsrResolution } from "./asr-resolve";
 import { getJobRegistry, verbalDataDir } from "./registry";
 import { withProjectLock } from "./project-lock";
@@ -67,10 +67,14 @@ export function describeTranscriptionProvider(resolved: AsrResolution): Transcri
 }
 
 /** Files and PATH entries are read here; the resolver itself stays pure. */
-export function resolveSystemAsr(env: NodeJS.ProcessEnv = process.env): AsrResolution {
+export function resolveSystemAsr(
+  env: NodeJS.ProcessEnv = process.env,
+  projectLanguage: ProjectLanguage | null = null,
+): AsrResolution {
   return resolveAsr({
     dataDir: verbalDataDir(env),
     env,
+    projectLanguage,
     exists: (candidate) => fs.existsSync(candidate),
     list: (dir) => {
       try {
@@ -100,7 +104,7 @@ export type TranscribeServiceDeps = {
     baseUrl?: string;
     language?: string;
   }) => TranscriptionProvider;
-  resolveAsr: () => AsrResolution;
+  resolveAsr: (projectLanguage: ProjectLanguage | null) => AsrResolution;
   dataDir: () => string;
   createLocalProvider: (config: {
     modelPath: string;
@@ -136,17 +140,15 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
     apiKey: () => process.env.OPENAI_API_KEY ?? "",
     baseUrl: () => process.env.OPENAI_BASE_URL,
     createProvider: (config) => createWhisperProvider(config),
-    resolveAsr: () => resolveSystemAsr(),
+    resolveAsr: (projectLanguage) => resolveSystemAsr(process.env, projectLanguage),
     dataDir: () => verbalDataDir(),
     createLocalProvider: (config) => createLocalWhisperProvider(config),
     createTyphoonProvider: (config) => createTyphoonProvider(config),
     ...overrides,
   };
 
-  /** Builds the provider the resolver selected. */
-  function providerFor(): TranscriptionProvider {
-    const resolved = deps.resolveAsr();
-
+  /** Builds the provider one resolution selected. */
+  function buildProvider(resolved: AsrResolution): TranscriptionProvider {
     if (resolved.mode === "none") {
       throw new AiError(
         "not-configured",
@@ -179,6 +181,26 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
     });
   }
 
+  /** Reads the stored language of one project. */
+  function projectLanguageOf(root: string): ProjectLanguage | null {
+    const db = ProjectDb.open(root);
+    try {
+      return db.projectLanguage();
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Reads the stored language of one project and resolves its engine once. */
+  function resolveForJob(root: string): AsrResolution {
+    return deps.resolveAsr(projectLanguageOf(root));
+  }
+
+  /** Builds the provider for the language stored in one project. */
+  function providerFor(root: string): TranscriptionProvider {
+    return buildProvider(resolveForJob(root));
+  }
+
   /** Finds the absolute media path of a stored source. */
   function mediaPathOf(root: string, source: { mode: "copy" | "external"; path: string }): string {
     return source.mode === "copy" ? path.join(root, source.path) : source.path;
@@ -187,12 +209,11 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
   /**
    * Records the active source under the project lock.
    *
-   * The id and the media path stay fixed for this job, even when another source
-   * becomes active before the result arrives.
+   * The id, the media path and the engine stay fixed for this job, even when
+   * another source or a new project language arrives before the result.
    */
-  async function startingSource(root: string): Promise<StartedSource> {
+  async function startingSource(root: string, resolved: AsrResolution): Promise<StartedSource> {
     return withProjectLock(root, async () => {
-      const resolved = deps.resolveAsr();
       const language = "language" in resolved ? resolved.language : undefined;
       const db = ProjectDb.open(root);
       try {
@@ -256,9 +277,9 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
       }
     },
 
-    /** Builds the provider the environment selects, for a non-project file. */
-    provider(): TranscriptionProvider {
-      return providerFor();
+    /** Builds the provider for the language stored in the project at `root`. */
+    provider(root: string): TranscriptionProvider {
+      return providerFor(root);
     },
 
     /**
@@ -269,9 +290,10 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
      */
     async transcribeNow(root: string, signal?: AbortSignal, jobId?: string): Promise<number> {
       if (signal?.aborted) throw new Error("transcription cancelled");
-      const provider = providerFor();
+      const resolved = resolveForJob(root);
+      const provider = buildProvider(resolved);
 
-      const started = await startingSource(root);
+      const started = await startingSource(root, resolved);
 
       const result = await provider.transcribe(
         { filePath: started.mediaPath },
@@ -302,9 +324,10 @@ export function createTranscribeService(overrides: Partial<TranscribeServiceDeps
     },
 
     async start(root: string): Promise<JobRecord> {
-      const provider = providerFor();
+      const resolved = resolveForJob(root);
+      const provider = buildProvider(resolved);
 
-      const started = await startingSource(root);
+      const started = await startingSource(root, resolved);
 
       const registry = await deps.registry();
       const job = await registry.create("transcribe");

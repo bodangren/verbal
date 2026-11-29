@@ -20,5 +20,10 @@ export default async function handler(
     return;
   }
 
-  methodNotAllowed(response, "GET, POST");
+  if (method === "PATCH") {
+    sendJson(response, await api.setLanguage(await readJsonBody(request)));
+    return;
+  }
+
+  methodNotAllowed(response, "GET, POST, PATCH");
 }

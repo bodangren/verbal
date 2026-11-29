@@ -229,6 +229,179 @@ describe("createTranscribeService provider selection", () => {
   });
 });
 
+describe("createTranscribeService project language", () => {
+  it("resolves Thai for the provider and the started source", async () => {
+    const project = mediaProject();
+    try {
+      const db = project.open();
+      try {
+        db.setProjectLanguage("th");
+      } finally {
+        db.close();
+      }
+      const resolveAsr = vi.fn<(language: "th" | "en" | "auto" | null) => AsrResolution>(
+        (language) => (language === "th" ? TYPHOON : LOCAL),
+      );
+      const createTyphoonProvider = vi.fn(() => stubProvider);
+
+      const service = createTranscribeService({
+        apiKey: () => "",
+        resolveAsr,
+        createTyphoonProvider,
+      });
+
+      await expect(service.transcribeNow(project.root)).resolves.toBe(1);
+      expect(resolveAsr.mock.calls.map(([language]) => language)).toEqual(["th"]);
+      expect(createTyphoonProvider).toHaveBeenCalledWith({
+        modelDir: "/models/typhoon-asr-realtime",
+      });
+      const stored = project.open();
+      try {
+        expect(stored.latestTranscript(project.sourceId!)?.language).toBe("th");
+      } finally {
+        stored.close();
+      }
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("resolves English for the provider and the started source", async () => {
+    const project = mediaProject();
+    try {
+      const db = project.open();
+      try {
+        db.setProjectLanguage("en");
+      } finally {
+        db.close();
+      }
+      const resolveAsr = vi.fn<(language: "th" | "en" | "auto" | null) => AsrResolution>(
+        (language) => (language === "en" ? { ...LOCAL, language: "en" } : TYPHOON),
+      );
+      const createLocalProvider = vi.fn(() => stubProvider);
+
+      const service = createTranscribeService({
+        apiKey: () => "",
+        resolveAsr,
+        createLocalProvider,
+      });
+
+      await expect(service.transcribeNow(project.root)).resolves.toBe(1);
+      expect(resolveAsr.mock.calls.map(([language]) => language)).toEqual(["en"]);
+      expect(createLocalProvider).toHaveBeenCalledWith({
+        modelPath: "/models/ggml-small.bin",
+        binary: "/bin/whisper-cli",
+        language: "en",
+      });
+      const stored = project.open();
+      try {
+        expect(stored.latestTranscript(project.sourceId!)?.language).toBe("en");
+      } finally {
+        stored.close();
+      }
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("resolves once when the project language changes after the read", async () => {
+    const project = mediaProject();
+    try {
+      const db = project.open();
+      try {
+        db.setProjectLanguage("th");
+      } finally {
+        db.close();
+      }
+      const resolveAsr = vi.fn<(language: "th" | "en" | "auto" | null) => AsrResolution>(
+        (language) => {
+          const writer = project.open();
+          try {
+            writer.setProjectLanguage(language === "th" ? "en" : "th");
+          } finally {
+            writer.close();
+          }
+          return language === "th" ? TYPHOON : { ...LOCAL, language: "en" };
+        },
+      );
+      const createTyphoonProvider = vi.fn(() => stubProvider);
+      const createLocalProvider = vi.fn(() => stubProvider);
+
+      const service = createTranscribeService({
+        apiKey: () => "",
+        resolveAsr,
+        createTyphoonProvider,
+        createLocalProvider,
+      });
+
+      await expect(service.transcribeNow(project.root)).resolves.toBe(1);
+
+      expect(resolveAsr).toHaveBeenCalledTimes(1);
+      expect(resolveAsr).toHaveBeenCalledWith("th");
+      expect(createTyphoonProvider).toHaveBeenCalledTimes(1);
+      expect(createLocalProvider).not.toHaveBeenCalled();
+      const stored = project.open();
+      try {
+        expect(stored.projectLanguage()).toBe("en");
+        expect(stored.latestTranscript(project.sourceId!)?.language).toBe("th");
+      } finally {
+        stored.close();
+      }
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("resolves once for a started job when the project language changes after the read", async () => {
+    const project = mediaProject();
+    try {
+      const db = project.open();
+      try {
+        db.setProjectLanguage("th");
+      } finally {
+        db.close();
+      }
+      const resolveAsr = vi.fn<(language: "th" | "en" | "auto" | null) => AsrResolution>(
+        (language) => {
+          const writer = project.open();
+          try {
+            writer.setProjectLanguage(language === "th" ? "en" : "th");
+          } finally {
+            writer.close();
+          }
+          return language === "th" ? TYPHOON : { ...LOCAL, language: "en" };
+        },
+      );
+      const createTyphoonProvider = vi.fn(() => stubProvider);
+      const createLocalProvider = vi.fn(() => stubProvider);
+      const registry = await JobRegistry.open(createMemoryJobStore());
+
+      const service = createTranscribeService({
+        apiKey: () => "",
+        resolveAsr,
+        createTyphoonProvider,
+        createLocalProvider,
+        registry: async () => registry,
+      });
+
+      const job = await service.start(project.root);
+      await waitForJob(registry, job.id);
+
+      expect(resolveAsr).toHaveBeenCalledTimes(1);
+      expect(createTyphoonProvider).toHaveBeenCalledTimes(1);
+      expect(createLocalProvider).not.toHaveBeenCalled();
+      const stored = project.open();
+      try {
+        expect(stored.latestTranscript(project.sourceId!)?.language).toBe("th");
+      } finally {
+        stored.close();
+      }
+    } finally {
+      project.cleanup();
+    }
+  });
+});
+
 describe("transcription stores a version for its source", () => {
   it("keeps the sequence revision and stores the engine, language and word ids", async () => {
     const project = mediaProject();
