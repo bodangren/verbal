@@ -93,6 +93,9 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
     - [ ] Files: `apps/web/components/StudioOverlay.tsx`, `apps/web/components/IngestWorkspace.tsx`, `apps/web/pages/index.tsx`, their tests.
 - [~] Task: Measure - User Manual Verification 'Phase S2: Store the spoken language per project' (Protocol in workflow.md)
     - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (store, server); Opus acceptance (control).
+    - [x] Opus round 1: REJECT (U01 no visible selected state, U02 save lands on the wrong project; U03–U06 Major; U07–U12 Minor). Fixes: codex luna.
+    - [x] Sol round 1: REJECT (A01 cloud precedence, A02 replay ownership, A03 transcript version, A04 step transitions; A05–A07 Minor). D4 now defines the operator-mode precedence. Fixes: deepseek flash (store; resolver and route).
+    - [~] Fixes for both reviews, then the gate and round 2.
 
 ## Phase S3: Retry a beat while recording
 _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
