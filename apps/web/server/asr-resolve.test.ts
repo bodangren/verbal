@@ -1,6 +1,6 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveAsr, type AsrResolveInput } from "./asr-resolve";
+import { resolveAsr, takeLanguage, type AsrResolveInput } from "./asr-resolve";
 
 const DATA = path.join(path.sep, "data", "verbal");
 const BINARY = path.join(DATA, "bin", "whisper-cli");
@@ -587,5 +587,30 @@ describe("resolveAsr operator cloud mode", () => {
         }),
       ),
     ).toEqual({ mode: "none", missing: "both" });
+  });
+});
+
+describe("takeLanguage", () => {
+  it("stores auto for a migrated project with no environment language", () => {
+    expect(takeLanguage(null, undefined)).toBe("auto");
+    expect(takeLanguage(null, "  ")).toBe("auto");
+  });
+
+  it("ignores the environment for an explicit auto project", () => {
+    expect(takeLanguage("auto", "th")).toBe("auto");
+  });
+
+  it("keeps an explicit project language", () => {
+    expect(takeLanguage("th", "en")).toBe("th");
+    expect(takeLanguage("en", undefined)).toBe("en");
+  });
+
+  it("uses a supported environment language for a migrated project", () => {
+    expect(takeLanguage(null, "th")).toBe("th");
+    expect(takeLanguage(null, " EN ")).toBe("en");
+  });
+
+  it("falls back to auto for an unsupported environment language", () => {
+    expect(takeLanguage(null, "fr")).toBe("auto");
   });
 });

@@ -1,3 +1,5 @@
+import { SEQUENCE_MICROSECONDS } from "@verbal/sequence";
+
 /** One marker the Studio records during a take (spec D2). */
 export type TakeMarker = {
   kind: "start" | "next" | "retry";
@@ -17,11 +19,11 @@ export type AttemptInterval = { start: number; end: number };
 
 /** The result of placing the mapped markers into attempt intervals. */
 export type AttemptIntervalCheck =
-  | { ok: true; intervals: AttemptInterval[] }
+  | { ok: true; unmarked: boolean; intervals: AttemptInterval[] }
   | { ok: false; reason: string };
 
-/** The time precision of the sequence, in seconds. */
-const MINIMUM_MILLISECONDS = 0.001;
+/** The time precision of the sequence, in seconds: one microsecond. */
+const MINIMUM_INTERVAL_SECONDS = 1 / SEQUENCE_MICROSECONDS;
 
 function refuse(reason: string): { ok: false; reason: string } {
   return { ok: false, reason };
@@ -29,6 +31,16 @@ function refuse(reason: string): { ok: false; reason: string } {
 
 function beatIndexOf(scriptBeats: readonly { id: string }[], beatId: string): number {
   return scriptBeats.findIndex((beat) => beat.id === beatId);
+}
+
+/**
+ * True when the creator pressed neither Next nor Retry (spec D5).
+ *
+ * A take with no markers, or with only the start marker, is unmarked. Its
+ * attempts come from the alignment of the complete transcript.
+ */
+export function isUnmarked(markers: readonly TakeMarker[]): boolean {
+  return markers.length === 0 || (markers.length === 1 && markers[0]!.kind === "start");
 }
 
 /**
@@ -141,7 +153,9 @@ export function mapMarkerTimes(
  * Places the mapped markers into half-open attempt intervals (spec D2).
  *
  * Each marker starts one interval. The last interval ends at the source end.
- * Every interval must sit inside the source and last at least one millisecond.
+ * Every interval must sit inside the source and last at least one microsecond,
+ * the precision the sequence stores. An unmarked take has no intervals; its
+ * attempts come from the transcript alignment.
  */
 export function attemptIntervals(
   mapped: readonly MappedMarker[],
@@ -149,6 +163,9 @@ export function attemptIntervals(
 ): AttemptIntervalCheck {
   if (!Number.isFinite(probedDuration) || probedDuration <= 0) {
     return refuse("The source duration must be greater than zero.");
+  }
+  if (isUnmarked(mapped)) {
+    return { ok: true, unmarked: true, intervals: [] };
   }
 
   const intervals: AttemptInterval[] = [];
@@ -162,10 +179,10 @@ export function attemptIntervals(
     if (end > probedDuration) {
       return refuse("A mapped marker lies past the source end.");
     }
-    if (end - start < MINIMUM_MILLISECONDS) {
-      return refuse("A mapped attempt is shorter than one millisecond.");
+    if (end - start < MINIMUM_INTERVAL_SECONDS) {
+      return refuse("A mapped attempt is shorter than one microsecond.");
     }
     intervals.push({ start, end });
   }
-  return { ok: true, intervals };
+  return { ok: true, unmarked: false, intervals };
 }

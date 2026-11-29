@@ -123,6 +123,24 @@ export type NewTake = {
   recordedSeconds: number;
 };
 
+/** One uploaded take with its markers, or with the reason they were refused. */
+export type TakeUpload = {
+  take: NewTake;
+  markers?: readonly NewTakeMarker[];
+  error?: string;
+};
+
+/** One take input with the values the store writes. */
+type PreparedTake = {
+  id: string;
+  uploadPath: string;
+  scriptJson: string;
+  scriptRevision: string;
+  language: ProjectLanguage;
+  recordedSeconds: number;
+  createdAt: string;
+};
+
 /** The kind of one take marker (spec D2). */
 export type TakeMarkerKind = "start" | "next" | "retry";
 
@@ -1038,37 +1056,12 @@ export class ProjectDb {
 
   /** Adds one take at the uploaded step and returns it. */
   addTake(input: NewTake, now: () => Date = () => new Date()): TakeRow {
-    const id = requireText(input.id, "take id");
-    const uploadPath = requireText(input.uploadPath, "uploadPath");
-    if (!isProjectLanguage(input.language)) {
-      throw new ProjectError("invalid-document", "language must be th, en or auto");
+    const take = this.prepareTake(input, now);
+    if (this.take(take.id)) {
+      throw new ProjectError("conflict", `take ${take.id} already exists`);
     }
-    const recordedSeconds = requireNumber(input.recordedSeconds, "recordedSeconds");
-    if (recordedSeconds <= 0) {
-      throw new ProjectError("invalid-document", "recordedSeconds must be greater than zero");
-    }
-    validateScriptSnapshot(input.scriptJson);
-    if (this.take(id)) {
-      throw new ProjectError("conflict", `take ${id} already exists`);
-    }
-
-    const scriptRevision = createHash("sha256").update(input.scriptJson).digest("hex");
-    this.statement(
-      `INSERT INTO takes
-         (id, source_id, upload_path, normalized_path, script_json, script_revision,
-          language, recorded_seconds, draft_step, draft_error, draft_transcript_version,
-          draft_first_revision, draft_last_revision, created_at)
-       VALUES (?, NULL, ?, NULL, ?, ?, ?, ?, 'uploaded', NULL, NULL, NULL, NULL, ?)`,
-    ).run(
-      id,
-      uploadPath,
-      input.scriptJson,
-      scriptRevision,
-      input.language,
-      recordedSeconds,
-      now().toISOString(),
-    );
-    return this.takeOrFail(id);
+    this.insertTakeRow(take, null);
+    return this.takeOrFail(take.id);
   }
 
   /** Reads one take, or null. */
@@ -1082,6 +1075,54 @@ export class ProjectDb {
    * Markers and review decisions go with it. One transaction.
    */
   reuploadTake(input: NewTake, now: () => Date = () => new Date()): TakeRow {
+    const take = this.prepareTake(input, now);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.take(take.id)) {
+        throw new ProjectError("not-found", `no take ${take.id}`);
+      }
+      this.replaceTakeRow(take, null);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return this.takeOrFail(take.id);
+  }
+
+  /**
+   * Stores one uploaded take with its markers, or with its refusal reason.
+   * The take row and the marker rows commit in one transaction. An existing
+   * take with the same id is replaced.
+   */
+  recordTakeUpload(input: TakeUpload, now: () => Date = () => new Date()): TakeRow {
+    const take = this.prepareTake(input.take, now);
+    if (input.markers !== undefined && input.error !== undefined) {
+      throw new ProjectError("invalid-document", "a take upload holds markers or a reason, not both");
+    }
+    const error = input.error === undefined ? null : requireText(input.error, "error");
+    const markers = input.markers;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.take(take.id) === null) {
+        this.insertTakeRow(take, error);
+      } else {
+        this.replaceTakeRow(take, error);
+      }
+      if (markers !== undefined) {
+        this.insertMarkerRows(take.id, markers);
+      }
+      this.db.exec("COMMIT");
+    } catch (throwable) {
+      this.db.exec("ROLLBACK");
+      throw throwable;
+    }
+    return this.takeOrFail(take.id);
+  }
+
+  /** Validates one take input and returns the values the store writes. */
+  private prepareTake(input: NewTake, now: () => Date): PreparedTake {
     const id = requireText(input.id, "take id");
     const uploadPath = requireText(input.uploadPath, "uploadPath");
     if (!isProjectLanguage(input.language)) {
@@ -1092,37 +1133,74 @@ export class ProjectDb {
       throw new ProjectError("invalid-document", "recordedSeconds must be greater than zero");
     }
     validateScriptSnapshot(input.scriptJson);
-    const scriptRevision = createHash("sha256").update(input.scriptJson).digest("hex");
-    const createdAt = now().toISOString();
+    return {
+      id,
+      uploadPath,
+      scriptJson: input.scriptJson,
+      scriptRevision: createHash("sha256").update(input.scriptJson).digest("hex"),
+      language: input.language,
+      recordedSeconds,
+      createdAt: now().toISOString(),
+    };
+  }
 
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      if (!this.take(id)) {
-        throw new ProjectError("not-found", `no take ${id}`);
+  /** Inserts one take row at the uploaded step with an optional refusal reason. */
+  private insertTakeRow(take: PreparedTake, error: string | null): void {
+    this.statement(
+      `INSERT INTO takes
+         (id, source_id, upload_path, normalized_path, script_json, script_revision,
+          language, recorded_seconds, draft_step, draft_error, draft_transcript_version,
+          draft_first_revision, draft_last_revision, created_at)
+       VALUES (?, NULL, ?, NULL, ?, ?, ?, ?, 'uploaded', ?, NULL, NULL, NULL, ?)`,
+    ).run(
+      take.id,
+      take.uploadPath,
+      take.scriptJson,
+      take.scriptRevision,
+      take.language,
+      take.recordedSeconds,
+      error,
+      take.createdAt,
+    );
+  }
+
+  /** Replaces one take row and clears its markers, decisions and draft state. */
+  private replaceTakeRow(take: PreparedTake, error: string | null): void {
+    this.statement("DELETE FROM take_markers WHERE take_id = ?").run(take.id);
+    this.statement("DELETE FROM review_decisions WHERE take_id = ?").run(take.id);
+    this.statement(
+      `UPDATE takes SET source_id = NULL, upload_path = ?, normalized_path = NULL,
+         script_json = ?, script_revision = ?, language = ?, recorded_seconds = ?,
+         draft_step = 'uploaded', draft_error = ?, draft_transcript_version = NULL,
+         draft_first_revision = NULL, draft_last_revision = NULL, created_at = ?
+       WHERE id = ?`,
+    ).run(
+      take.uploadPath,
+      take.scriptJson,
+      take.scriptRevision,
+      take.language,
+      take.recordedSeconds,
+      error,
+      take.createdAt,
+      take.id,
+    );
+  }
+
+  /** Validates and inserts the marker rows of one take, in order. */
+  private insertMarkerRows(takeId: string, markers: readonly NewTakeMarker[]): void {
+    const rows = markers.map((marker, index) => readMarker(takeId, index, marker));
+    for (let index = 1; index < rows.length; index += 1) {
+      if (rows[index]!.recordedSeconds <= rows[index - 1]!.recordedSeconds) {
+        throw new ProjectError("invalid-document", "marker times must increase");
       }
-      this.statement("DELETE FROM take_markers WHERE take_id = ?").run(id);
-      this.statement("DELETE FROM review_decisions WHERE take_id = ?").run(id);
-      this.statement(
-        `UPDATE takes SET source_id = NULL, upload_path = ?, normalized_path = NULL,
-           script_json = ?, script_revision = ?, language = ?, recorded_seconds = ?,
-           draft_step = 'uploaded', draft_error = NULL, draft_transcript_version = NULL,
-           draft_first_revision = NULL, draft_last_revision = NULL, created_at = ?
-         WHERE id = ?`,
-      ).run(
-        uploadPath,
-        input.scriptJson,
-        scriptRevision,
-        input.language,
-        recordedSeconds,
-        createdAt,
-        id,
-      );
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
     }
-    return this.takeOrFail(id);
+    const insert = this.statement(
+      `INSERT INTO take_markers (take_id, seq, kind, beat_id, attempt, recorded_seconds)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    for (const row of rows) {
+      insert.run(row.takeId, row.seq, row.kind, row.beatId, row.attempt, row.recordedSeconds);
+    }
   }
 
   /** Reads every take, newest first. */
@@ -1227,32 +1305,19 @@ export class ProjectDb {
   /** Replaces every marker of a take in one transaction, in recording order. */
   replaceMarkers(takeId: string, markers: readonly NewTakeMarker[]): TakeMarkerRow[] {
     const id = requireText(takeId, "takeId");
-    const rows = markers.map((marker, index) => readMarker(id, index, marker));
-    for (let index = 1; index < rows.length; index += 1) {
-      if (rows[index]!.recordedSeconds <= rows[index - 1]!.recordedSeconds) {
-        throw new ProjectError("invalid-document", "marker times must increase");
-      }
-    }
-
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (!this.take(id)) {
         throw new ProjectError("not-found", `no take ${id}`);
       }
       this.statement("DELETE FROM take_markers WHERE take_id = ?").run(id);
-      const insert = this.statement(
-        `INSERT INTO take_markers (take_id, seq, kind, beat_id, attempt, recorded_seconds)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      );
-      for (const row of rows) {
-        insert.run(row.takeId, row.seq, row.kind, row.beatId, row.attempt, row.recordedSeconds);
-      }
+      this.insertMarkerRows(id, markers);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    return rows;
+    return this.markers(id);
   }
 
   /** Reads the markers of a take in recording order. */

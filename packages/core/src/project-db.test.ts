@@ -1149,6 +1149,113 @@ describe("ProjectDb takes", () => {
   });
 });
 
+describe("ProjectDb recordTakeUpload", () => {
+  const UPLOAD_MARKERS: NewTakeMarker[] = [
+    { seq: 0, kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+    { seq: 1, kind: "retry", beatId: "b0", attempt: 2, recordedSeconds: 3.25 },
+  ];
+
+  it("stores the take with its markers in one transaction", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const row = db.recordTakeUpload({ take: takeInput(), markers: UPLOAD_MARKERS }, NOW);
+      expect(row).toMatchObject({ id: "take-1", draftStep: "uploaded", draftError: null });
+      expect(db.markers("take-1")).toEqual(
+        UPLOAD_MARKERS.map((marker) => ({ takeId: "take-1", ...marker })),
+      );
+      expect(userVersion(root)).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("stores a refused take with its reason and no markers", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const row = db.recordTakeUpload(
+        { take: takeInput(), error: "  The marker names an unknown beat b9.  " },
+        NOW,
+      );
+      expect(row).toMatchObject({
+        draftStep: "uploaded",
+        draftError: "The marker names an unknown beat b9.",
+      });
+      expect(db.markers("take-1")).toEqual([]);
+      expect(
+        errorCode(() =>
+          db.recordTakeUpload({ take: takeInput(), markers: UPLOAD_MARKERS, error: "refused" }, NOW),
+        ),
+      ).toBe("invalid-document");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("replaces an existing take together with its markers", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      db.recordTakeUpload({ take: takeInput(), markers: UPLOAD_MARKERS }, NOW);
+      const replaced = db.recordTakeUpload(
+        {
+          take: takeInput({
+            uploadPath: "takes/take-1.v2.upload",
+            scriptJson: JSON.stringify([{ beatId: "b0", text: "Second script." }]),
+            recordedSeconds: 8,
+          }),
+          markers: [{ seq: 0, kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 }],
+        },
+        NOW,
+      );
+      expect(replaced).toMatchObject({
+        uploadPath: "takes/take-1.v2.upload",
+        recordedSeconds: 8,
+        scriptRevision: createHash("sha256")
+          .update(JSON.stringify([{ beatId: "b0", text: "Second script." }]))
+          .digest("hex"),
+      });
+      expect(db.markers("take-1")).toEqual([
+        { takeId: "take-1", seq: 0, kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("leaves no take row when a marker write fails", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    const rawDb = raw(root);
+    try {
+      rawDb.exec(
+        "CREATE TRIGGER fail_marker BEFORE INSERT ON take_markers BEGIN SELECT RAISE(ABORT, 'injected marker failure'); END;",
+      );
+    } finally {
+      rawDb.close();
+    }
+    try {
+      expect(() =>
+        db.recordTakeUpload({ take: takeInput(), markers: UPLOAD_MARKERS }, NOW),
+      ).toThrow(/injected marker failure/);
+      expect(db.take("take-1")).toBeNull();
+
+      const retryDb = raw(root);
+      try {
+        retryDb.exec("DROP TRIGGER fail_marker");
+      } finally {
+        retryDb.close();
+      }
+      expect(
+        db.recordTakeUpload({ take: takeInput(), markers: UPLOAD_MARKERS }, NOW),
+      ).toMatchObject({ id: "take-1" });
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("ProjectDb take markers", () => {
   const MARKERS: NewTakeMarker[] = [
     { seq: 0, kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },

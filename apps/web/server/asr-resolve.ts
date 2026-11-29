@@ -86,13 +86,25 @@ function requestedLanguage(
   projectLanguage: AsrProjectLanguage,
   envLanguage: string | undefined,
 ): string {
+  return takeLanguage(projectLanguage, envLanguage);
+}
+
+/**
+ * The language a project stores and requests (spec D4).
+ *
+ * An explicit project language wins, including `auto`, which ignores the
+ * environment. A migrated project follows `VERBAL_ASR_LANGUAGE` when it names
+ * Thai or English; any other value uses the automatic policy.
+ */
+export function takeLanguage(
+  projectLanguage: AsrProjectLanguage,
+  envLanguage: string | undefined,
+): "th" | "en" | "auto" {
   if (projectLanguage !== null) {
     return projectLanguage;
   }
-  if (envLanguage === undefined) {
-    return "auto";
-  }
-  return envLanguage.toLowerCase();
+  const requested = set(envLanguage)?.toLowerCase();
+  return requested === "th" || requested === "en" ? requested : "auto";
 }
 
 /** The language a cloud provider receives, or undefined for detection. */

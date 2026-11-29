@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   attemptIntervals,
+  isUnmarked,
   mapMarkerTimes,
   validateMarkers,
   type TakeMarker,
@@ -124,6 +125,23 @@ describe("validateMarkers", () => {
   });
 });
 
+describe("isUnmarked", () => {
+  it("is true without a press and with only the start marker", () => {
+    expect(isUnmarked([])).toBe(true);
+    expect(isUnmarked([marker()])).toBe(true);
+  });
+
+  it("is false after a next or a retry press", () => {
+    expect(isUnmarked(VALID)).toBe(false);
+    expect(
+      isUnmarked([
+        marker(),
+        marker({ kind: "retry", beatId: "b0", attempt: 2, recordedSeconds: 2 }),
+      ]),
+    ).toBe(false);
+  });
+});
+
 describe("mapMarkerTimes", () => {
   const TIMES: TakeMarker[] = [
     marker(),
@@ -176,6 +194,7 @@ describe("attemptIntervals", () => {
     );
     expect(attemptIntervals(mapped, 10)).toEqual({
       ok: true,
+      unmarked: false,
       intervals: [
         { start: 0, end: 3 },
         { start: 3, end: 5 },
@@ -205,23 +224,47 @@ describe("attemptIntervals", () => {
     expect(result.intervals[2]).toEqual({ start: 6, end: 12 });
   });
 
-  it("has no intervals without markers", () => {
-    expect(attemptIntervals([], 10)).toEqual({ ok: true, intervals: [] });
+  it("has no intervals for an unmarked take", () => {
+    expect(attemptIntervals([], 10)).toEqual({ ok: true, unmarked: true, intervals: [] });
+    const onlyStart = mapMarkerTimes([marker()], 10, 10);
+    expect(attemptIntervals(onlyStart, 10)).toEqual({
+      ok: true,
+      unmarked: true,
+      intervals: [],
+    });
   });
 
-  it("refuses an interval shorter than one millisecond", () => {
+  it("refuses an interval below one microsecond", () => {
     const mapped = [
       { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5 },
-      { ...marker({ kind: "retry", attempt: 2, recordedSeconds: 5.0004 }), sourceSeconds: 5.0004 },
+      { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5.0000009 },
     ];
     const result = attemptIntervals(mapped, 10);
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error("the intervals were accepted");
-    expect(result.reason).toMatch(/millisecond/);
+    expect(result.reason).toMatch(/microsecond/);
+  });
+
+  it("accepts the smallest representable interval of one microsecond", () => {
+    const mapped = [
+      { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5 },
+      { ...marker({ recordedSeconds: 5 }), sourceSeconds: 5.000001 },
+    ];
+    const result = attemptIntervals(mapped, 10);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.intervals[0]?.end).toBeCloseTo(5.000001, 9);
   });
 
   it("refuses a marker on or past the source end", () => {
-    const mapped = mapMarkerTimes([marker({ recordedSeconds: 10 })], 10, 10);
+    const mapped = mapMarkerTimes(
+      [
+        marker(),
+        marker({ kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 10 }),
+      ],
+      10,
+      10,
+    );
     const result = attemptIntervals(mapped, 10);
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error("the intervals were accepted");

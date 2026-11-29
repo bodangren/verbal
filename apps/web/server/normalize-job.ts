@@ -62,8 +62,8 @@ export type NormalizeJobInput = {
  * FFmpeg writes to a partial sibling of the destination, which is renamed over
  * it only after FFmpeg succeeds and the job enters its publication boundary. A
  * failed or cancelled normalize removes only the partial, so an existing take
- * file stays byte-identical. The uploaded source is removed by the caller
- * after the job settles.
+ * file stays byte-identical. The caller keeps the uploaded source for a retry
+ * until the draft job deletes it (spec "Upload retention").
  */
 export async function runNormalizeJob(
   deps: NormalizeJobDeps,

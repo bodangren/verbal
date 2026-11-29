@@ -10,9 +10,10 @@ import {
   type FileSystem,
   type JobRegistry,
 } from "@verbal/core";
-import { ProjectDb, type NewTakeMarker, type ProjectLanguage } from "@verbal/core/project-db";
-import { splitBeats, validateMarkers } from "@verbal/takes";
+import { ProjectDb, type NewTakeMarker, type ProjectLanguage, type TakeUpload } from "@verbal/core/project-db";
+import { attemptIntervals, mapMarkerTimes, splitBeats, validateMarkers } from "@verbal/takes";
 import { failure } from "./api-errors";
+import { takeLanguage } from "./asr-resolve";
 import { PayloadTooLargeError } from "./http";
 import type { ApiResponse } from "./jobs-api";
 import type { NormalizeJobInput } from "./normalize-job";
@@ -30,8 +31,20 @@ import { asRecord, requireAbsolutePath } from "./validation";
 export const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 /** Base64 grows a body by 4/3. The extra 64 KiB covers the JSON envelope. */
 export const MAX_UPLOAD_BODY_BYTES = Math.ceil(MAX_UPLOAD_BYTES / 3) * 4 + 64 * 1024;
+/** The largest script snapshot a take stores. */
+export const MAX_SCRIPT_CHARACTERS = 100_000;
+/** The most beats one script may hold. */
+export const MAX_SCRIPT_BEATS = 2_000;
+/** The most markers one take may hold. */
+export const MAX_TAKE_MARKERS = 10_000;
+const BASE64_BODY = /^[A-Za-z0-9+/]*={0,2}$/;
 const BASE64_CHUNK_CHARS = 4 * 1024 * 1024;
 const TAKE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** True for a padded standard base64 body. */
+export function isValidBase64(encoded: string): boolean {
+  return BASE64_BODY.test(encoded) && encoded.length % 4 === 0;
+}
 
 /** Counts the decoded bytes from the text length alone. Nothing is decoded. */
 export function decodedBase64Bytes(encoded: string): number {
@@ -85,20 +98,21 @@ export function normalizedTakePath(root: string, takeId: string): string {
 }
 
 /**
- * The language a take stores (spec D4).
+ * Maps the stored markers onto the probed source and records a refusal (spec D2).
  *
- * An explicit project language wins. A migrated project follows the requested
- * language of the environment, then the automatic policy.
+ * The take keeps its original recording times. A marker list that no longer
+ * fits the source records a one-sentence draft error, which a retry cannot fix.
  */
-export function takeLanguageFor(
-  projectLanguage: ProjectLanguage | null,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): ProjectLanguage {
-  if (projectLanguage !== null) {
-    return projectLanguage;
+function recordMappedMarkers(db: ProjectDb, takeId: string, probedDuration: number): void {
+  const take = db.take(takeId);
+  if (take === null) {
+    return;
   }
-  const requested = env.VERBAL_ASR_LANGUAGE?.trim().toLowerCase();
-  return requested === "th" || requested === "en" ? requested : "auto";
+  const mapped = mapMarkerTimes(db.markers(takeId), take.recordedSeconds, probedDuration);
+  const check = attemptIntervals(mapped, probedDuration);
+  if (!check.ok) {
+    db.recordDraftError(takeId, check.reason);
+  }
 }
 
 /** Reads the take language of an untrusted upload body. */
@@ -117,39 +131,61 @@ function readScript(value: unknown): string {
   if (typeof value !== "string" || value.trim() === "") {
     throw new ProjectError("invalid-document", "script must not be empty");
   }
+  if (value.length > MAX_SCRIPT_CHARACTERS) {
+    throw new ProjectError(
+      "invalid-document",
+      `a script holds at most ${MAX_SCRIPT_CHARACTERS.toLocaleString("en-US")} characters`,
+    );
+  }
   return value;
 }
 
-/** Reads the markers of an untrusted upload body. */
-function readMarkers(value: unknown): NewTakeMarker[] {
+type MarkerRead = { ok: true; markers: NewTakeMarker[] } | { ok: false; reason: string };
+
+/**
+ * Reads the markers of an untrusted upload body.
+ *
+ * A malformed list is a refusal reason, not an error: the take and the upload
+ * stay, so the creator can retry or edit by hand (spec "Failures that a retry
+ * cannot fix").
+ */
+function readMarkers(value: unknown): MarkerRead {
   if (!Array.isArray(value)) {
-    throw new ProjectError("invalid-document", "markers must be an array");
+    return { ok: false, reason: "The markers must be a list." };
   }
-  return value.map((entry, index) => {
+  if (value.length > MAX_TAKE_MARKERS) {
+    return {
+      ok: false,
+      reason: `A take can hold at most ${MAX_TAKE_MARKERS.toLocaleString("en-US")} markers.`,
+    };
+  }
+  const markers: NewTakeMarker[] = [];
+  for (const [index, entry] of value.entries()) {
     const record = typeof entry === "object" && entry !== null && !Array.isArray(entry)
       ? (entry as Record<string, unknown>)
       : {};
     const kind = record.kind;
     if (kind !== "start" && kind !== "next" && kind !== "retry") {
-      throw new ProjectError("invalid-document", "each marker needs a kind of start, next or retry");
+      return { ok: false, reason: "Each marker needs a kind of start, next or retry." };
     }
     if (typeof record.beatId !== "string" || record.beatId.trim() === "") {
-      throw new ProjectError("invalid-document", "each marker needs a beatId");
+      return { ok: false, reason: "Each marker needs a beatId." };
     }
-    if (typeof record.attempt !== "number" || !Number.isFinite(record.attempt)) {
-      throw new ProjectError("invalid-document", "each marker needs an attempt");
+    if (typeof record.attempt !== "number" || !Number.isInteger(record.attempt)) {
+      return { ok: false, reason: "Each marker needs a whole-number attempt." };
     }
     if (typeof record.recordedSeconds !== "number" || !Number.isFinite(record.recordedSeconds)) {
-      throw new ProjectError("invalid-document", "each marker needs recordedSeconds");
+      return { ok: false, reason: "Each marker needs a recordedSeconds number." };
     }
-    return {
+    markers.push({
       seq: index,
       kind,
       beatId: record.beatId,
       attempt: record.attempt,
       recordedSeconds: record.recordedSeconds,
-    };
-  });
+    });
+  }
+  return { ok: true, markers };
 }
 
 /** Reads the recorded duration of an untrusted upload body. */
@@ -187,9 +223,11 @@ export type TakeApiDeps = {
 /**
  * Lists a project's takes and accepts one browser recording.
  *
- * The upload is written to a temporary `.upload` file, normalized to MP4, and
- * only then copied into a new source and added to `takes.json`. A failed
- * normalize leaves neither a partial MP4 nor a manifest entry.
+ * The upload is written under the project lock as a `.upload` file, then the
+ * take, its snapshot, its language and its markers commit in one transaction.
+ * The upload stays for a retry. The job normalizes it to MP4, registers the
+ * source and adds the take to `takes.json`; a failed normalize leaves the
+ * upload and no partial MP4.
  */
 export function createTakeApi(overrides: TakeApiDeps) {
   const fs = overrides.fs ?? nodeFileSystem;
@@ -232,6 +270,9 @@ export function createTakeApi(overrides: TakeApiDeps) {
         ) {
           throw new ProjectError("invalid-document", "duration must be between 0 and 3600");
         }
+        if (!isValidBase64(input.dataBase64)) {
+          throw new ProjectError("invalid-document", "the recording is not valid base64");
+        }
         const decodedBytes = decodedBase64Bytes(input.dataBase64);
         if (decodedBytes > maxUploadBytes) {
           throw new PayloadTooLargeError(maxUploadBytes);
@@ -246,48 +287,56 @@ export function createTakeApi(overrides: TakeApiDeps) {
         if (scriptBeats.length === 0) {
           throw new ProjectError("invalid-document", "script must have at least one beat");
         }
+        if (scriptBeats.length > MAX_SCRIPT_BEATS) {
+          throw new ProjectError(
+            "invalid-document",
+            `a script holds at most ${MAX_SCRIPT_BEATS.toLocaleString("en-US")} beats`,
+          );
+        }
         const snapshot = JSON.stringify(
           scriptBeats.map((beat) => ({ beatId: beat.id, text: beat.text })),
         );
-        const takeLanguage = takeLanguageFor(readLanguage(input.language), env);
-        const markers = readMarkers(input.markers);
-        const markerCheck = validateMarkers(markers, scriptBeats, recordedSeconds);
+        const language = takeLanguage(readLanguage(input.language), env.VERBAL_ASR_LANGUAGE);
+        const parsedMarkers = readMarkers(input.markers);
+        const markerCheck = parsedMarkers.ok
+          ? validateMarkers(parsedMarkers.markers, scriptBeats, recordedSeconds)
+          : null;
+        const refusal = parsedMarkers.ok
+          ? markerCheck !== null && !markerCheck.ok
+            ? markerCheck.reason
+            : null
+          : parsedMarkers.reason;
 
         await openProject(fs, root);
         await nodeFs.mkdir(path.join(root, TAKES_DIR), { recursive: true });
 
         const uploadPath = uploadedTakePath(root, takeId);
-        await writeRecording(input.dataBase64, uploadPath);
 
-        // The take and its markers are stored before the job starts, so a
-        // refused marker list keeps the upload and its reason together.
+        // The upload file and the take commit under one lock. A refused marker
+        // list keeps the upload and its reason together in one transaction.
         await withProjectLock(root, async () => {
+          await writeRecording(input.dataBase64, uploadPath);
           const db = ProjectDb.open(root);
           try {
-            const takeInput = {
+            const take = {
               id: takeId,
               uploadPath: takeUploadRelativePath(takeId),
               scriptJson: snapshot,
-              language: takeLanguage,
+              language,
               recordedSeconds,
             };
-            if (db.take(takeId) === null) {
-              db.addTake(takeInput, now);
-            } else {
-              db.reuploadTake(takeInput, now);
-            }
-            if (markerCheck.ok) {
-              db.replaceMarkers(takeId, markers);
-            } else {
-              db.recordDraftError(takeId, markerCheck.reason);
-            }
+            const record: TakeUpload =
+              refusal === null
+                ? { take, markers: parsedMarkers.ok ? parsedMarkers.markers : [] }
+                : { take, error: refusal };
+            db.recordTakeUpload(record, now);
           } finally {
             db.close();
           }
         });
 
-        if (!markerCheck.ok) {
-          return { status: 422, body: { error: markerCheck.reason } };
+        if (refusal !== null) {
+          return { status: 422, body: { error: refusal } };
         }
 
         const job = await overrides.registry.create("capture");
@@ -307,7 +356,7 @@ export function createTakeApi(overrides: TakeApiDeps) {
             onOutput: async () => {
               try {
                 await withProjectLock(root, async () => {
-                  await register(root, outputPath, {
+                  const registered = await register(root, outputPath, {
                     mode: "copy",
                     probe: overrides.probe,
                     locked: true,
@@ -318,6 +367,12 @@ export function createTakeApi(overrides: TakeApiDeps) {
                     createdAt: now().toISOString(),
                     durationSeconds: duration,
                   });
+                  const db = ProjectDb.open(root);
+                  try {
+                    recordMappedMarkers(db, takeId, registered.source.durationSeconds);
+                  } finally {
+                    db.close();
+                  }
                 });
                 // Both saves succeeded; move the new file over the canonical path.
                 await fs.rename(outputPath, canonicalPath).catch((error: unknown) => {
@@ -330,9 +385,6 @@ export function createTakeApi(overrides: TakeApiDeps) {
                 throw error;
               }
             },
-          })
-          .finally(() => {
-            void nodeFs.unlink(uploadPath).catch(() => undefined);
           });
 
         return { status: 202, body: job };
