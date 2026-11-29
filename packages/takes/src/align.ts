@@ -23,6 +23,10 @@ export type BeatAlignment = {
   startSeconds: number | null;
   endSeconds: number | null;
   spokeText: string;
+  /** Index of the first take word of the beat's span. Present when the beat has a span. */
+  firstWord?: number;
+  /** Index of the last take word of the beat's span. Present when the beat has a span. */
+  lastWord?: number;
   /** Present only when a check failed. */
   reasons?: BeatReason[];
 };
@@ -465,6 +469,8 @@ export function alignTake(
     let startSeconds: number | null = null;
     let endSeconds: number | null = null;
     let spoken: string[] = [];
+    let spanFirst: number | undefined;
+    let spanLast: number | undefined;
     const reasons: BeatReason[] = [];
 
     if (claim !== undefined) {
@@ -474,6 +480,8 @@ export function alignTake(
       spoken = words.slice(first, last + 1).map((word) => word.text);
       startSeconds = words[first]?.start ?? null;
       endSeconds = words[last]?.end ?? null;
+      spanFirst = first;
+      spanLast = last;
       status = coverage >= 0.85 ? "good" : "bungled";
       cursor = last + 1;
 
@@ -509,6 +517,8 @@ export function alignTake(
         spoken = interval.map((word) => word.text);
         startSeconds = interval[0]?.start ?? null;
         endSeconds = interval[interval.length - 1]?.end ?? null;
+        spanFirst = cursor;
+        spanLast = nextMatched - 1;
 
         if (options.checkNumbersAndNames !== false) {
           const scriptValues = scriptNumberSpans
@@ -538,6 +548,10 @@ export function alignTake(
       endSeconds,
       spokeText: spoken.join(" "),
     };
+    if (spanFirst !== undefined && spanLast !== undefined) {
+      alignment.firstWord = spanFirst;
+      alignment.lastWord = spanLast;
+    }
     if (reasons.length > 0) {
       alignment.reasons = reasons;
     }
