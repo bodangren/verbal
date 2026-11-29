@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "role": "spec-review",
+  "track": "voice_clone_20261129",
+  "phase": "track setup",
+  "baseline_sha": "f88e3d0d9236fea36e461fd8aeadf949c65ece84",
+  "audited_head_sha": "f88e3d0d9236fea36e461fd8aeadf949c65ece84",
+  "status": "fail",
+  "summary": "REJECT before Red. Six of the nine findings are resolved. Three are partial; the remaining changes are small contract corrections. No new finding IDs.",
+  "blocking_findings": [
+    "F1 [Blocker] spec.md D2 and V1: Compare actual usage cost to the distinct part's approved amount and the confirmed batch amount, not the original quote. Stop before the next send when either bound is exceeded. Rationale: A cache hit after quotation lowers confirmedPriceCents. Comparing usage to the original quote permits a recorded charge above the confirmed amount.",
+    "F6 [Blocker] spec.md D8, V2 and plan.md V3-3: Change the frame-count criterion to export frames equal the complete preview plan, which already includes the 2.0 s card. Correct the V2-4 offset test to compare the same output frame directly. Rationale: D8 now includes the card and brand steps in both timelines. V2 and V3-3 still require plan plus card, which counts the card twice.",
+    "F11 [Blocker] spec.md HTTP contracts and D9/D13: Add the expected transcriptVersion to the Hear request and the explicit heard settings hash to the Insert contract. Refuse stale transcript versions before resolving targets or starting Hear. Rationale: The durable record is complete, but the Hear request still omits the expected transcript version. An unchanged sequence revision can coexist with a new transcript. The Insert request also lacks the field needed for the specified settings-hash comparison."
+  ],
+  "nonblocking_findings": [],
+  "evidence": [
+    "HEAD matches supplied f88e3d0d9236fea36e461fd8aeadf949c65ece84 at the start and end of inspection.",
+    "F1 PARTIAL: D2 and Data now bind purpose, context, distinct parts, ordered beats, cache races, absent usage, language eligibility and Thai text approval. The cost-bound reference remains incomplete.",
+    "F3 RESOLVED: D6 uses separate ordered keys, beat keys, audio bytes and timing hashes. The quote hash contains cache flags; preview identity does not.",
+    "F4 RESOLVED: D6 uses the exact existing beatId/text JSON serialization. The new preview uses the current editor snapshot and recorded resolution uses the take snapshot. V1-2 tests parity.",
+    "F5 RESOLVED: D7 specifies end-token fallback, invalid reversed indexes, ambiguous attempts, replaced words and revision-scoped cues. V2-3 names the corresponding tests.",
+    "F6 PARTIAL: D8 now uses the same frame-rounded boundaries and includes the PREVIEW card in the player and output resolver. The acceptance and plan arithmetic still conflict with that decision.",
+    "F7 RESOLVED: D9 and D10 share restoreEligibility for restore and swap.restore. The passage rule refuses disjoint same-clip targets. Paragraph split refusal is explicit.",
+    "F9 RESOLVED: CompiledGenerated retains item identity, cover and visual offset. D12 offsets muted source video; D13 specifies finite gain fallback. V4-2/V4-3/V4-5 test the changes.",
+    "F10 RESOLVED: D14 gives number/name priority, refuses ambiguous playing attempts and hides Fix on a closed Swap or Cut card. V4-4 tests all three.",
+    "F11 PARTIAL: Confirm is the sole paid entry; Hear and build use ready parts only. hear_records holds the complete identity. The HTTP request and Insert operation fields still omit required preconditions.",
+    "F2, F8, F12–F14 remain resolved from round 2. Live probe and smoke are deferred owner tasks. No live calls, spend or tests ran."
+  ],
+  "commands": ["git rev-parse HEAD", "git status --short", "git diff 001d995..HEAD -- measure/tracks/voice_clone_20261129/spec.md measure/tracks/voice_clone_20261129/plan.md", "read round 2 JSON", "sed and rg current spec and plan", "git rev-parse HEAD (end)"],
+  "changed_files": [],
+  "test_strategy_violations": [],
+  "live_contract_violations": [],
+  "prod_wiring_violations": [],
+  "route_parity_violations": [],
+  "retry_recommendation": "escalate_human",
+  "confidence": "high",
+  "paraphrase": {
+    "proposes": "The track adds cost-confirmed speech generation and reusable synthetic audio. It builds a script-based preview and inserts a short speech replacement with an automatic cover. An independent offline gate uses fake speech; the owner controls live eligibility.",
+    "current_system": "Script-First stores canonical take snapshots and attempt ranges in SQLite. The editor saves range operations and projects the transcript from sequence state. The storyboard resolves word anchors and shares frame-rounded timing with export. Speech generation runs outside the application."
+  }
+}

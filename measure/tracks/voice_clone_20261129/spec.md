@@ -118,7 +118,7 @@ No uncached paid call runs without a server quote and one confirmation of that e
   - `charged`: the provider answered success but publication failed. A retry is a new paid call and needs a new quote and confirmation.
   - `unknown`: the request may have been billed. The app never retries automatically. A retry needs a new quote and confirmation.
 - **No automatic live retry.** The job makes one provider attempt per part. Every retry is an explicit creator action with a new quote and confirmation.
-- **Cost report.** After success the row stores `usage_characters`, `cost_usd` and `voiceFeeIncurred` under the quote's pricing revision. The UI shows the quote before the call and the recorded amount after it. If the recorded cost exceeds the quote, the app halts the batch, records `unexpected-usage`, makes no further paid call and asks the owner to review. A quote is never silently exceeded.
+- **Cost report.** At confirmation, store `confirmed_price_cents` on the batch and on every distinct part. A ready part has a confirmed amount of zero. After success, the request row stores `usage_characters`, `cost_usd` and `voiceFeeIncurred` under the confirmed pricing revision. Convert reported usage to cents with the same rounding rule as the quote. Compare the actual cost of each part with that part's confirmed amount. Compare the sum of actual costs with the confirmed batch amount, not the original quote. Before each subsequent send, check both bounds and the remaining reserved amount. If either bound is exceeded, record `unexpected-usage`, stop the batch before the next paid call and ask the owner to review. Missing usage also stops the batch. The UI shows the quote and the confirmed amount before the call, and the recorded amount after it.
 
 ### D3. The creator's own voice only
 
@@ -313,6 +313,8 @@ export type PunchInOperation = {
   targets: Target[];
   assetId: string;       // the matched asset from Hear
   heardId: string;       // the Hear result that produced it
+  transcriptVersion: number;
+  heardSettingsHash: string;
   text: string;
   cover: "auto" | "keep-picture";
   card?: CardIdentity;
@@ -363,7 +365,7 @@ Target rules, checked before any change:
 - at least one transcript word midpoint lies in a target;
 - the state is at revision `expectedRevision`; otherwise 409 `stale-revision`.
 
-**Server-owned values.** The client sends `targets`, `assetId`, `heardId`, `text`, `cover` and `card`. The server reads `assetDurationSeconds`, `words`, `coverSourceSeconds` and `providerAssetId` from the Hear record. It assigns each word the id `<opId>:w<n>`. It fills `StoredPunchInOperation` before `apply` and before the log write. The log therefore carries the full values, and `history.fold` replays the operation without a store read. A client-sent duration, word list or cover source is ignored.
+**Server-owned values.** The client sends `targets`, `assetId`, `heardId`, `transcriptVersion`, `heardSettingsHash`, `text`, `cover` and `card`. The server compares the transcript version with the current transcript and compares the settings hash with the Hear record inside the decision transaction. A mismatch refuses with `heard-mismatch`. The server reads `assetDurationSeconds`, `words`, `coverSourceSeconds` and `providerAssetId` from the Hear record. It assigns each word the id `<opId>:w<n>`. It fills `StoredPunchInOperation` before `apply` and before the log write. The log therefore carries the full values, and `history.fold` replays the operation without a store read. A client-sent duration, word list or cover source is ignored.
 
 **Generated words.** Generated words keep asset-local times for the life of the item, including after a cut. `validateState` checks every word against `[0, assetDurationSeconds]`, never against the shorter `[inSeconds, outSeconds]`. Projection includes a word only when its midpoint is inside `[inSeconds, outSeconds)`. A word exactly on a split boundary belongs to the later part. A projected key is `<punchInId>:w<n>@<itemId>`, so two parts of one asset never duplicate a key.
 
@@ -461,7 +463,7 @@ All routes are thin adapters over server functions in `apps/web/server/`. Bodies
 |---|---|---|---|
 | `POST /api/speech/quote` | `{ root, purpose: "punch-in" \| "preview", text?, beats?: [{ beatId, text, settings? }], scriptRevision?, sequenceId?, expectedRevision?, transcriptVersion?, targets?, card?, language, settings? }` | 200 `{ quoteId \| null, parts: [{ ordinal, requestKey, characters, priceCents, cached, assetId?, durationSeconds? }], characters, priceCents, priceUsd, currency, pricingRevision, voiceConsentAt, expiresAt, cached, breakdown }` | 409 `live-disabled`, 409 `pricing-missing`, 409 `voice-consent-missing`, 409 `language-not-approved`, 409 `text-not-approved`, 409 `stale-preview-script`, 409 `request-in-progress`, 422 `voice-missing`, 422 `language-required`, 422 `limit-words`, 422 `limit-sentences`, 422 `empty-text`, 422 `context-mismatch` |
 | `POST /api/speech/confirm` | `{ root, quoteId, confirmationId }` | 202 `{ jobId, requestKeys, confirmedPriceCents }` or 200 `{ ready: true, parts }` when all parts became ready | 409 `quote-used`, 409 `quote-expired`, 409 `quote-stale`, 409 `request-in-progress`, 422 `quote-mismatch` |
-| `POST /api/speech/hear` | `{ root, targets, expectedRevision, sequenceId, card?, language, text, settings? }` | 202 `{ jobId, heardId }` | D9 target rules, 409 `stale-revision`, 409 `speech-not-ready`, 422 limit codes |
+| `POST /api/speech/hear` | `{ root, targets, expectedRevision, sequenceId, transcriptVersion, card?, language, text, settings? }` | 202 `{ jobId, heardId, heardSettingsHash }` | D9 target rules, 409 `stale-revision`, 409 `stale-transcript`, 409 `speech-not-ready`, 422 limit codes |
 | `POST /api/sequence/ops` | `{ root, opId, sequenceId, expectedRevision, op }` with `op.kind: "punchIn"` | 200 `SequenceView` | 409 `stale-revision`, 422 `invalid-operation`, 409 `heard-not-ready`, 409 `heard-expired`, 409 `heard-mismatch`, 422 `limit-duration` |
 | `POST /api/preview/build` | `{ root, scriptRevision, language, settings, beats, quoteId? }` | 202 `{ jobId }` | 409 `stale-preview-script`, 409 `speech-not-ready`, 422 limit codes |
 | `POST /api/storyboard/preview` | `{ root, context? }`; an absent context reads the active recording | 200 preview plan | 404 `no-preview` for a preview context, 422 `unresolved-anchor`, 409 `stale-version`, 409 `stale-context` |
@@ -474,7 +476,7 @@ All routes are thin adapters over server functions in `apps/web/server/`. Bodies
 - **Status.** `GET /api/jobs/:id` returns `{ status, progress, result?, error? }`. A speech job's result is `{ requestKeys, assets: [{ requestKey, assetId, durationSeconds, words }], charged }`. A preview job's result is `{ sourceId, sequenceId, transcriptVersion }`.
 - **Hear record.** Hear writes one `hear_records` row. It binds `heard_id`, `project_id`, `source_id`, `sequence_id`, `transcript_version`, `revision`, `targets_json`, optional `card_json`, `text_hash`, `settings_hash`, `asset_id`, `provider_asset_id`, `duration_seconds`, `words_json`, `cover_source_seconds`, `created_at` and `expires_at`.
 - **Hear state.** Hear never writes a source, a sequence, a storyboard or a preview pointer. It writes the matched `speech_assets` row and the `hear_records` row. It does not write provider cache rows; confirm owns those. A punch-in insertion is the only sequence write.
-- **Hear readiness.** Insert accepts only a finished Hear row for the same project, source, sequence, transcript version and revision, with the same targets, card, text hash and settings hash, and a valid asset. Any difference refuses `heard-mismatch`; a missing or expired row refuses `heard-expired`; a running or failed Hear refuses `heard-not-ready`.
+- **Hear readiness.** Before target resolution or job creation, Hear checks the requested transcript version against the current version. A mismatch answers 409 `stale-transcript`. Insert sends `op.transcriptVersion` and `op.heardSettingsHash` from the prepared Hear context. Insert accepts only a finished Hear row for the same project, source, sequence, transcript version and revision, with the same targets, card, text hash and settings hash, and a valid asset. Any difference refuses `heard-mismatch`; a missing or expired row refuses `heard-expired`; a running or failed Hear refuses `heard-not-ready`.
 - **Stale results.** A job result carries its request key and revision. Publication rechecks both. A stale result is discarded with 409 and never applied.
 - **Missing key or asset.** A missing key fails at quote. A missing asset fails at Hear, Insert, playback and export with one sentence. A missing asset at export names the item and offers Undo.
 - **Restart.** A `running` speech row older than 5 minutes becomes `failed` with `charge_state: "unknown"`. A preview job does not resume automatically. "Resume preview" reuses every ready beat and asks for confirmation for each unknown-charge beat.
@@ -550,6 +552,7 @@ CREATE TABLE speech_quotes (
   pricing_revision INTEGER NOT NULL,
   voice_consent_at TEXT NOT NULL,
   price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+  confirmed_price_cents INTEGER CHECK (confirmed_price_cents >= 0),
   currency TEXT NOT NULL CHECK (currency = 'USD'),
   breakdown_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -567,6 +570,7 @@ CREATE TABLE speech_quote_parts (
   settings_json TEXT NOT NULL,
   characters INTEGER NOT NULL CHECK (characters > 0),
   price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+  confirmed_price_cents INTEGER CHECK (confirmed_price_cents >= 0),
   cached INTEGER NOT NULL CHECK (cached IN (0, 1)),
   asset_id TEXT,
   duration_seconds REAL,
@@ -691,7 +695,7 @@ CREATE INDEX speech_requests_status ON speech_requests(status);
 - Given a provider response with no `usage_characters`, When it returns, Then the app records `charge_state: "unknown"`, leaves `cost_usd` empty, stops the remaining batch and guesses no cost.
 - Given a failed part with `charge_state: "none"`, When the creator retries, Then a new quote and confirmation are required and the app makes no claim that synthesis is free.
 - Given a ready request whose file is corrupt or missing, When it is requested again, Then the app reports `asset-missing`; a rebuild needs a new quote and confirmation.
-- Given a recorded cost above the quote, When the result returns, Then the app records `unexpected-usage`, halts the batch and makes no further paid call.
+- Given a recorded cost above the confirmed amount for a part or the batch, When the result returns, Then the app records `unexpected-usage` and stops before the next paid call.
 - Given a language without an owner `speech_live_languages` row, or Thai text without an exact `speech_live_texts` row, When a live send is requested, Then it refuses `language-not-approved` or `text-not-approved`; the smoke test has no bypass.
 - Given the documented Thai and English final-aggregate fixtures, When the parser runs, Then it returns the fixture words, times and duration for both languages, and times keep microsecond precision.
 - Given a fixture with a missing final packet, missing `data.subtitles`, missing `data.audio`, decreasing times or a non-zero `base_resp`, When the parser runs, Then it refuses with one sentence. It publishes nothing.
@@ -715,7 +719,7 @@ CREATE INDEX speech_requests_status ON speech_requests(status);
 - Given a failed beat in a preview, When the confirm job ends, Then every finished part stays ready; the failed part reports its charge state. `preview/build` refuses `speech-not-ready` until every part is ready and never synthesizes.
 - Given a preview build whose script revision or settings hash changed during the job, When it finishes, Then it discards publication, reports `stale-preview-script` and leaves the old pointer and every file in place.
 - Given two previews with the same script and settings but different audio bytes or word timings, When the second publishes, Then it gets a different preview identity and never shares the first transcript or pointer.
-- Given a preview, When the creator exports it, Then the file opens with the 2.0 s "PREVIEW — synthetic voice" card and includes the normal title and outro. It passes the `verbal-video` checks: frames equal the plan plus the card, 48 kHz stereo, about -16 LUFS.
+- Given a preview, When the creator exports it, Then the file opens with the 2.0 s "PREVIEW — synthetic voice" card and includes the normal title and outro. It passes the `verbal-video` checks: frames equal the complete preview plan, including the card once; 48 kHz stereo, about -16 LUFS.
 - Given a preview player, resolver, look or pin, When it names an output time, Then that time includes the 2.0 s card first and uses the same frame-rounded scene and brand boundaries as the export.
 - Given an unmatched end token, a restored second playing attempt, or a start word replaced by a punch-in, When the scene resolves, Then it reports `end-token-missing`, `ambiguous-attempt` or `replaced-words`; it never guesses a span.
 - Given a beat cue without `cueScriptRevision` or with a different revision, When it resolves, Then it reports `stale-cue` and falls back to no cue, not to an even schedule.
@@ -739,9 +743,9 @@ CREATE INDEX speech_requests_status ON speech_requests(status);
 
 **Acceptance Criteria:**
 - Given the Edit view, When the creator selects recorded words and chooses "Punch in", Then a panel shows the selected text, the correct-text field, the estimated quote, Hear and Insert.
-- Given Hear, When the creator presses it, Then the matched clip plays from ready parts. Hear never synthesizes and never writes a provider cache row; it writes the matched asset and the Hear record, and no sequence, source, storyboard or pointer changes.
+- Given Hear, When the creator presses it, Then the server checks the transcript version before target resolution. A stale transcript refuses without a job. With a current version, the matched clip plays from ready parts. Hear never synthesizes. It writes the matched asset and the Hear record, and changes no sequence, source, storyboard or pointer.
 - Given Insert with the exact heard clip, When it applies, Then one `punchIn` operation adds one `generated` item and its removed markers. The transcript marks the new words as generated. Undo restores the exact prior state.
-- Given Insert after a text, target, transcript version, revision or heard-clip change, When it arrives, Then the server refuses and the panel asks for a new Hear.
+- Given Insert after a text, target, transcript version, revision, heard settings hash or heard-clip change, When it arrives, Then the server refuses and the panel asks for a new Hear.
 - Given a text over 25 words or more than one sentence, When the creator types it, Then the panel refuses before any call and shows the limit.
 - Given a generated clip longer than 10 s, When the confirm job ends, Then the paid result stays cached, Hear and Insert are refused, and the panel shows the duration and "Edit text".
 - Given a punch-in with two disjoint targets inside one clip, or with any kept material between targets, When it is submitted, Then the server refuses with one sentence.
@@ -759,7 +763,7 @@ CREATE INDEX speech_requests_status ON speech_requests(status);
 
 ## Non-Functional Requirements
 
-- **NFR1. Cost safety.** No paid call without an estimated batch quote and one confirmation of it. `SPEECH_LIVE` is off by default. CI and every automated test use the fake provider, whose cache is separated by provider ID. Live calls need Daniel's written approval of the model, rate and fee, a per-language probe record and, for Thai, the exact text hash. No automatic live retry when a charge is unknown; the app halts on a recorded cost above the quote.
+- **NFR1. Cost safety.** No paid call without an estimated batch quote and one confirmation of it. `SPEECH_LIVE` is off by default. CI and every automated test use the fake provider, whose cache is separated by provider ID. Live calls need Daniel's written approval of the model, rate and fee, a per-language probe record and, for Thai, the exact text hash. No automatic live retry when a charge is unknown. The app stops before the next send if the recorded cost exceeds a confirmed part or batch amount.
 - **NFR2. Pure functions.** Cover choice, request keys, batch quotes, limits, anchor resolution, generated-item validation, restore eligibility and source coverage are pure functions with tests.
 - **NFR3. Jobs.** Generation, Hear, sound match and preview builds run in the job registry, never in a request handler or a React render. Heavy steps run inside the heavy lock in tests and demos.
 - **NFR4. Languages.** Thai and English fixtures in every story. Thai text leaves the machine only after Daniel's Thai check.

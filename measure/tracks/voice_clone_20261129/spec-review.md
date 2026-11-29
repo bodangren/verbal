@@ -67,8 +67,18 @@ The orchestrator applied every remaining finding on 2026-11-30. The table gives 
 
 **Results:** F2, F8 and F12–F14 stay closed. No new finding IDs were added.
 
-## Round 3 — Sol, pending
+## Round 3 — Sol, 2026-11-30
 
-The revised spec and plan await Sol round 3. No implementation starts before that acceptance.
+**Verdict:** REJECT on `f88e3d0`. F3–F5, F7, F9 and F10 are resolved. F1, F6 and F11 remain partial. No new findings. Evidence: `measure/runs/voice_clone_20261129/spec-review-f88e3d0.json`.
+
+- F1: D2 and the schema now store the confirmed amounts for each distinct part and the batch. Actual costs are compared against both amounts before the next send. V1 tests cover a reduced confirmation amount.
+- F6: V2 and V3-3 now count the PREVIEW card once in the complete plan. V2-4 compares the same output frame in preview, resolve and export.
+- F11: Hear requires the current `transcriptVersion` before target resolution or job creation. Insert requires `op.transcriptVersion` and `op.heardSettingsHash` and compares both with the prepared context. V4 tests cover both failures.
+
+## Round 4 — Sol, pending
+
+Review the three remaining corrections before implementation.
+
+The revised spec and plan await Sol round 4. No implementation starts before that acceptance.
 
 **Provider documentation evidence (2026-11-30):** The parent read [MiniMax's synchronous speech API documentation](https://platform.minimax.io/docs/api-reference/speech-t2a-http.md). It documents `speech-2.8-hd`, streaming word subtitles, millisecond timestamps and the final `data.subtitles` aggregate. It also documents the final aggregate audio and usage fields. This is evidence of the documented contract, not a measured Thai or English response. No synthesis request was sent.
