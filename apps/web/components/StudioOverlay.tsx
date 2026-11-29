@@ -257,6 +257,7 @@ export function StudioOverlay({
           onFontSizeChange={onFontSizeChange}
           onToggleMirror={onToggleMirror}
           onReset={onReset}
+          resetDisabled={capture.state === "recording"}
         />
       </div>
 

@@ -423,7 +423,10 @@ export function useStudio(deps: StudioDeps): StudioController {
     const beatIndex = kind === "next" ? markerBeatRef.current + 1 : markerBeatRef.current;
     const beat = takeBeatsRef.current[beatIndex];
     if (beat === undefined) {
-      if (kind === "next") setLastMarkerAnnouncement("Last beat.");
+      // A repeated press changes the text by one invisible space, so the live region speaks it again.
+      if (kind === "next") {
+        setLastMarkerAnnouncement((current) => (current === "Last beat." ? "Last beat.\u00a0" : "Last beat."));
+      }
       return;
     }
     const recordedSeconds = (performance.now() - takeStartRef.current) / 1000;

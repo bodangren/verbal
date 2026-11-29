@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { splitBeats } from "@verbal/takes";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { JobRecord } from "@verbal/core/browser";
 import { useStudio, type StudioController, type StudioDeps } from "./use-studio";
@@ -418,6 +419,11 @@ describe("useStudio", () => {
     expect(result.current.markers).toHaveLength(1);
     expect(result.current.capture.markerAnnouncement).toBe("Last beat.");
     expect(deps.setMessage).not.toHaveBeenCalledWith("Last beat.");
+    // A second press changes the live text, so a screen reader speaks it again.
+    const first = result.current.capture.markerAnnouncement;
+    act(() => result.current.capture.onNextBeat());
+    expect(result.current.capture.markerAnnouncement).not.toBe(first);
+    expect(result.current.capture.markerAnnouncement.trim()).toBe("Last beat.");
   });
 
   it("does not let Home reset the prompter during recording", async () => {
@@ -457,12 +463,14 @@ describe("useStudio", () => {
       useStudio(makeDeps({ script: "สวัสดีครับวันนี้ดี\nขอบคุณมากลาก่อน" })),
     );
     await beginRecording(result);
+    // The expected offset comes from the segmenter, so a newer ICU cannot break the test.
+    const firstBeatWords = splitBeats("สวัสดีครับวันนี้ดี\nขอบคุณมากลาก่อน")[0]!.wordCount;
     now = 300;
     act(() => result.current.capture.onNextBeat());
-    expect(result.current.prompter.offsetWords).toBe(5);
+    expect(result.current.prompter.offsetWords).toBe(firstBeatWords);
     now = 600;
     act(() => result.current.capture.onRetryBeat());
-    expect(result.current.prompter.offsetWords).toBe(5);
+    expect(result.current.prompter.offsetWords).toBe(firstBeatWords);
   });
 
   it("resumes the prompter after Next and Retry", async () => {

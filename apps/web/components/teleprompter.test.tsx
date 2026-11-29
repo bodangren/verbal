@@ -73,6 +73,11 @@ describe("Teleprompter", () => {
     if (originalTop) Object.defineProperty(HTMLElement.prototype, "offsetTop", originalTop);
   });
 
+  it("disables Reset while a take records", () => {
+    setup({ resetDisabled: true });
+    expect((screen.getByRole("button", { name: "Reset" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("toggles play", () => {
     const props = setup();
 

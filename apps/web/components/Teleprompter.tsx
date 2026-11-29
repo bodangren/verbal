@@ -27,6 +27,8 @@ export type TeleprompterProps = {
   onFontSizeChange: (size: number) => void;
   onToggleMirror: () => void;
   onReset: () => void;
+  /** True while a take records: Reset would desynchronize the beat markers. */
+  resetDisabled?: boolean;
 };
 
 /**
@@ -50,6 +52,7 @@ export function Teleprompter({
   onFontSizeChange,
   onToggleMirror,
   onReset,
+  resetDisabled = false,
 }: TeleprompterProps) {
   const size = clampFontSize(fontSize);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -234,7 +237,7 @@ export function Teleprompter({
         >
           Mirror
         </button>
-        <button type="button" className="button button--ghost" onClick={onReset}>
+        <button type="button" className="button button--ghost" onClick={onReset} disabled={resetDisabled}>
           Reset
         </button>
       </div>

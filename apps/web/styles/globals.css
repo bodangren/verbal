@@ -2181,7 +2181,8 @@ dialog.dialog::backdrop {
 /* Studio transport: Record/Stop, elapsed time, and the countdown. */
 .studio-overlay__transport {
   position: absolute;
-  left: 50%;
+  left: 0;
+  right: 0;
   bottom: var(--space-5);
   z-index: 4;
   display: flex;
@@ -2193,7 +2194,9 @@ dialog.dialog::backdrop {
   padding: var(--space-2) var(--space-3);
   border-radius: var(--rounded-lg);
   background: rgba(0, 0, 0, 0.62);
-  transform: translateX(-50%);
+  /* Centred without a transform, so the bar can use the full width before it wraps. */
+  width: fit-content;
+  margin-inline: auto;
 }
 
 @media (max-width: 480px) {
