@@ -25,9 +25,9 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
   *Status: Complete. `~/.agents/skills/verbal-video/` with references and tested scripts; updated after each video.*
   *Link: [./tracks/verbal_video_skill_20261128](./tracks/verbal_video_skill_20261128/)*
 
-- [~] **Track: Script-First Recording** [created: 2026-11-28]
+- [x] **Track: Script-First Recording** [created: 2026-11-28] [completed: 2026-11-30]
   *Focus: Record against a script, retry a beat on the spot, and get a draft cut (best attempt per beat, long pauses trimmed) with review cards after Stop. Thai and English.*
-  *Status: In progress — Phases S1–S5 complete (last checkpoint `0ee0ab2`): draft after Stop and review cards in Edit. Phase S6 (retire the manual take path, e2e with a local engine) next.*
+  *Status: Complete — S1–S6, checkpoint `b50121d`. Sol accepted the full track. Final gate: 2,564 tests pass; both walkthroughs pass. Thai and English each export in three actions after Stop. Independent audio checks confirm removal of spoiled speech and retention of good speech. The 360 px review card check passes.*
   *Link: [./tracks/script_first_20261128](./tracks/script_first_20261128/)*
 
 - [ ] **Track: OpenFilm Ideas (Top 3)** [created: 2026-11-29]

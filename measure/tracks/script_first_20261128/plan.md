@@ -193,7 +193,7 @@ _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
     - [x] Sol round 3: ACCEPT (A02, B01, B02 resolved; all 13 findings closed). Minor point added to the S6 walkthrough (rendered 360 px check).
     - [x] Gate: `npm run check` 2,603 passed, 6 skipped; `npm run e2e` PASS.
 
-## Phase S6: Retire the manual take path
+## Phase S6: Retire the manual take path [checkpoint: b50121d]
 _Story ref: spec.md#story-s6-retire-the-manual-take-path_
 
 - [x] Task: Delete Build Cut, Render Cut, the browser-only review, the paid LLM take review, the assembly route and job, and `edl.ts`
