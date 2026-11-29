@@ -41,8 +41,9 @@ export type StudioDeps = {
   root: string;
   script: string;
   projectName: string | null;
-  language: ProjectLanguage | null;
-  onLanguageSave: (language: ProjectLanguage) => Promise<void>;
+  language: ProjectLanguage | null | undefined;
+  languageError?: string | null;
+  onLanguageSave: (language: ProjectLanguage) => Promise<void | boolean>;
   words: number;
   readTime: string;
   reducedMotion: boolean;

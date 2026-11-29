@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apply, project as projectSequence, type SequenceState } from "@verbal/sequence";
+import type { FsEntry } from "../server/fs-api";
 import Home from "../pages/index";
 
 const ROOT = "/projects/demo";
@@ -84,13 +85,17 @@ function postSequence(body: { op: { kind: string }; expectedRevision: number }) 
 }
 
 function project() {
-  return { schemaVersion: 1, id: "p1", name: "Demo", media: { assetPath: "take.mp4" } };
+  return { schemaVersion: 1, id: "p1", name: "Demo", language: "auto", media: { assetPath: "take.mp4" } };
 }
 
 describe("Home browser summaries", () => {
   let lists: number;
   let words: number;
   let hasMedia: boolean;
+  let showSecondProject: boolean;
+  let failProjectLoad = false;
+  let slowOpen: Promise<Response> | null;
+  let requestedRoots: string[];
 
   beforeEach(() => {
     cleanup();
@@ -99,6 +104,10 @@ describe("Home browser summaries", () => {
     words = 0;
     wordCount = 0;
     hasMedia = false;
+    showSecondProject = false;
+    failProjectLoad = false;
+    slowOpen = null;
+    requestedRoots = [];
     items = [{ kind: "clip", id: "c0", inSeconds: 0, outSeconds: 60 }];
     revision = 0;
     undoStack.length = 0;
@@ -127,24 +136,40 @@ describe("Home browser summaries", () => {
               ],
             });
           }
+          const entries: FsEntry[] = [
+            {
+              name: "Demo",
+              path: ROOT,
+              isProject: true,
+              kind: "directory" as const,
+              summary: {
+                name: "Demo",
+                transcriptWords: words,
+                hasMedia,
+                createdAt: new Date().toISOString(),
+                durationSeconds: words > 0 ? 58 : 0,
+              },
+            },
+          ];
+          if (showSecondProject) {
+            entries.push({
+              name: "Other",
+              path: "/projects/other",
+              isProject: true,
+              kind: "directory",
+              summary: {
+                name: "Other",
+                transcriptWords: 0,
+                hasMedia: false,
+                createdAt: new Date().toISOString(),
+                durationSeconds: 0,
+              },
+            });
+          }
           return reply({
             path: "/projects",
             parent: null,
-            entries: [
-              {
-                name: "Demo",
-                path: ROOT,
-                isProject: true,
-                kind: "directory",
-                summary: {
-                  name: "Demo",
-                  transcriptWords: words,
-                  hasMedia,
-                  createdAt: new Date().toISOString(),
-                  durationSeconds: words > 0 ? 58 : 0,
-                },
-              },
-            ],
+            entries,
           });
         }
 
@@ -152,7 +177,11 @@ describe("Home browser summaries", () => {
           return reply({ transcription: { label: "Test", cloud: false } });
         }
         if (url.startsWith("/api/projects")) {
-          return reply(project());
+          const target = new URL(url, "http://localhost").searchParams.get("root");
+          if (target !== null) requestedRoots.push(target);
+          if (failProjectLoad) return reply({ error: "Unable to open project." }, 500);
+          if (target === ROOT && slowOpen !== null) return slowOpen;
+          return reply({ ...project(), id: target === "/projects/other" ? "p2" : "p1", name: target === "/projects/other" ? "Other" : "Demo", language: target === "/projects/other" ? "en" : "th" });
         }
         if (url.startsWith("/api/sequence/ops") && method === "POST") {
           const result = postSequence(JSON.parse(String(init?.body)) as Parameters<typeof postSequence>[0]);
@@ -266,5 +295,31 @@ describe("Home browser summaries", () => {
     // The acknowledged edit bumps the revision, which refreshes the browser.
     await waitFor(() => expect(lists).toBeGreaterThan(beforeEdit), { timeout: 4000 });
     expect(lists).toBeGreaterThan(afterTranscribe);
+  });
+
+  it("shows a project load error without showing the unset-language hint", async () => {
+    failProjectLoad = true;
+    render(<Home />);
+    await screen.findByTitle("Open Demo");
+    fireEvent.click(screen.getByTitle("Open Demo"));
+    expect(await screen.findByText("Could not load the spoken language. Try again.")).toBeTruthy();
+    expect(screen.queryByText("Not set. Transcription uses the system setting.")).toBeNull();
+  });
+
+  it("keeps the quick second project open when the first response arrives later", async () => {
+    showSecondProject = true;
+    let finishSlow!: (value: Response) => void;
+    slowOpen = new Promise<Response>((resolve) => { finishSlow = resolve; });
+    render(<Home />);
+    await screen.findByTitle("Open Demo");
+    fireEvent.click(screen.getByTitle("Open Demo"));
+    await waitFor(() => expect(requestedRoots).toContain(ROOT));
+    fireEvent.click(screen.getByTitle("Open Other"));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Other", level: 1 })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Ingest" }));
+    await waitFor(() => expect(screen.getByRole("radiogroup", { name: "Spoken language" })).toBeTruthy());
+    finishSlow(reply({ ...project(), name: "Demo", language: "th" }));
+    await waitFor(() => expect(screen.getByRole("radio", { name: "English" }).getAttribute("aria-checked")).toBe("true"));
+    expect(screen.getByRole("heading", { name: "Other", level: 1 })).toBeTruthy();
   });
 });

@@ -912,13 +912,25 @@ h2 {
   padding: 4px 14px;
 }
 
-.segmented__option:hover {
+.segmented__option:hover:not(:disabled):not([aria-disabled="true"]) {
   color: var(--text-primary);
 }
 
-.segmented__option[aria-current="page"] {
+.segmented__option[aria-current="page"],
+.segmented__option[aria-checked="true"] {
   background: var(--primary-focus);
   color: var(--on-primary);
+}
+
+.segmented__option:disabled,
+.segmented__option[aria-disabled="true"] {
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+
+.segmented__option:disabled:hover,
+.segmented__option[aria-disabled="true"]:hover {
+  color: var(--text-tertiary);
 }
 
 .workspace {

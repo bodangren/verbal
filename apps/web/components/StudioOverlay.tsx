@@ -74,8 +74,9 @@ export type StudioOverlayProps = {
   onFontSizeChange: (size: number) => void;
   onToggleMirror: () => void;
   onReset: () => void;
-  language: ProjectLanguage | null;
-  onLanguageSave: (language: ProjectLanguage) => Promise<void>;
+  language: ProjectLanguage | null | undefined;
+  languageError?: string | null;
+  onLanguageSave: (language: ProjectLanguage) => Promise<void | boolean>;
 };
 
 function formatElapsed(seconds: number): string {
@@ -125,6 +126,7 @@ export function StudioOverlay({
   onToggleMirror,
   onReset,
   language,
+  languageError,
   onLanguageSave,
 }: StudioOverlayProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -283,6 +285,7 @@ export function StudioOverlay({
           />
           <SpokenLanguageControl
             value={language}
+            loadError={languageError}
             onSave={onLanguageSave}
             disabled={capture.state === "recording" || capture.state === "uploading"}
             description="Spoken language cannot change while recording or uploading."

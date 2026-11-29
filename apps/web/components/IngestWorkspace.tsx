@@ -18,8 +18,9 @@ export type IngestWorkspaceProps = {
   /** True only while Ingest is the active mode; hides the pane, not the state. */
   active: boolean;
   project: ProjectDocument | null;
-  language: ProjectLanguage | null;
-  onLanguageSave: (language: ProjectLanguage) => Promise<void>;
+  language: ProjectLanguage | null | undefined;
+  languageError?: string | null;
+  onLanguageSave: (language: ProjectLanguage) => Promise<void | boolean>;
   root: string;
   transcript: TranscriptDocument | null;
   transcribeFailure: string | null;
@@ -87,6 +88,7 @@ export function IngestWorkspace({
   active,
   project,
   language,
+  languageError,
   onLanguageSave,
   root,
   transcript,
@@ -247,8 +249,8 @@ export function IngestWorkspace({
             />
           )}
 
-          {project !== null && (
-            <SpokenLanguageControl value={language} onSave={onLanguageSave} />
+          {root !== "" && (
+            <SpokenLanguageControl value={language} loadError={languageError} onSave={onLanguageSave} />
           )}
           {project !== null && (
             <ScriptEditor

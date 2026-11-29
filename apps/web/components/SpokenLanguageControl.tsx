@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import type { ProjectLanguage } from "@verbal/core/project-db";
 
 const choices: { value: ProjectLanguage; label: string }[] = [
@@ -12,71 +12,92 @@ export function SpokenLanguageControl({
   onSave,
   disabled = false,
   description,
+  loadError,
 }: {
-  value: ProjectLanguage | null;
-  onSave: (language: ProjectLanguage) => Promise<void>;
+  value: ProjectLanguage | null | undefined;
+  onSave: (language: ProjectLanguage) => Promise<void | boolean>;
   disabled?: boolean;
   description?: string;
+  loadError?: string | null;
 }) {
-  // The parent owns the saved value. The pending choice shows only while a
-  // save runs, so a change made in another view always shows here.
-  const [pending, setPending] = useState<ProjectLanguage>();
-  const selected = pending ?? value;
+  const [pending, setPending] = useState<{ language: ProjectLanguage; request: number }>();
+  const selected = pending?.language ?? value;
   const reasonId = useId();
-  const [error, setError] = useState<string | null>(null);
+  const labelId = useId();
+  const [error, setError] = useState<{ value: ProjectLanguage | null | undefined; message: string } | null>(null);
   const [announcement, setAnnouncement] = useState("");
+  const [focusIndex, setFocusIndex] = useState(0);
+  const radios = useRef<(HTMLButtonElement | null)[]>([]);
+  const requestId = useRef(0);
   async function choose(language: ProjectLanguage) {
-    if (disabled || language === selected) return;
-    setPending(language);
+    if (disabled || language === selected || pending?.language === language) return;
+    const request = ++requestId.current;
+    setPending({ language, request });
     setError(null);
     setAnnouncement("");
     try {
-      await onSave(language);
-      setAnnouncement(`Spoken language: ${choices.find((choice) => choice.value === language)?.label}`);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save the spoken language.");
+      const saved = await onSave(language);
+      if (request !== requestId.current || saved === false) return;
+      setError(null);
+      setAnnouncement(`Spoken language set to ${choices.find((choice) => choice.value === language)?.label}.`);
+    } catch {
+      if (request !== requestId.current) return;
+      setError({ value, message: "Could not save the spoken language. Try again." });
+      const selectedIndex = choices.findIndex((choice) => choice.value === value);
+      radios.current[selectedIndex === -1 ? focusIndex : selectedIndex]?.focus();
     } finally {
-      setPending(undefined);
+      if (request === requestId.current) setPending(undefined);
     }
   }
 
   return (
-    <div className="spoken-language">
-      <span className="field__label">Spoken language</span>
+    <div className="field">
+      <span id={labelId}>Spoken language</span>
       <div
         className="segmented"
         role="radiogroup"
-        aria-label="Spoken language"
+        aria-labelledby={labelId}
         aria-disabled={disabled}
-        aria-describedby={description && disabled ? reasonId : undefined}
       >
         {choices.map((choice, index) => (
           <button
             key={choice.value}
+            ref={(element) => { radios.current[index] = element; }}
             type="button"
             role="radio"
             aria-checked={selected === choice.value}
+            aria-disabled={disabled || undefined}
+            aria-describedby={description && disabled ? reasonId : undefined}
             className="segmented__option"
-            tabIndex={selected === choice.value || (selected === null && index === 0) ? 0 : -1}
-            disabled={disabled}
+            tabIndex={selected === choice.value || (selected == null && index === focusIndex) ? 0 : -1}
             onClick={() => void choose(choice.value)}
+            onFocus={() => setFocusIndex(index)}
             onKeyDown={(event) => {
               const direction = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 :
                 event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
-              if (direction === 0) return;
-              event.preventDefault();
-              const next = choices[(index + direction + choices.length) % choices.length]!;
-              void choose(next.value);
-              event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[choices.indexOf(next)]?.focus();
+              if (direction !== 0) {
+                event.preventDefault();
+                const nextIndex = (index + direction + choices.length) % choices.length;
+                setFocusIndex(nextIndex);
+                radios.current[nextIndex]?.focus();
+                if (selected !== null && selected !== undefined) void choose(choices[nextIndex]!.value);
+                return;
+              }
+              if (event.key === " " || event.key === "Enter") {
+                event.preventDefault();
+                void choose(choice.value);
+              }
             }}
           >
             {choice.label}
           </button>
         ))}
       </div>
-      {value === null && <p className="muted">Not set. Transcription uses the system setting.</p>}
+      {value === undefined && !loadError && <p className="muted">Loading spoken language…</p>}
+      {value === null && !loadError && <p className="muted">Not set. Transcription uses the system setting.</p>}
       {description && disabled && <p id={reasonId} className="muted">{description}</p>}
-      {error && <p className="pane-alert__message" role="alert">{error}</p>}
+      {loadError && <p className="pane-alert__message" role="alert">{loadError}</p>}
+      {error && error.value === value && <p className="pane-alert__message" role="alert">{error.message}</p>}
       <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
     </div>
   );

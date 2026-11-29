@@ -150,7 +150,7 @@ describe("StudioOverlay", () => {
     setup({ capture: capture({ state: "recording" }) });
     fireEvent.click(screen.getByRole("button", { name: "Script" }));
     const thai = screen.getByRole("radio", { name: "Thai" }) as HTMLButtonElement;
-    expect(thai.disabled).toBe(true);
+    expect(thai.getAttribute("aria-disabled")).toBe("true");
     expect(screen.getByText("Spoken language cannot change while recording or uploading.")).toBeTruthy();
   });
 
