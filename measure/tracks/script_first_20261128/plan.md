@@ -84,10 +84,11 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
         Evidence: 667 tests in `packages/core` and `apps/web/server`; migration tests: data unchanged, reopen, rollback (stray `takes` table), versions 1 and 4 refused, legacy files untouched; `tsc --noEmit` and eslint exit 0.
     - [x] One-transaction draft apply on an explicit sequence ID, without selecting its source (D8) (codex luna). `5d7f03e`
         Evidence: `applyDraft` shares `applyEditOperation` with `applyOperation`; 8 tests (atomic two steps with reverse Undo, state handoff, null step, zero steps, replay, refusal after a manual edit, active-source isolation, rollback); 675 tests in `packages/core` and `apps/web/server`; tsc and eslint exit 0. Keep superseded by Swap and Cut moves to S5, with the `swap` operation.
-- [~] Task: The language reaches transcription (D4)
+- [x] Task: The language reaches transcription (D4) `9346eb1`
+    Evidence: deepseek flash; `th`/`en`/`auto`/NULL policy and `localOnly` (`mode: "none"`, never cloud); one resolution per job shared by the provider and the starting source (orchestrator follow-up); take route resolves from the project; projects route PATCH `language`; 749 tests in `apps/web/server`, `apps/web/lib`, `packages/core`; tsc and eslint exit 0.
     - [ ] Files: `apps/web/server/asr-resolve.ts`, `apps/web/server/asr-resolve.test.ts`, `apps/web/server/transcribe-service.ts` and its test (`providerFor()` and `startingSource()` through one resolver), `apps/web/server/take-transcript.ts` and its test, `apps/web/pages/api/projects.ts` and the project route test, `apps/web/lib/api-client.ts`, `apps/web/lib/api-client.test.ts`.
     - [ ] `th`, `en`, `auto` policies; the job fixes its language and engine at start; no cloud fallback for the draft path.
-- [ ] Task: The language control in the Studio and Ingest
+- [~] Task: The language control in the Studio and Ingest
     - [ ] Files: `apps/web/components/StudioOverlay.tsx`, `apps/web/components/IngestWorkspace.tsx`, `apps/web/pages/index.tsx`, their tests.
 - [ ] Task: Measure - User Manual Verification 'Phase S2: Store the spoken language per project' (Protocol in workflow.md)
 
