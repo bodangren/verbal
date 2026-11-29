@@ -168,7 +168,7 @@ _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
     - [x] Sol round 4: ACCEPT WITH FIXES (C01–C03 resolved; 409 mapping accepted). Orchestrator fixed the Minor point `312977e`: the no-cuts message only for revisions (0, 0), not (1, 1) (Red test first).
     - [x] Gate: `npm run check` 2,502 passed, 6 skipped; `npm run e2e` PASS.
 
-## Phase S5: Review cards for judgment calls
+## Phase S5: Review cards for judgment calls [checkpoint: 0ee0ab2]
 _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
 
 - [x] Task: The `swap` operation `d641c33`
@@ -196,7 +196,7 @@ _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
 ## Phase S6: Retire the manual take path
 _Story ref: spec.md#story-s6-retire-the-manual-take-path_
 
-- [ ] Task: Delete Build Cut, Render Cut, the browser-only review, the paid LLM take review, the assembly route and job, and `edl.ts`
+- [~] Task: Delete Build Cut, Render Cut, the browser-only review, the paid LLM take review, the assembly route and job, and `edl.ts`
     - [ ] Files: `apps/web/hooks/use-studio.ts`, `apps/web/hooks/use-studio.test.tsx`, `apps/web/components/StudioOverlay.tsx`, `apps/web/components/StudioHost.tsx` and their affected tests, `apps/web/components/TakeReview.tsx` and its test, `apps/web/server/take-review-api.ts` and its test, `apps/web/pages/api/take-review.ts`, `apps/web/pages/api/assembly.ts`, `apps/web/server/assembly*.ts` and their tests, `packages/takes/src/edl.ts` and its test, `packages/takes/src/index.ts`, `apps/web/lib/api-client.ts` and its test, `apps/web/pages/index.tsx`, the e2e runner. UI, state, imports, routes and tests go together.
 - [ ] Task: The e2e walkthrough records against a script and counts the actions after Stop (at most 5; Thai and English as separate runs). It needs a local engine in the e2e environment, so the drafted path (Edit opens after Stop) is covered; today's walkthrough accepts the failed draft only (Opus S4 round 2). It also checks the rendered card list at 360 px (Sol S5 round 3).
 - [ ] Task: Measure - User Manual Verification 'Phase S6: Retire the manual take path' (Protocol in workflow.md)
