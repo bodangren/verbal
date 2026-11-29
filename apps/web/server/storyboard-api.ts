@@ -19,6 +19,7 @@ import {
   STORYBOARD_SCHEMA_VERSION,
   StoryboardError,
   anchorIndexFromTranscript,
+  effectiveVisual,
   parseStoryboard,
   serializeStoryboard,
   validateStoryboard,
@@ -64,10 +65,7 @@ import {
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { requireCurrentProject } from "./project-guard";
-import {
-  rendererDependenciesInstalled,
-  resolveRendererPath,
-} from "./remotion-renderer";
+import { rendererDependenciesInstalled, resolveRendererPath } from "./remotion-renderer";
 import { runStoryboardExport } from "./storyboard-export";
 import { resolvePropCues } from "./prop-cues";
 import { computeSceneSlices, type SceneAnchor } from "./talk-ranges";
@@ -83,10 +81,7 @@ function isNotFound(error: unknown): boolean {
 }
 
 /** Reads `storyboard.json`, treating a missing file as an empty storyboard. */
-export async function readStoryboard(
-  fs: FileSystem,
-  root: string,
-): Promise<StoryboardDocument> {
+export async function readStoryboard(fs: FileSystem, root: string): Promise<StoryboardDocument> {
   try {
     return parseStoryboard(await fs.readFile(projectPaths(root).storyboard));
   } catch (error) {
@@ -117,8 +112,7 @@ export type SequenceSnapshot = {
 export type SequenceAt = { sequenceId?: string; revision?: number };
 
 export type SequenceSnapshotResult =
-  | { ok: true; snapshot: SequenceSnapshot }
-  | { ok: false; response: ApiResponse };
+  { ok: true; snapshot: SequenceSnapshot } | { ok: false; response: ApiResponse };
 
 /** The active source and one sequence revision, read in one store session. */
 export type ProjectSequence = {
@@ -146,10 +140,7 @@ function unknownRevision(revision: number): ApiResponse {
  * An unknown sequence or revision, or a sequence of another source, gives 422
  * `unknown-revision` (spec D9a).
  */
-export function readProjectSequence(
-  root: string,
-  at: SequenceAt = {},
-): ProjectSequence {
+export function readProjectSequence(root: string, at: SequenceAt = {}): ProjectSequence {
   const db = ProjectDb.open(root);
   try {
     const view = db.view();
@@ -208,7 +199,14 @@ function sceneAnchors(storyboard: StoryboardDocument): SceneAnchor[] {
 }
 
 /** The playable seconds of one slice. */
-function sliceDurationSeconds(items: readonly { kind: string; startSeconds?: number; endSeconds?: number; durationSeconds?: number }[]): number {
+function sliceDurationSeconds(
+  items: readonly {
+    kind: string;
+    startSeconds?: number;
+    endSeconds?: number;
+    durationSeconds?: number;
+  }[],
+): number {
   return items.reduce(
     (sum, item) =>
       sum +
@@ -249,11 +247,7 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           return guard;
         }
         const document = validateStoryboard(body.document);
-        await writeFileAtomic(
-          fs,
-          projectPaths(root).storyboard,
-          serializeStoryboard(document),
-        );
+        await writeFileAtomic(fs, projectPaths(root).storyboard, serializeStoryboard(document));
         return { status: 200, body: document };
       } catch (error) {
         return failure(error);
@@ -266,9 +260,7 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
         const root = requireAbsolutePath(body.root, "root");
         const tier: PreviewTier = body.tier === "full" ? "full" : "fast";
         const version =
-          typeof body.version === "number" && Number.isInteger(body.version)
-            ? body.version
-            : 1;
+          typeof body.version === "number" && Number.isInteger(body.version) ? body.version : 1;
         const geometry = parseGeometry(body.geometry);
 
         const loaded = readProject(root);
@@ -375,25 +367,26 @@ export const EXPORTABLE_VISUAL_KINDS: readonly VisualKind[] = [
  * A slide renders from its template. A generated scene renders from its asset.
  */
 export function assertExportable(scene: Scene): void {
-  if (!EXPORTABLE_VISUAL_KINDS.includes(scene.visual)) {
+  const visual = effectiveVisual(scene);
+  if (!EXPORTABLE_VISUAL_KINDS.includes(visual)) {
     throw new StoryboardError(
       "invalid-document",
-      `scene ${scene.id}: ${scene.visual} scenes cannot be exported`,
+      `scene ${scene.id}: ${visual} scenes cannot be exported`,
     );
   }
-  if (scene.visual === "slide" && scene.template === undefined) {
+  if (visual === "slide" && scene.template === undefined) {
     throw new StoryboardError(
       "invalid-document",
       `scene ${scene.id}: a slide needs a template to be exported`,
     );
   }
   if (
-    (scene.visual === "generated-image" || scene.visual === "generated-video") &&
+    (visual === "generated-image" || visual === "generated-video") &&
     scene.assetId === undefined
   ) {
     throw new StoryboardError(
       "invalid-document",
-      `scene ${scene.id}: ${scene.visual} needs an assetId to be exported`,
+      `scene ${scene.id}: ${visual} needs an assetId to be exported`,
     );
   }
 }
@@ -436,9 +429,7 @@ export async function startStoryboardExport(
     const body = asRecord(input);
     const root = requireAbsolutePath(body.root, "root");
     const requestedOutput = requireAbsolutePath(body.outputPath, "outputPath");
-    const preset = resolvePreset(
-      typeof body.preset === "string" ? body.preset : undefined,
-    );
+    const preset = resolvePreset(typeof body.preset === "string" ? body.preset : undefined);
     if (preset.id === "podcast-audio") {
       return { status: 400, body: { error: "storyboard export needs a video preset" } };
     }
@@ -530,10 +521,11 @@ export async function startStoryboardExport(
         continue;
       }
       const sliceSeconds = sliceDurationSeconds(slice.items);
+      const visual = effectiveVisual(scene);
 
       // A talk scene is the source video itself: cut the slice's ranges and
       // let the assembly concatenate them with the rendered slides.
-      if (scene.visual === "talk") {
+      if (visual === "talk") {
         slice.items.forEach((item) => {
           talkPieces += 1;
           const sceneId =
@@ -567,7 +559,7 @@ export async function startStoryboardExport(
 
       // A slide or generated scene shows its visual for the slice's duration
       // over the slice's audio, so no speech plays twice (spec S6-14).
-      if (scene.visual === "slide" && scene.template !== undefined) {
+      if (visual === "slide" && scene.template !== undefined) {
         scenes.set(scene.id, {
           template: scene.template,
           // Items that name a cue word reveal on that word (`cueSeconds`).
@@ -580,7 +572,7 @@ export async function startStoryboardExport(
       }
 
       if (
-        (scene.visual === "generated-image" || scene.visual === "generated-video") &&
+        (visual === "generated-image" || visual === "generated-video") &&
         scene.assetId !== undefined
       ) {
         const assetPath = await resolveContainedFile(
@@ -590,7 +582,7 @@ export async function startStoryboardExport(
         );
         scenes.set(scene.id, {
           assetPath,
-          assetKind: scene.visual === "generated-video" ? "video" : "image",
+          assetKind: visual === "generated-video" ? "video" : "image",
           layout: scene.layer,
           sliceMedia: { input: mediaPath, items: slice.items, hasAudio },
         });
@@ -700,7 +692,9 @@ export async function startStoryboardExport(
               const probeStep = deps.probeStep ?? ((file: string) => probeMedia(runCommand, file));
               const formats = await Promise.all(
                 files.map(async (file) => {
-                  const audio = (await probeStep(file)).streams.find((stream) => stream.kind === "audio");
+                  const audio = (await probeStep(file)).streams.find(
+                    (stream) => stream.kind === "audio",
+                  );
                   return {
                     codec: audio?.codec ?? null,
                     sampleRate: audio?.sampleRate ?? null,

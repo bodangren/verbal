@@ -70,6 +70,42 @@ describe("patches", () => {
     );
   });
 
+  it("preserves locked and disabled through add and later edits", () => {
+    const before = { schemaVersion: STORYBOARD_SCHEMA_VERSION, scenes: [] };
+    const added = applyPatch(before, {
+      type: "add",
+      scene: scene("a", { locked: true, disabled: true }),
+      index: 0,
+    });
+    const props = applyPatch(added, {
+      type: "update-props",
+      sceneId: "a",
+      props: { title: "Changed" },
+    });
+    const asset = applyPatch(props, {
+      type: "replace-asset",
+      sceneId: "a",
+      assetId: "asset-1",
+    });
+
+    expect(asset.scenes[0]).toMatchObject({
+      locked: true,
+      disabled: true,
+      props: { title: "Changed" },
+      assetId: "asset-1",
+    });
+    expect(
+      applyPatch(
+        asset,
+        invertPatch(added, {
+          type: "update-props",
+          sceneId: "a",
+          props: { title: "Changed" },
+        }),
+      ).scenes[0]?.locked,
+    ).toBe(true);
+  });
+
   it("clears an asset with a null patch", () => {
     const before = {
       ...document(),
@@ -103,9 +139,9 @@ describe("patches", () => {
   });
 
   it("rejects an out-of-range add index", () => {
-    expect(() =>
-      applyPatch(document(), { type: "add", scene: scene("d"), index: 9 }),
-    ).toThrow(/index/i);
+    expect(() => applyPatch(document(), { type: "add", scene: scene("d"), index: 9 })).toThrow(
+      /index/i,
+    );
   });
 });
 

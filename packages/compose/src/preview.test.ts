@@ -1,10 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createTranscript } from "@verbal/core";
-import {
-  anchorIndexFromTranscript,
-  type Scene,
-  type StoryboardDocument,
-} from "@verbal/storyboard";
+import { anchorIndexFromTranscript, type Scene, type StoryboardDocument } from "@verbal/storyboard";
 import { createMemorySlideCache } from "./cache";
 import {
   createPreviewVersionTracker,
@@ -104,6 +100,26 @@ describe("planPreview", () => {
     const plan = await planPreview(input("fast"));
 
     expect(plan.scenes[0]).toMatchObject({ startSeconds: 0, endSeconds: 1 });
+  });
+
+  it("plans a disabled slide as talk with no render request", async () => {
+    const plan = await planPreview({
+      storyboard: documentOf(scene("off", { disabled: true })),
+      anchors,
+      cache: createMemorySlideCache("/cache"),
+      tier: "full",
+      version: 1,
+      geometry,
+    });
+
+    expect(plan.scenes[0]).toMatchObject({
+      sceneId: "off",
+      visual: "talk",
+      source: "talk",
+    });
+    expect(plan.scenes[0]?.request).toBeUndefined();
+    expect(plan.scenes[0]?.hash).toBeUndefined();
+    expect(plan.scenes[0]?.directory).toBeUndefined();
   });
 
   it("labels talk and static scenes without planning a render", async () => {

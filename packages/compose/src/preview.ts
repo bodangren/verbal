@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  effectiveVisual,
   resolveScene,
   type AnchorIndex,
   type StoryboardDocument,
@@ -94,23 +95,22 @@ export async function planPreview(input: PlanPreviewInput): Promise<PreviewPlan>
     const { startSeconds, endSeconds } = resolveScene(scene, input.anchors);
     const play = input.playSeconds?.get(scene.id);
     const playDuration = play ?? endSeconds - startSeconds;
+    const visual = effectiveVisual(scene);
     const base = {
       sceneId: scene.id,
-      visual: scene.visual,
+      visual,
       startSeconds,
       endSeconds,
       ...(play === undefined ? {} : { playSeconds: play }),
     };
 
-    if (scene.visual === "talk") {
+    if (visual === "talk") {
       scenes.push({ ...base, source: "talk" });
       continue;
     }
 
     const isAsset =
-      scene.visual === "static" ||
-      scene.visual === "generated-image" ||
-      scene.visual === "generated-video";
+      visual === "static" || visual === "generated-image" || visual === "generated-video";
 
     if (isAsset || scene.template === undefined) {
       scenes.push({

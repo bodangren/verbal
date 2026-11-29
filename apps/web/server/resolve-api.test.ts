@@ -345,6 +345,34 @@ describe("resolve selectors", () => {
     expect(result.body).toMatchObject({ cueWordIds: ["w3"] });
   });
 
+  it("keeps a disabled scene readable without its cue visual", async () => {
+    const project = makeProject([
+      { ...SCENES[2]!, id: "off", disabled: true, props: { items: [{ cueWordId: "w3" }] } },
+    ]);
+
+    const result = await api.get({ root: project.root, scene: "off" });
+
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ sceneId: "off", cueWordIds: [] });
+    expect((result.body as ResolveSceneResponse).wordIds).toContain("w3");
+  });
+
+  it("accepts a disabled generated scene without an asset", async () => {
+    const project = makeProject([
+      {
+        id: "off",
+        anchor: { startWordId: "w0", endWordId: "w3" },
+        visual: "generated-image",
+        layer: "full-frame",
+        disabled: true,
+      },
+    ]);
+
+    const result = await api.get({ root: project.root, scene: "off" });
+
+    expect(result.status).toBe(200);
+  });
+
   it("round-trips a scene link", async () => {
     const project = makeProject();
     const result = await api.get({ root: project.root, scene: "s1" });

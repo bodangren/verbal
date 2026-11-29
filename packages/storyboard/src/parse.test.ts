@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { STORYBOARD_SCHEMA_VERSION, StoryboardError, type Scene } from "./types";
+import { STORYBOARD_SCHEMA_VERSION, StoryboardError, effectiveVisual, type Scene } from "./types";
 import { parseStoryboard, serializeStoryboard } from "./parse";
 
 function scene(overrides: Partial<Scene> = {}): Scene {
@@ -29,6 +29,35 @@ describe("parseStoryboard", () => {
     const parsed = parseStoryboard(JSON.stringify(documentOf([scene(), scene({ id: "s2" })])));
 
     expect(parseStoryboard(serializeStoryboard(parsed))).toEqual(parsed);
+  });
+
+  it("round-trips locked and disabled flags, including false", () => {
+    const document = documentOf([
+      scene({ locked: true, disabled: true }),
+      scene({ id: "s2", locked: false, disabled: false }),
+    ]);
+    const parsed = parseStoryboard(JSON.stringify(document));
+
+    expect(parsed.scenes[0]).toMatchObject({ locked: true, disabled: true });
+    expect(parsed.scenes[1]).toMatchObject({ locked: false, disabled: false });
+    expect(parseStoryboard(serializeStoryboard(parsed))).toEqual(parsed);
+  });
+
+  it("rejects a nonboolean locked or disabled flag", () => {
+    for (const value of ["yes", 1, null]) {
+      expect(() =>
+        parseStoryboard(JSON.stringify(documentOf([{ ...scene(), locked: value as never }]))),
+      ).toThrow(/locked must be a boolean/i);
+      expect(() =>
+        parseStoryboard(JSON.stringify(documentOf([{ ...scene(), disabled: value as never }]))),
+      ).toThrow(/disabled must be a boolean/i);
+    }
+  });
+
+  it("treats a disabled scene as talk for the effective visual", () => {
+    expect(effectiveVisual(scene({ disabled: true }))).toBe("talk");
+    expect(effectiveVisual(scene())).toBe("slide");
+    expect(effectiveVisual(scene({ disabled: false }))).toBe("slide");
   });
 
   it("rejects invalid JSON", () => {
@@ -63,9 +92,7 @@ describe("parseStoryboard", () => {
   });
 
   it("rejects an incomplete anchor", () => {
-    const raw = JSON.stringify(
-      documentOf([scene({ anchor: { startWordId: "w0" } as never })]),
-    );
+    const raw = JSON.stringify(documentOf([scene({ anchor: { startWordId: "w0" } as never })]));
 
     expect(() => parseStoryboard(raw)).toThrow(StoryboardError);
   });
@@ -107,9 +134,7 @@ describe("parseStoryboard", () => {
   );
 
   it("allows a talk scene without a template", () => {
-    const raw = JSON.stringify(
-      documentOf([scene({ visual: "talk", template: undefined })]),
-    );
+    const raw = JSON.stringify(documentOf([scene({ visual: "talk", template: undefined })]));
 
     expect(parseStoryboard(raw).scenes[0]?.visual).toBe("talk");
   });

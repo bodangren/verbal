@@ -255,6 +255,10 @@ function collectCueWordIds(value: unknown, found: Set<string>): void {
 }
 
 function cueWordIdsFor(scene: Scene, slice: SceneSlice, words: readonly SourceWord[]): string[] {
+  if (scene.disabled === true) {
+    return [];
+  }
+
   const ids = new Set<string>();
   collectCueWordIds(scene.props ?? {}, ids);
   const starts = new Map(words.map((word) => [word.id, word.start] as const));

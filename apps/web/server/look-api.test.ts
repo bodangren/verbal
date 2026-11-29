@@ -217,6 +217,7 @@ describe("startLook", () => {
   it("rejects unsupported visuals, unknown ids and out-of-range seconds", async () => {
     const slideProject = makeProject([SLIDE]);
     const talkProject = makeProject([TALK]);
+    const disabledProject = makeProject([{ ...SLIDE, id: "off", disabled: true }]);
     const { deps } = await depsFor();
 
     expect(
@@ -224,6 +225,14 @@ describe("startLook", () => {
         await startLook(deps, {
           root: talkProject.root,
           sceneId: "talk",
+        })
+      ).status,
+    ).toBe(422);
+    expect(
+      (
+        await startLook(deps, {
+          root: disabledProject.root,
+          sceneId: "off",
         })
       ).status,
     ).toBe(422);

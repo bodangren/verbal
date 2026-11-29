@@ -1,20 +1,31 @@
 import { createHash, randomUUID } from "node:crypto";
 import { statSync, utimesSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rename as renameFile, rm, symlink, link, unlink as unlinkFile, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename as renameFile,
+  rm,
+  symlink,
+  link,
+  unlink as unlinkFile,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  JobRegistry,
-  createMemoryJobStore,
-  type FileSystem,
-} from "@verbal/core";
+import { JobRegistry, createMemoryJobStore, type FileSystem } from "@verbal/core";
 import { LINKED_SOURCE_CHANGED_MESSAGE, ProjectDb } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
 import type { SlideManifest, SlideRenderer } from "@verbal/compose";
 import { ExportError, type MediaInfo } from "@verbal/media";
 import { createStoryboardApi, startStoryboardExport } from "./storyboard-api";
-import { makeTestProject, sampleWords, type TestProject, type TestProjectOptions } from "./test-project";
+import {
+  makeTestProject,
+  sampleWords,
+  type TestProject,
+  type TestProjectOptions,
+} from "./test-project";
 
 /** Real-disk file system with small maps so publication assertions stay readable. */
 type DiskFs = FileSystem & { files: Map<string, string>; directories: Set<string> };
@@ -61,10 +72,7 @@ const THREE_WORDS = [
   { id: "w1", text: "two", start: 1, end: 2 },
   { id: "w2", text: "three", start: 2, end: 3 },
 ];
-const FOUR_WORDS = [
-  ...THREE_WORDS,
-  { id: "w3", text: "four", start: 3, end: 4 },
-];
+const FOUR_WORDS = [...THREE_WORDS, { id: "w3", text: "four", start: 3, end: 4 }];
 const MEDIA: NonNullable<TestProjectOptions["media"]> = {
   fileName: "take.mp4",
   durationSeconds: 10,
@@ -242,9 +250,7 @@ describe("storyboard document API", () => {
     const { fs, root } = seeded();
     const api = createStoryboardApi({ fs });
 
-    expect((await api.save({ root: root, document: { scenes: [] } })).status).toBe(
-      400,
-    );
+    expect((await api.save({ root: root, document: { scenes: [] } })).status).toBe(400);
   });
 
   it("rejects a relative root", async () => {
@@ -388,8 +394,11 @@ describe("storyboard preview API", () => {
     });
 
     const response = await api.preview({ root, tier: "fast" });
-    const scene = (response.body as { scenes: { startSeconds: number; endSeconds: number; playSeconds?: number }[] })
-      .scenes[0];
+    const scene = (
+      response.body as {
+        scenes: { startSeconds: number; endSeconds: number; playSeconds?: number }[];
+      }
+    ).scenes[0];
 
     // The source span stays 0-4 s. The cut removes second 2 exactly, and the
     // compiled sequence adds the inserted 1.5 s of silence back.
@@ -442,7 +451,11 @@ async function startExport(
 }
 
 describe("storyboard export API", () => {
-  async function setup(options: { media: boolean; storyboard?: unknown; words?: typeof THREE_WORDS }) {
+  async function setup(options: {
+    media: boolean;
+    storyboard?: unknown;
+    words?: typeof THREE_WORDS;
+  }) {
     const fixture = options.media
       ? seeded(options.words === undefined ? {} : { words: options.words })
       : newProject();
@@ -561,6 +574,105 @@ describe("storyboard export API", () => {
     expect(rangeCall).toBeDefined();
   });
 
+  it("renders a disabled slide as talk between active slides", async () => {
+    const { fs, root, registry, renderer, run } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "s0",
+            anchor: { startWordId: "w0", endWordId: "w0" },
+            visual: "slide",
+            layer: "full-frame",
+            template: "title",
+          },
+          {
+            id: "off",
+            anchor: { startWordId: "w1", endWordId: "w1" },
+            visual: "slide",
+            layer: "full-frame",
+            template: "title",
+            disabled: true,
+            props: { items: [{ cueWordId: "w2" }] },
+          },
+          {
+            id: "s2",
+            anchor: { startWordId: "w2", endWordId: "w2" },
+            visual: "slide",
+            layer: "full-frame",
+            template: "title",
+          },
+        ],
+      },
+    });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, includeBrand: false },
+    );
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const status = registry.get(jobId)?.status;
+      if (status === "done" || status === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(registry.get(jobId)?.status).toBe("done");
+
+    const requests = vi.mocked(renderer.render).mock.calls.map((call) => call[0]);
+    expect(requests.map((request) => request.sceneId)).toEqual(["s0", "s2"]);
+    expect(requests[0]?.durationSeconds).toBeCloseTo(1, 6);
+
+    const rangeCall = run.mock.calls.find((call) => {
+      const args = (call as unknown[])[1];
+      return Array.isArray(args) && args.includes("-ss");
+    });
+    expect(rangeCall).toBeDefined();
+    const args = (rangeCall as unknown[])[1] as string[];
+    expect(args[args.indexOf("-ss") + 1]).toBe("1.000000");
+    expect(args[args.indexOf("-t") + 1]).toBe("1.000000");
+  });
+
+  it("does not require an asset for a disabled generated scene", async () => {
+    const { fs, root, registry, renderer, run } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "off",
+            anchor: { startWordId: "w0", endWordId: "w2" },
+            visual: "generated-image",
+            layer: "full-frame",
+            disabled: true,
+          },
+        ],
+      },
+    });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, includeBrand: false },
+    );
+
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const status = registry.get(jobId)?.status;
+      if (status === "done" || status === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(registry.get(jobId)?.status).toBe("done");
+    expect(renderer.render).not.toHaveBeenCalled();
+  });
+
   it("gives a slide item the time of its cue word inside the scene", async () => {
     const { fs, root, registry, renderer, run } = await setup({
       media: true,
@@ -606,7 +718,10 @@ describe("storyboard export API", () => {
     const probeStep = async (): Promise<MediaInfo> => {
       probed += 1;
       return probed === 2
-        ? { ...STEREO_STEP, streams: [{ index: 1, kind: "audio", codec: "aac", sampleRate: 48_000, channels: 1 }] }
+        ? {
+            ...STEREO_STEP,
+            streams: [{ index: 1, kind: "audio", codec: "aac", sampleRate: 48_000, channels: 1 }],
+          }
         : STEREO_STEP;
     };
 
@@ -624,7 +739,9 @@ describe("storyboard export API", () => {
     }
 
     expect(registry.get(jobId)?.status).toBe("failed");
-    expect(JSON.stringify(registry.get(jobId))).toContain("Step 2 has audio as aac, 48000 Hz, 1 channels");
+    expect(JSON.stringify(registry.get(jobId))).toContain(
+      "Step 2 has audio as aac, 48000 Hz, 1 channels",
+    );
     const joined = run.mock.calls.some((call) => {
       const args = (call as unknown[])[1];
       return Array.isArray(args) && args.includes("concat");
@@ -966,10 +1083,7 @@ describe("storyboard export API", () => {
     expect(registry.get(jobId)).toMatchObject({ status: "done" });
     const calls = run.mock.calls as unknown as [string, string[]][];
     const stepSeconds = calls
-      .filter(
-        ([, args]) =>
-          args.includes("-t") && args.some((arg) => /step-\d{3}\.mp4$/.test(arg)),
-      )
+      .filter(([, args]) => args.includes("-t") && args.some((arg) => /step-\d{3}\.mp4$/.test(arg)))
       .map(([, args]) => Number(args[args.indexOf("-t") + 1]));
     expect(stepSeconds.reduce((sum, value) => sum + value, 0)).toBeCloseTo(10, 3);
 
@@ -1575,8 +1689,7 @@ describe("storyboard export API", () => {
         media: true,
         storyboard: GENERATED_STORYBOARD(ASSET_ID),
       });
-      const escaping = async (value: string) =>
-        value.endsWith(ASSET_ID) ? "/etc/passwd" : value;
+      const escaping = async (value: string) => (value.endsWith(ASSET_ID) ? "/etc/passwd" : value);
 
       const response = await startExport(
         { fs, registry, renderer, run, now, rendererReady: () => true, realpath: escaping },
@@ -1795,7 +1908,11 @@ describe("storyboard export API", () => {
       fs: DiskFs,
       registry: JobRegistry,
       renderer: SlideRenderer,
-      run: (file: string, args: readonly string[], options?: { signal?: AbortSignal }) => Promise<unknown>,
+      run: (
+        file: string,
+        args: readonly string[],
+        options?: { signal?: AbortSignal },
+      ) => Promise<unknown>,
     ) {
       const removeDirectory = vi.fn(async (directory: string) => {
         fs.directories.delete(directory);
@@ -1845,7 +1962,9 @@ describe("storyboard export API", () => {
 
       expect(response.status).toBe(202);
       const jobId = (response.body as { id: string }).id;
-      await waitUntil(() => run.mock.calls.some((call) => isConcat((call as unknown[])[1] as string[])));
+      await waitUntil(() =>
+        run.mock.calls.some((call) => isConcat((call as unknown[])[1] as string[])),
+      );
 
       await registry.cancel(jobId);
       await waitUntil(() => concatSettled);
@@ -1955,16 +2074,13 @@ describe("storyboard export API", () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
 
-      const calls = run.mock.calls.map(
-        (call) => (call as unknown as [string, string[]])[1],
-      );
+      const calls = run.mock.calls.map((call) => (call as unknown as [string, string[]])[1]);
       const filters = calls
         .filter((args) => args.includes("-filter_complex") && args.includes(sourcePath(project)))
         .map((args) => args[args.indexOf("-filter_complex") + 1] ?? "");
       const composites = calls.filter(
         (args) =>
-          args.includes("-filter_complex") &&
-          args.some((arg) => arg.includes("slice-media-")),
+          args.includes("-filter_complex") && args.some((arg) => arg.includes("slice-media-")),
       );
       return { status: registry.get(jobId)?.status, filters, composites };
     }

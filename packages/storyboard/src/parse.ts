@@ -86,6 +86,18 @@ function parseScene(value: unknown, seenIds: Set<string>): Scene {
     }
     scene.props = { ...value.props };
   }
+  if (value.locked !== undefined) {
+    if (typeof value.locked !== "boolean") {
+      throw new StoryboardError("invalid-document", `scene ${id}: locked must be a boolean`);
+    }
+    scene.locked = value.locked;
+  }
+  if (value.disabled !== undefined) {
+    if (typeof value.disabled !== "boolean") {
+      throw new StoryboardError("invalid-document", `scene ${id}: disabled must be a boolean`);
+    }
+    scene.disabled = value.disabled;
+  }
 
   const needsAsset = scene.visual === "static";
 

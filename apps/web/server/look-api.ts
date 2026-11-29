@@ -8,6 +8,7 @@ import {
   type SlideRenderer,
   type SlideRenderRequest,
 } from "@verbal/compose";
+import { effectiveVisual } from "@verbal/storyboard";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { cueSecondsInSlice, resolvePropCues } from "./prop-cues";
@@ -217,12 +218,13 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
         body: { code: "unknown-scene", error: `unknown scene: ${sceneId}` },
       };
     }
-    if (scene.visual !== "slide" || scene.template === undefined) {
+    const visual = effectiveVisual(scene);
+    if (visual !== "slide" || scene.template === undefined) {
       return {
         status: 422,
         body: {
           code: "unsupported-scene",
-          error: `look scene supports slide scenes only; ${sceneId} is ${scene.visual}`,
+          error: `look scene supports slide scenes only; ${sceneId} is ${visual}`,
         },
       };
     }

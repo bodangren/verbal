@@ -31,6 +31,10 @@ export type Scene = {
   template?: string;
   props?: Record<string, unknown>;
   transition?: string;
+  /** Persisted human mark. A later rebuild must keep the scene. */
+  locked?: boolean;
+  /** The scene keeps its speech and slice but renders as ordinary talk. */
+  disabled?: boolean;
 };
 
 export type StoryboardDocument = {
@@ -66,4 +70,9 @@ export function isVisualKind(value: unknown): value is VisualKind {
 
 export function isLayerMode(value: unknown): value is LayerMode {
   return typeof value === "string" && (LAYER_MODES as readonly string[]).includes(value);
+}
+
+/** The visual the preview and export render. A disabled scene plays as talk. */
+export function effectiveVisual(scene: Scene): VisualKind {
+  return scene.disabled === true ? "talk" : scene.visual;
 }
