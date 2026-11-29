@@ -33,6 +33,8 @@
 - [x] Task: `expectedVersion` on `PUT /api/storyboard` with 409 and the current document; client and route tests. `8d6e4eb`. Evidence: 2,703 tests pass, 7 skipped; typecheck, lint, build and both browser walkthroughs pass. GET/PUT return document and canonical SHA-256 version; compare/write share a project lock. Conflict retains local text and offers reload. Image/video commits preserve intervening saves. Existing callers and skill reference updated.
 - [x] Task: `storyboard-example.mjs` reads the saved document, keeps locked scenes, logs "skipped N locked scenes: …"; a test shows a hand edit surviving an agent rebuild. Evidence: `~/.agents/skills/verbal-video/scripts/{storyboard-example.mjs,storyboard-example.test.mjs}`, `SKILL.md`, `references/api.md`; seven merge tests pass, 13 combined CLI tests pass, offline dry-run and syntax checks pass. The merge keeps exact locked scenes, including unmatched ones; 409 stops the save.
 - [~] Task: Phase 3 gate and Sol read-only review of the card; fix every finding
+    - [x] Sol round 1 on `4e68333`: ACCEPT WITH FIXES. High: first scene starts at frame zero but reports the anchor time; leading words are absent or shifted. Medium: a save response can overwrite text entered while saving. No other material findings.
+    - [ ] Fix both findings with regression tests after the current gate finishes; repeat gate and Sol review.
 
 ## Backlog (after the Top 3)
 
