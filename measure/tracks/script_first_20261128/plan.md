@@ -59,7 +59,11 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
 - [x] Task: Thai word counts and the prompter jump `b20f50e`
     Evidence: codex luna; `countWords`/`splitBeats` use `tokenize` (Thai detected by script); `rereadBeat` Thai jump test; English `well-known don't` = 3 (test); WPM read as "words per minute" by screen readers (orchestrator fixed the markup to `sr-only` text); 119 tests in 9 files, eslint exit 0. Open: the prompter line model assumes 8 words per line, which is short for Thai (tech debt).
     - [ ] Files: `packages/takes/src/beats.ts`, `packages/takes/src/beats.test.ts`, `apps/web/hooks/use-studio.ts`, `apps/web/hooks/use-studio.test.tsx`, `apps/web/components/Teleprompter.tsx`, `apps/web/components/teleprompter.test.tsx`, `apps/web/components/StudioOverlay.tsx`, `apps/web/components/IngestWorkspace.tsx`, `apps/web/pages/index.tsx` (callers of the changed exports only).
-- [~] Task: Measure - User Manual Verification 'Phase S1: Align Thai and English scripts correctly' (Protocol in workflow.md)
+- [~] Task: Fix the Sol S1 acceptance findings (round 1: REJECT, 7 Major, 5 Minor)
+    - [~] Aligner and numbers: A02 concatenation inside the alignment, A03 number units and realistic tests, A04 one owner per take word, A05 numbers compared in aligned order, A06 punctuation ends a number, A07 strict composition, A08–A10, A12 size limit (claude haiku).
+    - [~] Prompter: A01 jump from the rendered beat position, browser check in the e2e walkthrough (codex luna).
+    - [x] Spec: D3, D6 and NFR5 updated for A02–A11 (orchestrator).
+- [ ] Task: Measure - User Manual Verification 'Phase S1: Align Thai and English scripts correctly' (Protocol in workflow.md)
 
 ## Phase S2: Store the spoken language per project
 _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
