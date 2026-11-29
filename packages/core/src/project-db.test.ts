@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -15,6 +16,8 @@ import {
   checkLinkedSource,
   initialState,
   type NewSource,
+  type NewTake,
+  type NewTakeMarker,
   type SequenceView,
   type SourceRow,
 } from "./project-db";
@@ -801,6 +804,449 @@ describe("checkLinkedSource", () => {
       ok: false,
       message: LINKED_SOURCE_CHANGED_MESSAGE,
     });
+  });
+});
+
+describe("ProjectDb language", () => {
+  it("stores 'auto' in a new project", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      expect(db.projectLanguage()).toBe("auto");
+      expect(userVersion(root)).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("stores and reads the project language", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      expect(db.setProjectLanguage("th")).toBe("th");
+      expect(db.projectLanguage()).toBe("th");
+    } finally {
+      db.close();
+    }
+    const reopened = ProjectDb.open(root);
+    try {
+      expect(reopened.projectLanguage()).toBe("th");
+      expect(reopened.setProjectLanguage("en")).toBe("en");
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("refuses a language outside th, en and auto", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      expect(errorCode(() => db.setProjectLanguage("fr" as never))).toBe("invalid-document");
+      expect(errorCode(() => db.setProjectLanguage("" as never))).toBe("invalid-document");
+      expect(db.projectLanguage()).toBe("auto");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+const SCRIPT_JSON = JSON.stringify([
+  { beatId: "b0", text: "First beat." },
+  { beatId: "b1", text: "Second beat." },
+]);
+const SCRIPT_REVISION = createHash("sha256").update(SCRIPT_JSON).digest("hex");
+
+function takeInput(overrides: Partial<NewTake> = {}): NewTake {
+  return {
+    id: "take-1",
+    uploadPath: "assets/takes/take-1.webm",
+    scriptJson: SCRIPT_JSON,
+    language: "th",
+    recordedSeconds: 12.5,
+    ...overrides,
+  };
+}
+
+function markerInput(overrides: Partial<NewTakeMarker> = {}): NewTakeMarker {
+  return {
+    seq: 0,
+    kind: "start",
+    beatId: "b0",
+    attempt: 1,
+    recordedSeconds: 0,
+    ...overrides,
+  };
+}
+
+describe("ProjectDb takes", () => {
+  it("creates a take at the uploaded step with its script revision", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const row = db.addTake(takeInput(), NOW);
+      expect(row).toEqual({
+        id: "take-1",
+        sourceId: null,
+        uploadPath: "assets/takes/take-1.webm",
+        normalizedPath: null,
+        scriptJson: SCRIPT_JSON,
+        scriptRevision: SCRIPT_REVISION,
+        language: "th",
+        recordedSeconds: 12.5,
+        draftStep: "uploaded",
+        draftError: null,
+        draftTranscriptVersion: null,
+        draftFirstRevision: null,
+        draftLastRevision: null,
+        createdAt: "2026-11-28T09:00:00.000Z",
+      });
+      expect(db.take("take-1")).toEqual(row);
+      expect(db.take("take-missing")).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("lists takes newest first", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      db.addTake(takeInput({ id: "take-old" }), () => new Date("2026-11-28T08:00:00.000Z"));
+      db.addTake(takeInput({ id: "take-new" }), () => new Date("2026-11-28T09:00:00.000Z"));
+      expect(db.listTakes().map((take) => take.id)).toEqual(["take-new", "take-old"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a bad take input", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      expect(errorCode(() => db.addTake(takeInput({ id: "  " }), NOW))).toBe("invalid-document");
+      expect(errorCode(() => db.addTake(takeInput({ uploadPath: "" }), NOW))).toBe(
+        "invalid-document",
+      );
+      expect(errorCode(() => db.addTake(takeInput({ language: "fr" as never }), NOW))).toBe(
+        "invalid-document",
+      );
+      expect(errorCode(() => db.addTake(takeInput({ recordedSeconds: 0 }), NOW))).toBe(
+        "invalid-document",
+      );
+      expect(errorCode(() => db.addTake(takeInput({ scriptJson: "not json" }), NOW))).toBe(
+        "invalid-document",
+      );
+      expect(errorCode(() => db.addTake(takeInput({ scriptJson: "[]" }), NOW))).toBe(
+        "invalid-document",
+      );
+      expect(
+        errorCode(() =>
+          db.addTake(takeInput({ scriptJson: JSON.stringify([{ beatId: "b0" }]) }), NOW),
+        ),
+      ).toBe("invalid-document");
+      expect(
+        errorCode(() =>
+          db.addTake(
+            takeInput({
+              scriptJson: JSON.stringify([
+                { beatId: "b0", text: "One" },
+                { beatId: "b0", text: "Two" },
+              ]),
+            }),
+            NOW,
+          ),
+        ),
+      ).toBe("invalid-document");
+
+      db.addTake(takeInput(), NOW);
+      expect(errorCode(() => db.addTake(takeInput(), NOW))).toBe("conflict");
+      expect(db.listTakes()).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("commits each completed step with its artifact", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    try {
+      const transcript = db.addTranscriptVersion(
+        source.id,
+        { engine: "whisper", language: "th", words: WORDS },
+        NOW,
+      );
+      db.addTake(takeInput(), NOW);
+
+      expect(
+        db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" }),
+      ).toMatchObject({
+        normalizedPath: "cache/take-1.wav",
+        draftStep: "normalized",
+        draftError: null,
+      });
+      expect(
+        db.completeStep("take-1", { step: "registered", sourceId: source.id }),
+      ).toMatchObject({ sourceId: source.id, draftStep: "registered" });
+      expect(
+        db.completeStep("take-1", { step: "transcribed", transcriptVersion: transcript.version }),
+      ).toMatchObject({ draftStep: "transcribed", draftTranscriptVersion: 1 });
+      expect(
+        db.completeStep("take-1", { step: "drafted", firstRevision: 0, lastRevision: 0 }),
+      ).toMatchObject({
+        draftStep: "drafted",
+        draftFirstRevision: 0,
+        draftLastRevision: 0,
+      });
+    } finally {
+      db.close();
+    }
+
+    const reopened = ProjectDb.open(root);
+    try {
+      expect(reopened.take("take-1")).toMatchObject({
+        draftStep: "drafted",
+        normalizedPath: "cache/take-1.wav",
+        draftTranscriptVersion: 1,
+      });
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("records a skipped take with its reused source", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      expect(db.completeStep("take-1", { step: "skipped", sourceId: source.id })).toMatchObject({
+        draftStep: "skipped",
+        sourceId: source.id,
+      });
+      expect(
+        errorCode(() =>
+          db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/late.wav" }),
+        ),
+      ).toBe("conflict");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a step that goes backwards", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      db.completeStep("take-1", { step: "registered", sourceId: source.id });
+
+      expect(
+        errorCode(() =>
+          db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/again.wav" }),
+        ),
+      ).toBe("conflict");
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "registered",
+        normalizedPath: "cache/take-1.wav",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a step with a missing artifact or an unknown take", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    try {
+      expect(
+        errorCode(() =>
+          db.completeStep("take-missing", { step: "normalized", normalizedPath: "cache/x.wav" }),
+        ),
+      ).toBe("not-found");
+
+      db.addTake(takeInput(), NOW);
+      expect(
+        errorCode(() =>
+          db.completeStep("take-1", { step: "normalized", normalizedPath: "  " }),
+        ),
+      ).toBe("invalid-document");
+      expect(
+        errorCode(() => db.completeStep("take-1", { step: "registered", sourceId: "src_missing" })),
+      ).toBe("not-found");
+      expect(
+        errorCode(() => db.completeStep("take-1", { step: "transcribed", transcriptVersion: 1 })),
+      ).toBe("conflict");
+      db.completeStep("take-1", { step: "registered", sourceId: source.id });
+      expect(
+        errorCode(() => db.completeStep("take-1", { step: "transcribed", transcriptVersion: 1 })),
+      ).toBe("not-found");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("records and clears a draft error sentence", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      db.addTake(takeInput(), NOW);
+      expect(db.recordDraftError("take-1", "  Normalization failed.  ")).toMatchObject({
+        draftError: "Normalization failed.",
+        draftStep: "uploaded",
+      });
+      expect(errorCode(() => db.recordDraftError("take-1", "   "))).toBe("invalid-document");
+      expect(errorCode(() => db.recordDraftError("take-missing", "Failed."))).toBe("not-found");
+
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      expect(db.take("take-1")?.draftError).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb take markers", () => {
+  const MARKERS: NewTakeMarker[] = [
+    { seq: 0, kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
+    { seq: 1, kind: "retry", beatId: "b0", attempt: 2, recordedSeconds: 3.25 },
+    { seq: 2, kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 7.5 },
+  ];
+
+  it("replaces and reads the markers of a take in order", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      db.addTake(takeInput(), NOW);
+      const stored = db.replaceMarkers("take-1", MARKERS);
+      expect(stored).toEqual(MARKERS.map((marker) => ({ takeId: "take-1", ...marker })));
+      expect(db.markers("take-1")).toEqual(stored);
+
+      const replaced = db.replaceMarkers("take-1", [MARKERS[0]!]);
+      expect(replaced).toHaveLength(1);
+      expect(db.markers("take-1")).toEqual(replaced);
+
+      expect(db.replaceMarkers("take-1", [])).toEqual([]);
+      expect(db.markers("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses bad markers and keeps the stored ones", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      db.addTake(takeInput(), NOW);
+      db.replaceMarkers("take-1", MARKERS);
+
+      const refusals: NewTakeMarker[][] = [
+        [markerInput({ seq: 1 })],
+        [markerInput(), markerInput({ seq: 2, recordedSeconds: 1 })],
+        [markerInput({ kind: "pause" as never })],
+        [markerInput({ attempt: 0 })],
+        [markerInput({ recordedSeconds: -1 })],
+        [markerInput({ beatId: "  " })],
+        [markerInput(), markerInput({ seq: 1, recordedSeconds: 0 })],
+        [markerInput(), markerInput({ seq: 1, recordedSeconds: -0.5 })],
+      ];
+      for (const markers of refusals) {
+        expect(errorCode(() => db.replaceMarkers("take-1", markers))).toBe("invalid-document");
+      }
+      expect(db.markers("take-1")).toEqual(MARKERS.map((marker) => ({ takeId: "take-1", ...marker })));
+      expect(errorCode(() => db.replaceMarkers("take-missing", []))).toBe("not-found");
+      expect(errorCode(() => db.markers("take-missing"))).toBe("not-found");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb review decisions", () => {
+  it("records, replaces and deletes a keep decision", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      db.addTake(takeInput(), NOW);
+      const first = db.recordKeepDecision(
+        {
+          takeId: "take-1",
+          scriptRevision: SCRIPT_REVISION,
+          beatId: "b0",
+          rangesFingerprint: "fp-1",
+        },
+        NOW,
+      );
+      expect(first).toEqual({
+        takeId: "take-1",
+        scriptRevision: SCRIPT_REVISION,
+        beatId: "b0",
+        choice: "keep",
+        rangesFingerprint: "fp-1",
+        decidedAt: "2026-11-28T09:00:00.000Z",
+      });
+
+      const second = db.recordKeepDecision(
+        {
+          takeId: "take-1",
+          scriptRevision: SCRIPT_REVISION,
+          beatId: "b0",
+          rangesFingerprint: "fp-2",
+        },
+        () => new Date("2026-11-28T10:00:00.000Z"),
+      );
+      expect(second).toMatchObject({
+        rangesFingerprint: "fp-2",
+        decidedAt: "2026-11-28T10:00:00.000Z",
+      });
+      expect(db.reviewDecisions("take-1")).toEqual([second]);
+
+      const other = db.recordKeepDecision(
+        {
+          takeId: "take-1",
+          scriptRevision: SCRIPT_REVISION,
+          beatId: "b1",
+          rangesFingerprint: "fp-3",
+        },
+        NOW,
+      );
+      expect(db.reviewDecisions("take-1")).toEqual([second, other]);
+
+      db.deleteKeepDecision("take-1", SCRIPT_REVISION, "b0");
+      expect(db.reviewDecisions("take-1")).toEqual([other]);
+      expect(() => db.deleteKeepDecision("take-1", SCRIPT_REVISION, "b0")).not.toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a decision without a take, a beat or a fingerprint", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      db.addTake(takeInput(), NOW);
+      const decision = {
+        takeId: "take-1",
+        scriptRevision: SCRIPT_REVISION,
+        beatId: "b0",
+        rangesFingerprint: "fp-1",
+      };
+      expect(errorCode(() => db.recordKeepDecision({ ...decision, takeId: "take-missing" }, NOW))).toBe(
+        "not-found",
+      );
+      expect(errorCode(() => db.recordKeepDecision({ ...decision, beatId: "  " }, NOW))).toBe(
+        "invalid-document",
+      );
+      expect(
+        errorCode(() => db.recordKeepDecision({ ...decision, rangesFingerprint: "" }, NOW)),
+      ).toBe("invalid-document");
+      expect(
+        errorCode(() => db.recordKeepDecision({ ...decision, scriptRevision: "" }, NOW)),
+      ).toBe("invalid-document");
+      expect(db.reviewDecisions("take-1")).toEqual([]);
+      expect(errorCode(() => db.reviewDecisions("take-missing"))).toBe("not-found");
+    } finally {
+      db.close();
+    }
   });
 });
 

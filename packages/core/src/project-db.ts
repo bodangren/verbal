@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -32,7 +32,7 @@ import type { TranscriptDocument } from "./transcript";
 export const PROJECT_DB_FILE = "project.db";
 
 /** The database schema version written by this build. */
-export const PROJECT_DB_VERSION = 2;
+export const PROJECT_DB_VERSION = 3;
 
 /** The message for a project.db this build cannot read (spec "Database schema"). */
 export const UNSUPPORTED_VERSION_MESSAGE =
@@ -81,6 +81,82 @@ export type TranscriptVersionRow = {
   words: SourceWord[];
   createdAt: string;
 };
+
+/** The spoken language of a project or of a take (spec D4). */
+export type ProjectLanguage = "th" | "en" | "auto";
+
+/** One step of the draft pipeline (spec "Data"). */
+export type DraftStep =
+  | "uploaded"
+  | "normalized"
+  | "registered"
+  | "transcribed"
+  | "drafted"
+  | "skipped";
+
+/** One take and its draft state. */
+export type TakeRow = {
+  id: string;
+  sourceId: string | null;
+  uploadPath: string;
+  normalizedPath: string | null;
+  scriptJson: string;
+  scriptRevision: string;
+  language: ProjectLanguage;
+  recordedSeconds: number;
+  draftStep: DraftStep;
+  draftError: string | null;
+  draftTranscriptVersion: number | null;
+  draftFirstRevision: number | null;
+  draftLastRevision: number | null;
+  createdAt: string;
+};
+
+/** The fields a caller gives when it adds a take. The store makes the revision and the time. */
+export type NewTake = {
+  id: string;
+  uploadPath: string;
+  scriptJson: string;
+  language: ProjectLanguage;
+  recordedSeconds: number;
+};
+
+/** The kind of one take marker (spec D2). */
+export type TakeMarkerKind = "start" | "next" | "retry";
+
+/** One marker inside a recording. */
+export type TakeMarkerRow = {
+  takeId: string;
+  seq: number;
+  kind: TakeMarkerKind;
+  beatId: string;
+  attempt: number;
+  recordedSeconds: number;
+};
+
+/** One marker a caller stores. */
+export type NewTakeMarker = Omit<TakeMarkerRow, "takeId">;
+
+/** The artifact of one completed draft step. */
+export type StepCompletion =
+  | { step: "normalized"; normalizedPath: string }
+  | { step: "registered"; sourceId: string }
+  | { step: "transcribed"; transcriptVersion: number }
+  | { step: "drafted"; firstRevision: number; lastRevision: number }
+  | { step: "skipped"; sourceId?: string };
+
+/** One stored review decision. Swap and Cut live in the operations table (spec D9). */
+export type ReviewDecisionRow = {
+  takeId: string;
+  scriptRevision: string;
+  beatId: string;
+  choice: "keep";
+  rangesFingerprint: string;
+  decidedAt: string;
+};
+
+/** One Keep decision a caller stores. */
+export type NewKeepDecision = Omit<ReviewDecisionRow, "choice" | "decidedAt">;
 
 /** The Edit view of the active sequence (spec "HTTP contract"). */
 export type SequenceView = {
@@ -135,7 +211,8 @@ CREATE TABLE project (
   name TEXT NOT NULL,
   created_at TEXT NOT NULL,
   active_source_id TEXT REFERENCES sources(id),
-  single_row INTEGER NOT NULL DEFAULT 1 CHECK (single_row = 1) UNIQUE
+  single_row INTEGER NOT NULL DEFAULT 1 CHECK (single_row = 1) UNIQUE,
+  language TEXT CHECK (language IN ('th', 'en', 'auto'))
 );
 
 CREATE TABLE transcripts (
@@ -179,6 +256,88 @@ CREATE TABLE freezes (
   cutlist_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE takes (
+  id TEXT PRIMARY KEY,
+  source_id TEXT REFERENCES sources(id),
+  upload_path TEXT NOT NULL,
+  normalized_path TEXT,
+  script_json TEXT NOT NULL,
+  script_revision TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en', 'auto')),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds > 0),
+  draft_step TEXT NOT NULL CHECK (draft_step IN
+    ('uploaded', 'normalized', 'registered', 'transcribed', 'drafted', 'skipped')),
+  draft_error TEXT,
+  draft_transcript_version INTEGER,
+  draft_first_revision INTEGER,
+  draft_last_revision INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE take_markers (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('start', 'next', 'retry')),
+  beat_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt >= 1),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds >= 0),
+  PRIMARY KEY (take_id, seq)
+);
+
+CREATE TABLE review_decisions (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  script_revision TEXT NOT NULL,
+  beat_id TEXT NOT NULL,
+  choice TEXT NOT NULL CHECK (choice IN ('keep')),
+  ranges_fingerprint TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (take_id, script_revision, beat_id)
+);
+`;
+
+/** The version 2 to 3 migration. One transaction, version last (spec "Data"). */
+const MIGRATION_V2_TO_V3_SQL = `
+ALTER TABLE project ADD COLUMN language TEXT
+  CHECK (language IN ('th', 'en', 'auto'));
+
+CREATE TABLE takes (
+  id TEXT PRIMARY KEY,
+  source_id TEXT REFERENCES sources(id),
+  upload_path TEXT NOT NULL,
+  normalized_path TEXT,
+  script_json TEXT NOT NULL,
+  script_revision TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en', 'auto')),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds > 0),
+  draft_step TEXT NOT NULL CHECK (draft_step IN
+    ('uploaded', 'normalized', 'registered', 'transcribed', 'drafted', 'skipped')),
+  draft_error TEXT,
+  draft_transcript_version INTEGER,
+  draft_first_revision INTEGER,
+  draft_last_revision INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE take_markers (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('start', 'next', 'retry')),
+  beat_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt >= 1),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds >= 0),
+  PRIMARY KEY (take_id, seq)
+);
+
+CREATE TABLE review_decisions (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  script_revision TEXT NOT NULL,
+  beat_id TEXT NOT NULL,
+  choice TEXT NOT NULL CHECK (choice IN ('keep')),
+  ranges_fingerprint TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (take_id, script_revision, beat_id)
+);
 `;
 
 /** Reads one text column and fails loudly when the database is not what the schema says. */
@@ -205,6 +364,161 @@ function readNumber(row: Row, column: string): number {
 /** Reads one boolean column, stored as 0 or 1. */
 function readBoolean(row: Row, column: string): boolean {
   return readNumber(row, column) === 1;
+}
+
+/** Reads one numeric column that may be NULL. */
+function readNullableNumber(row: Row, column: string): number | null {
+  const value = row[column];
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") return value;
+  if (typeof value === "bigint") return Number(value);
+  throw new Error(`column ${column} is not a number`);
+}
+
+const PROJECT_LANGUAGES: readonly ProjectLanguage[] = ["th", "en", "auto"];
+
+const DRAFT_STEPS: readonly DraftStep[] = [
+  "uploaded",
+  "normalized",
+  "registered",
+  "transcribed",
+  "drafted",
+  "skipped",
+];
+
+/** The order of the draft steps. A take never goes back to an earlier step. */
+const STEP_RANK: Readonly<Record<DraftStep, number>> = {
+  uploaded: 0,
+  normalized: 1,
+  registered: 2,
+  transcribed: 3,
+  drafted: 4,
+  skipped: 5,
+};
+
+/** True for a stored or caller language. */
+function isProjectLanguage(value: unknown): value is ProjectLanguage {
+  return typeof value === "string" && (PROJECT_LANGUAGES as readonly string[]).includes(value);
+}
+
+/** True for a stored draft step. */
+function isDraftStep(value: string): value is DraftStep {
+  return (DRAFT_STEPS as readonly string[]).includes(value);
+}
+
+/** Reads the language column of the project row. */
+function readProjectLanguage(row: Row): ProjectLanguage | null {
+  const value = readNullableText(row, "language");
+  if (value === null) return null;
+  if (isProjectLanguage(value)) return value;
+  throw new Error(`column language holds an unknown value: ${value}`);
+}
+
+/** Trims one caller string and refuses an empty one. */
+function requireText(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new ProjectError("invalid-document", `${field} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+/** Reads one caller number and refuses a non-finite one. */
+function requireNumber(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new ProjectError("invalid-document", `${field} must be a number`);
+  }
+  return value;
+}
+
+/** Reads one caller integer and refuses a non-integer. */
+function requireInteger(value: unknown, field: string): number {
+  const number = requireNumber(value, field);
+  if (!Number.isInteger(number)) {
+    throw new ProjectError("invalid-document", `${field} must be an integer`);
+  }
+  return number;
+}
+
+/** Checks the script snapshot: a non-empty array of unique beats. */
+function validateScriptSnapshot(raw: string): void {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new ProjectError("invalid-document", "scriptJson is not valid JSON");
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ProjectError("invalid-document", "scriptJson must be a non-empty array");
+  }
+  const beatIds = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new ProjectError("invalid-document", "each script beat must be an object");
+    }
+    const { beatId, text } = item as Record<string, unknown>;
+    if (typeof beatId !== "string" || beatId.trim() === "") {
+      throw new ProjectError("invalid-document", "each script beat needs a beatId");
+    }
+    if (typeof text !== "string") {
+      throw new ProjectError("invalid-document", `script beat ${beatId} needs a text`);
+    }
+    if (beatIds.has(beatId)) {
+      throw new ProjectError("invalid-document", `script beat ${beatId} is repeated`);
+    }
+    beatIds.add(beatId);
+  }
+}
+
+/** Validates the artifact of one step and returns the same step with trimmed text. */
+function readStepCompletion(completion: StepCompletion): StepCompletion {
+  switch (completion.step) {
+    case "normalized":
+      return {
+        step: "normalized",
+        normalizedPath: requireText(completion.normalizedPath, "normalizedPath"),
+      };
+    case "registered":
+      return { step: "registered", sourceId: requireText(completion.sourceId, "sourceId") };
+    case "transcribed": {
+      const transcriptVersion = requireInteger(completion.transcriptVersion, "transcriptVersion");
+      if (transcriptVersion < 1) {
+        throw new ProjectError("invalid-document", "transcriptVersion must be at least 1");
+      }
+      return { step: "transcribed", transcriptVersion };
+    }
+    case "drafted": {
+      const firstRevision = requireInteger(completion.firstRevision, "firstRevision");
+      const lastRevision = requireInteger(completion.lastRevision, "lastRevision");
+      if (firstRevision < 0 || lastRevision < firstRevision) {
+        throw new ProjectError("invalid-document", "draft revisions must not decrease");
+      }
+      return { step: "drafted", firstRevision, lastRevision };
+    }
+    case "skipped":
+      return completion.sourceId === undefined
+        ? { step: "skipped" }
+        : { step: "skipped", sourceId: requireText(completion.sourceId, "sourceId") };
+  }
+}
+
+/** Validates one caller marker against its position in the list. */
+function readMarker(takeId: string, index: number, marker: NewTakeMarker): TakeMarkerRow {
+  if (requireInteger(marker.seq, "marker seq") !== index) {
+    throw new ProjectError("invalid-document", "marker seq must count from zero");
+  }
+  if (marker.kind !== "start" && marker.kind !== "next" && marker.kind !== "retry") {
+    throw new ProjectError("invalid-document", "marker kind must be start, next or retry");
+  }
+  const beatId = requireText(marker.beatId, "beatId");
+  const attempt = requireInteger(marker.attempt, "attempt");
+  if (attempt < 1) {
+    throw new ProjectError("invalid-document", "marker attempt must be at least 1");
+  }
+  const recordedSeconds = requireNumber(marker.recordedSeconds, "recordedSeconds");
+  if (recordedSeconds < 0) {
+    throw new ProjectError("invalid-document", "marker time must not be negative");
+  }
+  return { takeId, seq: index, kind: marker.kind, beatId, attempt, recordedSeconds };
 }
 
 function mapProjectRow(row: Row): ProjectRow {
@@ -248,6 +562,63 @@ function mapTranscriptRow(row: Row): TranscriptVersionRow {
   };
 }
 
+function mapTakeRow(row: Row): TakeRow {
+  const language = readNullableText(row, "language");
+  if (language === null || !isProjectLanguage(language)) {
+    throw new Error(`column language holds an unknown value: ${String(language)}`);
+  }
+  const draftStep = readText(row, "draft_step");
+  if (!isDraftStep(draftStep)) {
+    throw new Error(`column draft_step holds an unknown value: ${draftStep}`);
+  }
+  return {
+    id: readText(row, "id"),
+    sourceId: readNullableText(row, "source_id"),
+    uploadPath: readText(row, "upload_path"),
+    normalizedPath: readNullableText(row, "normalized_path"),
+    scriptJson: readText(row, "script_json"),
+    scriptRevision: readText(row, "script_revision"),
+    language,
+    recordedSeconds: readNumber(row, "recorded_seconds"),
+    draftStep,
+    draftError: readNullableText(row, "draft_error"),
+    draftTranscriptVersion: readNullableNumber(row, "draft_transcript_version"),
+    draftFirstRevision: readNullableNumber(row, "draft_first_revision"),
+    draftLastRevision: readNullableNumber(row, "draft_last_revision"),
+    createdAt: readText(row, "created_at"),
+  };
+}
+
+function mapMarkerRow(row: Row): TakeMarkerRow {
+  const kind = readText(row, "kind");
+  if (kind !== "start" && kind !== "next" && kind !== "retry") {
+    throw new Error(`column kind holds an unknown value: ${kind}`);
+  }
+  return {
+    takeId: readText(row, "take_id"),
+    seq: readNumber(row, "seq"),
+    kind,
+    beatId: readText(row, "beat_id"),
+    attempt: readNumber(row, "attempt"),
+    recordedSeconds: readNumber(row, "recorded_seconds"),
+  };
+}
+
+function mapDecisionRow(row: Row): ReviewDecisionRow {
+  const choice = readText(row, "choice");
+  if (choice !== "keep") {
+    throw new Error(`column choice holds an unknown value: ${choice}`);
+  }
+  return {
+    takeId: readText(row, "take_id"),
+    scriptRevision: readText(row, "script_revision"),
+    beatId: readText(row, "beat_id"),
+    choice,
+    rangesFingerprint: readText(row, "ranges_fingerprint"),
+    decidedAt: readText(row, "decided_at"),
+  };
+}
+
 /** Parses a stored sequence state. The store wrote it, so it is trusted. */
 function parseState(raw: string): SequenceState {
   return JSON.parse(raw) as SequenceState;
@@ -284,6 +655,20 @@ function configure(db: DatabaseSync): void {
 function readUserVersion(db: DatabaseSync): number {
   const row = db.prepare("PRAGMA user_version").get();
   return row ? readNumber(row, "user_version") : 0;
+}
+
+/** Migrates a version 2 database in place, in one transaction. Rolls back on any error. */
+function migrateV2ToV3(db: DatabaseSync): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(MIGRATION_V2_TO_V3_SQL);
+    // This step always ends at version 3, even after a later version bump.
+    db.exec("PRAGMA user_version = 3");
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 /** Removes a database file and its WAL side files. */
@@ -364,7 +749,7 @@ export class ProjectDb {
         db.exec(SCHEMA_SQL);
         db.exec(`PRAGMA user_version = ${PROJECT_DB_VERSION}`);
         db.prepare(
-          "INSERT INTO project (id, name, created_at, active_source_id) VALUES (?, ?, ?, NULL)",
+          "INSERT INTO project (id, name, created_at, active_source_id, language) VALUES (?, ?, ?, NULL, 'auto')",
         ).run(options.id ?? randomUUID(), name, (options.now?.() ?? new Date()).toISOString());
         db.exec("COMMIT");
       } catch (error) {
@@ -403,7 +788,9 @@ export class ProjectDb {
     try {
       configure(db);
       const version = readUserVersion(db);
-      if (version !== PROJECT_DB_VERSION) {
+      if (version === 2) {
+        migrateV2ToV3(db);
+      } else if (version !== PROJECT_DB_VERSION) {
         throw new ProjectError("invalid-document", UNSUPPORTED_VERSION_MESSAGE);
       }
     } catch (error) {
@@ -448,6 +835,24 @@ export class ProjectDb {
     }
     this.statement("UPDATE project SET name = ?").run(trimmed);
     return this.project();
+  }
+
+  /** Reads the stored spoken language. Null for a migrated project (spec D4). */
+  projectLanguage(): ProjectLanguage | null {
+    const row = this.statement("SELECT language FROM project").get();
+    if (!row) {
+      throw new ProjectError("not-found", "the project row is missing");
+    }
+    return readProjectLanguage(row);
+  }
+
+  /** Stores the spoken language of the project. */
+  setProjectLanguage(language: ProjectLanguage): ProjectLanguage {
+    if (!isProjectLanguage(language)) {
+      throw new ProjectError("invalid-document", "language must be th, en or auto");
+    }
+    this.statement("UPDATE project SET language = ?").run(language);
+    return language;
   }
 
   /**
@@ -609,6 +1014,236 @@ export class ProjectDb {
       "SELECT * FROM transcripts WHERE source_id = ? ORDER BY version DESC LIMIT 1",
     ).get(sourceId);
     return row ? mapTranscriptRow(row) : null;
+  }
+
+  /** Adds one take at the uploaded step and returns it. */
+  addTake(input: NewTake, now: () => Date = () => new Date()): TakeRow {
+    const id = requireText(input.id, "take id");
+    const uploadPath = requireText(input.uploadPath, "uploadPath");
+    if (!isProjectLanguage(input.language)) {
+      throw new ProjectError("invalid-document", "language must be th, en or auto");
+    }
+    const recordedSeconds = requireNumber(input.recordedSeconds, "recordedSeconds");
+    if (recordedSeconds <= 0) {
+      throw new ProjectError("invalid-document", "recordedSeconds must be greater than zero");
+    }
+    validateScriptSnapshot(input.scriptJson);
+    if (this.take(id)) {
+      throw new ProjectError("conflict", `take ${id} already exists`);
+    }
+
+    const scriptRevision = createHash("sha256").update(input.scriptJson).digest("hex");
+    this.statement(
+      `INSERT INTO takes
+         (id, source_id, upload_path, normalized_path, script_json, script_revision,
+          language, recorded_seconds, draft_step, draft_error, draft_transcript_version,
+          draft_first_revision, draft_last_revision, created_at)
+       VALUES (?, NULL, ?, NULL, ?, ?, ?, ?, 'uploaded', NULL, NULL, NULL, NULL, ?)`,
+    ).run(
+      id,
+      uploadPath,
+      input.scriptJson,
+      scriptRevision,
+      input.language,
+      recordedSeconds,
+      now().toISOString(),
+    );
+    return this.takeOrFail(id);
+  }
+
+  /** Reads one take, or null. */
+  take(id: string): TakeRow | null {
+    const row = this.statement("SELECT * FROM takes WHERE id = ?").get(id);
+    return row ? mapTakeRow(row) : null;
+  }
+
+  /** Reads every take, newest first. */
+  listTakes(): TakeRow[] {
+    return this.statement("SELECT * FROM takes ORDER BY created_at DESC, rowid DESC")
+      .all()
+      .map(mapTakeRow);
+  }
+
+  /**
+   * Commits one completed step with its artifact in one transaction (spec "Step commits").
+   * The step must not go backwards.
+   */
+  completeStep(takeId: string, completion: StepCompletion): TakeRow {
+    const id = requireText(takeId, "takeId");
+    const plan = readStepCompletion(completion);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const take = this.take(id);
+      if (!take) {
+        throw new ProjectError("not-found", `no take ${id}`);
+      }
+      if (STEP_RANK[plan.step] < STEP_RANK[take.draftStep]) {
+        throw new ProjectError("conflict", `the take is already at the ${take.draftStep} step`);
+      }
+
+      switch (plan.step) {
+        case "normalized":
+          this.statement(
+            "UPDATE takes SET draft_step = ?, draft_error = NULL, normalized_path = ? WHERE id = ?",
+          ).run(plan.step, plan.normalizedPath, id);
+          break;
+        case "registered":
+          if (!this.source(plan.sourceId)) {
+            throw new ProjectError("not-found", `no source ${plan.sourceId}`);
+          }
+          this.statement(
+            "UPDATE takes SET draft_step = ?, draft_error = NULL, source_id = ? WHERE id = ?",
+          ).run(plan.step, plan.sourceId, id);
+          break;
+        case "transcribed": {
+          if (take.sourceId === null) {
+            throw new ProjectError("conflict", "the take has no source");
+          }
+          const transcript = this.statement(
+            "SELECT id FROM transcripts WHERE source_id = ? AND version = ?",
+          ).get(take.sourceId, plan.transcriptVersion);
+          if (!transcript) {
+            throw new ProjectError(
+              "not-found",
+              `no transcript version ${plan.transcriptVersion}`,
+            );
+          }
+          this.statement(
+            "UPDATE takes SET draft_step = ?, draft_error = NULL, draft_transcript_version = ? WHERE id = ?",
+          ).run(plan.step, plan.transcriptVersion, id);
+          break;
+        }
+        case "drafted":
+          this.statement(
+            `UPDATE takes
+             SET draft_step = ?, draft_error = NULL, draft_first_revision = ?, draft_last_revision = ?
+             WHERE id = ?`,
+          ).run(plan.step, plan.firstRevision, plan.lastRevision, id);
+          break;
+        case "skipped":
+          if (plan.sourceId === undefined) {
+            this.statement(
+              "UPDATE takes SET draft_step = ?, draft_error = NULL WHERE id = ?",
+            ).run(plan.step, id);
+          } else {
+            if (!this.source(plan.sourceId)) {
+              throw new ProjectError("not-found", `no source ${plan.sourceId}`);
+            }
+            this.statement(
+              "UPDATE takes SET draft_step = ?, draft_error = NULL, source_id = ? WHERE id = ?",
+            ).run(plan.step, plan.sourceId, id);
+          }
+          break;
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+
+    return this.takeOrFail(id);
+  }
+
+  /** Stores the failed step's sentence on the take. */
+  recordDraftError(takeId: string, message: string): TakeRow {
+    const id = requireText(takeId, "takeId");
+    const sentence = requireText(message, "message");
+    if (!this.take(id)) {
+      throw new ProjectError("not-found", `no take ${id}`);
+    }
+    this.statement("UPDATE takes SET draft_error = ? WHERE id = ?").run(sentence, id);
+    return this.takeOrFail(id);
+  }
+
+  /** Replaces every marker of a take in one transaction, in recording order. */
+  replaceMarkers(takeId: string, markers: readonly NewTakeMarker[]): TakeMarkerRow[] {
+    const id = requireText(takeId, "takeId");
+    const rows = markers.map((marker, index) => readMarker(id, index, marker));
+    for (let index = 1; index < rows.length; index += 1) {
+      if (rows[index]!.recordedSeconds <= rows[index - 1]!.recordedSeconds) {
+        throw new ProjectError("invalid-document", "marker times must increase");
+      }
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.take(id)) {
+        throw new ProjectError("not-found", `no take ${id}`);
+      }
+      this.statement("DELETE FROM take_markers WHERE take_id = ?").run(id);
+      const insert = this.statement(
+        `INSERT INTO take_markers (take_id, seq, kind, beat_id, attempt, recorded_seconds)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (const row of rows) {
+        insert.run(row.takeId, row.seq, row.kind, row.beatId, row.attempt, row.recordedSeconds);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return rows;
+  }
+
+  /** Reads the markers of a take in recording order. */
+  markers(takeId: string): TakeMarkerRow[] {
+    const id = requireText(takeId, "takeId");
+    if (!this.take(id)) {
+      throw new ProjectError("not-found", `no take ${id}`);
+    }
+    return this.statement("SELECT * FROM take_markers WHERE take_id = ? ORDER BY seq")
+      .all(id)
+      .map(mapMarkerRow);
+  }
+
+  /** Stores one Keep decision and returns it. A new Keep replaces the earlier one. */
+  recordKeepDecision(
+    input: NewKeepDecision,
+    now: () => Date = () => new Date(),
+  ): ReviewDecisionRow {
+    const takeId = requireText(input.takeId, "takeId");
+    const scriptRevision = requireText(input.scriptRevision, "scriptRevision");
+    const beatId = requireText(input.beatId, "beatId");
+    const rangesFingerprint = requireText(input.rangesFingerprint, "rangesFingerprint");
+    if (!this.take(takeId)) {
+      throw new ProjectError("not-found", `no take ${takeId}`);
+    }
+    const decidedAt = now().toISOString();
+    this.statement(
+      `INSERT INTO review_decisions
+         (take_id, script_revision, beat_id, choice, ranges_fingerprint, decided_at)
+       VALUES (?, ?, ?, 'keep', ?, ?)
+       ON CONFLICT (take_id, script_revision, beat_id) DO UPDATE SET
+         ranges_fingerprint = excluded.ranges_fingerprint,
+         decided_at = excluded.decided_at`,
+    ).run(takeId, scriptRevision, beatId, rangesFingerprint, decidedAt);
+    return { takeId, scriptRevision, beatId, choice: "keep", rangesFingerprint, decidedAt };
+  }
+
+  /** Deletes the Keep decision of one card. A missing row is not an error. */
+  deleteKeepDecision(takeId: string, scriptRevision: string, beatId: string): void {
+    this.statement(
+      "DELETE FROM review_decisions WHERE take_id = ? AND script_revision = ? AND beat_id = ?",
+    ).run(
+      requireText(takeId, "takeId"),
+      requireText(scriptRevision, "scriptRevision"),
+      requireText(beatId, "beatId"),
+    );
+  }
+
+  /** Reads the review decisions of a take, in beat order. */
+  reviewDecisions(takeId: string): ReviewDecisionRow[] {
+    const id = requireText(takeId, "takeId");
+    if (!this.take(id)) {
+      throw new ProjectError("not-found", `no take ${id}`);
+    }
+    return this.statement(
+      "SELECT * FROM review_decisions WHERE take_id = ? ORDER BY beat_id",
+    )
+      .all(id)
+      .map(mapDecisionRow);
   }
 
   /** Reads the Edit view of the active sequence in one WAL snapshot. */
@@ -844,6 +1479,15 @@ export class ProjectDb {
       cutlist: JSON.parse(readText(row, "cutlist_json")) as unknown,
       createdAt: readText(row, "created_at"),
     };
+  }
+
+  /** Reads one take and fails loudly when it is missing. */
+  private takeOrFail(id: string): TakeRow {
+    const row = this.take(id);
+    if (!row) {
+      throw new ProjectError("not-found", `no take ${id}`);
+    }
+    return row;
   }
 
   /** Prepares a statement once per connection. */
