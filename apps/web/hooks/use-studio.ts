@@ -287,9 +287,10 @@ export function useStudio(deps: StudioDeps): StudioController {
 
   // Home resets the prompter on a script change through this handle.
   const resetPrompter = useCallback(() => {
+    if (takeState === "recording") return;
     setPrompterOffset(0);
     setPrompterPlaying(false);
-  }, []);
+  }, [takeState]);
 
   useEffect(() => {
     resetPrompterRef.current = resetPrompter;
@@ -422,7 +423,7 @@ export function useStudio(deps: StudioDeps): StudioController {
     const beatIndex = kind === "next" ? markerBeatRef.current + 1 : markerBeatRef.current;
     const beat = takeBeatsRef.current[beatIndex];
     if (beat === undefined) {
-      if (kind === "next") setMessage("Last beat.");
+      if (kind === "next") setLastMarkerAnnouncement("Last beat.");
       return;
     }
     const recordedSeconds = (performance.now() - takeStartRef.current) / 1000;
@@ -437,6 +438,7 @@ export function useStudio(deps: StudioDeps): StudioController {
     setMarkers(nextMarkers);
     const offset = takeBeatsRef.current.slice(0, beatIndex).reduce((sum, item) => sum + item.wordCount, 0);
     resetPrompterClock(offset);
+    setPrompterPlaying(true);
     setLastMarkerAnnouncement(`Beat ${beatIndex + 1}, attempt ${attempt}.`);
   }
 
@@ -452,21 +454,20 @@ export function useStudio(deps: StudioDeps): StudioController {
         return;
       }
 
+      const stoppedAt = performance.now();
+      const recordingStartedAt = takeStartRef.current;
+      const recordedSeconds =
+        recordingStartedAt === null ? 0 : Math.max(0, (stoppedAt - recordingStartedAt) / 1000);
+      takeStartRef.current = null;
       setTakeState("uploading");
       setPrompterPlaying(false);
       setCountdown(null);
 
       const blob = await recorder.stop();
       recorderRef.current = null;
-      const duration =
-        takeStartRef.current === null
-          ? 0
-          : Math.max(0.1, (performance.now() - takeStartRef.current) / 1000);
-      takeStartRef.current = null;
       const takeId = `take-${Date.now()}`;
 
       const dataBase64 = await blobToBase64(blob);
-      const recordedSeconds = Number(duration.toFixed(3));
       const job = await uploadTake({
         root,
         takeId,

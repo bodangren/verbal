@@ -91,7 +91,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function installRecorderEnvironment() {
+function installRecorderEnvironment(deferredStop?: { finish: () => void }) {
   vi.stubGlobal("navigator", {
     mediaDevices: {
       getUserMedia: vi.fn(async () => ({ getTracks: () => [] } as unknown as MediaStream)),
@@ -106,16 +106,23 @@ function installRecorderEnvironment() {
     start(): void { this.state = "recording"; }
     stop(): void {
       this.state = "inactive";
-      this.ondataavailable?.({ data: new Blob(["take"]) });
-      this.onstop?.();
+      const finish = () => {
+        this.ondataavailable?.({ data: new Blob(["take"]) });
+        this.onstop?.();
+      };
+      if (deferredStop === undefined) finish();
+      else deferredStop.finish = finish;
     }
   }
   vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
 }
 
-async function beginRecording(result: { current: StudioController }) {
+async function beginRecording(
+  result: { current: StudioController },
+  setupEnvironment = true,
+) {
   if (!vi.isFakeTimers()) vi.useFakeTimers();
-  installRecorderEnvironment();
+  if (setupEnvironment) installRecorderEnvironment();
   act(() => result.current.capture.onStart());
   await act(async () => {
     for (let index = 0; index < 6; index += 1) await Promise.resolve();
@@ -409,7 +416,112 @@ describe("useStudio", () => {
     now = 250;
     act(() => result.current.capture.onNextBeat());
     expect(result.current.markers).toHaveLength(1);
-    expect(deps.setMessage).toHaveBeenCalledWith("Last beat.");
+    expect(result.current.capture.markerAnnouncement).toBe("Last beat.");
+    expect(deps.setMessage).not.toHaveBeenCalledWith("Last beat.");
+  });
+
+  it("does not let Home reset the prompter during recording", async () => {
+    vi.useFakeTimers();
+    const resetPrompterRef = { current: () => undefined };
+    const { result } = renderHook(() => useStudio(makeDeps({ resetPrompterRef })));
+    await beginRecording(result);
+    const before = result.current.prompter.offsetWords;
+    act(() => resetPrompterRef.current());
+    expect(result.current.prompter.playing).toBe(true);
+    expect(result.current.prompter.offsetWords).toBe(before);
+  });
+
+  it("keeps a Next jump when the running prompter clock ticks", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { result } = renderHook(() =>
+      useStudio(makeDeps({ script: "One two three four.\nFive six." })),
+    );
+    await beginRecording(result);
+    now = 3000;
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(result.current.prompter.offsetWords).toBeGreaterThan(4);
+    act(() => result.current.capture.onNextBeat());
+    expect(result.current.prompter.offsetWords).toBe(4);
+    now += 100;
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(result.current.prompter.offsetWords).toBeCloseTo(4.25);
+  });
+
+  it("uses Thai beat word counts for Next and Retry jumps", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { result } = renderHook(() =>
+      useStudio(makeDeps({ script: "สวัสดีครับวันนี้ดี\nขอบคุณมากลาก่อน" })),
+    );
+    await beginRecording(result);
+    now = 300;
+    act(() => result.current.capture.onNextBeat());
+    expect(result.current.prompter.offsetWords).toBe(5);
+    now = 600;
+    act(() => result.current.capture.onRetryBeat());
+    expect(result.current.prompter.offsetWords).toBe(5);
+  });
+
+  it("resumes the prompter after Next and Retry", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { result } = renderHook(() =>
+      useStudio(makeDeps({ script: "First.\nSecond." })),
+    );
+    await beginRecording(result);
+    act(() => result.current.onTogglePlay());
+    expect(result.current.prompter.playing).toBe(false);
+    now = 300;
+    act(() => result.current.capture.onRetryBeat());
+    expect(result.current.prompter.playing).toBe(true);
+    act(() => result.current.onTogglePlay());
+    expect(result.current.prompter.playing).toBe(false);
+    now = 600;
+    act(() => result.current.capture.onNextBeat());
+    expect(result.current.prompter.playing).toBe(true);
+  });
+
+  it("ends the recording clock when Stop begins, before recorder completion", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const deferredStop = { finish: () => undefined };
+    installRecorderEnvironment(deferredStop);
+    vi.stubGlobal("FileReader", class {
+      result = "data:video/webm;base64,dGFrZQ==";
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(): void { this.onload?.(); }
+    });
+    api.uploadTake.mockResolvedValue(doneJob("job-1"));
+    api.listTakes.mockResolvedValue({ takes: [takeFixture] });
+    api.getProject.mockResolvedValue(projectFixture);
+    const { result } = renderHook(() =>
+      useStudio(makeDeps({ script: "First.\nSecond." })),
+    );
+    await beginRecording(result, false);
+    now = 1250;
+    act(() => result.current.capture.onRetryBeat());
+    now = 1500;
+    act(() => result.current.capture.onStop());
+    now = 4000;
+    await act(async () => {
+      deferredStop.finish();
+      for (let index = 0; index < 12; index += 1) await Promise.resolve();
+    });
+    const upload = api.uploadTake.mock.calls[0]?.[0] as {
+      recordedSeconds: number;
+      markers: { recordedSeconds: number }[];
+      durationSeconds: number;
+    };
+    expect(upload.recordedSeconds).toBe(1.5);
+    expect(upload.durationSeconds).toBe(1.5);
+    expect(upload.markers.at(-1)!.recordedSeconds).toBe(1.25);
+    expect(upload.markers.at(-1)!.recordedSeconds).toBeLessThan(upload.recordedSeconds);
   });
 
   it("keeps a playing prompter at the Reread beat after the next tick", async () => {

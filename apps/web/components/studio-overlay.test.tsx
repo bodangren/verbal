@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   StudioOverlay,
   type StudioCapture,
@@ -34,8 +36,8 @@ function capture(overrides: Partial<StudioCapture> = {}): StudioCapture {
   };
 }
 
-function setup(overrides: Partial<StudioOverlayProps> = {}) {
-  const props: StudioOverlayProps = {
+function makeProps(overrides: Partial<StudioOverlayProps> = {}): StudioOverlayProps {
+  return {
     projectName: "Alpha",
     script: "First line.\nSecond line.",
     words: 4,
@@ -77,7 +79,10 @@ function setup(overrides: Partial<StudioOverlayProps> = {}) {
     onLanguageSave: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
+}
 
+function setup(overrides: Partial<StudioOverlayProps> = {}) {
+  const props = makeProps(overrides);
   render(<StudioOverlay {...props} />);
   return props;
 }
@@ -152,13 +157,76 @@ describe("StudioOverlay", () => {
     fireEvent.keyDown(window, { key: "r", ctrlKey: true });
     expect(props.capture.onNextBeat).toHaveBeenCalledTimes(1);
     expect(props.capture.onRetryBeat).toHaveBeenCalledTimes(1);
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Stop" }));
     expect(screen.getByRole("button", { name: /Next beat/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /Retry beat/ })).toBeTruthy();
     expect(screen.getByText("", { selector: '[aria-live="polite"]' })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Script" }));
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Script" }), { key: "n" });
     expect(props.capture.onNextBeat).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts physical N and R keys on a Thai keyboard", () => {
+    const props = setup({ capture: capture({ state: "recording" }) });
+    fireEvent.keyDown(window, { key: "ื", code: "KeyN" });
+    fireEvent.keyDown(window, { key: "พ", code: "KeyR" });
+    expect(props.capture.onNextBeat).toHaveBeenCalledTimes(1);
+    expect(props.capture.onRetryBeat).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps focus on the teleprompter after a key and Space does not stop", () => {
+    const props = setup({ capture: capture({ state: "recording" }) });
+    const prompter = screen.getByRole("region", { name: "Teleprompter" });
+    prompter.focus();
+    fireEvent.keyDown(prompter, { key: "n", code: "KeyN" });
+    expect(document.activeElement).toBe(prompter);
+    fireEvent.keyDown(prompter, { key: " " });
+    expect(props.onTogglePlay).toHaveBeenCalledTimes(1);
+    expect(props.capture.onStop).not.toHaveBeenCalled();
+  });
+
+  it("returns focus to Stop when a marker button is clicked", () => {
+    setup({ capture: capture({ state: "recording" }) });
+    fireEvent.click(screen.getByRole("button", { name: /Next beat/ }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Stop" }));
+  });
+
+  it("keeps one keydown listener across capture rerenders", () => {
+    const addListener = vi.spyOn(window, "addEventListener");
+    const props = makeProps({ capture: capture({ state: "recording" }) });
+    const view = render(<StudioOverlay {...props} />);
+    for (let index = 1; index <= 10; index += 1) {
+      view.rerender(
+        <StudioOverlay
+          {...props}
+          capture={{ ...props.capture, elapsedSeconds: index / 10 }}
+        />,
+      );
+    }
+    expect(addListener.mock.calls.filter(([type]) => type === "keydown")).toHaveLength(1);
+  });
+
+  it("exposes the marker shortcuts as accessible names and key hints", () => {
+    setup({ capture: capture({ state: "recording" }) });
+    const next = screen.getByRole("button", { name: "Next beat" });
+    const retry = screen.getByRole("button", { name: "Retry beat" });
+    expect(next.getAttribute("aria-keyshortcuts")).toBe("N");
+    expect(retry.getAttribute("aria-keyshortcuts")).toBe("R");
+    expect(next.querySelector("kbd")?.getAttribute("aria-hidden")).toBe("true");
+    expect(retry.querySelector("kbd")?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("wraps and sizes the Studio transport for narrow and touch screens", () => {
+    const css = readFileSync(join(__dirname, "..", "styles", "globals.css"), "utf8");
+    const transport = css.match(/\.studio-overlay__transport\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(transport).toContain("flex-wrap: wrap");
+    expect(transport).toContain("justify-content: center");
+    expect(transport).toContain("max-width: calc(100% - 2 * var(--space-4))");
+    const mobile = css.slice(css.indexOf("@media (max-width: 480px)"));
+    expect(
+      mobile.match(/\.studio-overlay__transport\s+kbd,\s*\.studio-overlay__recording-label\s*\{[^}]*\}/)?.[0],
+    ).toContain("display: none");
+    const coarse = css.slice(css.indexOf("@media (pointer: coarse)"));
+    expect(coarse.match(/\.studio-overlay__transport\s+\.button\s*\{[^}]*\}/)?.[0]).toContain("min-height: 44px");
   });
 
   it("shows the countdown and disables Record while busy", () => {

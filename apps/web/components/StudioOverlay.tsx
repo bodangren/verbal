@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { splitBeats, type BeatStatus, type TakeAlignment } from "@verbal/takes";
 import { TakeReview, type TakeReviewLlm } from "./TakeReview";
 import { PaneAlert } from "./PaneAlert";
@@ -135,7 +135,14 @@ export function StudioOverlay({
 }: StudioOverlayProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const stopButtonRef = useRef<HTMLButtonElement>(null);
+  const captureRef = useRef(capture);
+  const onCloseRef = useRef(onClose);
   const [scriptOpen, setScriptOpen] = useState(() => script.trim() === "");
+
+  useLayoutEffect(() => {
+    captureRef.current = capture;
+    onCloseRef.current = onClose;
+  }, [capture, onClose]);
 
   useEffect(() => {
     dialogRef.current?.focus();
@@ -144,30 +151,31 @@ export function StudioOverlay({
   useEffect(() => {
     function handleKey(event: KeyboardEvent) {
       if (event.key === "Escape") {
-        onClose();
+        onCloseRef.current();
         return;
       }
+      const currentCapture = captureRef.current;
       const target = event.target;
       const editable = target instanceof HTMLElement && (
         target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)
       );
       if (
-        capture.state !== "recording" || event.repeat || event.ctrlKey || event.altKey ||
+        currentCapture.state !== "recording" || event.repeat || event.ctrlKey || event.altKey ||
         event.metaKey || editable
       ) return;
-      if (event.key.toLowerCase() === "n") {
+      const key =
+        event.code === "KeyN" ? "n" : event.code === "KeyR" ? "r" : event.key.toLowerCase();
+      if (key === "n") {
         event.preventDefault();
-        capture.onNextBeat();
-        stopButtonRef.current?.focus();
-      } else if (event.key.toLowerCase() === "r") {
+        currentCapture.onNextBeat();
+      } else if (key === "r") {
         event.preventDefault();
-        capture.onRetryBeat();
-        stopButtonRef.current?.focus();
+        currentCapture.onRetryBeat();
       }
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [onClose, capture]);
+  }, []);
 
   const busy = capture.state === "countdown" || capture.state === "uploading";
 
@@ -274,19 +282,21 @@ export function StudioOverlay({
         </button>
         {capture.state === "recording" && (
           <>
-            <button type="button" className="button button--ghost" onClick={() => {
+            <button type="button" className="button button--ghost" aria-keyshortcuts="N" onClick={() => {
               capture.onNextBeat();
               stopButtonRef.current?.focus();
-            }}>Next beat <kbd>N</kbd></button>
-            <button type="button" className="button button--ghost" onClick={() => {
+            }}>Next beat <kbd aria-hidden="true">N</kbd></button>
+            <button type="button" className="button button--ghost" aria-keyshortcuts="R" onClick={() => {
               capture.onRetryBeat();
               stopButtonRef.current?.focus();
-            }}>Retry beat <kbd>R</kbd></button>
+            }}>Retry beat <kbd aria-hidden="true">R</kbd></button>
           </>
         )}
         <span className="sr-only" role="status" aria-live="polite">{capture.markerAnnouncement}</span>
         <span className="muted">{formatElapsed(capture.elapsedSeconds)}</span>
-        {capture.state === "recording" && <span className="muted">Recording</span>}
+        {capture.state === "recording" && (
+          <span className="muted studio-overlay__recording-label">Recording</span>
+        )}
         {capture.state === "uploading" && <span className="muted">Saving take…</span>}
         {capture.takes.length > 0 && (
           <span className="muted">
