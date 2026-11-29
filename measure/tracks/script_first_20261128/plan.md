@@ -131,11 +131,12 @@ _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
 ## Phase S4: A draft cut appears after Stop
 _Story ref: spec.md#story-s4-a-draft-cut-appears-after-stop_
 
-- [~] Task: Attempts, choice and pauses (pure)
+- [x] Task: Attempts, choice and pauses (pure) `4b7c6d3`
+    Evidence: claude haiku; `attempts.ts`, `choose.ts`, `pauses.ts`, `draft.ts` (midpoint and boundary rules, unmarked takes by word index, D5 choice and reasons, kept extents, D7 pause trims, attempt and pause ranges, two cut-step builders for `applyDraft`); `alignTake` reports word spans; a chosen attempt without a kept span becomes skipped; `@verbal/takes` depends on `@verbal/sequence` (lockfile synced offline); 201 tests in `packages/takes`, 730 with sequence and core; tsc and eslint exit 0.
     - [ ] Files: `packages/takes/src/attempts.ts`, `packages/takes/src/choose.ts`, `packages/takes/src/pauses.ts`, `packages/takes/src/draft.ts` (all new), their tests, `packages/takes/src/index.ts`.
     - [ ] D5 midpoint and boundary rules, unmarked alignment into disjoint attempts, kept extent, tie rule; D6; D7 explicit pause times; D8 ranges in source seconds, up to two operations, empty operations omitted, pause targets resolved after the attempt cut.
     - [ ] Tests: an attempt across a transcription window boundary; a retry on each side of a boundary.
-- [ ] Task: The draft job after Stop
+- [~] Task: The draft job after Stop
     - [ ] Files: `apps/web/server/draft-job.ts` (new), `apps/web/server/draft-job.test.ts` (new), the draft retry route (`apps/web/pages/api/takes.ts` or a new route named at dispatch) and its route test, `apps/web/lib/api-client.ts` and its test, the take list control and its test, `apps/web/server/take-api.ts`, `apps/web/server/take-transcript.ts`, `apps/web/server/transcribe-service.ts`, `apps/web/server/normalize-job.ts`, `apps/web/server/project-sources.ts`, their tests, `packages/core/src/project-db.ts`, `apps/web/hooks/use-studio.ts`, `apps/web/components/StudioHost.tsx`, `apps/web/pages/index.tsx`.
     - [ ] Each step commits its artifact and `takes.draft_step` together; resume verifies artifacts; deduplicated source gives `skipped`; explicit sequence ID for the draft store API, active source unchanged; failed draft returns the Studio to idle; crash tests between every pair of steps; source-change tests during normalization, transcription and commit; `auto` detection failure stops before alignment; deterministic op IDs; draft only at the initial revision; one transaction for both operations; job identities (project, take, source); open Edit only when the originating project and source are still active; one-sentence failure per step; local engines only.
     - [ ] Sol S2 Minor points: refuse duplicate opIds inside one draft request; keep the source association on `skipped`; remove the redundant opId replay branch in `applyDraft`.
@@ -152,7 +153,7 @@ _Story ref: spec.md#story-s5-review-cards-for-judgment-calls_
     - [ ] Restore targets are the alternative's kept extent without its pause ranges; cut targets are the beat's kept material; both against one input state; one validation before any change; one normalization; the card identity in the payload; the Keep row deleted in the same transaction. Tests: neighbouring clips, partial removed ranges, invalid targets, exact restoration by Undo and Redo.
 - [ ] Task: Cards derived from the take and the sequence
     - [ ] Files: `packages/takes/src/cards.ts` (new), `packages/takes/src/cards.test.ts` (new), `packages/takes/src/index.ts`, the card route and decision rows in `apps/web/server/sequence-api.ts` and its test, `packages/core/src/project-db.ts` and its test.
-    - [ ] Test Keep → manual edit → Swap → Undo → Redo. Stable identity; all reasons; Keep rows with the ranges fingerprint; Swap and Cut through the effective history; Undo reopens; a manual edit invalidates Keep; skipped beat offers Keep only; derived from the draft transcript version.
+    - [ ] Test Keep → manual edit → Swap → Undo → Redo. Stable identity; all reasons; Keep rows with the ranges fingerprint; Swap and Cut through the effective history; Undo reopens; a manual edit invalidates Keep; a skipped beat without recorded material offers Keep only, and a skipped beat with speech (no kept span after clamping) offers Swap or Cut; derived from the draft transcript version.
 - [ ] Task: The card list in the Edit view
     - [ ] Files: `apps/web/components/ReviewCards.tsx` (new), its test, the Edit view and its test (named by `grep` at dispatch), `apps/web/lib/api-client.ts`.
     - [ ] Keep, Swap, Cut by button and by `K`, `S`, `X` only while focus is in the card list; play each attempt; the empty state.
