@@ -31,6 +31,27 @@ export function pixelsForOffset(
   return last.top + last.height;
 }
 
+/**
+ * The reduced-motion position: whole line steps inside a beat, measured from
+ * the beat's own top, so a jump still lands exactly on the beat start.
+ */
+export function steppedPixelsForOffset(
+  offsetWords: number,
+  beatsLayout: readonly BeatLayout[],
+  fallback: number,
+  lineHeight: number,
+): number {
+  if (beatsLayout.length === 0 || beatsLayout.every((beat) => beat.height <= 0)) {
+    return fallback;
+  }
+  const target = pixelsForOffset(offsetWords, beatsLayout, fallback);
+  const beat = [...beatsLayout].reverse().find((candidate) => candidate.top <= target) ?? beatsLayout[0]!;
+  if (!Number.isFinite(lineHeight) || lineHeight <= 0) {
+    return target;
+  }
+  return beat.top + Math.floor((target - beat.top) / lineHeight) * lineHeight;
+}
+
 export function wordsPerSecond(wpm: number): number {
   if (!Number.isFinite(wpm) || wpm <= 0) {
     return 0;

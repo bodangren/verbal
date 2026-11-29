@@ -8,6 +8,7 @@ import {
   lineForWord,
   offsetPixels,
   pixelsForOffset,
+  steppedPixelsForOffset,
   WPM_STEP,
   WORDS_PER_LINE,
 } from "./prompter-clock";
@@ -94,13 +95,16 @@ export function Teleprompter({
   const fallback = reducedMotion
     ? lineForWord(offsetWords, WORDS_PER_LINE) * size * LINE_HEIGHT_EM
     : offsetPixels(offsetWords, size);
-  const target = pixelsForOffset(
-    offsetWords,
-    beats.map((beat, index) => ({ wordCount: beat.wordCount, ...(layout[index] ?? { top: 0, height: 0 }) })),
-    fallback,
-  );
-  const rawShift = Math.max(0, target - guideTop);
-  const shift = reducedMotion ? Math.round(rawShift / (size * LINE_HEIGHT_EM)) * size * LINE_HEIGHT_EM : rawShift;
+  const beatsLayout = beats.map((beat, index) => ({
+    wordCount: beat.wordCount,
+    ...(layout[index] ?? { top: 0, height: 0 }),
+  }));
+  // Reduced motion moves in whole lines, measured from the beat's top, so a
+  // beat jump lands on the guide in both modes.
+  const target = reducedMotion
+    ? steppedPixelsForOffset(offsetWords, beatsLayout, fallback, size * LINE_HEIGHT_EM)
+    : pixelsForOffset(offsetWords, beatsLayout, fallback);
+  const shift = Math.max(0, target - guideTop);
 
   function handleKey(event: KeyboardEvent<HTMLElement>) {
     const tag = (event.target as HTMLElement).tagName;

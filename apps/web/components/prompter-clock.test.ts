@@ -5,6 +5,7 @@ import {
   clampWpm,
   lineForWord,
   pixelsForOffset,
+  steppedPixelsForOffset,
   wordsPerSecond,
 } from "./prompter-clock";
 
@@ -19,6 +20,18 @@ describe("prompter clock", () => {
     expect(pixelsForOffset(7, layout, 40)).toBe(160);
     expect(pixelsForOffset(5, [{ wordCount: 5, top: 0, height: 0 }], 40)).toBe(40);
   });
+  it("steps by whole lines inside a beat but lands exactly on a beat start", () => {
+    const layout = [
+      { wordCount: 5, top: 0, height: 80 },
+      { wordCount: 4, top: 100, height: 120 },
+    ];
+
+    expect(steppedPixelsForOffset(5, layout, 40, 56)).toBe(100);
+    expect(steppedPixelsForOffset(7, layout, 40, 56)).toBe(156);
+    expect(steppedPixelsForOffset(2, layout, 40, 56)).toBe(0);
+    expect(steppedPixelsForOffset(5, [{ wordCount: 5, top: 0, height: 0 }], 40, 56)).toBe(40);
+  });
+
   it("converts words per minute", () => {
     expect(wordsPerSecond(150)).toBeCloseTo(2.5);
     expect(wordsPerSecond(0)).toBe(0);

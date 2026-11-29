@@ -63,6 +63,12 @@ describe("Teleprompter", () => {
     expect(screen.getByTestId("prompter-beats").getAttribute("style")).toContain(
       "translateY(-37.3px)",
     );
+    cleanup();
+    // Reduced motion steps by lines, but a beat jump still lands on the guide.
+    setup({ beats, offsetWords: beats[0]!.wordCount, reducedMotion: true });
+    expect(screen.getByTestId("prompter-beats").getAttribute("style")).toContain(
+      "translateY(-37.3px)",
+    );
     if (original) Object.defineProperty(HTMLElement.prototype, "offsetHeight", original);
     if (originalTop) Object.defineProperty(HTMLElement.prototype, "offsetTop", originalTop);
   });
