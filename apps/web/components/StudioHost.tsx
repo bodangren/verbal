@@ -40,7 +40,7 @@ export function StudioHost({ deps }: { deps: StudioDeps }) {
       onRenderCut={studio.onRenderCut}
       error={deps.paneError?.copy ?? null}
       onDismissError={deps.onDismissError}
-      takeUrl={`/api/media/file?root=${encodeURIComponent(deps.root)}`}
+      takeUrl={deps.hasMedia ? `/api/media/file?root=${encodeURIComponent(deps.root)}` : undefined}
       onReview={studio.onReview}
       onReread={studio.onReread}
       onStatusChange={studio.onStatusChange}

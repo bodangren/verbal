@@ -10,6 +10,7 @@ import {
 } from "@verbal/core";
 import {
   ProjectDb,
+  type DraftErrorCode,
   type ProjectLanguage,
   type TakeMarkerRow,
   type TakeRow,
@@ -30,7 +31,9 @@ import {
   type TakeWord,
 } from "@verbal/takes";
 import { AiError } from "@verbal/ai";
-import type { NormalizeJobInput, NormalizeJobOutcome } from "./normalize-job";
+import { runNormalizeJob, type NormalizeJobInput, type NormalizeJobOutcome } from "./normalize-job";
+import { spawnCapture } from "./capture-spawn";
+import { createLocalTranscriber } from "./transcribe-service";
 import { withProjectLock } from "./project-lock";
 import {
   registerProjectMedia,
@@ -54,7 +57,14 @@ export type DraftJobResult =
   | { status: "drafted"; sourceId: string; firstRevision: number; lastRevision: number }
   | { status: "skipped"; sourceId: string; message: string }
   | { status: "superseded" }
-  | { status: "failed"; step: DraftPipelineStep | null; message: string; retryable: boolean };
+  | {
+      status: "failed";
+      step: DraftPipelineStep | null;
+      message: string;
+      /** The machine reason, persisted as `takes.draft_error_code`. */
+      reason: DraftErrorCode;
+      retryable: boolean;
+    };
 
 export type DraftJobDeps = {
   registry: JobRegistry;
@@ -105,12 +115,17 @@ const STEP_PROGRESS: Record<DraftPipelineStep, { fraction: number; message: stri
   transcribed: { fraction: 0.8, message: "planning the draft" },
 };
 
+/** Markers and detection failures need a hand edit or a language change. */
+function isRetryableReason(reason: DraftErrorCode): boolean {
+  return reason !== "markers" && reason !== "detection";
+}
+
 function failure(
   step: DraftPipelineStep | null,
   message: string,
-  retryable: boolean,
+  reason: DraftErrorCode,
 ): DraftJobResult {
-  return { status: "failed", step, message, retryable };
+  return { status: "failed", step, message, reason, retryable: isRetryableReason(reason) };
 }
 
 function messageOf(error: unknown): string {
@@ -176,15 +191,15 @@ function failTake(
   takeId: string,
   step: DraftPipelineStep | null,
   message: string,
-  retryable: boolean,
+  reason: DraftErrorCode,
 ): DraftJobResult {
   const db = openDb(root);
   try {
-    db.recordDraftError(takeId, message);
+    db.recordDraftError(takeId, message, reason);
   } finally {
     db.close();
   }
-  return failure(step, message, retryable);
+  return failure(step, message, reason);
 }
 
 type ScriptRead = { ok: true; beats: Beat[] } | { ok: false; reason: string };
@@ -249,7 +264,7 @@ export async function runDraftJob(
     await deps.registry.start(input.jobId);
     result = await runPipeline(deps, input);
   } catch (error) {
-    result = failure(null, `The draft stopped: ${messageOf(error)}`, true);
+    result = failure(null, `The draft stopped: ${messageOf(error)}`, "unknown");
   }
 
   try {
@@ -271,7 +286,7 @@ async function runPipeline(deps: DraftJobDeps, input: DraftJobInput): Promise<Dr
 
   const initial = readTake(openDb, root, takeId);
   if (initial === null) {
-    return failure(null, "The take does not exist.", false);
+    return failure(null, "The take does not exist.", "unknown");
   }
   if (initial.uploadPath !== uploadPath) {
     return { status: "superseded" };
@@ -296,17 +311,17 @@ async function runPipeline(deps: DraftJobDeps, input: DraftJobInput): Promise<Dr
     initial.draftError !== null &&
     !initial.draftError.startsWith(NORMALIZE_FAILED_MESSAGE)
   ) {
-    return failure("uploaded", initial.draftError, false);
+    return failure("uploaded", initial.draftError, "markers");
   }
 
   const script = readScript(initial);
   if (!script.ok) {
-    return failTake(openDb, root, takeId, "uploaded", script.reason, false);
+    return failTake(openDb, root, takeId, "uploaded", script.reason, "apply");
   }
   const markers = readMarkers(openDb, root, takeId);
   const markerCheck = validateMarkers(markers, script.beats, initial.recordedSeconds);
   if (!markerCheck.ok) {
-    return failTake(openDb, root, takeId, "uploaded", MARKERS_INVALID_MESSAGE, false);
+    return failTake(openDb, root, takeId, "uploaded", MARKERS_INVALID_MESSAGE, "markers");
   }
 
   let step = initial.draftStep as DraftPipelineStep;
@@ -428,7 +443,7 @@ async function normalizeStep(
     });
   } catch {
     await nodeFs.unlink(outputPath).catch(() => undefined);
-    return failTake(openDb, root, takeId, "uploaded", NORMALIZE_FAILED_MESSAGE, true);
+    return failTake(openDb, root, takeId, "uploaded", NORMALIZE_FAILED_MESSAGE, "normalize");
   }
 
   if (outcome === undefined || outcome.status === "superseded") {
@@ -491,7 +506,7 @@ async function registerStep(
     }
     return outcome;
   } catch {
-    return failTake(openDb, root, takeId, "normalized", REGISTER_FAILED_MESSAGE, true);
+    return failTake(openDb, root, takeId, "normalized", REGISTER_FAILED_MESSAGE, "register");
   }
 }
 
@@ -516,7 +531,7 @@ async function transcribeStep(
     return { status: "superseded" };
   }
   if (source === null) {
-    return failTake(openDb, root, takeId, "normalized", REGISTER_FAILED_MESSAGE, true);
+    return failTake(openDb, root, takeId, "normalized", REGISTER_FAILED_MESSAGE, "register");
   }
 
   const language = takeLanguageOf(take, projectLanguage);
@@ -526,15 +541,20 @@ async function transcribeStep(
   try {
     transcript = await deps.transcribe({ mediaPath, language });
   } catch (error) {
-    const message =
-      error instanceof AiError && error.code === "not-configured"
-        ? NO_LOCAL_ENGINE_MESSAGE
-        : TRANSCRIBE_FAILED_MESSAGE;
-    return failTake(openDb, root, takeId, "registered", message, true);
+    const engineFailure = error instanceof AiError && error.code === "not-configured";
+    const message = engineFailure ? NO_LOCAL_ENGINE_MESSAGE : TRANSCRIBE_FAILED_MESSAGE;
+    return failTake(
+      openDb,
+      root,
+      takeId,
+      "registered",
+      message,
+      engineFailure ? "engine" : "transcribe",
+    );
   }
 
   if (transcript.words.length === 0) {
-    return failTake(openDb, root, takeId, "registered", NO_SPEECH_MESSAGE, true);
+    return failTake(openDb, root, takeId, "registered", NO_SPEECH_MESSAGE, "transcribe");
   }
 
   const words = createTranscript(transcript.words).words;
@@ -567,7 +587,7 @@ async function transcribeStep(
   }
   await deps.onStepCommitted?.("transcribed");
   if (language === "auto" && transcript.language !== "th" && transcript.language !== "en") {
-    return failTake(openDb, root, takeId, "transcribed", DETECTION_FAILED_MESSAGE, false);
+    return failTake(openDb, root, takeId, "transcribed", DETECTION_FAILED_MESSAGE, "detection");
   }
   return "transcribed";
 }
@@ -587,25 +607,25 @@ async function applyStep(
         return { status: "superseded" };
       }
       if (take.sourceId === null || take.draftTranscriptVersion === null) {
-        return failure("transcribed", TRANSCRIBE_FAILED_MESSAGE, true);
+        return failure("transcribed", TRANSCRIBE_FAILED_MESSAGE, "transcribe");
       }
       const source = db.source(take.sourceId);
       const transcript = db.transcriptVersion(take.sourceId, take.draftTranscriptVersion);
       if (source === null || transcript === null) {
-        return failure("transcribed", TRANSCRIBE_FAILED_MESSAGE, true);
+        return failure("transcribed", TRANSCRIBE_FAILED_MESSAGE, "transcribe");
       }
 
       const alignLanguage =
         take.language !== "auto" ? take.language : transcript.language;
       if (alignLanguage !== "th" && alignLanguage !== "en") {
-        db.recordDraftError(takeId, DETECTION_FAILED_MESSAGE);
-        return failure("transcribed", DETECTION_FAILED_MESSAGE, false);
+        db.recordDraftError(takeId, DETECTION_FAILED_MESSAGE, "detection");
+        return failure("transcribed", DETECTION_FAILED_MESSAGE, "detection");
       }
 
       const script = readScript(take);
       if (!script.ok) {
-        db.recordDraftError(takeId, script.reason);
-        return failure("transcribed", script.reason, false);
+        db.recordDraftError(takeId, script.reason, "apply");
+        return failure("transcribed", script.reason, "apply");
       }
 
       const words: TakeWord[] = transcript.words.map((word) => ({
@@ -628,8 +648,8 @@ async function applyStep(
         const mapped = mapMarkerTimes(markers, take.recordedSeconds, source.durationSeconds);
         const check = attemptIntervals(mapped, source.durationSeconds);
         if (!check.ok) {
-          db.recordDraftError(takeId, MARKERS_INVALID_MESSAGE);
-          return failure("transcribed", MARKERS_INVALID_MESSAGE, false);
+          db.recordDraftError(takeId, MARKERS_INVALID_MESSAGE, "markers");
+          return failure("transcribed", MARKERS_INVALID_MESSAGE, "markers");
         }
         const intervals: MarkedInterval[] = check.intervals.map((interval, index) => ({
           beatId: mapped[index]!.beatId,
@@ -645,14 +665,14 @@ async function applyStep(
         plan = planDraft(attempts);
       } catch (error) {
         const message = messageOf(error);
-        db.recordDraftError(takeId, message);
-        return failure("transcribed", message, false);
+        db.recordDraftError(takeId, message, "apply");
+        return failure("transcribed", message, "apply");
       }
 
       const sequenceId = db.sequenceIdForSource(source.id);
       if (sequenceId === null) {
-        db.recordDraftError(takeId, REGISTER_FAILED_MESSAGE);
-        return failure("registered", REGISTER_FAILED_MESSAGE, true);
+        db.recordDraftError(takeId, REGISTER_FAILED_MESSAGE, "register");
+        return failure("registered", REGISTER_FAILED_MESSAGE, "register");
       }
 
       const applied = db.applyDraft({
@@ -667,12 +687,12 @@ async function applyStep(
       });
       if (applied.status === 409) {
         const message = "The source has edits, so the draft was not applied.";
-        db.recordDraftError(takeId, message);
-        return failure("transcribed", message, true);
+        db.recordDraftError(takeId, message, "apply");
+        return failure("transcribed", message, "apply");
       }
       if (applied.status !== 200) {
-        db.recordDraftError(takeId, applied.message);
-        return failure("transcribed", applied.message, true);
+        db.recordDraftError(takeId, applied.message, "apply");
+        return failure("transcribed", applied.message, "apply");
       }
 
       await deps.onStepCommitted?.("drafted");
@@ -714,4 +734,41 @@ export async function retryDraft(
     recordedSeconds: take.recordedSeconds,
   });
   return job;
+}
+
+/**
+ * Builds the production draft-job deps once for every take route (spec S4).
+ *
+ * Both the upload route and the retry route use this factory, so the wiring
+ * cannot drift between them. Tests override the pieces they fake.
+ */
+export function createDraftJobDeps(options: {
+  registry: JobRegistry;
+  env?: Readonly<Record<string, string | undefined>>;
+  runNormalize?: DraftJobDeps["runNormalize"];
+  register?: DraftJobDeps["register"];
+  transcribe?: DraftJobDeps["transcribe"];
+  probe?: MediaProbe;
+  fs?: FileSystem;
+  now?: () => Date;
+  openDb?: (root: string) => ProjectDb;
+}): DraftJobDeps {
+  const env = options.env ?? process.env;
+  const { registry } = options;
+  return {
+    registry,
+    runNormalize:
+      options.runNormalize ??
+      ((input) =>
+        runNormalizeJob(
+          { registry, spawn: spawnCapture, unlink: (target) => nodeFs.unlink(target) },
+          input,
+        )),
+    register: options.register ?? registerProjectMedia,
+    transcribe: options.transcribe ?? createLocalTranscriber(env),
+    probe: options.probe,
+    fs: options.fs,
+    now: options.now,
+    openDb: options.openDb,
+  };
 }

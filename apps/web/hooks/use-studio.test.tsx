@@ -15,6 +15,9 @@ const api = vi.hoisted(() => ({
   runTakeReview: vi.fn(),
   buildCut: vi.fn(),
   renderCut: vi.fn(),
+  getSequence: vi.fn(),
+  retryTakeDraft: vi.fn(),
+  openTakeDraft: vi.fn(),
 }));
 
 vi.mock("../lib/api-client", () => api);
@@ -53,6 +56,7 @@ function makeDeps(overrides: Partial<StudioDeps> = {}): StudioDeps {
     root: "/p",
     script: "Hello world.",
     projectName: "Demo",
+    hasMedia: false,
     language: "auto",
     onLanguageSave: vi.fn(async () => undefined),
     words: 2,
@@ -63,6 +67,7 @@ function makeDeps(overrides: Partial<StudioDeps> = {}): StudioDeps {
     paneError: null,
     resetPrompterRef: { current: () => undefined },
     onClose: vi.fn(),
+    onOpenEdit: vi.fn(),
     onScriptChange: vi.fn(),
     onUseTranscript: vi.fn(),
     onDismissError: vi.fn(),
@@ -83,6 +88,9 @@ beforeEach(() => {
     fn.mockReset();
   }
   api.listTakes.mockResolvedValue({ takes: [] });
+  api.getSequence.mockResolvedValue({ sourceId: "src_old" });
+  api.openTakeDraft.mockResolvedValue({ sourceId: "src_draft" });
+  api.retryTakeDraft.mockResolvedValue({ id: "job-2" });
 });
 
 afterEach(() => {
@@ -140,6 +148,62 @@ describe("useStudio", () => {
 
     await waitFor(() => expect(api.listTakes).toHaveBeenCalledWith("/p"));
     await waitFor(() => expect(result.current.capture.takes).toEqual([takeFixture]));
+  });
+
+  it("restores stored draft states after a reload", async () => {
+    const base = {
+      fileName: "take.mp4",
+      createdAt: "2026-11-27T00:00:00.000Z",
+      durationSeconds: 3,
+    };
+    api.listTakes.mockResolvedValue({
+      takes: [
+        {
+          ...base,
+          id: "take-marks",
+          fileName: "take-marks.mp4",
+          draft: {
+            step: "transcribed",
+            error: "The stored markers are not valid, so edit the take by hand.",
+            code: "markers",
+            sourceId: "src_1",
+          },
+        },
+        {
+          ...base,
+          id: "take-apply",
+          fileName: "take-apply.mp4",
+          draft: {
+            step: "transcribed",
+            error: "The source has edits, so the draft was not applied.",
+            code: "apply",
+            sourceId: "src_2",
+          },
+        },
+        {
+          ...base,
+          id: "take-done",
+          fileName: "take-done.mp4",
+          draft: { step: "drafted", error: null, code: null, sourceId: "src_3" },
+        },
+      ],
+    });
+
+    const { result } = renderHook(() => useStudio(makeDeps()));
+
+    await waitFor(() => expect(result.current.capture.takes).toHaveLength(3));
+    const statuses = Object.fromEntries(
+      result.current.capture.takes.map((take) => [take.id, take.draft]),
+    );
+    expect(statuses["take-marks"]).toMatchObject({
+      state: "failed",
+      retryable: false,
+      detection: false,
+      message: "The stored markers are not valid, so edit the take by hand.",
+      step: "transcribed",
+    });
+    expect(statuses["take-apply"]).toMatchObject({ state: "failed", retryable: true });
+    expect(statuses["take-done"]).toMatchObject({ state: "drafted", ready: true });
   });
 
   it("does not list takes while no project is open", async () => {
@@ -605,5 +669,92 @@ describe("useStudio", () => {
       result.current.onRenderCut();
     });
     await waitFor(() => expect(result.current.rendering).toBe(false));
+  });
+
+  async function stopWithDraft(
+    result: { current: StudioController },
+    draftResult: unknown,
+  ): Promise<string> {
+    vi.stubGlobal("FileReader", class {
+      result = "data:video/webm;base64,dGFrZQ==";
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(): void { this.onload?.(); }
+    });
+    api.uploadTake.mockImplementation(async () => ({
+      ...doneJob("job-1"),
+      result: draftResult,
+    }));
+    api.listTakes.mockImplementation(async () => ({
+      takes: [{ ...takeFixture, id: (api.uploadTake.mock.calls[0]?.[0] as { takeId: string }).takeId }],
+    }));
+    api.getProject.mockResolvedValue(projectFixture);
+
+    await beginRecording(result);
+    vi.useRealTimers();
+    await act(async () => {
+      result.current.capture.onStop();
+    });
+    return (api.uploadTake.mock.calls[0]?.[0] as { takeId: string }).takeId;
+  }
+
+  it("opens Edit after Stop when the draft is ready and the source is unchanged", async () => {
+    const draft = {
+      status: "drafted",
+      sourceId: "src_draft",
+      firstRevision: 1,
+      lastRevision: 2,
+    };
+    const deps = makeDeps({
+      pollJob: vi.fn(async () => ({ ...doneJob("job-1"), result: draft })),
+    });
+    const { result } = renderHook(() => useStudio(deps));
+
+    const takeId = await stopWithDraft(result, draft);
+
+    await waitFor(() => expect(deps.onOpenEdit).toHaveBeenCalledWith(takeId));
+    expect(result.current.capture.state).toBe("idle");
+    expect(api.openTakeDraft).toHaveBeenCalledWith("/p", takeId);
+  });
+
+  it("returns to idle and offers Retry after a failed draft", async () => {
+    const failed = {
+      status: "failed",
+      step: "registered",
+      message: "Source registration failed, so retry the take.",
+      reason: "register",
+      retryable: true,
+    };
+    const drafted = {
+      status: "drafted",
+      sourceId: "src_draft",
+      firstRevision: 1,
+      lastRevision: 2,
+    };
+    const deps = makeDeps({
+      pollJob: vi.fn()
+        .mockResolvedValueOnce({ ...doneJob("job-1"), result: failed })
+        .mockResolvedValueOnce({ ...doneJob("job-2"), result: drafted }),
+    });
+    const { result } = renderHook(() => useStudio(deps));
+
+    const takeId = await stopWithDraft(result, failed);
+
+    await waitFor(() => expect(result.current.capture.state).toBe("idle"));
+    await waitFor(() =>
+      expect(result.current.capture.takes[0]?.draft).toMatchObject({
+        state: "failed",
+        step: "registered",
+        retryable: true,
+      }),
+    );
+
+    api.retryTakeDraft.mockResolvedValue({ id: "job-2" });
+    await act(async () => {
+      result.current.capture.onRetryDraft?.(takeId);
+    });
+
+    expect(api.retryTakeDraft).toHaveBeenCalledWith("/p", takeId);
+    await waitFor(() => expect(deps.onOpenEdit).toHaveBeenCalledWith(takeId));
   });
 });

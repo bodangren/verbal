@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -18,6 +18,9 @@ function capture(overrides: Partial<StudioCapture> = {}): StudioCapture {
     elapsedSeconds: 0,
     markers: [],
     markerAnnouncement: "",
+    draftAnnouncement: "",
+    onRetryDraft: vi.fn(),
+    onOpenDraft: vi.fn(),
     onNextBeat: vi.fn(),
     onRetryBeat: vi.fn(),
     cameraAvailable: true,
@@ -268,5 +271,123 @@ describe("StudioOverlay", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Review" }));
     expect(props.onReview).toHaveBeenCalledWith("take-1");
+  });
+
+  const take = {
+    id: "take-1",
+    fileName: "take-1.mp4",
+    createdAt: "2026-11-23T10:00:00.000Z",
+    durationSeconds: 65,
+  };
+
+  it("offers Open in Edit for a ready draft and announces Draft ready", () => {
+    const props = setup({
+      capture: capture({
+        takes: [{
+          ...take,
+          draft: {
+            state: "drafted",
+            sourceId: "src_draft",
+            message: null,
+            step: null,
+            lastRevision: 2,
+            retryable: false,
+            detection: false,
+            ready: true,
+          },
+        }],
+        draftAnnouncement: "Draft ready.",
+      }),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    expect(screen.getByText("Draft ready")).toBeTruthy();
+    expect(screen.getAllByRole("status").map((element) => element.textContent)).toContain(
+      "Draft ready.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open take-1.mp4 in Edit" }));
+    expect(props.capture.onOpenDraft).toHaveBeenCalledWith("take-1");
+  });
+
+  it("shows the failed step, sentence and Retry action", () => {
+    const props = setup({
+      capture: capture({
+        takes: [{
+          ...take,
+          draft: {
+            state: "failed",
+            sourceId: null,
+            message: "Source registration failed, so retry the take.",
+            step: "registered",
+            lastRevision: null,
+            retryable: true,
+            detection: false,
+            ready: false,
+          },
+        }],
+        draftAnnouncement: "Draft failed at registered. Source registration failed, so retry the take.",
+      }),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    expect(screen.getAllByText(/at registered/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Source registration failed/).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Retry draft for take-1.mp4" }));
+    expect(props.capture.onRetryDraft).toHaveBeenCalledWith("take-1");
+    expect(screen.queryByRole("button", { name: /Edit manually/ })).toBeNull();
+  });
+
+  it("offers Edit manually and the language control when a retry cannot fix the failure", () => {
+    const props = setup({
+      capture: capture({
+        takes: [{
+          ...take,
+          draft: {
+            state: "failed",
+            sourceId: "src_draft",
+            message: "Speech detection did not return Thai or English, so set the project language or edit the take by hand.",
+            step: "transcribed",
+            lastRevision: null,
+            retryable: false,
+            detection: true,
+            ready: false,
+          },
+        }],
+      }),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    expect(screen.queryByRole("button", { name: /Retry draft/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit take-1.mp4 manually" }));
+    expect(props.capture.onOpenDraft).toHaveBeenCalledWith("take-1");
+    expect(
+      within(screen.getByRole("list", { name: "Takes" })).getByRole("radiogroup", {
+        name: "Spoken language",
+      }),
+    ).toBeTruthy();
+  });
+
+  it("shows the message for a reused source without an action", () => {
+    setup({
+      capture: capture({
+        takes: [{
+          ...take,
+          draft: {
+            state: "skipped",
+            sourceId: "src_old",
+            message: "The source is already used by another take, so no draft was made.",
+            step: null,
+            lastRevision: null,
+            retryable: false,
+            detection: false,
+            ready: false,
+          },
+        }],
+      }),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    expect(screen.getByText(/already used by another take/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Open take-1.mp4 in Edit/ })).toBeNull();
   });
 });

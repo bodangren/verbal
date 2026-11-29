@@ -83,6 +83,30 @@ describe("POST and PUT endpoints", () => {
     expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p/new", name: "New" });
   });
 
+  it("retries a draft and opens a take source", async () => {
+    fetchMock.mockResolvedValue(reply({ id: "job-2" }, 202));
+
+    const job = await api.retryTakeDraft("/p/x", "take-1");
+
+    expect(lastCall()).toMatchObject({ url: "/api/takes/retry", method: "POST" });
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      root: "/p/x",
+      takeId: "take-1",
+      action: "retry",
+    });
+    expect(job.id).toBe("job-2");
+
+    fetchMock.mockResolvedValue(reply({ sourceId: "src_1" }));
+    const opened = await api.openTakeDraft("/p/x", "take-1");
+
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      root: "/p/x",
+      takeId: "take-1",
+      action: "open",
+    });
+    expect(opened.sourceId).toBe("src_1");
+  });
+
   it("sets the project language with PATCH", async () => {
     fetchMock.mockResolvedValue(reply({ language: "th" }));
 

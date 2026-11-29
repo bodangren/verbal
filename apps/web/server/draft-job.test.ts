@@ -18,6 +18,7 @@ import {
   DETECTION_FAILED_MESSAGE,
   MARKERS_INVALID_MESSAGE,
   NO_LOCAL_ENGINE_MESSAGE,
+  createDraftJobDeps,
   runDraftJob,
   retryDraft,
   type DraftJobDeps,
@@ -410,6 +411,7 @@ describe("runDraftJob", () => {
       status: "failed",
       step: "registered",
       message: NO_LOCAL_ENGINE_MESSAGE,
+      reason: "engine",
       retryable: true,
     });
     const take = takeRow(project, "take-1");
@@ -436,6 +438,7 @@ describe("runDraftJob", () => {
       status: "failed",
       step: "transcribed",
       message: DETECTION_FAILED_MESSAGE,
+      reason: "detection",
       retryable: false,
     });
     const take = takeRow(project, "take-1");
@@ -501,6 +504,7 @@ describe("runDraftJob", () => {
       status: "failed",
       step: "transcribed",
       message: "The source has edits, so the draft was not applied.",
+      reason: "apply",
       retryable: true,
     });
     expect(takeRow(project, "take-1")).toMatchObject({
@@ -540,6 +544,7 @@ describe("runDraftJob", () => {
       status: "failed",
       step: "uploaded",
       message: MARKERS_INVALID_MESSAGE,
+      reason: "markers",
       retryable: false,
     });
     expect(existsSync(path.join(project.root, uploadPath))).toBe(true);
@@ -674,6 +679,19 @@ describe("runDraftJob", () => {
     expect(projectActiveSource(project)).not.toBe(chosen);
     expect(projectActiveSource(project)).not.toBe(result.sourceId);
     expect(itemsAt(project, result.sourceId, 2)).toEqual(UPLOADED_ITEMS);
+  });
+});
+
+describe("createDraftJobDeps", () => {
+  it("builds one production deps object for both take routes", async () => {
+    const registry = await JobRegistry.open(createMemoryJobStore(), NOW);
+    const deps = createDraftJobDeps({ registry, env: {} });
+
+    expect(deps.registry).toBe(registry);
+    expect(typeof deps.runNormalize).toBe("function");
+    expect(typeof deps.register).toBe("function");
+    expect(typeof deps.transcribe).toBe("function");
+    expect(deps.runNormalize).not.toBe(undefined);
   });
 });
 

@@ -4,6 +4,7 @@ import { TakeReview, type TakeReviewLlm } from "./TakeReview";
 import { PaneAlert } from "./PaneAlert";
 import { Teleprompter } from "./Teleprompter";
 import { SpokenLanguageControl } from "./SpokenLanguageControl";
+import type { DraftTakeStatus } from "../hooks/use-draft";
 import type { ProjectLanguage } from "@verbal/core/project-db";
 
 export type StudioTake = {
@@ -12,6 +13,9 @@ export type StudioTake = {
   createdAt: string;
   durationSeconds: number;
 };
+
+/** A take as the Studio renders it: the manifest entry plus its draft status. */
+export type StudioTakeView = StudioTake & { draft?: DraftTakeStatus };
 
 export type StudioDevice = {
   deviceId: string;
@@ -26,7 +30,10 @@ export type StudioCapture = {
   elapsedSeconds: number;
   markers: readonly { kind: "start" | "next" | "retry"; beatId: string; attempt: number; recordedSeconds: number }[];
   markerAnnouncement: string;
+  draftAnnouncement?: string;
   onNextBeat: () => void;
+  onRetryDraft?: (takeId: string) => void;
+  onOpenDraft?: (takeId: string) => void;
   onRetryBeat: () => void;
   cameraAvailable: boolean;
   previewing: boolean;
@@ -34,7 +41,7 @@ export type StudioCapture = {
   microphones: readonly StudioDevice[];
   cameraId: string | null;
   microphoneId: string | null;
-  takes: readonly StudioTake[];
+  takes: readonly StudioTakeView[];
   onStart: () => void;
   onStop: () => void;
   onStartPreview: () => void;
@@ -293,7 +300,9 @@ export function StudioOverlay({
             }}>Retry beat <kbd aria-hidden="true">R</kbd></button>
           </>
         )}
-        <span className="sr-only" role="status" aria-live="polite">{capture.markerAnnouncement}</span>
+        <span className="sr-only" role="status" aria-live="polite">
+          {capture.draftAnnouncement || capture.markerAnnouncement}
+        </span>
         <span className="muted">{formatElapsed(capture.elapsedSeconds)}</span>
         {capture.state === "recording" && (
           <span className="muted studio-overlay__recording-label">Recording</span>
@@ -378,9 +387,61 @@ export function StudioOverlay({
             ) : (
               <ul className="studio-overlay__takes" aria-label="Takes">
                 {capture.takes.map((take) => (
-                  <li key={take.id}>
+                  <li key={take.id} className="studio-overlay__take">
                     <span>{take.fileName}</span>
                     <span className="muted">{formatElapsed(take.durationSeconds)}</span>
+                    {take.draft?.state === "drafted" && (
+                      <>
+                        <span className="muted">Draft ready</span>
+                        {take.draft.ready && (
+                          <button
+                            type="button"
+                            className="button button--ghost"
+                            aria-label={`Open ${take.fileName} in Edit`}
+                            onClick={() => capture.onOpenDraft?.(take.id)}
+                          >
+                            Open in Edit
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {take.draft?.state === "skipped" && take.draft.message !== null && (
+                      <span className="muted">{take.draft.message}</span>
+                    )}
+                    {take.draft?.state === "failed" && (
+                      <>
+                        <span className="muted">
+                          Draft failed{take.draft.step === null ? "" : ` at ${take.draft.step}`}: {take.draft.message ?? ""}
+                        </span>
+                        {take.draft.retryable ? (
+                          <button
+                            type="button"
+                            className="button button--ghost"
+                            aria-label={`Retry draft for ${take.fileName}`}
+                            onClick={() => capture.onRetryDraft?.(take.id)}
+                          >
+                            Retry draft
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="button button--ghost"
+                            aria-label={`Edit ${take.fileName} manually`}
+                            onClick={() => capture.onOpenDraft?.(take.id)}
+                          >
+                            Edit manually
+                          </button>
+                        )}
+                        {take.draft.detection && (
+                          <SpokenLanguageControl
+                            value={language}
+                            loadError={languageError}
+                            onSave={onLanguageSave}
+                            description="Set the project language, then retry the take."
+                          />
+                        )}
+                      </>
+                    )}
                     <button
                       type="button"
                       className="button button--ghost"

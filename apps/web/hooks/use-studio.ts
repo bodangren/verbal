@@ -7,11 +7,13 @@ import type { ReviewProposalView, TakeReviewLlm } from "../components/TakeReview
 import type {
   StudioCapture,
   StudioDevice,
-  StudioTake,
   StudioTakeState,
+  StudioTakeView,
 } from "../components/StudioOverlay";
 import type { WorkspaceMode } from "../components/TopBar";
 import type { ErrorCopy } from "../lib/error-copy";
+import type { TakeListEntry } from "../lib/api-client";
+import { useDraft } from "./use-draft";
 import { CaptureRecorder, type MediaRecorderLike } from "../lib/capture-recorder";
 import {
   DEFAULT_FONT,
@@ -48,6 +50,7 @@ export type StudioDeps = {
   root: string;
   script: string;
   projectName: string | null;
+  hasMedia: boolean;
   language: ProjectLanguage | null | undefined;
   languageError?: string | null;
   onLanguageSave: (language: ProjectLanguage) => Promise<void | boolean>;
@@ -60,6 +63,7 @@ export type StudioDeps = {
   /** Assigned by the hook so Home can reset the prompter on a script change. */
   resetPrompterRef: { current: () => void };
   onClose: () => void;
+  onOpenEdit: (takeId: string) => void | Promise<void>;
   onScriptChange: (text: string) => void;
   onUseTranscript: () => void;
   onDismissError: () => void;
@@ -138,12 +142,15 @@ export function useStudio(deps: StudioDeps): StudioController {
     mode,
     resetPrompterRef,
     onClose,
+    onOpenEdit,
     setMessage,
     setJob,
     setProject,
     pollJob,
     guard,
   } = deps;
+  const draft = useDraft({ root, pollJob, setJob, onOpenEdit });
+  const syncDraftStatuses = draft.syncStored;
   const scriptBeats = splitBeats(script);
 
   // Prompter.
@@ -167,7 +174,7 @@ export function useStudio(deps: StudioDeps): StudioController {
   const markerAttemptRef = useRef(1);
   const takeBeatsRef = useRef(scriptBeats);
   const clockBaseRef = useRef({ words: 0, at: 0 });
-  const [takes, setTakes] = useState<StudioTake[]>([]);
+  const [takes, setTakes] = useState<TakeListEntry[]>([]);
   const [cameras, setCameras] = useState<StudioDevice[]>([]);
   const [microphones, setMicrophones] = useState<StudioDevice[]>([]);
   const [cameraId, setCameraId] = useState<string | null>(null);
@@ -273,6 +280,7 @@ export function useStudio(deps: StudioDeps): StudioController {
         const result = await listTakes(root);
         if (!cancelled) {
           setTakes(result.takes);
+          syncDraftStatuses(result.takes);
         }
       } catch {
         if (!cancelled) {
@@ -283,7 +291,7 @@ export function useStudio(deps: StudioDeps): StudioController {
     return () => {
       cancelled = true;
     };
-  }, [root]);
+  }, [root, syncDraftStatuses]);
 
   // Home resets the prompter on a script change through this handle.
   const resetPrompter = useCallback(() => {
@@ -372,6 +380,7 @@ export function useStudio(deps: StudioDeps): StudioController {
       }
 
       takeCancelledRef.current = false;
+      await draft.rememberOrigin();
       const stream = await ensureStream();
       setTakeState("countdown");
 
@@ -466,37 +475,42 @@ export function useStudio(deps: StudioDeps): StudioController {
       setPrompterPlaying(false);
       setCountdown(null);
 
-      const blob = await recorder.stop();
-      recorderRef.current = null;
-      const takeId = `take-${Date.now()}`;
+      try {
+        const blob = await recorder.stop();
+        recorderRef.current = null;
+        const takeId = `take-${Date.now()}`;
 
-      const dataBase64 = await blobToBase64(blob);
-      const job = await uploadTake({
-        root,
-        takeId,
-        durationSeconds: recordedSeconds,
-        recordedSeconds,
-        script: takeScript ?? script,
-        language: takeLanguage,
-        markers: markersRef.current,
-        dataBase64,
-      });
-      setJob(job);
-      const finished = await pollJob(job.id);
-      if (finished.status !== "done") {
-        throw new Error(finished.error ?? `normalize ${finished.status}`);
+        const dataBase64 = await blobToBase64(blob);
+        const job = await uploadTake({
+          root,
+          takeId,
+          durationSeconds: recordedSeconds,
+          recordedSeconds,
+          script: takeScript ?? script,
+          language: takeLanguage,
+          markers: markersRef.current,
+          dataBase64,
+        });
+        setJob(job);
+        const finished = await pollJob(job.id);
+        if (finished.status !== "done") {
+          throw new Error(finished.error ?? `normalize ${finished.status}`);
+        }
+        await draft.handleResult(takeId, finished);
+
+        const saved = await listTakes(root);
+        setTakes(saved.takes);
+        syncDraftStatuses(saved.takes);
+        setProject(await getProject(root));
+        setMessage("Take saved");
+        setRereadTarget(null);
+        setLlmReview(null);
+        setCut(null);
+        setRendering(false);
+      } finally {
+        setTakeState("idle");
+        setElapsedSeconds(0);
       }
-
-      const saved = await listTakes(root);
-      setTakes(saved.takes);
-      setProject(await getProject(root));
-      setMessage("Take saved");
-      setRereadTarget(null);
-      setLlmReview(null);
-      setCut(null);
-      setRendering(false);
-      setTakeState("idle");
-      setElapsedSeconds(0);
     });
   }
 
@@ -692,6 +706,13 @@ export function useStudio(deps: StudioDeps): StudioController {
     elapsedSeconds,
     markers,
     markerAnnouncement: lastMarkerAnnouncement,
+    draftAnnouncement: draft.announcement,
+    onRetryDraft: (takeId) => void guard(async () => {
+      await draft.retry(takeId);
+    }),
+    onOpenDraft: (takeId) => void guard(async () => {
+      await draft.openDraft(takeId);
+    }),
     onNextBeat: () => addMarker("next"),
     onRetryBeat: () => addMarker("retry"),
     cameraAvailable,
@@ -700,7 +721,12 @@ export function useStudio(deps: StudioDeps): StudioController {
     microphones,
     cameraId,
     microphoneId,
-    takes,
+    takes: takes.map((take): StudioTakeView => {
+      const status = draft.statuses[take.id];
+      const { draft: storedDraft, ...entry } = take;
+      void storedDraft;
+      return status === undefined ? entry : { ...entry, draft: status };
+    }),
     onStart: () => void startTake(),
     onStop: () => void stopTake(),
     onStartPreview: () => void startPreview(),

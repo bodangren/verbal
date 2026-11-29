@@ -286,8 +286,31 @@ export function saveScript(root: string, script: string): Promise<{ script: stri
   return putJson<{ script: string }>("/api/script", { root, script });
 }
 
-export function listTakes(root: string): Promise<{ takes: StudioTake[] }> {
-  return request<{ takes: StudioTake[] }>(`/api/takes?root=${encodeURIComponent(root)}`);
+/** The draft state the take list reads from `project.db` (spec "Schema version 4"). */
+export type TakeDraftState = {
+  step: string;
+  error: string | null;
+  code: string | null;
+  sourceId: string | null;
+};
+
+/** One take list entry: the legacy manifest entry plus its stored draft state. */
+export type TakeListEntry = StudioTake & { draft?: TakeDraftState };
+
+export function listTakes(root: string): Promise<{ takes: TakeListEntry[] }> {
+  return request<{ takes: TakeListEntry[] }>(
+    `/api/takes?root=${encodeURIComponent(root)}`,
+  );
+}
+
+/** Starts a retry job for a take that still has its upload or artifacts. */
+export function retryTakeDraft(root: string, takeId: string): Promise<JobRecord> {
+  return postJson<JobRecord>("/api/takes/retry", { root, takeId, action: "retry" });
+}
+
+/** Makes a take's source active so its draft opens in Edit. */
+export function openTakeDraft(root: string, takeId: string): Promise<{ sourceId: string }> {
+  return postJson<{ sourceId: string }>("/api/takes/retry", { root, takeId, action: "open" });
 }
 
 /**

@@ -243,6 +243,36 @@ describe("take api", () => {
     expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("recorded bytes");
   });
 
+  it("returns each take's stored draft state with the list", async () => {
+    const { api, root, registry } = await setup();
+    const response = await api.upload({
+      root,
+      ...uploadBody("take-1"),
+      dataBase64: Buffer.from("recorded bytes").toString("base64"),
+    });
+    await waitForJob(registry, (response.body as JobRecord).id);
+
+    const list = await api.list({ root });
+    expect(list.status).toBe(200);
+    const entries = (list.body as { takes: Array<Record<string, unknown>> }).takes;
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      id: "take-1",
+      draft: {
+        step: "registered",
+        error: "No local speech engine is installed, so install one or edit the take by hand.",
+        code: "engine",
+        sourceId: expect.any(String),
+      },
+    });
+    const db = ProjectDb.open(root);
+    try {
+      expect(entries[0]?.draft).toMatchObject({ sourceId: db.take("take-1")?.sourceId });
+    } finally {
+      db.close();
+    }
+  });
+
   it("runs one draft job after an upload", async () => {
     const { api, root, registry } = await setup({
       transcribe: async () => ({

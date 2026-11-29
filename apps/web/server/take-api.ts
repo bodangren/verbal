@@ -24,8 +24,7 @@ import {
   type RegisterProjectMediaResult,
 } from "./project-sources";
 import { isTakeUploadPath, readTakes, TAKES_DIR, takeUploadRelativePath } from "./take-store";
-import { runDraftJob, type DraftJobDeps, type DraftTranscript } from "./draft-job";
-import { createLocalTranscriber } from "./transcribe-service";
+import { createDraftJobDeps, runDraftJob, type DraftTranscript } from "./draft-job";
 import { asRecord, requireAbsolutePath } from "./validation";
 
 /** A 30-minute 1080p WebM is well under this; it is a guard, not a target. */
@@ -207,23 +206,45 @@ export function createTakeApi(overrides: TakeApiDeps) {
   const openDb = overrides.openDb ?? ((root: string) => ProjectDb.open(root));
   const maxUploadBytes = overrides.maxUploadBytes ?? MAX_UPLOAD_BYTES;
 
-  const draftDeps: DraftJobDeps = {
+  const draftDeps = createDraftJobDeps({
     registry: overrides.registry,
+    env,
     runNormalize: overrides.runNormalize,
     register: overrides.register,
-    transcribe: overrides.transcribe ?? createLocalTranscriber(env),
+    transcribe: overrides.transcribe,
     probe: overrides.probe,
     fs: overrides.fs,
     now: overrides.now,
     openDb: overrides.openDb,
-  };
+  });
 
   return {
     async list(input: unknown): Promise<ApiResponse> {
       try {
         const body = asRecord(input);
         const root = requireAbsolutePath(body.root, "root");
-        return { status: 200, body: await readTakes(fs, root) };
+        const document = await readTakes(fs, root);
+        const db = openDb(root);
+        try {
+          const takes = document.takes.map((take) => {
+            const row = db.take(take.id);
+            if (row === null) {
+              return take;
+            }
+            return {
+              ...take,
+              draft: {
+                step: row.draftStep,
+                error: row.draftError,
+                code: row.draftErrorCode,
+                sourceId: row.sourceId,
+              },
+            };
+          });
+          return { status: 200, body: { takes } };
+        } finally {
+          db.close();
+        }
       } catch (error) {
         return failure(error);
       }

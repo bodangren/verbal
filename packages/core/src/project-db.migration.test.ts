@@ -86,6 +86,50 @@ CREATE TABLE freezes (
 );
 `;
 
+/** The version 3 additions, as the version 3 build wrote them. Never change this text. */
+const VERSION_3_EXTRA_SQL = `
+ALTER TABLE project ADD COLUMN language TEXT
+  CHECK (language IN ('th', 'en', 'auto'));
+
+CREATE TABLE takes (
+  id TEXT PRIMARY KEY,
+  source_id TEXT REFERENCES sources(id),
+  upload_path TEXT NOT NULL,
+  normalized_path TEXT,
+  script_json TEXT NOT NULL,
+  script_revision TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en', 'auto')),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds > 0),
+  draft_step TEXT NOT NULL CHECK (draft_step IN
+    ('uploaded', 'normalized', 'registered', 'transcribed', 'drafted', 'skipped')),
+  draft_error TEXT,
+  draft_transcript_version INTEGER,
+  draft_first_revision INTEGER,
+  draft_last_revision INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE take_markers (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('start', 'next', 'retry')),
+  beat_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt >= 1),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds >= 0),
+  PRIMARY KEY (take_id, seq)
+);
+
+CREATE TABLE review_decisions (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  script_revision TEXT NOT NULL,
+  beat_id TEXT NOT NULL,
+  choice TEXT NOT NULL CHECK (choice IN ('keep')),
+  ranges_fingerprint TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (take_id, script_revision, beat_id)
+);
+`;
+
 function tempRoot(): string {
   const root = mkdtempSync(path.join(SCRATCH, "verbal-project-migration-"));
   roots.push(root);
@@ -159,6 +203,14 @@ function snapshotRows(root: string): string {
       sequences: db.prepare("SELECT * FROM sequences ORDER BY id").all(),
       operations: db.prepare("SELECT * FROM operations ORDER BY seq").all(),
       freezes: db.prepare("SELECT * FROM freezes ORDER BY id").all(),
+      // The version 3 columns only: version 4 adds draft_error_code.
+      takes: tableRows(db, "takes").map((row) => {
+        const record = { ...(row as Record<string, unknown>) };
+        delete record.draft_error_code;
+        return record;
+      }),
+      take_markers: tableRows(db, "take_markers"),
+      review_decisions: tableRows(db, "review_decisions"),
     });
   } finally {
     db.close();
@@ -269,6 +321,64 @@ function buildVersion2(root: string, beforeCommit?: (db: DatabaseSync) => void):
   }
 }
 
+/** Builds a populated version 3 database, then marks it version 3. */
+function buildVersion3(root: string, beforeCommit?: (db: DatabaseSync) => void): void {
+  buildVersion2(root, (db) => {
+    db.exec(VERSION_3_EXTRA_SQL);
+    db.prepare("UPDATE project SET language = 'en'").run();
+    db.prepare(
+      `INSERT INTO takes
+         (id, source_id, upload_path, normalized_path, script_json, script_revision, language,
+          recorded_seconds, draft_step, draft_error, draft_transcript_version,
+          draft_first_revision, draft_last_revision, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)`,
+    ).run(
+      "take-v3",
+      SOURCE_A,
+      "takes/take-v3.0b9e6c1e-7f2a-4c3d-9e8f-1a2b3c4d5e6f.upload",
+      "takes/take-v3.mp4",
+      JSON.stringify([{ beatId: "b0", text: "Hello" }]),
+      "a".repeat(64),
+      "en",
+      5,
+      "registered",
+      "Source registration failed, so retry the take.",
+      "2026-11-29T08:00:00.000Z",
+    );
+    db.prepare(
+      "INSERT INTO take_markers (take_id, seq, kind, beat_id, attempt, recorded_seconds) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run("take-v3", 0, "start", "b0", 1, 0);
+    beforeCommit?.(db);
+  });
+  const raw = new DatabaseSync(projectFile(root));
+  try {
+    raw.exec("PRAGMA user_version = 3");
+  } finally {
+    raw.close();
+  }
+}
+
+function takeColumns(root: string): string[] {
+  const db = openRaw(root);
+  try {
+    return db
+      .prepare("PRAGMA table_info(takes)")
+      .all()
+      .map((row) => String(row["name"]));
+  } finally {
+    db.close();
+  }
+}
+
+/** Every row of one table the file holds, or none when the table is absent yet. */
+function tableRows(db: DatabaseSync, table: string): unknown[] {
+  const exists = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(table);
+  if (!exists) return [];
+  return db.prepare(`SELECT * FROM ${table}`).all();
+}
+
 function errorCode(run: () => unknown): ProjectErrorCode | undefined {
   try {
     run();
@@ -303,8 +413,8 @@ describe("project.db version 3 migration", () => {
       db.close();
     }
 
-    expect(userVersion(root)).toBe(3);
-    expect(PROJECT_DB_VERSION).toBe(3);
+    expect(userVersion(root)).toBe(4);
+    expect(PROJECT_DB_VERSION).toBe(4);
     expect(projectColumns(root)).toContain("language");
     expect(tableNames(root)).toEqual(
       expect.arrayContaining(["takes", "take_markers", "review_decisions"]),
@@ -321,7 +431,7 @@ describe("project.db version 3 migration", () => {
     const migrated = snapshotRows(root);
     ProjectDb.open(root).close();
 
-    expect(userVersion(root)).toBe(3);
+    expect(userVersion(root)).toBe(4);
     expect(snapshotRows(root)).toBe(migrated);
   });
 
@@ -354,11 +464,11 @@ describe("project.db version 3 migration", () => {
     } finally {
       db.close();
     }
-    expect(userVersion(root)).toBe(3);
+    expect(userVersion(root)).toBe(4);
     expect(snapshotRows(root)).toBe(before);
   });
 
-  it("refuses versions 1 and 4 as before", () => {
+  it("refuses versions 1 and 5 as before", () => {
     const root = tempRoot();
     buildVersion2(root);
     const before = snapshotRows(root);
@@ -377,15 +487,94 @@ describe("project.db version 3 migration", () => {
 
     const newer = openRaw(root);
     try {
-      newer.exec("PRAGMA user_version = 4");
+      newer.exec("PRAGMA user_version = 5");
     } finally {
       newer.close();
     }
     expect(errorCode(() => ProjectDb.open(root))).toBe("invalid-document");
     expect(errorMessage(() => ProjectDb.open(root))).toBe(UNSUPPORTED_VERSION_MESSAGE);
-    expect(userVersion(root)).toBe(4);
+    expect(userVersion(root)).toBe(5);
     expect(projectColumns(root)).not.toContain("language");
     expect(snapshotRows(root)).toBe(before);
+  });
+
+  it("migrates a populated version 3 database to 4 and changes no row", () => {
+    const root = tempRoot();
+    buildVersion3(root);
+    const before = snapshotRows(root);
+
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.projectLanguage()).toBe("en");
+      expect(db.take("take-v3")).toMatchObject({
+        draftStep: "registered",
+        draftError: "Source registration failed, so retry the take.",
+        draftErrorCode: null,
+      });
+      expect(db.markers("take-v3")).toHaveLength(1);
+      expect(db.take("take-v3")?.sourceId).toBe(SOURCE_A);
+    } finally {
+      db.close();
+    }
+
+    expect(userVersion(root)).toBe(4);
+    expect(takeColumns(root)).toContain("draft_error_code");
+    expect(snapshotRows(root)).toBe(before);
+  });
+
+  it("does not migrate a version 3 database a second time", () => {
+    const root = tempRoot();
+    buildVersion3(root);
+
+    ProjectDb.open(root).close();
+    const migrated = snapshotRows(root);
+    ProjectDb.open(root).close();
+
+    expect(userVersion(root)).toBe(4);
+    expect(snapshotRows(root)).toBe(migrated);
+  });
+
+  it("rolls back a failed version 3 to 4 step", () => {
+    const root = tempRoot();
+    buildVersion3(root, (db) => {
+      db.exec("ALTER TABLE takes ADD COLUMN draft_error_code TEXT");
+    });
+    const before = snapshotRows(root);
+
+    expect(errorCode(() => ProjectDb.open(root))).toBe("invalid-document");
+    expect(userVersion(root)).toBe(3);
+    expect(snapshotRows(root)).toBe(before);
+
+    const raw = openRaw(root);
+    try {
+      raw.exec("ALTER TABLE takes DROP COLUMN draft_error_code");
+    } finally {
+      raw.close();
+    }
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.take("take-v3")?.draftErrorCode).toBeNull();
+    } finally {
+      db.close();
+    }
+    expect(userVersion(root)).toBe(4);
+    expect(snapshotRows(root)).toBe(before);
+  });
+
+  it("migrates a version 2 database through 3 to 4", () => {
+    const root = tempRoot();
+    buildVersion2(root);
+
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.projectLanguage()).toBeNull();
+    } finally {
+      db.close();
+    }
+
+    expect(userVersion(root)).toBe(4);
+    expect(projectColumns(root)).toContain("language");
+    expect(takeColumns(root)).toContain("draft_error_code");
   });
 
   it("leaves legacy take files on disk unchanged", () => {

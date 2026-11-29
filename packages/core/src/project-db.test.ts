@@ -813,7 +813,7 @@ describe("ProjectDb language", () => {
     const db = ProjectDb.create(root, { name: "Demo", now: NOW });
     try {
       expect(db.projectLanguage()).toBe("auto");
-      expect(userVersion(root)).toBe(3);
+      expect(userVersion(root)).toBe(4);
     } finally {
       db.close();
     }
@@ -895,6 +895,7 @@ describe("ProjectDb takes", () => {
         recordedSeconds: 12.5,
         draftStep: "uploaded",
         draftError: null,
+        draftErrorCode: null,
         draftTranscriptVersion: null,
         draftFirstRevision: null,
         draftLastRevision: null,
@@ -1134,15 +1135,24 @@ describe("ProjectDb takes", () => {
     const db = ProjectDb.create(root, { name: "Demo", now: NOW });
     try {
       db.addTake(takeInput(), NOW);
-      expect(db.recordDraftError("take-1", "  Normalization failed.  ")).toMatchObject({
+      expect(db.recordDraftError("take-1", "  Normalization failed.  ", "normalize")).toMatchObject({
         draftError: "Normalization failed.",
+        draftErrorCode: "normalize",
         draftStep: "uploaded",
       });
-      expect(errorCode(() => db.recordDraftError("take-1", "   "))).toBe("invalid-document");
-      expect(errorCode(() => db.recordDraftError("take-missing", "Failed."))).toBe("not-found");
+      expect(errorCode(() => db.recordDraftError("take-1", "   ", "normalize"))).toBe(
+        "invalid-document",
+      );
+      expect(
+        errorCode(() => db.recordDraftError("take-1", "Failed.", "nope" as never)),
+      ).toBe("invalid-document");
+      expect(errorCode(() => db.recordDraftError("take-missing", "Failed.", "apply"))).toBe(
+        "not-found",
+      );
 
       db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
       expect(db.take("take-1")?.draftError).toBeNull();
+      expect(db.take("take-1")?.draftErrorCode).toBeNull();
     } finally {
       db.close();
     }
@@ -1160,11 +1170,16 @@ describe("ProjectDb recordTakeUpload", () => {
     const db = ProjectDb.create(root, { name: "Demo", now: NOW });
     try {
       const row = db.recordTakeUpload({ take: takeInput(), markers: UPLOAD_MARKERS }, NOW);
-      expect(row).toMatchObject({ id: "take-1", draftStep: "uploaded", draftError: null });
+      expect(row).toMatchObject({
+        id: "take-1",
+        draftStep: "uploaded",
+        draftError: null,
+        draftErrorCode: null,
+      });
       expect(db.markers("take-1")).toEqual(
         UPLOAD_MARKERS.map((marker) => ({ takeId: "take-1", ...marker })),
       );
-      expect(userVersion(root)).toBe(3);
+      expect(userVersion(root)).toBe(4);
     } finally {
       db.close();
     }
@@ -1306,6 +1321,41 @@ describe("ProjectDb take markers", () => {
       expect(db.markers("take-1")).toEqual(MARKERS.map((marker) => ({ takeId: "take-1", ...marker })));
       expect(errorCode(() => db.replaceMarkers("take-missing", []))).toBe("not-found");
       expect(errorCode(() => db.markers("take-missing"))).toBe("not-found");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb.activateTakeSource", () => {
+  it("makes the take's source active without adding a source", () => {
+    const root = tempRoot();
+    const { db, source } = pairedProject(root);
+    try {
+      const second = db.addSource(sourceOf({ contentHash: HASH_B }), NOW);
+      expect(db.project().activeSourceId).toBe(second.source.id);
+      db.addTake(takeInput(), NOW);
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      db.completeStep("take-1", { step: "registered", sourceId: source.id });
+
+      expect(db.activateTakeSource("take-1")).toEqual({ sourceId: source.id });
+      expect(db.project().activeSourceId).toBe(source.id);
+      expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM sources"))).toBe(2);
+      expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM sequences"))).toBe(2);
+      expect(db.view().sequenceId).toBe(`seq_${HASH_A.slice(0, 12)}`);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a take without a source and an unknown take", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      db.addTake(takeInput(), NOW);
+      expect(errorCode(() => db.activateTakeSource("take-1"))).toBe("not-found");
+      expect(errorCode(() => db.activateTakeSource("take-missing"))).toBe("not-found");
+      expect(db.project().activeSourceId).toBeNull();
     } finally {
       db.close();
     }

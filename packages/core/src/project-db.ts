@@ -34,7 +34,7 @@ import type { TranscriptDocument } from "./transcript";
 export const PROJECT_DB_FILE = "project.db";
 
 /** The database schema version written by this build. */
-export const PROJECT_DB_VERSION = 3;
+export const PROJECT_DB_VERSION = 4;
 
 /** The message for a project.db this build cannot read (spec "Database schema"). */
 export const UNSUPPORTED_VERSION_MESSAGE =
@@ -87,6 +87,28 @@ export type TranscriptVersionRow = {
 /** The spoken language of a project or of a take (spec D4). */
 export type ProjectLanguage = "th" | "en" | "auto";
 
+/** The machine reason for a failed draft step (spec "Schema version 4"). */
+export type DraftErrorCode =
+  | "normalize"
+  | "register"
+  | "transcribe"
+  | "engine"
+  | "detection"
+  | "markers"
+  | "apply"
+  | "unknown";
+
+const DRAFT_ERROR_CODES: readonly DraftErrorCode[] = [
+  "normalize",
+  "register",
+  "transcribe",
+  "engine",
+  "detection",
+  "markers",
+  "apply",
+  "unknown",
+];
+
 /** One step of the draft pipeline (spec "Data"). */
 export type DraftStep =
   | "uploaded"
@@ -108,6 +130,7 @@ export type TakeRow = {
   recordedSeconds: number;
   draftStep: DraftStep;
   draftError: string | null;
+  draftErrorCode: DraftErrorCode | null;
   draftTranscriptVersion: number | null;
   draftFirstRevision: number | null;
   draftLastRevision: number | null;
@@ -306,6 +329,7 @@ CREATE TABLE takes (
   draft_step TEXT NOT NULL CHECK (draft_step IN
     ('uploaded', 'normalized', 'registered', 'transcribed', 'drafted', 'skipped')),
   draft_error TEXT,
+  draft_error_code TEXT,
   draft_transcript_version INTEGER,
   draft_first_revision INTEGER,
   draft_last_revision INTEGER,
@@ -377,6 +401,11 @@ CREATE TABLE review_decisions (
 );
 `;
 
+/** The version 3 to 4 migration: the draft error code. One transaction (spec "Schema version 4"). */
+const MIGRATION_V3_TO_V4_SQL = `
+ALTER TABLE takes ADD COLUMN draft_error_code TEXT;
+`;
+
 /** Reads one text column and fails loudly when the database is not what the schema says. */
 function readText(row: Row, column: string): string {
   const value = row[column];
@@ -441,6 +470,16 @@ function isProjectLanguage(value: unknown): value is ProjectLanguage {
 /** True for a stored draft step. */
 function isDraftStep(value: string): value is DraftStep {
   return (DRAFT_STEPS as readonly string[]).includes(value);
+}
+
+/** Reads the stored draft error code, or null. */
+function readDraftErrorCode(row: Row): DraftErrorCode | null {
+  const value = readNullableText(row, "draft_error_code");
+  if (value === null) return null;
+  if ((DRAFT_ERROR_CODES as readonly string[]).includes(value)) {
+    return value as DraftErrorCode;
+  }
+  throw new Error(`column draft_error_code holds an unknown value: ${value}`);
 }
 
 /** Reads the language column of the project row. */
@@ -620,6 +659,7 @@ function mapTakeRow(row: Row): TakeRow {
     recordedSeconds: readNumber(row, "recorded_seconds"),
     draftStep,
     draftError: readNullableText(row, "draft_error"),
+    draftErrorCode: readDraftErrorCode(row),
     draftTranscriptVersion: readNullableNumber(row, "draft_transcript_version"),
     draftFirstRevision: readNullableNumber(row, "draft_first_revision"),
     draftLastRevision: readNullableNumber(row, "draft_last_revision"),
@@ -693,6 +733,19 @@ function configure(db: DatabaseSync): void {
 function readUserVersion(db: DatabaseSync): number {
   const row = db.prepare("PRAGMA user_version").get();
   return row ? readNumber(row, "user_version") : 0;
+}
+
+/** Migrates a version 3 database in place, in one transaction. Rolls back on any error. */
+function migrateV3ToV4(db: DatabaseSync): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(MIGRATION_V3_TO_V4_SQL);
+    db.exec("PRAGMA user_version = 4");
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 /** Migrates a version 2 database in place, in one transaction. Rolls back on any error. */
@@ -828,6 +881,9 @@ export class ProjectDb {
       const version = readUserVersion(db);
       if (version === 2) {
         migrateV2ToV3(db);
+        migrateV3ToV4(db);
+      } else if (version === 3) {
+        migrateV3ToV4(db);
       } else if (version !== PROJECT_DB_VERSION) {
         throw new ProjectError("invalid-document", UNSUPPORTED_VERSION_MESSAGE);
       }
@@ -1162,9 +1218,9 @@ export class ProjectDb {
     this.statement(
       `INSERT INTO takes
          (id, source_id, upload_path, normalized_path, script_json, script_revision,
-          language, recorded_seconds, draft_step, draft_error, draft_transcript_version,
-          draft_first_revision, draft_last_revision, created_at)
-       VALUES (?, NULL, ?, NULL, ?, ?, ?, ?, 'uploaded', ?, NULL, NULL, NULL, ?)`,
+          language, recorded_seconds, draft_step, draft_error, draft_error_code,
+          draft_transcript_version, draft_first_revision, draft_last_revision, created_at)
+       VALUES (?, NULL, ?, NULL, ?, ?, ?, ?, 'uploaded', ?, ?, NULL, NULL, NULL, ?)`,
     ).run(
       take.id,
       take.uploadPath,
@@ -1173,6 +1229,7 @@ export class ProjectDb {
       take.language,
       take.recordedSeconds,
       error,
+      error === null ? null : "markers",
       take.createdAt,
     );
   }
@@ -1184,8 +1241,9 @@ export class ProjectDb {
     this.statement(
       `UPDATE takes SET source_id = NULL, upload_path = ?, normalized_path = NULL,
          script_json = ?, script_revision = ?, language = ?, recorded_seconds = ?,
-         draft_step = 'uploaded', draft_error = ?, draft_transcript_version = NULL,
-         draft_first_revision = NULL, draft_last_revision = NULL, created_at = ?
+         draft_step = 'uploaded', draft_error = ?, draft_error_code = ?,
+         draft_transcript_version = NULL, draft_first_revision = NULL,
+         draft_last_revision = NULL, created_at = ?
        WHERE id = ?`,
     ).run(
       take.uploadPath,
@@ -1194,6 +1252,7 @@ export class ProjectDb {
       take.language,
       take.recordedSeconds,
       error,
+      error === null ? null : "markers",
       take.createdAt,
       take.id,
     );
@@ -1251,7 +1310,7 @@ export class ProjectDb {
       switch (plan.step) {
         case "normalized":
           this.statement(
-            "UPDATE takes SET draft_step = ?, draft_error = NULL, normalized_path = ? WHERE id = ?",
+            "UPDATE takes SET draft_step = ?, draft_error = NULL, draft_error_code = NULL, normalized_path = ? WHERE id = ?",
           ).run(plan.step, plan.normalizedPath, id);
           break;
         case "registered":
@@ -1259,7 +1318,7 @@ export class ProjectDb {
             throw new ProjectError("not-found", `no source ${plan.sourceId}`);
           }
           this.statement(
-            "UPDATE takes SET draft_step = ?, draft_error = NULL, source_id = ? WHERE id = ?",
+            "UPDATE takes SET draft_step = ?, draft_error = NULL, draft_error_code = NULL, source_id = ? WHERE id = ?",
           ).run(plan.step, plan.sourceId, id);
           break;
         case "transcribed": {
@@ -1276,21 +1335,21 @@ export class ProjectDb {
             );
           }
           this.statement(
-            "UPDATE takes SET draft_step = ?, draft_error = NULL, draft_transcript_version = ? WHERE id = ?",
+            "UPDATE takes SET draft_step = ?, draft_error = NULL, draft_error_code = NULL, draft_transcript_version = ? WHERE id = ?",
           ).run(plan.step, plan.transcriptVersion, id);
           break;
         }
         case "skipped":
           if (plan.sourceId === undefined) {
             this.statement(
-              "UPDATE takes SET draft_step = ?, draft_error = NULL WHERE id = ?",
+              "UPDATE takes SET draft_step = ?, draft_error = NULL, draft_error_code = NULL WHERE id = ?",
             ).run(plan.step, id);
           } else {
             if (!this.source(plan.sourceId)) {
               throw new ProjectError("not-found", `no source ${plan.sourceId}`);
             }
             this.statement(
-              "UPDATE takes SET draft_step = ?, draft_error = NULL, source_id = ? WHERE id = ?",
+              "UPDATE takes SET draft_step = ?, draft_error = NULL, draft_error_code = NULL, source_id = ? WHERE id = ?",
             ).run(plan.step, plan.sourceId, id);
           }
           break;
@@ -1327,7 +1386,7 @@ export class ProjectDb {
       );
     }
     this.statement(
-      `UPDATE takes SET draft_step = ?, draft_error = NULL, ${cleared[step]} WHERE id = ?`,
+      `UPDATE takes SET draft_step = ?, draft_error = NULL, draft_error_code = NULL, ${cleared[step]} WHERE id = ?`,
     ).run(step, id);
     return this.takeOrFail(id);
   }
@@ -1338,14 +1397,51 @@ export class ProjectDb {
     return row ? readText(row, "id") : null;
   }
 
-  /** Stores the failed step's sentence on the take. */
-  recordDraftError(takeId: string, message: string): TakeRow {
+  /**
+   * Makes a take's stored source the active source (spec S4 "open Edit").
+   *
+   * It touches only `active_source_id`: no source row, sequence or file changes.
+   * A take without a source, or a source row that is gone, is refused.
+   */
+  activateTakeSource(takeId: string): { sourceId: string } {
+    const id = requireText(takeId, "takeId");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const take = this.take(id);
+      if (!take) {
+        throw new ProjectError("not-found", `no take ${id}`);
+      }
+      if (take.sourceId === null) {
+        throw new ProjectError("not-found", `the take has no source`);
+      }
+      const source = this.source(take.sourceId);
+      if (!source) {
+        throw new ProjectError("not-found", `no source ${take.sourceId}`);
+      }
+      this.setActiveSource(source.id);
+      this.db.exec("COMMIT");
+      return { sourceId: source.id };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Stores the failed step's sentence and its machine code on the take. */
+  recordDraftError(takeId: string, message: string, code: DraftErrorCode): TakeRow {
     const id = requireText(takeId, "takeId");
     const sentence = requireText(message, "message");
+    if (!(DRAFT_ERROR_CODES as readonly string[]).includes(code)) {
+      throw new ProjectError("invalid-document", "an unknown draft error code");
+    }
     if (!this.take(id)) {
       throw new ProjectError("not-found", `no take ${id}`);
     }
-    this.statement("UPDATE takes SET draft_error = ? WHERE id = ?").run(sentence, id);
+    this.statement("UPDATE takes SET draft_error = ?, draft_error_code = ? WHERE id = ?").run(
+      sentence,
+      code,
+      id,
+    );
     return this.takeOrFail(id);
   }
 
@@ -1722,7 +1818,8 @@ export class ProjectDb {
       firstRevision ??= revision;
       this.statement(
         `UPDATE takes SET draft_transcript_version = ?, draft_first_revision = ?,
-         draft_last_revision = ?, draft_step = 'drafted', draft_error = NULL WHERE id = ?`,
+         draft_last_revision = ?, draft_step = 'drafted', draft_error = NULL,
+         draft_error_code = NULL WHERE id = ?`,
       ).run(input.transcriptVersion, firstRevision, revision, input.takeId);
       this.db.exec("COMMIT");
       return { status: 200, firstRevision, lastRevision: revision };
