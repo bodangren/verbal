@@ -163,13 +163,16 @@ function parseThaiGroup(morphemes: readonly string[], leadingAllowed: boolean): 
     if (morpheme === "ยี่" && next !== "สิบ") {
       return null;
     }
-    if (morpheme === "เอ็ด" && morphemes[index - 1] !== "สิบ") {
+    if (morpheme === "เอ็ด" && index === 0) {
       return null;
     }
 
     const scale = next === undefined ? undefined : THAI_MULTIPLIERS.get(next);
     if (scale !== undefined) {
       if (morpheme === "เอ็ด" || scale >= lastScale) {
+        return null;
+      }
+      if (scale === 10 && (morpheme === "หนึ่ง" || morpheme === "สอง")) {
         return null;
       }
       total += digit * scale;

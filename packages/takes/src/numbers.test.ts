@@ -151,6 +151,30 @@ describe("extractNumbers Thai composition", () => {
   });
 });
 
+describe("extractNumbers Thai units digit เอ็ด", () => {
+  it("reads เอ็ด after any higher place", () => {
+    expect(numbers("สิบเอ็ด", "th")).toEqual([11]);
+    expect(numbers("ยี่สิบเอ็ด", "th")).toEqual([21]);
+    expect(numbers("หนึ่งร้อยเอ็ด", "th")).toEqual([101]);
+    expect(numbers("หนึ่งพันเอ็ด", "th")).toEqual([1001]);
+  });
+});
+
+describe("extractNumbers Thai tens digit", () => {
+  it("reads ยี่สิบ and สามสิบ", () => {
+    expect(numbers("ยี่สิบ", "th")).toEqual([20]);
+    expect(numbers("สามสิบ", "th")).toEqual([30]);
+  });
+
+  it("gives no value for สองสิบ", () => {
+    expect(numbers("สองสิบ", "th")).toEqual([]);
+  });
+
+  it("gives no value for หนึ่งสิบ", () => {
+    expect(numbers("หนึ่งสิบ", "th")).toEqual([]);
+  });
+});
+
 describe("extractNames", () => {
   it("returns a name with a capital first letter", () => {
     expect(extractNames("we fly to Bangkok today", "en")).toEqual(["bangkok"]);

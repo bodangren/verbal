@@ -58,6 +58,8 @@ const CELL_SCRIPT_JOIN = 4;
 const CELL_TAKE_JOIN = 7;
 /** A complete number expression on both sides, with the same value. */
 const CELL_NUMBER = 10;
+/** Lifts a number step above the token matches it replaces, so it wins the tie. */
+const NUMBER_BONUS = 1;
 
 const THAI_SCRIPT = /\p{Script=Thai}/u;
 const TRAILING_PUNCTUATION = /[^\s\p{L}\p{M}\p{N}-]+$/u;
@@ -82,6 +84,21 @@ type Step = {
   takeEnd: number;
   kind: StepKind;
 };
+
+/** True when one script number has no equal spoken number left to pair with it. */
+function hasUnspokenNumber(scriptValues: readonly number[], spokenValues: readonly number[]): boolean {
+  const remaining = [...spokenValues];
+
+  for (const value of scriptValues) {
+    const index = remaining.indexOf(value);
+    if (index === -1) {
+      return true;
+    }
+    remaining.splice(index, 1);
+  }
+
+  return false;
+}
 
 /** True when one script name is absent from the spoken passage. */
 function hasMissingName(
@@ -110,7 +127,7 @@ export function normalizeToken(text: string): string {
 }
 
 function trailingPunctuation(text: string): string | undefined {
-  return TRAILING_PUNCTUATION.exec(text)?.[0];
+  return TRAILING_PUNCTUATION.exec(text.trimEnd())?.[0];
 }
 
 /**
@@ -121,6 +138,7 @@ function trailingPunctuation(text: string): string | undefined {
  */
 function takeTokens(words: readonly TakeWord[], language: string | undefined): (TakeToken & { token: Token })[] {
   const entries: (TakeToken & { token: Token })[] = [];
+  let carried: string | undefined;
 
   words.forEach((word, index) => {
     const tokens = tokenize(word.text, language);
@@ -132,16 +150,18 @@ function takeTokens(words: readonly TakeWord[], language: string | undefined): (
           word: index,
           token: { text: previous.token.text, norm: previous.norm },
         });
+      } else if (word.text.trim() !== "") {
+        carried = trailingPunctuation(word.text);
       }
       return;
     }
 
-    const before = index > 0 ? trailingPunctuation(words[index - 1]!.text) : undefined;
     tokens.forEach((token, position) => {
-      const separator = position === 0 ? (token.separator ?? before) : token.separator;
+      const separator = position === 0 ? (token.separator ?? carried) : token.separator;
       const marked = separator === undefined ? token : { ...token, separator };
       entries.push({ norm: token.norm, word: index, token: marked });
     });
+    carried = trailingPunctuation(word.text);
   });
 
   return entries;
@@ -179,8 +199,8 @@ function joinsEndingAt<T extends { norm: string }>(
  * A match scores +2, a mismatch -1 and a gap -1. A run of two to four tokens
  * on one side that joins to one token on the other side scores +1. A complete
  * number expression that matches a number expression of the same value on the
- * other side scores +2 for the whole expression. The result lists the steps in
- * text order.
+ * other side scores +2 per token and +1 more, so it beats the token matches it
+ * replaces. The result lists the steps in text order.
  */
 function alignTokens(
   script: readonly ScriptToken[],
@@ -244,7 +264,7 @@ function alignTokens(
       const takeSpan = takeNumbers.get(column);
       if (scriptSpan !== undefined && takeSpan !== undefined && scriptSpan.value === takeSpan.value) {
         const value =
-          score[scriptSpan.start * width + takeSpan.start]! + MATCH;
+          score[scriptSpan.start * width + takeSpan.start]! + MATCH * (row - scriptSpan.start) + NUMBER_BONUS;
         if (value > best) {
           best = value;
           code = CELL_NUMBER;
@@ -417,14 +437,13 @@ export function alignTake(
 
   const missingNumber = new Set<number>();
   for (const span of scriptNumberSpans) {
-    let allCounted = true;
+    let spoken = true;
     for (let token = span.start; token < span.end; token += 1) {
-      const kind = countedKind[token];
-      if (kind !== "exact" && kind !== "number") {
-        allCounted = false;
+      if (countedKind[token] !== "number") {
+        spoken = false;
       }
     }
-    if (!allCounted) {
+    if (!spoken) {
       missingNumber.add(scriptTokens[span.start]!.beat);
     }
   }
@@ -485,6 +504,19 @@ export function alignTake(
         spoken = interval.map((word) => word.text);
         startSeconds = interval[0]?.start ?? null;
         endSeconds = interval[interval.length - 1]?.end ?? null;
+
+        if (options.checkNumbersAndNames !== false) {
+          const scriptValues = scriptNumberSpans
+            .filter((span) => scriptTokens[span.start]!.beat === index)
+            .map((span) => span.value);
+          const spokenValues = numberSpans(
+            takeTokens(interval, options.language).map((entry) => entry.token),
+          ).map((span) => span.value);
+          if (hasUnspokenNumber(scriptValues, spokenValues)) {
+            reasons.push("number");
+            status = "bungled";
+          }
+        }
       } else {
         status = "skipped";
       }

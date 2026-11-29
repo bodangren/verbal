@@ -335,4 +335,63 @@ describe("alignTake number and name checks", () => {
 
     expect(beat.reasons ?? []).not.toContain("number");
   });
+
+  it("marks a decimal spoken as a whole number bungled with a number reason", () => {
+    const beat = beatFor("The weight is 3.5 kg", "The weight is 35 kg", "en");
+
+    expect(beat.status).toBe("bungled");
+    expect(beat.reasons).toEqual(["number"]);
+  });
+
+  it("marks a number that is only part of a spoken larger number bungled", () => {
+    const beat = beatFor("We need five tickets", "We need five thousand tickets", "en");
+
+    expect(beat.status).toBe("bungled");
+    expect(beat.reasons).toEqual(["number"]);
+  });
+
+  it("marks a number-only beat with a wrong spoken number bungled", () => {
+    const alignment = alignTake(splitBeats("5000"), words("3000"), { language: "en" });
+
+    expect(alignment.beats[0]?.status).toBe("bungled");
+    expect(alignment.beats[0]?.reasons).toEqual(["number"]);
+  });
+
+  it("marks a Thai number-only beat with a wrong spoken number bungled", () => {
+    const alignment = alignTake(splitBeats("ห้าพัน", "th"), words("สามพัน"), { language: "th" });
+
+    expect(alignment.beats[0]?.status).toBe("bungled");
+    expect(alignment.beats[0]?.reasons).toEqual(["number"]);
+  });
+
+  it("marks a Thai number-only beat with no shared word bungled", () => {
+    const alignment = alignTake(splitBeats("ห้าพัน", "th"), words("สามร้อย"), { language: "th" });
+
+    expect(alignment.beats[0]?.status).toBe("bungled");
+    expect(alignment.beats[0]?.reasons).toEqual(["number"]);
+  });
+
+  it("leaves a number-only beat with no speech skipped", () => {
+    const alignment = alignTake(splitBeats("5000"), [], { language: "en" });
+
+    expect(alignment.beats[0]?.status).toBe("skipped");
+    expect(alignment.beats[0]?.reasons).toBeUndefined();
+  });
+
+  it("reads a take word that ends with a comma and a space as a separator", () => {
+    const alignment = alignTake(
+      splitBeats("We have five, three bags"),
+      [
+        { text: "We", start: 0, end: 1 },
+        { text: "have", start: 1, end: 2 },
+        { text: "five, ", start: 2, end: 3 },
+        { text: "three", start: 3, end: 4 },
+        { text: "bags", start: 4, end: 5 },
+      ],
+      { language: "en" },
+    );
+
+    expect(alignment.beats[0]?.status).toBe("good");
+    expect(alignment.beats[0]?.reasons).toBeUndefined();
+  });
 });
