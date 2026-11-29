@@ -10,6 +10,7 @@ import {
   type WindowWorker,
 } from "./typhoon-worker";
 import { mergeWindowResults, planWindows } from "./typhoon-window";
+import { findSilences, planSpeechRegions, regionWords } from "./typhoon-silence";
 import {
   AiError,
   type SpokenWord,
@@ -523,17 +524,29 @@ export function createTyphoonProvider(config: LocalTyphoonConfig): Transcription
                   `audio file is truncated: expected ${expectedSamples} samples, found ${slice.length}`,
                 );
               }
-              const words = await abortable(
-                windowWorker.run(
-                  slice,
-                  i,
-                  (fraction) => report(0.05 + ((i + fraction) / windows.length) * 0.9),
-                ),
-                options?.signal,
-                () => void windowWorker.terminate(),
-                new AiError("request-failed", "transcription cancelled"),
-              );
-              windowWords.push(words);
+              // Each speech region between long silences is decoded on its own.
+              // The worker transfers the samples it receives, so a region that
+              // is not the whole window gets its own copy.
+              const regions = planSpeechRegions(slice.length, findSilences(slice, SAMPLE_RATE), SAMPLE_RATE);
+              const regionWordsOfWindow: SpokenWord[] = [];
+              for (let r = 0; r < regions.length; r += 1) {
+                const region = regions[r]!;
+                const whole = region.decodeStart === 0 && region.decodeEnd === slice.length;
+                const samples = whole ? slice : slice.slice(region.decodeStart, region.decodeEnd);
+                const decoded = await abortable(
+                  windowWorker.run(
+                    samples,
+                    i,
+                    (fraction) =>
+                      report(0.05 + ((i + (r + fraction) / regions.length) / windows.length) * 0.9),
+                  ),
+                  options?.signal,
+                  () => void windowWorker.terminate(),
+                  new AiError("request-failed", "transcription cancelled"),
+                );
+                regionWordsOfWindow.push(...regionWords(decoded, region, SAMPLE_RATE));
+              }
+              windowWords.push(regionWordsOfWindow);
             }
           } catch (error) {
             if (cancelled() || messageOf(error) === "transcription cancelled") {

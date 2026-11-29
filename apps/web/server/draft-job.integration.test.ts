@@ -315,8 +315,9 @@ draftSuite("real draft job", () => {
         expect(retried?.reasons).not.toContain("no-good-attempt");
         const spoiltRange = mappedRange(stored, thai.retried.beatId, 1);
         const goodRange = mappedRange(stored, thai.retried.beatId, 2);
-        expect(retried?.kept?.start).toBeGreaterThanOrEqual(goodRange.start);
-        expect(retried?.kept?.end).toBeLessThanOrEqual(goodRange.end);
+        // A 1 ms tolerance: the kept edges are word times, the marker range is float arithmetic.
+        expect(retried?.kept?.start).toBeGreaterThanOrEqual(goodRange.start - 0.001);
+        expect(retried?.kept?.end).toBeLessThanOrEqual(goodRange.end + 0.001);
 
         const attemptRanges = operationRanges(
           run.root,

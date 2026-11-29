@@ -444,9 +444,8 @@ export async function buildThaiDraftFixture(workspace: string): Promise<BuiltFix
   const b4 = segmentFor(takeA, aWords, aLines[4]!, "th", spoiled.nextCursor, "b4");
   const b5 = segmentFor(takeA, aWords, aLines[5]!, "th", b4.nextCursor, "b5");
 
-  // Typhoon drops about 6.5 s of words after a long inserted pause. The filler
-  // puts that loss on disposable audio, so beat 2 still hears its own words on
-  // both sides of the pause and the draft trims the gap to 0.3 s.
+  // The 1.5 s pause sits between two words of beat 2, which stays in the draft,
+  // so the draft trims the gap to 0.3 s.
   const gap = (label: string): FixturePiece => ({ kind: "silence", seconds: 0.4, label });
   const pieces: FixturePiece[] = [
     { ...b0.piece, label: "b0" },
@@ -455,9 +454,6 @@ export async function buildThaiDraftFixture(workspace: string): Promise<BuiltFix
     gap("gap-b1"),
     { kind: "cut", source: takeB, start: b2Start, end: split, label: "b2a" },
     { kind: "silence", seconds: 1.5, label: "pause" },
-    { kind: "cut", source: takeB, start: good.piece.kind === "cut" ? (good.piece as { start: number }).start : 0, end: good.piece.kind === "cut" ? (good.piece as { end: number }).end : 0, label: "filler-good" },
-    { ...spoiled.piece, label: "filler-spoiled" },
-    { kind: "cut", source: takeB, start: split, end: split + 1.3, label: "filler-tail" },
     { kind: "cut", source: takeB, start: split, end: b2End, label: "b2b" },
     gap("gap-b2"),
     { ...spoiled.piece, label: "spoiled" },
