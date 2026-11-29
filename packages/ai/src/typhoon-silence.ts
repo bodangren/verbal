@@ -18,8 +18,8 @@ export type SpeechRegion = {
   decodeEnd: number;
   /**
    * Words whose midpoint falls in [keepStart, keepEnd) are kept. The first
-   * region is open at the start and the last region is open at the end, so
-   * the window edges leave their words to the seam merge.
+   * emitted region is open at the window start, and the last emitted region
+   * is open at the window end, so no word at a window seam is cut.
    */
   keepStart: number;
   keepEnd: number;
@@ -110,11 +110,13 @@ export function findSilences(
 /**
  * Plans the speech regions between silences, in window sample offsets.
  *
- * Each region keeps the words whose midpoint lies between the middles of the
- * silences on its two sides. The decode span adds padding on each side, clamped
- * to the signal, so a word at a region edge is never cut. With no silence, or
- * with silence only, the whole signal is one region, so a silent window is
- * decoded as before.
+ * Window edge policy: the first emitted region starts at the window start and
+ * the last emitted region ends at the window end, whatever silence lies there.
+ * So no word at a window seam is ever cut. Inner splits stay at silence
+ * middles: each region keeps the words whose midpoint lies between the middles
+ * of the silences on its two sides. The decode span adds padding on each side,
+ * clamped to the signal, so a word at a region edge is never cut. With silence
+ * only, the whole signal is one region, so a silent window is decoded as before.
  */
 export function planSpeechRegions(
   totalSamples: number,
@@ -155,6 +157,9 @@ export function planSpeechRegions(
   if (regions.length === 0) {
     return [wholeSignal];
   }
+  const last = regions.length - 1;
+  regions[0] = { ...regions[0]!, keepStart: -Infinity };
+  regions[last] = { ...regions[last]!, keepEnd: Infinity };
   return regions;
 }
 

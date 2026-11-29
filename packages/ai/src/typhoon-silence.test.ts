@@ -112,7 +112,7 @@ describe("planSpeechRegions", () => {
     const silences: SampleSpan[] = [{ startSample: 0, endSample: 16000 }];
 
     expect(planSpeechRegions(80000, silences, RATE)).toEqual([
-      { decodeStart: 11200, decodeEnd: 80000, keepStart: 8000, keepEnd: Infinity },
+      { decodeStart: 11200, decodeEnd: 80000, keepStart: -Infinity, keepEnd: Infinity },
     ]);
   });
 
@@ -120,7 +120,54 @@ describe("planSpeechRegions", () => {
     const silences: SampleSpan[] = [{ startSample: 64000, endSample: 80000 }];
 
     expect(planSpeechRegions(80000, silences, RATE)).toEqual([
-      { decodeStart: 0, decodeEnd: 68800, keepStart: -Infinity, keepEnd: 72000 },
+      { decodeStart: 0, decodeEnd: 68800, keepStart: -Infinity, keepEnd: Infinity },
+    ]);
+  });
+
+  it("opens the first emitted region at the window start when the window starts with silence", () => {
+    const silences: SampleSpan[] = [{ startSample: 0, endSample: 16000 }];
+    const regions = planSpeechRegions(80000, silences, RATE);
+
+    expect(regions[0]!.keepStart).toBe(-Infinity);
+  });
+
+  it("opens the last emitted region at the window end when the window ends with silence", () => {
+    const silences: SampleSpan[] = [{ startSample: 64000, endSample: 80000 }];
+    const regions = planSpeechRegions(80000, silences, RATE);
+
+    expect(regions[regions.length - 1]!.keepEnd).toBe(Infinity);
+  });
+
+  it("opens both edges when the window starts and ends with silence", () => {
+    const silences: SampleSpan[] = [
+      { startSample: 0, endSample: 16000 },
+      { startSample: 64000, endSample: 80000 },
+    ];
+
+    expect(planSpeechRegions(80000, silences, RATE)).toEqual([
+      { decodeStart: 11200, decodeEnd: 68800, keepStart: -Infinity, keepEnd: Infinity },
+    ]);
+  });
+
+  it("opens the outer edges and splits the inner boundary at the silence middle", () => {
+    const silences: SampleSpan[] = [
+      { startSample: 0, endSample: 16000 },
+      { startSample: 40000, endSample: 48000 },
+      { startSample: 72000, endSample: 80000 },
+    ];
+
+    expect(planSpeechRegions(80000, silences, RATE)).toEqual([
+      { decodeStart: 11200, decodeEnd: 44800, keepStart: -Infinity, keepEnd: 44000 },
+      { decodeStart: 43200, decodeEnd: 76800, keepStart: 44000, keepEnd: Infinity },
+    ]);
+  });
+
+  it("keeps the inner split when speech sits at both edges", () => {
+    const silences: SampleSpan[] = [{ startSample: 40000, endSample: 48000 }];
+
+    expect(planSpeechRegions(80000, silences, RATE)).toEqual([
+      { decodeStart: 0, decodeEnd: 44800, keepStart: -Infinity, keepEnd: 44000 },
+      { decodeStart: 43200, decodeEnd: 80000, keepStart: 44000, keepEnd: Infinity },
     ]);
   });
 
