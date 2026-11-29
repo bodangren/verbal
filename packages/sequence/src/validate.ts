@@ -96,7 +96,18 @@ function card(value: unknown): Checked<CardIdentity | undefined> {
   }
   const beatId = value.beatId;
   if (!isText(beatId)) return refuse("card.beatId must be a non-empty string");
-  return { ok: true, value: { takeId, scriptRevision, beatId } };
+  const attemptIndex = value.attemptIndex;
+  if (attemptIndex === undefined) {
+    return { ok: true, value: { takeId, scriptRevision, beatId } };
+  }
+  if (
+    typeof attemptIndex !== "number" ||
+    !Number.isInteger(attemptIndex) ||
+    attemptIndex < 1
+  ) {
+    return refuse("card.attemptIndex must be a positive integer");
+  }
+  return { ok: true, value: { takeId, scriptRevision, beatId, attemptIndex } };
 }
 
 function point(value: unknown, field: string): Checked<Point> {

@@ -79,7 +79,13 @@ describe("GET and POST /api/takes/cards", () => {
     );
 
     expect(res.statusCode).toBe(200);
-    expect(res.body).toEqual({ takeId, cards: [] });
+    expect(res.body).toEqual({
+      takeId,
+      sourceId: project.sourceId,
+      sequenceId: project.sequenceId,
+      revision: 0,
+      cards: [],
+    });
     const db = ProjectDb.open(project.root);
     expect(db.take(takeId)).not.toBeNull();
     db.close();
@@ -102,6 +108,26 @@ describe("GET and POST /api/takes/cards", () => {
     const badCard = response();
     await handler(request({ root: project.root, takeId, scriptRevision: "rev", beatId: "" }), badCard);
     expect(badCard.statusCode).toBe(400);
+  });
+
+  it("answers 409 for a Keep with a stale revision", async () => {
+    const { project, takeId } = projectWithTake();
+    const res = response();
+
+    await handler(
+      request({
+        root: project.root,
+        takeId,
+        scriptRevision: "rev-1",
+        beatId: "b0",
+        sequenceId: project.sequenceId,
+        expectedRevision: 5,
+      }),
+      res,
+    );
+
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toEqual({ code: "stale-revision", revision: 0 });
   });
 
   it("answers 405 for a method it does not serve", async () => {

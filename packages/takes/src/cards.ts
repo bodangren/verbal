@@ -1,7 +1,8 @@
-import type {
-  CardIdentity,
-  SequenceState,
-  Target,
+import {
+  roundSeconds,
+  type CardIdentity,
+  type SequenceState,
+  type Target,
 } from "@verbal/sequence";
 import type { BeatStatus } from "./align";
 import type { Attempt, SourceRange } from "./attempts";
@@ -44,6 +45,8 @@ export type SwapOption = {
   attemptIndex: number;
   coverage: number;
   status: BeatStatus;
+  /** The attempt's full extent in source seconds, for playback. */
+  playback: { start: number; end: number };
   restore: Target[];
   cut: Target[];
 };
@@ -58,6 +61,8 @@ export type Card = {
   reasons: ChoiceReason[];
   open: boolean;
   closedBy: "keep" | "swap" | "cut" | null;
+  /** The attempt that a Swap chose, from the effective history; null otherwise. */
+  selectedAttempt: number | null;
   options: {
     keep: boolean;
     swap: SwapOption[];
@@ -66,22 +71,22 @@ export type Card = {
 };
 
 /**
- * The source ranges that carry one beat: its kept extent, or every usable
- * attempt's kept extent when the draft skipped it.
+ * The source ranges that carry one beat: every usable attempt's kept extent,
+ * including the draft's chosen extent. A manual restoration of another attempt
+ * is therefore part of the beat's material (spec D9, S5-A05).
  */
 export function beatRanges(
   decision: BeatDecision,
   attempts: readonly Attempt[],
 ): SourceRange[] {
-  if (decision.kept !== null) return [decision.kept];
-  return mergeRanges(
-    attempts
-      .filter((attempt) => attempt.beatId === decision.beatId && attempt.usable)
-      .flatMap((attempt) => {
-        const extent = keptExtent(attempt);
-        return extent === null ? [] : [extent];
-      }),
-  );
+  const extents = attempts
+    .filter((attempt) => attempt.beatId === decision.beatId && attempt.usable)
+    .flatMap((attempt) => {
+      const extent = keptExtent(attempt);
+      return extent === null ? [] : [extent];
+    });
+  if (decision.kept !== null) extents.push(decision.kept);
+  return mergeRanges(extents);
 }
 
 /**
@@ -104,6 +109,33 @@ export function rangesFingerprint(
   );
   if (kept.length === 0) return "none";
   return kept.map((range) => `${toMicro(range.start)}-${toMicro(range.end)}`).join(",");
+}
+
+/** A canonical key for one target, after microsecond rounding and whole expansion. */
+function targetKey(target: Target, state: SequenceState): string {
+  const item = state.items.find((candidate) => candidate.id === target.itemId);
+  if (item === undefined) return `${target.itemId}|missing`;
+  if (!("inSeconds" in target)) {
+    return item.kind === "gap"
+      ? `${target.itemId}|gap`
+      : `${target.itemId}|${toMicro(item.inSeconds)}|${toMicro(item.outSeconds)}`;
+  }
+  return `${target.itemId}|${toMicro(target.inSeconds)}|${toMicro(target.outSeconds)}`;
+}
+
+/**
+ * True when two target lists name the same source ranges after microsecond
+ * rounding and whole-target expansion. Order does not matter.
+ */
+export function sameTargets(
+  left: readonly Target[],
+  right: readonly Target[],
+  state: SequenceState,
+): boolean {
+  if (left.length !== right.length) return false;
+  const leftKeys = left.map((target) => targetKey(target, state)).sort();
+  const rightKeys = right.map((target) => targetKey(target, state)).sort();
+  return leftKeys.every((key, index) => key === rightKeys[index]);
 }
 
 /** The current clips that cover the ranges, as Cut targets. */
@@ -136,6 +168,33 @@ function subtractRanges(range: SourceRange, cuts: readonly SourceRange[]): Sourc
   }
   if (cursor < range.end) result.push({ start: cursor, end: range.end });
   return result.filter((piece) => toMicro(piece.end) > toMicro(piece.start));
+}
+
+/** Removes the cuts from every range, left to right. */
+function subtractMany(
+  ranges: readonly SourceRange[],
+  cuts: readonly SourceRange[],
+): SourceRange[] {
+  return ranges.flatMap((range) => subtractRanges(range, cuts));
+}
+
+/**
+ * The reasons of one beat (spec D9). The beat describes itself; `number` and
+ * `name` come only from the attempt that plays now. A good attempt has no such
+ * reason, so `two-good-attempts` never comes with them.
+ */
+function reasonsFor(
+  decision: BeatDecision,
+  attempts: readonly Attempt[],
+): ChoiceReason[] {
+  const usable = attempts.filter(
+    (attempt) => attempt.beatId === decision.beatId && attempt.usable,
+  );
+  if (decision.attempt === null || usable.length === 0) return ["skipped"];
+  const good = usable.filter((attempt) => attempt.alignment.status === "good");
+  if (good.length >= 2) return ["two-good-attempts"];
+  if (good.length === 1) return [];
+  return ["no-good-attempt", ...(decision.attempt.alignment.reasons ?? [])];
 }
 
 /**
@@ -190,7 +249,8 @@ export function deriveCards(input: {
   const cards: Card[] = [];
 
   for (const decision of plan.beats) {
-    if (decision.reasons.length === 0) continue;
+    const reasons = reasonsFor(decision, plan.attempts);
+    if (reasons.length === 0) continue;
     const id: CardIdentity = {
       takeId: plan.takeId,
       scriptRevision: plan.scriptRevision,
@@ -198,7 +258,8 @@ export function deriveCards(input: {
     };
 
     const carded = effectiveCardOps.filter((entry) => sameCard(entry.card, id));
-    let closedBy: Card["closedBy"] = carded[carded.length - 1]?.kind ?? null;
+    const closing = carded[carded.length - 1];
+    let closedBy: Card["closedBy"] = closing?.kind ?? null;
     if (closedBy === null) {
       const fingerprint = rangesFingerprint(beatRanges(decision, plan.attempts), state);
       if (
@@ -209,9 +270,11 @@ export function deriveCards(input: {
         closedBy = "keep";
       }
     }
+    const selectedAttempt =
+      closing?.kind === "swap" ? closing.card.attemptIndex ?? null : null;
 
-    const cutTargets =
-      decision.kept === null ? [] : keptTargets([decision.kept], state);
+    const material = beatRanges(decision, plan.attempts);
+    const cutTargets = keptTargets(material, state);
     const chosen = decision.attempt?.attempt;
     const swap = plan.attempts
       .filter(
@@ -221,14 +284,23 @@ export function deriveCards(input: {
           attempt.attempt !== chosen,
       )
       .flatMap((attempt): SwapOption[] => {
+        const extent = keptExtent(attempt);
         const restore = restoreTargets(attempt, state);
-        if (restore.length === 0 && cutTargets.length === 0) return [];
+        const cut = keptTargets(
+          extent === null ? material : subtractMany(material, [extent]),
+          state,
+        );
+        if (restore.length === 0 && cut.length === 0) return [];
         return [{
           attemptIndex: attempt.attempt,
           coverage: attempt.alignment.coverage,
           status: attempt.alignment.status,
+          playback: {
+            start: roundSeconds(attempt.start),
+            end: roundSeconds(attempt.end),
+          },
           restore,
-          cut: cutTargets,
+          cut,
         }];
       })
       .sort((left, right) => left.attemptIndex - right.attemptIndex);
@@ -236,9 +308,10 @@ export function deriveCards(input: {
     cards.push({
       id,
       beatIndex: decision.beatIndex,
-      reasons: [...decision.reasons],
+      reasons,
       open: closedBy === null,
       closedBy,
+      selectedAttempt,
       options: {
         keep: true,
         swap,

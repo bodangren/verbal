@@ -277,7 +277,7 @@ describe("POST /api/sequence/ops", () => {
     expect(typeof (result.body as { message?: unknown }).message).toBe("string");
   });
 
-  it("applies a swap and deletes the card's Keep row in the same step", async () => {
+  it("refuses a carded swap when the card's take has no draft", async () => {
     const view = await currentView();
     const cutOpId = randomUUID();
     const cut = await api.post(
@@ -320,14 +320,13 @@ describe("POST /api/sequence/ops", () => {
       }),
     );
 
-    expect(result.status).toBe(200);
-    const swapped = result.body as SequenceView;
-    expect(swapped.revision).toBe(2);
-    expect(swapped.undo).toEqual({ label: "Swap beat 1" });
+    expect(result.status).toBe(422);
+    expect(typeof (result.body as { message?: unknown }).message).toBe("string");
     expect(afterCut.revision).toBe(1);
     const after = ProjectDb.open(project.root);
     try {
-      expect(after.reviewDecisions("take-1")).toEqual([]);
+      expect(after.view().revision).toBe(1);
+      expect(after.reviewDecisions("take-1")).toHaveLength(1);
     } finally {
       after.close();
     }

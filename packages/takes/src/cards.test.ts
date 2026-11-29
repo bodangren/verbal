@@ -3,13 +3,21 @@ import {
   apply,
   createSequence,
   type SequenceState,
+  type Target,
 } from "@verbal/sequence";
 import type { TakeWord } from "./align";
 import { buildAttempts, type Attempt, type MarkedInterval } from "./attempts";
 import { splitBeats } from "./beats";
-import type { BeatDecision } from "./choose";
+import { chooseAttempts, keptExtent, type BeatDecision } from "./choose";
 import { attemptCutStep, pauseCutStep, planDraft, type DraftPlan } from "./draft";
-import { deriveCards, rangesFingerprint, type CardPlan, type EffectiveCardOp } from "./cards";
+import {
+  beatRanges,
+  deriveCards,
+  rangesFingerprint,
+  sameTargets,
+  type CardPlan,
+  type EffectiveCardOp,
+} from "./cards";
 import type { LogEntry } from "@verbal/sequence";
 
 type TakeSpec = { beatId: string; words: string[] };
@@ -86,6 +94,15 @@ function effectiveCardOps(log: readonly LogEntry[]): EffectiveCardOp[] {
     (op.kind === "cut" || op.kind === "swap") && op.card !== undefined
       ? [{ kind: op.kind, card: op.card }]
       : [],
+  );
+}
+
+/** True when a ranged target shares source seconds with a range. */
+function overlapsTarget(target: Target, range: { start: number; end: number }): boolean {
+  return (
+    "inSeconds" in target &&
+    target.inSeconds < range.end &&
+    range.start < target.outSeconds
   );
 }
 
@@ -282,7 +299,11 @@ describe("deriveCards", () => {
 
     const swap = cards[0]!.options.swap;
     expect(swap).toHaveLength(1);
-    expect(swap[0]).toMatchObject({ attemptIndex: 1, status: "good" });
+    expect(swap[0]).toMatchObject({
+      attemptIndex: 1,
+      status: "good",
+      playback: { start: 0, end: 10 },
+    });
     expect(swap[0]!.restore.length).toBeGreaterThan(0);
     expect(swap[0]!.cut.length).toBeGreaterThan(0);
 
@@ -310,7 +331,7 @@ describe("deriveCards", () => {
       kind: "swap" as const,
       restore: card.options.swap[0]!.restore,
       cut: card.options.swap[0]!.cut,
-      card: card.id,
+      card: { ...card.id, attemptIndex: card.options.swap[0]!.attemptIndex },
     };
     const swapped = accepted(apply(state, swapOp, "op-swap"));
     const swapEntry: LogEntry = { seq: 1, opId: "op-swap", op: swapOp, label: "Swap beat 1" };
@@ -322,7 +343,7 @@ describe("deriveCards", () => {
       state: swapped,
       effectiveCardOps: effectiveCardOps([swapEntry]),
       keepRows: [],
-    })[0]).toMatchObject({ open: false, closedBy: "swap" });
+    })[0]).toMatchObject({ open: false, closedBy: "swap", selectedAttempt: 1 });
 
     const undone = deriveCards({
       plan: planWithCards,
@@ -330,14 +351,14 @@ describe("deriveCards", () => {
       effectiveCardOps: effectiveCardOps([swapEntry, undoEntry]),
       keepRows: [],
     });
-    expect(undone[0]).toMatchObject({ open: true, closedBy: null });
+    expect(undone[0]).toMatchObject({ open: true, closedBy: null, selectedAttempt: null });
 
     expect(deriveCards({
       plan: planWithCards,
       state: swapped,
       effectiveCardOps: effectiveCardOps([swapEntry, undoEntry, redoEntry]),
       keepRows: [],
-    })[0]).toMatchObject({ open: false, closedBy: "swap" });
+    })[0]).toMatchObject({ open: false, closedBy: "swap", selectedAttempt: 1 });
   });
 
   it("runs Keep, manual edit, Swap, Undo and Redo as closed, open, closed, open, closed", () => {
@@ -383,7 +404,7 @@ describe("deriveCards", () => {
       kind: "swap" as const,
       restore: swap.restore,
       cut: swap.cut,
-      card: opened.id,
+      card: { ...opened.id, attemptIndex: swap.attemptIndex },
     };
     const swapped = accepted(apply(edited, swapOp, "op-swap"));
     const entry: LogEntry = { seq: 1, opId: "op-swap", op: swapOp, label: "Swap beat 1" };
@@ -393,7 +414,7 @@ describe("deriveCards", () => {
       effectiveCardOps: effectiveCardOps([entry]),
       keepRows: [],
     })[0]!;
-    expect(swapCards).toMatchObject({ open: false, closedBy: "swap" });
+    expect(swapCards).toMatchObject({ open: false, closedBy: "swap", selectedAttempt: swap.attemptIndex });
 
     const undoEntry: LogEntry = { seq: 2, opId: "op-undo", op: { kind: "undo" }, label: null };
     expect(deriveCards({
@@ -410,6 +431,168 @@ describe("deriveCards", () => {
       effectiveCardOps: effectiveCardOps([entry, undoEntry, redoEntry]),
       keepRows: [],
     })[0]).toMatchObject({ open: false, closedBy: "swap" });
+  });
+
+  it("covers a manually restored other attempt in the beat's material and fingerprint", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+    const planWithCards = cardPlan(plan, attempts);
+    const decision = planWithCards.beats[0]!;
+    const attempt1 = attempts.find((item) => item.beatId === "b0" && item.attempt === 1)!;
+    const attempt2 = attempts.find((item) => item.beatId === "b0" && item.attempt === 2)!;
+    const extent1 = keptExtent(attempt1)!;
+    const extent2 = keptExtent(attempt2)!;
+    const removed = state.items.find(
+      (item) =>
+        item.kind === "removed" &&
+        item.inSeconds <= extent1.start &&
+        item.outSeconds >= extent1.end,
+    );
+    if (removed === undefined) throw new Error("no removed range for attempt 1");
+
+    const restored = accepted(
+      apply(state, {
+        kind: "restore",
+        targets: [{ itemId: removed.id, inSeconds: extent1.start, outSeconds: extent1.end }],
+      }, "manual"),
+    );
+
+    const before = rangesFingerprint(beatRanges(decision, attempts), state);
+    const after = rangesFingerprint(beatRanges(decision, attempts), restored);
+    expect(after).not.toBe(before);
+
+    const card = deriveCards({
+      plan: planWithCards,
+      state: restored,
+      effectiveCardOps: [],
+      keepRows: [],
+    })[0]!;
+
+    const cut = card.options.cut!.targets;
+    expect(cut.some((target) => overlapsTarget(target, extent1))).toBe(true);
+    expect(cut.some((target) => overlapsTarget(target, extent2))).toBe(true);
+
+    const swap = card.options.swap[0]!;
+    expect(swap.playback).toEqual({ start: 0, end: 10 });
+    expect(swap.cut.some((target) => overlapsTarget(target, extent1))).toBe(false);
+    expect(swap.cut.some((target) => overlapsTarget(target, extent2))).toBe(true);
+
+    expect(apply(restored, { kind: "cut", targets: cut }, "cut-all").ok).toBe(true);
+    expect(
+      apply(restored, { kind: "swap", restore: swap.restore, cut: swap.cut }, "swap-one").ok,
+    ).toBe(true);
+  });
+
+  it("offers valid choices for a skipped beat with speech from the real planner", () => {
+    const laid = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(laid.plan, laid.sourceSeconds);
+    const chosen = laid.attempts.filter((attempt) => attempt.beatId === "b0").at(-1)!;
+    // The chosen attempt has speech but no room for a kept span: skipped.
+    chosen.bounds = { start: chosen.start, end: chosen.start };
+    const decisions = chooseAttempts(laid.beats, laid.attempts);
+    expect(decisions[0]).toMatchObject({ attempt: null, kept: null, reasons: ["skipped"] });
+
+    const card = deriveCards({
+      plan: {
+        takeId: "take-1",
+        scriptRevision: "rev-1",
+        beats: decisions,
+        attempts: laid.attempts,
+      },
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    })[0]!;
+
+    expect(card.reasons).toEqual(["skipped"]);
+    expect(card.options.swap.length > 0 || card.options.cut !== null).toBe(true);
+    if (card.options.cut !== null) {
+      expect(
+        apply(state, { kind: "cut", targets: card.options.cut.targets }, "cut-beat").ok,
+      ).toBe(true);
+    }
+    for (const option of card.options.swap) {
+      expect(
+        apply(state, { kind: "swap", restore: option.restore, cut: option.cut }, "swap-beat").ok,
+      ).toBe(true);
+    }
+  });
+
+  it("reports the chosen attempt's number and name reasons only", () => {
+    const laid = layout("We fly to Bangkok at five thousand dollars.", [
+      { beatId: "b0", words: ["We", "fly", "to", "Chiang", "Mai", "at", "five", "thousand", "dollars"] },
+      { beatId: "b0", words: ["We", "fly", "to", "Bangkok", "at", "three", "thousand"] },
+    ]);
+    const decisions = chooseAttempts(laid.beats, laid.attempts);
+    const chosen = decisions[0]!;
+    expect(chosen.attempt?.attempt).toBe(1);
+    expect(chosen.reasons).toEqual(["no-good-attempt", "name"]);
+    expect(chosen.reasons).not.toContain("number");
+
+    const state = drafted(laid.plan, laid.sourceSeconds);
+    const card = deriveCards({
+      plan: { takeId: "take-1", scriptRevision: "rev-1", beats: decisions, attempts: laid.attempts },
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    })[0]!;
+    expect(card.reasons).toEqual(["no-good-attempt", "name"]);
+  });
+
+  it("enforces the reason rule instead of trusting a stale reason list", () => {
+    const { plan, attempts, sourceSeconds } = layout("Hello there.\nGoodbye now.", twoGoodTakes);
+    const state = drafted(plan, sourceSeconds);
+    const decision = plan.beats[0]!;
+    const forged: BeatDecision = {
+      ...decision,
+      reasons: ["two-good-attempts", "number"],
+    };
+
+    const cards = deriveCards({
+      plan: { takeId: "take-1", scriptRevision: "rev-1", beats: [forged], attempts },
+      state,
+      effectiveCardOps: [],
+      keepRows: [],
+    });
+
+    expect(cards[0]!.reasons).toEqual(["two-good-attempts"]);
+  });
+
+  it("compares target lists after microsecond rounding, in any order", () => {
+    const state = createSequence("s", "src", 10);
+    const clip = "s:c0";
+
+    expect(
+      sameTargets(
+        [{ itemId: clip, inSeconds: 1.0000004, outSeconds: 2 }],
+        [{ itemId: clip, inSeconds: 1, outSeconds: 2 }],
+        state,
+      ),
+    ).toBe(true);
+    expect(
+      sameTargets(
+        [
+          { itemId: clip, inSeconds: 1, outSeconds: 2 },
+          { itemId: clip, inSeconds: 3, outSeconds: 4 },
+        ],
+        [
+          { itemId: clip, inSeconds: 3, outSeconds: 4 },
+          { itemId: clip, inSeconds: 1, outSeconds: 2 },
+        ],
+        state,
+      ),
+    ).toBe(true);
+    // A whole target is the item's full span.
+    expect(
+      sameTargets([{ itemId: clip }], [{ itemId: clip, inSeconds: 0, outSeconds: 10 }], state),
+    ).toBe(true);
+    expect(
+      sameTargets(
+        [{ itemId: clip, inSeconds: 1, outSeconds: 2 }],
+        [{ itemId: clip, inSeconds: 1, outSeconds: 3 }],
+        state,
+      ),
+    ).toBe(false);
   });
 
   it("offers Keep only to a skipped beat without recorded material", () => {
@@ -494,7 +677,11 @@ describe("deriveCards", () => {
       keepRows: [],
     });
 
-    expect(cards[0]!.options).toMatchObject({ keep: true, swap: [], cut: null });
+    // The attempt's own extent is the beat's material and is kept, so its
+    // restore and cut lists are both empty: no Swap option. Cut still offers
+    // the beat's material.
+    expect(cards[0]!.options.swap).toEqual([]);
+    expect(cards[0]!.options.cut).not.toBeNull();
   });
 });
 

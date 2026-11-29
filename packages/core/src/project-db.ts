@@ -226,6 +226,20 @@ export type ApplyOutcome =
       message: string;
     };
 
+/** A card decision check that runs inside the operation's transaction. */
+export type CardOperationCheck = (db: ProjectDb) => string | null;
+
+/** The result of a card Keep decision, checked and stored in one transaction. */
+export type CardKeepOutcome =
+  | { status: 200; decision: ReviewDecisionRow }
+  | { status: 409; revision: number }
+  | { status: 422; code: string; message: string };
+
+/** Returns the fingerprint to store, or the refusal sentence. */
+export type CardKeepCheck = (db: ProjectDb) =>
+  | { ok: true; rangesFingerprint: string }
+  | { ok: false; code: string; message: string };
+
 export type DraftOperationBuilder = (
   state: SequenceState,
 ) => { opId: string; op: EditOperation; label: string } | null;
@@ -1641,6 +1655,77 @@ export class ProjectDb {
     return { takeId, scriptRevision, beatId, choice: "keep", rangesFingerprint, decidedAt };
   }
 
+  /**
+   * Stores a card Keep decision in one transaction (spec D9, S5-A03/A04). The
+   * check runs inside the transaction and returns the fingerprint to store.
+   * A stale reviewed revision answers 409 before the decision is checked.
+   */
+  recordCardKeep(
+    input: {
+      takeId: string;
+      scriptRevision: string;
+      beatId: string;
+      sequenceId: string;
+      expectedRevision: number;
+    },
+    check: CardKeepCheck,
+    now: () => Date = () => new Date(),
+  ): CardKeepOutcome {
+    const takeId = requireText(input.takeId, "takeId");
+    const scriptRevision = requireText(input.scriptRevision, "scriptRevision");
+    const beatId = requireText(input.beatId, "beatId");
+    const sequenceId = requireText(input.sequenceId, "sequenceId");
+    if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0) {
+      throw new ProjectError(
+        "invalid-document",
+        "expectedRevision must be a non-negative integer",
+      );
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const take = this.take(takeId);
+      if (take === null) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "invalid-operation", message: "The take does not exist." };
+      }
+      const sequence = this.sequence(sequenceId);
+      if (sequence === null) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "invalid-operation", message: "The sequence does not exist." };
+      }
+      if (
+        take.sourceId === null ||
+        this.sequenceIdForSource(take.sourceId) !== sequence.id
+      ) {
+        this.db.exec("COMMIT");
+        return {
+          status: 422,
+          code: "invalid-operation",
+          message: "The card belongs to another sequence.",
+        };
+      }
+      if (sequence.revision !== input.expectedRevision) {
+        this.db.exec("COMMIT");
+        return { status: 409, revision: sequence.revision };
+      }
+      const checked = check(this);
+      if (!checked.ok) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: checked.code, message: checked.message };
+      }
+      const decision = this.recordKeepDecision(
+        { takeId, scriptRevision, beatId, rangesFingerprint: checked.rangesFingerprint },
+        now,
+      );
+      this.db.exec("COMMIT");
+      return { status: 200, decision };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   /** Deletes the Keep decision of one card. A missing row is not an error. */
   deleteKeepDecision(takeId: string, scriptRevision: string, beatId: string): void {
     this.statement(
@@ -1717,6 +1802,7 @@ export class ProjectDb {
     request: OperationRequest,
     label: string | null,
     now: () => Date = () => new Date(),
+    cardCheck?: CardOperationCheck,
   ): ApplyOutcome {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1752,6 +1838,14 @@ export class ProjectDb {
       if (request.expectedRevision !== sequence.revision) {
         this.db.exec("COMMIT");
         return { status: 409, code: "stale-revision", revision: sequence.revision };
+      }
+
+      if (cardCheck !== undefined) {
+        const message = cardCheck(this);
+        if (message !== null) {
+          this.db.exec("COMMIT");
+          return { status: 422, code: "invalid-operation", message };
+        }
       }
 
       const op = request.op;

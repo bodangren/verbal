@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
+import type { Operation } from "@verbal/sequence";
 import {
   attemptCutStep,
   attemptIntervals,
@@ -12,9 +14,9 @@ import {
   type MarkedInterval,
   type TakeWord,
 } from "@verbal/takes";
-import type { Operation } from "@verbal/sequence";
 import type { ApiResponse } from "./jobs-api";
 import { createReviewCardsApi } from "./review-cards";
+import { createSequenceApi } from "./sequence-api";
 import { makeTestProject, type TestProject } from "./test-project";
 
 type TakeSpec = { beatId: string; words: string[] };
@@ -145,14 +147,34 @@ function seed(script: string, takes: TakeSpec[], language: "en" | "th" = "en"): 
 
 const api = createReviewCardsApi();
 
-type CardBody = { takeId: string; cards: Array<{
-  id: { takeId: string; scriptRevision: string; beatId: string };
+type SwapView = {
+  attemptIndex: number;
+  playback: { start: number; end: number };
+  restore: Array<{ itemId: string; inSeconds?: number; outSeconds?: number }>;
+  cut: Array<{ itemId: string; inSeconds?: number; outSeconds?: number }>;
+};
+
+type CardView = {
+  id: { takeId: string; scriptRevision: string; beatId: string; attemptIndex?: number };
   beatIndex: number;
   reasons: string[];
   open: boolean;
   closedBy: string | null;
-  options: { keep: boolean; swap: unknown[]; cut: unknown };
-}> };
+  selectedAttempt: number | null;
+  options: {
+    keep: boolean;
+    swap: SwapView[];
+    cut: { targets: Array<{ itemId: string; inSeconds?: number; outSeconds?: number }> } | null;
+  };
+};
+
+type CardBody = {
+  takeId: string;
+  sourceId: string | null;
+  sequenceId: string | null;
+  revision: number;
+  cards: CardView[];
+};
 
 async function cardsOf(root: string, takeId: string): Promise<CardBody> {
   const response: ApiResponse = await api.list({ root, takeId });
@@ -160,7 +182,31 @@ async function cardsOf(root: string, takeId: string): Promise<CardBody> {
   return response.body as CardBody;
 }
 
+async function keepCard(
+  project: TestProject,
+  takeId: string,
+  body: CardBody,
+  card: CardView,
+  overrides: Record<string, unknown> = {},
+): Promise<ApiResponse> {
+  return api.keep({
+    root: project.root,
+    takeId,
+    scriptRevision: card.id.scriptRevision,
+    beatId: card.id.beatId,
+    sequenceId: body.sequenceId,
+    expectedRevision: body.revision,
+    ...overrides,
+  });
+}
+
 const SCRIPT = "Hello there.\nGoodbye now.";
+const THREE_GOOD: TakeSpec[] = [
+  { beatId: "b0", words: ["Hello", "there"] },
+  { beatId: "b0", words: ["Hello", "there"] },
+  { beatId: "b0", words: ["Hello", "there"] },
+  { beatId: "b1", words: ["Goodbye", "now"] },
+];
 const TWO_GOOD: TakeSpec[] = [
   { beatId: "b0", words: ["Hello", "there"] },
   { beatId: "b0", words: ["Hello", "there"] },
@@ -168,11 +214,24 @@ const TWO_GOOD: TakeSpec[] = [
 ];
 
 describe("review cards from the take and the sequence", () => {
+  it("carries the take, source, sequence and reviewed revision", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const body = await cardsOf(project.root, takeId);
+
+    expect(body).toMatchObject({
+      takeId,
+      sourceId: project.sourceId,
+      sequenceId: project.sequenceId,
+      revision: 1,
+    });
+    expect(body.cards.map((card) => card.id.beatId)).toEqual(["b0"]);
+    expect(body.cards[0]!.reasons).toEqual(["two-good-attempts"]);
+    expect(body.cards[0]!.selectedAttempt).toBeNull();
+  });
+
   it("derives the cards from the draft transcript version", async () => {
     const { project, takeId } = seed(SCRIPT, TWO_GOOD);
     const first = await cardsOf(project.root, takeId);
-    expect(first.cards.map((card) => card.id.beatId)).toEqual(["b0"]);
-    expect(first.cards[0]!.reasons).toEqual(["two-good-attempts"]);
 
     const db = project.open();
     try {
@@ -188,21 +247,27 @@ describe("review cards from the take and the sequence", () => {
     expect(await cardsOf(project.root, takeId)).toEqual(first);
   });
 
+  it("offers a swap option with the attempt's playback range", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const card = (await cardsOf(project.root, takeId)).cards[0]!;
+
+    expect(card.options.swap).toHaveLength(1);
+    expect(card.options.swap[0]).toMatchObject({
+      attemptIndex: 1,
+      playback: { start: 0, end: 10 },
+    });
+  });
+
   it("stores a Keep with the current fingerprint and closes the card", async () => {
     const { project, takeId } = seed(SCRIPT, TWO_GOOD);
     const first = await cardsOf(project.root, takeId);
     const card = first.cards[0]!;
 
-    const kept = await api.keep({
-      root: project.root,
-      takeId,
-      scriptRevision: card.id.scriptRevision,
-      beatId: card.id.beatId,
-    });
+    const kept = await keepCard(project, takeId, first, card);
 
     expect(kept.status).toBe(200);
-    const after = (kept.body as CardBody).cards[0]!;
-    expect(after).toMatchObject({ open: false, closedBy: "keep" });
+    const after = kept.body as CardBody;
+    expect(after.cards[0]).toMatchObject({ open: false, closedBy: "keep" });
 
     const db = project.open();
     try {
@@ -214,7 +279,24 @@ describe("review cards from the take and the sequence", () => {
         beatId: card.id.beatId,
         choice: "keep",
       });
-      expect(rows[0]!.rangesFingerprint).toMatch(/^\d+-\d+(,\d+-\d+)*$/);
+      expect(rows[0]!.rangesFingerprint).toMatch(/^(\d+-\d+(,\d+-\d+)*|none)$/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("answers 409 for a stale Keep revision and stores nothing", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const body = await cardsOf(project.root, takeId);
+    const stale = await keepCard(project, takeId, body, body.cards[0]!, {
+      expectedRevision: body.revision + 1,
+    });
+
+    expect(stale.status).toBe(409);
+    expect(stale.body).toEqual({ code: "stale-revision", revision: body.revision });
+    const db = project.open();
+    try {
+      expect(db.reviewDecisions(takeId)).toEqual([]);
     } finally {
       db.close();
     }
@@ -226,18 +308,12 @@ describe("review cards from the take and the sequence", () => {
       { beatId: "b0", words: ["Hello", "there"] },
       { beatId: "b1", words: [] },
     ]);
-    const skipped = (await cardsOf(project.root, takeId)).cards.find(
-      (card) => card.id.beatId === "b1",
-    )!;
+    const body = await cardsOf(project.root, takeId);
+    const skipped = body.cards.find((card) => card.id.beatId === "b1")!;
     expect(skipped.reasons).toEqual(["skipped"]);
     expect(skipped.options).toMatchObject({ keep: true, swap: [], cut: null });
 
-    const kept = await api.keep({
-      root: project.root,
-      takeId,
-      scriptRevision: skipped.id.scriptRevision,
-      beatId: skipped.id.beatId,
-    });
+    const kept = await keepCard(project, takeId, body, skipped);
 
     expect(kept.status).toBe(200);
     expect(
@@ -245,26 +321,417 @@ describe("review cards from the take and the sequence", () => {
     ).toMatchObject({ open: false, closedBy: "keep" });
   });
 
+  it("refuses a Keep while the take's source is not active", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const body = await cardsOf(project.root, takeId);
+
+    const db = project.open();
+    try {
+      const other = db.addSource({
+        contentHash: "d".repeat(64),
+        path: `assets/sources/${"d".repeat(64)}.mp4`,
+        mode: "copy",
+        sizeBytes: 1,
+        mtimeMs: 0,
+        durationSeconds: 10,
+        hasVideo: true,
+        hasAudio: true,
+      });
+      db.recordTakeUpload({
+        take: {
+          id: "take-other",
+          uploadPath: "takes/take-other.webm",
+          scriptJson: '[{"beatId":"b0","text":"Hello there."}]',
+          language: "en",
+          recordedSeconds: 10,
+        },
+        markers: [],
+      });
+      db.completeStep("take-other", { step: "normalized", normalizedPath: "takes/take-other.mp4" });
+      db.completeStep("take-other", { step: "registered", sourceId: other.source.id });
+      db.activateTakeSource("take-other");
+      expect(db.project().activeSourceId).toBe(other.source.id);
+    } finally {
+      db.close();
+    }
+
+    const refused = await keepCard(project, takeId, body, body.cards[0]!);
+    expect(refused.status).toBe(422);
+    expect(typeof (refused.body as { message?: unknown }).message).toBe("string");
+
+    const rows = project.open();
+    try {
+      expect(rows.reviewDecisions(takeId)).toEqual([]);
+    } finally {
+      rows.close();
+    }
+  });
+
+  it("refuses a carded operation for a take on another source", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const body = await cardsOf(project.root, takeId);
+    const target = body.cards[0]!.options.cut!.targets;
+
+    const db = project.open();
+    try {
+      const other = db.addSource({
+        contentHash: "e".repeat(64),
+        path: `assets/sources/${"e".repeat(64)}.mp4`,
+        mode: "copy",
+        sizeBytes: 1,
+        mtimeMs: 0,
+        durationSeconds: 10,
+        hasVideo: true,
+        hasAudio: true,
+      });
+      db.recordTakeUpload({
+        take: {
+          id: "take-other",
+          uploadPath: "takes/take-other.webm",
+          scriptJson: '[{"beatId":"b0","text":"Hello there."}]',
+          language: "en",
+          recordedSeconds: 10,
+        },
+        markers: [],
+      });
+      db.completeStep("take-other", { step: "normalized", normalizedPath: "takes/take-other.mp4" });
+      db.completeStep("take-other", { step: "registered", sourceId: other.source.id });
+    } finally {
+      db.close();
+    }
+
+    const sequences = createSequenceApi();
+    const result = await sequences.post({
+      root: project.root,
+      opId: randomUUID(),
+      sequenceId: body.sequenceId,
+      expectedRevision: body.revision,
+      op: {
+        kind: "cut",
+        targets: target,
+        card: {
+          takeId: "take-other",
+          scriptRevision: "rev-other",
+          beatId: "b0",
+        },
+      } as Operation,
+    });
+
+    expect(result.status).toBe(422);
+    expect(typeof (result.body as { message?: unknown }).message).toBe("string");
+  });
+
+  it("refuses a carded operation for a stale script revision", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const body = await cardsOf(project.root, takeId);
+    const card = body.cards[0]!;
+
+    const sequences = createSequenceApi();
+    const result = await sequences.post({
+      root: project.root,
+      opId: randomUUID(),
+      sequenceId: body.sequenceId,
+      expectedRevision: body.revision,
+      op: {
+        kind: "cut",
+        targets: card.options.cut!.targets,
+        card: { ...card.id, scriptRevision: "rev-old" },
+      } as Operation,
+    });
+
+    expect(result.status).toBe(422);
+    const db = project.open();
+    try {
+      expect(db.view().revision).toBe(body.revision);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a carded operation for a take that is not drafted", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const body = await cardsOf(project.root, takeId);
+
+    const db = project.open();
+    try {
+      db.rewindTake(takeId, "transcribed");
+    } finally {
+      db.close();
+    }
+
+    const sequences = createSequenceApi();
+    const result = await sequences.post({
+      root: project.root,
+      opId: randomUUID(),
+      sequenceId: body.sequenceId,
+      expectedRevision: body.revision,
+      op: {
+        kind: "cut",
+        targets: body.cards[0]!.options.cut!.targets,
+        card: body.cards[0]!.id,
+      } as Operation,
+    });
+
+    expect(result.status).toBe(422);
+    expect((result.body as { message?: string }).message).toMatch(/drafted/i);
+  });
+
+  it("reports the chosen attempt's number and name reasons only", async () => {
+    const { project, takeId } = seed("We fly to Bangkok at five thousand dollars.", [
+      { beatId: "b0", words: ["We", "fly", "to", "Chiang", "Mai", "at", "five", "thousand", "dollars"] },
+      { beatId: "b0", words: ["We", "fly", "to", "Bangkok", "at", "three", "thousand"] },
+    ]);
+
+    const card = (await cardsOf(project.root, takeId)).cards[0]!;
+
+    expect(card.reasons).toEqual(["no-good-attempt", "name"]);
+  });
+
+  it("refuses a carded cut with a target the card does not offer", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const body = await cardsOf(project.root, takeId);
+    const card = body.cards[0]!;
+    const db = project.open();
+    let extra: { itemId: string; inSeconds: number; outSeconds: number } | null = null;
+    try {
+      const view = db.view();
+      const offered = new Set(card.options.cut!.targets.map((target) => target.itemId));
+      const clip = view.items.find(
+        (item) => item.kind === "clip" && !offered.has(item.id),
+      );
+      extra = {
+        itemId: clip!.id,
+        inSeconds: (clip as { inSeconds: number }).inSeconds,
+        outSeconds: (clip as { inSeconds: number }).inSeconds + 0.5,
+      };
+    } finally {
+      db.close();
+    }
+
+    const sequences = createSequenceApi();
+    const result = await sequences.post({
+      root: project.root,
+      opId: randomUUID(),
+      sequenceId: body.sequenceId,
+      expectedRevision: body.revision,
+      op: {
+        kind: "cut",
+        targets: [...card.options.cut!.targets, extra!],
+        card: card.id,
+      } as Operation,
+    });
+
+    expect(result.status).toBe(422);
+    expect((result.body as { message?: string }).message).toMatch(/targets/i);
+    const after = await cardsOf(project.root, takeId);
+    expect(after.revision).toBe(body.revision);
+    expect(after.cards[0]).toMatchObject({ open: true, closedBy: null });
+  });
+
+  it("refuses a carded swap with another attempt's targets", async () => {
+    const { project, takeId } = seed(SCRIPT, THREE_GOOD);
+    const body = await cardsOf(project.root, takeId);
+    const card = body.cards[0]!;
+    const [first, second] = card.options.swap;
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+
+    const sequences = createSequenceApi();
+    const result = await sequences.post({
+      root: project.root,
+      opId: randomUUID(),
+      sequenceId: body.sequenceId,
+      expectedRevision: body.revision,
+      op: {
+        kind: "swap",
+        restore: second!.restore,
+        cut: second!.cut,
+        card: { ...card.id, attemptIndex: first!.attemptIndex },
+      } as Operation,
+    });
+
+    expect(result.status).toBe(422);
+    expect((result.body as { message?: string }).message).toMatch(/targets|attempt/i);
+    const after = await cardsOf(project.root, takeId);
+    expect(after.revision).toBe(body.revision);
+    expect(after.cards[0]).toMatchObject({ open: true, closedBy: null });
+  });
+
+  it("refuses a carded swap that does not name the chosen attempt", async () => {
+    const { project, takeId } = seed(SCRIPT, THREE_GOOD);
+    const body = await cardsOf(project.root, takeId);
+    const card = body.cards[0]!;
+    const option = card.options.swap[0]!;
+
+    const sequences = createSequenceApi();
+    const result = await sequences.post({
+      root: project.root,
+      opId: randomUUID(),
+      sequenceId: body.sequenceId,
+      expectedRevision: body.revision,
+      op: {
+        kind: "swap",
+        restore: option.restore,
+        cut: option.cut,
+        card: card.id,
+      } as Operation,
+    });
+
+    expect(result.status).toBe(422);
+    expect((result.body as { message?: string }).message).toMatch(/attempt/i);
+    const after = await cardsOf(project.root, takeId);
+    expect(after.revision).toBe(body.revision);
+    expect(after.cards[0]).toMatchObject({ open: true, closedBy: null });
+  });
+
+  it("applies the cut and swap targets the card offers", async () => {
+    const cutSeed = seed(SCRIPT, TWO_GOOD);
+    const cutBody = await cardsOf(cutSeed.project.root, cutSeed.takeId);
+    const cutCard = cutBody.cards[0]!;
+    const sequences = createSequenceApi();
+    const cut = await sequences.post({
+      root: cutSeed.project.root,
+      opId: randomUUID(),
+      sequenceId: cutBody.sequenceId,
+      expectedRevision: cutBody.revision,
+      op: {
+        kind: "cut",
+        targets: cutCard.options.cut!.targets,
+        card: cutCard.id,
+      } as Operation,
+    });
+    expect(cut.status).toBe(200);
+    expect((await cardsOf(cutSeed.project.root, cutSeed.takeId)).cards[0]).toMatchObject({
+      open: false,
+      closedBy: "cut",
+    });
+
+    const swapSeed = seed(SCRIPT, THREE_GOOD);
+    const swapBody = await cardsOf(swapSeed.project.root, swapSeed.takeId);
+    const swapCard = swapBody.cards[0]!;
+    const option = swapCard.options.swap[0]!;
+    const swap = await createSequenceApi().post({
+      root: swapSeed.project.root,
+      opId: randomUUID(),
+      sequenceId: swapBody.sequenceId,
+      expectedRevision: swapBody.revision,
+      op: {
+        kind: "swap",
+        restore: option.restore,
+        cut: option.cut,
+        card: { ...swapCard.id, attemptIndex: option.attemptIndex },
+      } as Operation,
+    });
+    expect(swap.status).toBe(200);
+    expect((await cardsOf(swapSeed.project.root, swapSeed.takeId)).cards[0]).toMatchObject({
+      open: false,
+      closedBy: "swap",
+      selectedAttempt: option.attemptIndex,
+    });
+  });
+
+  it("closes with a carded cut and refuses a decision on the closed card", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const body = await cardsOf(project.root, takeId);
+    const card = body.cards[0]!;
+    const sequences = createSequenceApi();
+
+    const first = await sequences.post({
+      root: project.root,
+      opId: randomUUID(),
+      sequenceId: body.sequenceId,
+      expectedRevision: body.revision,
+      op: {
+        kind: "cut",
+        targets: card.options.cut!.targets,
+        card: card.id,
+      } as Operation,
+    });
+    expect(first.status).toBe(200);
+
+    const after = await cardsOf(project.root, takeId);
+    expect(after.cards[0]).toMatchObject({ open: false, closedBy: "cut" });
+
+    const second = await sequences.post({
+      root: project.root,
+      opId: randomUUID(),
+      sequenceId: after.sequenceId,
+      expectedRevision: after.revision,
+      op: {
+        kind: "cut",
+        targets: card.options.cut!.targets,
+        card: card.id,
+      } as Operation,
+    });
+    expect(second.status).toBe(422);
+  });
+
+  it("reports the selected attempt after a swap and clears it on undo", async () => {
+    const { project, takeId } = seed(SCRIPT, TWO_GOOD);
+    const body = await cardsOf(project.root, takeId);
+    const card = body.cards[0]!;
+    const option = card.options.swap[0]!;
+
+    const db = project.open();
+    try {
+      const swapped = db.applyOperation(
+        {
+          opId: "op-swap",
+          sequenceId: body.sequenceId!,
+          expectedRevision: body.revision,
+          op: {
+            kind: "swap",
+            restore: option.restore,
+            cut: option.cut,
+            card: { ...card.id, attemptIndex: option.attemptIndex },
+          } as Operation,
+        },
+        "Swap beat 1",
+      );
+      expect(swapped.status).toBe(200);
+    } finally {
+      db.close();
+    }
+
+    expect((await cardsOf(project.root, takeId)).cards[0]).toMatchObject({
+      open: false,
+      closedBy: "swap",
+      selectedAttempt: 1,
+    });
+
+    const reopened = project.open();
+    try {
+      const view = reopened.view();
+      reopened.applyOperation(
+        { opId: "op-undo", sequenceId: view.sequenceId!, expectedRevision: view.revision, op: { kind: "undo" } },
+        null,
+      );
+    } finally {
+      reopened.close();
+    }
+
+    expect((await cardsOf(project.root, takeId)).cards[0]).toMatchObject({
+      open: true,
+      closedBy: null,
+      selectedAttempt: null,
+    });
+  });
+
   it("runs Keep, manual edit, Swap, Undo and Redo through the effective history", async () => {
     const { project, takeId } = seed(SCRIPT, TWO_GOOD);
     const first = await cardsOf(project.root, takeId);
     const card = first.cards[0]!;
 
-    await api.keep({
-      root: project.root,
-      takeId,
-      scriptRevision: card.id.scriptRevision,
-      beatId: card.id.beatId,
-    });
+    await keepCard(project, takeId, first, card);
     expect((await cardsOf(project.root, takeId)).cards[0]).toMatchObject({
       open: false,
       closedBy: "keep",
     });
 
     // A manual edit inside the beat's kept extent makes the Keep stale.
-    const cut = card.options.cut as { targets: Array<{ itemId: string; inSeconds: number; outSeconds: number }> };
+    const cut = card.options.cut!;
     const target = cut.targets[0]!;
-    const middle = (target.inSeconds + target.outSeconds) / 2;
+    const middle = ((target.inSeconds ?? 0) + (target.outSeconds ?? 0)) / 2;
     let db = project.open();
     let sequenceId: string;
     try {
@@ -290,32 +757,28 @@ describe("review cards from the take and the sequence", () => {
     } finally {
       db.close();
     }
-    const opened = (await cardsOf(project.root, takeId)).cards[0]!;
+    const openedBody = await cardsOf(project.root, takeId);
+    const opened = openedBody.cards[0]!;
     expect(opened).toMatchObject({ open: true, closedBy: null });
 
-    // The Swap that closes the card deletes the Keep row.
-    const swapOption = (opened.options.swap as Array<{
-      restore: unknown[];
-      cut: unknown[];
-    }>)[0]!;
+    // The Swap that closes the card runs through the route and deletes the Keep row.
+    const swapOption = opened.options.swap[0]!;
+    const sequences = createSequenceApi();
+    const swapped = await sequences.post({
+      root: project.root,
+      opId: randomUUID(),
+      sequenceId,
+      expectedRevision: openedBody.revision,
+      op: {
+        kind: "swap",
+        restore: swapOption.restore,
+        cut: swapOption.cut,
+        card: { ...opened.id, attemptIndex: swapOption.attemptIndex },
+      } as Operation,
+    });
+    expect(swapped.status).toBe(200);
     db = project.open();
     try {
-      const view = db.view();
-      const swapped = db.applyOperation(
-        {
-          opId: "op-swap",
-          sequenceId,
-          expectedRevision: view.revision,
-          op: {
-            kind: "swap",
-            restore: swapOption.restore,
-            cut: swapOption.cut,
-            card: opened.id,
-          } as Operation,
-        },
-        "Swap beat 1",
-      );
-      expect(swapped.status).toBe(200);
       expect(db.reviewDecisions(takeId)).toEqual([]);
     } finally {
       db.close();
@@ -323,6 +786,7 @@ describe("review cards from the take and the sequence", () => {
     expect((await cardsOf(project.root, takeId)).cards[0]).toMatchObject({
       open: false,
       closedBy: "swap",
+      selectedAttempt: swapOption.attemptIndex,
     });
 
     // Undo reopens the card; Redo closes it again.
@@ -358,32 +822,21 @@ describe("review cards from the take and the sequence", () => {
     expect((await cardsOf(project.root, takeId)).cards[0]).toMatchObject({
       open: false,
       closedBy: "swap",
+      selectedAttempt: swapOption.attemptIndex,
     });
   });
 
   it("refuses an unknown or closed card id", async () => {
     const { project, takeId } = seed(SCRIPT, TWO_GOOD);
-    const unknown = await api.keep({
-      root: project.root,
-      takeId,
-      scriptRevision: "rev-unknown",
-      beatId: "b9",
+    const body = await cardsOf(project.root, takeId);
+    const unknown = await keepCard(project, takeId, body, {
+      ...body.cards[0]!,
+      id: { ...body.cards[0]!.id, beatId: "b9" },
     });
     expect(unknown.status).toBe(422);
 
-    const card = (await cardsOf(project.root, takeId)).cards[0]!;
-    await api.keep({
-      root: project.root,
-      takeId,
-      scriptRevision: card.id.scriptRevision,
-      beatId: card.id.beatId,
-    });
-    const closed = await api.keep({
-      root: project.root,
-      takeId,
-      scriptRevision: card.id.scriptRevision,
-      beatId: card.id.beatId,
-    });
+    await keepCard(project, takeId, body, body.cards[0]!);
+    const closed = await keepCard(project, takeId, body, body.cards[0]!);
     expect(closed.status).toBe(422);
   });
 });

@@ -113,6 +113,31 @@ describe("validateOperation accepts each kind", () => {
     });
   });
 
+  it("accepts a card with the chosen alternative attempt", () => {
+    const card = {
+      takeId: "take-1",
+      scriptRevision: "rev-1",
+      beatId: "b0",
+      attemptIndex: 2,
+    };
+    expect(
+      validateOperation({
+        kind: "swap",
+        restore: [],
+        cut: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
+        card,
+      }),
+    ).toEqual({
+      ok: true,
+      op: {
+        kind: "swap",
+        restore: [],
+        cut: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
+        card,
+      },
+    });
+  });
+
   it("accepts a cut with a card", () => {
     const card = { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" };
     expect(
@@ -196,6 +221,19 @@ describe("validateOperation refusals", () => {
       validateOperation({ kind: "cut", targets: [], card: { takeId: "t", scriptRevision: "r", beatId: "b0" } }),
       "targets",
     );
+  });
+
+  it("refuses an attempt index that is not a positive integer", () => {
+    for (const attemptIndex of [0, -1, 1.5, "2"]) {
+      expectRefusal(
+        validateOperation({
+          kind: "cut",
+          targets: [{ itemId: "c1" }],
+          card: { takeId: "t", scriptRevision: "r", beatId: "b0", attemptIndex },
+        }),
+        "attemptIndex",
+      );
+    }
   });
 
   it("refuses a card that is not an object or misses a field", () => {

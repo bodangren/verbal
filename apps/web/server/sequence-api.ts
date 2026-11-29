@@ -11,6 +11,7 @@ import { validateRequest } from "@verbal/sequence";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { withProjectLock } from "./project-lock";
+import { checkCardDecision } from "./review-cards";
 import { asRecord, requireAbsolutePath } from "./validation";
 
 /** The largest POST body for one operation request (spec "HTTP contract"). */
@@ -198,7 +199,36 @@ export function createSequenceApi() {
           const db = ProjectDb.open(root);
           try {
             const label = describeOperation(db.view(), checked.request.op);
-            const outcome = db.applyOperation(checked.request, label);
+            const op = checked.request.op;
+            const card =
+              (op.kind === "cut" || op.kind === "swap") && op.card !== undefined
+                ? op.card
+                : null;
+            const cardOp =
+              op.kind === "cut"
+                ? { kind: "cut" as const, targets: op.targets }
+                : op.kind === "swap"
+                  ? { kind: "swap" as const, restore: op.restore, cut: op.cut }
+                  : null;
+            const outcome = db.applyOperation(
+              checked.request,
+              label,
+              undefined,
+              card === null || cardOp === null
+                ? undefined
+                : (transaction) => {
+                    const result = checkCardDecision(transaction, {
+                      takeId: card.takeId,
+                      scriptRevision: card.scriptRevision,
+                      beatId: card.beatId,
+                      sequenceId: checked.request.sequenceId,
+                      requireActiveSource: false,
+                      attemptIndex: card.attemptIndex,
+                      op: cardOp,
+                    });
+                    return result.ok ? null : result.message;
+                  },
+            );
             if (outcome.status !== 200) return { outcome, sourceWarning: null };
             const source =
               outcome.view.sourceId === null ? null : db.source(outcome.view.sourceId);

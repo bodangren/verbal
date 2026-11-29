@@ -1,6 +1,6 @@
 import { ProjectError } from "@verbal/core";
 import { ProjectDb, type TakeRow } from "@verbal/core/project-db";
-import type { LogEntry, SequenceState } from "@verbal/sequence";
+import type { LogEntry, SequenceState, Target } from "@verbal/sequence";
 import {
   attemptIntervals,
   buildAttempts,
@@ -10,6 +10,7 @@ import {
   isUnmarked,
   mapMarkerTimes,
   rangesFingerprint,
+  sameTargets,
   beatRanges,
   type Beat,
   type BuildAttemptsInput,
@@ -22,18 +23,34 @@ import type { ApiResponse } from "./jobs-api";
 import { normalizeTakeId } from "./take-api";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
-/** The cards of one take, as the Edit view reads them. */
-export type TakeCardsBody = { takeId: string; cards: Card[] };
+/** The cards of one take, bound to the sequence state the creator reviewed. */
+export type TakeCardsBody = {
+  takeId: string;
+  sourceId: string | null;
+  sequenceId: string | null;
+  revision: number;
+  cards: Card[];
+};
 
 type BuiltCards = {
   cards: Card[];
   /** The fingerprint that a Keep would store, per beat id. */
   fingerprintOf: Map<string, string>;
+  sourceId: string | null;
+  sequenceId: string | null;
+  revision: number;
+  state: SequenceState;
 };
 
 type BuildFailure = { response: ApiResponse };
 
-const EMPTY: BuiltCards = { cards: [], fingerprintOf: new Map() };
+const EMPTY_STATE: SequenceState = {
+  sequenceId: "",
+  sourceId: "",
+  sourceDurationSeconds: 0,
+  items: [],
+  paragraphBreaks: [],
+};
 
 /** Reads the stored script snapshot into beats, with the take's language. */
 function readScriptSnapshot(take: TakeRow, language: "th" | "en"): Beat[] | null {
@@ -122,16 +139,22 @@ function effectiveCardOps(log: readonly LogEntry[]): EffectiveCardOp[] {
 
 /** Rebuilds the cards of one take from stored data only (spec D9). */
 function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
-  if (take.sourceId === null || take.draftTranscriptVersion === null) return EMPTY;
+  const history = take.sourceId === null ? null : db.sequenceHistory(take.sourceId);
+  const base = {
+    sourceId: take.sourceId,
+    sequenceId: history?.sequenceId ?? null,
+    revision: history?.revision ?? 0,
+    state: history?.state ?? EMPTY_STATE,
+  };
+  const empty: BuiltCards = { ...base, cards: [], fingerprintOf: new Map() };
+
+  if (take.sourceId === null || take.draftTranscriptVersion === null) return empty;
   const source = db.source(take.sourceId);
   const transcript = db.transcriptVersion(take.sourceId, take.draftTranscriptVersion);
-  if (source === null || transcript === null) return EMPTY;
-
-  const history = db.sequenceHistory(take.sourceId);
-  if (history === null) return EMPTY;
+  if (source === null || transcript === null || history === null) return empty;
 
   const language = take.language !== "auto" ? take.language : transcript.language;
-  if (language !== "th" && language !== "en") return EMPTY;
+  if (language !== "th" && language !== "en") return empty;
 
   const beats = readScriptSnapshot(take, language);
   if (beats === null) {
@@ -178,7 +201,123 @@ function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
       rangesFingerprint(beatRanges(decision, attempts), state),
     ]),
   );
-  return { cards, fingerprintOf };
+  return { ...base, cards, fingerprintOf };
+}
+
+function bodyOf(takeId: string, built: BuiltCards): TakeCardsBody {
+  return {
+    takeId,
+    sourceId: built.sourceId,
+    sequenceId: built.sequenceId,
+    revision: built.revision,
+    cards: built.cards,
+  };
+}
+
+/** One card decision check's outcome (spec D9, S5-A03). */
+export type CardDecisionCheck =
+  | { ok: true; rangesFingerprint: string }
+  | { ok: false; code: string; message: string };
+
+/** The operation targets a carded Cut or Swap carries. */
+export type CardTargetsOp =
+  | { kind: "cut"; targets: Target[] }
+  | { kind: "swap"; restore: Target[]; cut: Target[] };
+
+export type CardDecisionInput = {
+  takeId: string;
+  scriptRevision: string;
+  beatId: string;
+  sequenceId: string;
+  /** True for a Keep, which must not decide a source the Edit view does not show. */
+  requireActiveSource: boolean;
+  /** The chosen alternative of a Swap, from the operation's card. */
+  attemptIndex?: number;
+  /** The operation targets, checked against the card's offered choices. */
+  op?: CardTargetsOp;
+};
+
+function refuseCard(message: string): { ok: false; code: string; message: string } {
+  return { ok: false, code: "invalid-operation", message };
+}
+
+/**
+ * Checks a card decision against the stored take, sequence and cards. It runs
+ * inside the caller's transaction, so nothing can change between the check and
+ * the decision (spec D9, S5-A03).
+ */
+export function checkCardDecision(
+  db: ProjectDb,
+  input: CardDecisionInput,
+): CardDecisionCheck {
+  const take = db.take(input.takeId);
+  if (take === null) return refuseCard("The take does not exist.");
+  if (take.sourceId === null) return refuseCard("The take has no source.");
+  if (db.sequenceIdForSource(take.sourceId) !== input.sequenceId) {
+    return refuseCard("The card belongs to another sequence.");
+  }
+  if (input.requireActiveSource && db.project().activeSourceId !== take.sourceId) {
+    return refuseCard("The card's source is not active.");
+  }
+  if (take.scriptRevision !== input.scriptRevision) {
+    return refuseCard("The script changed, so the card is not current.");
+  }
+  if (take.draftStep !== "drafted") return refuseCard("The take is not drafted.");
+
+  const built = buildCards(db, take);
+  if ("response" in built) {
+    const body = built.response.body as { message?: unknown };
+    return refuseCard(
+      typeof body.message === "string" ? body.message : "The draft is not valid.",
+    );
+  }
+  const card = built.cards.find(
+    (candidate) =>
+      candidate.id.scriptRevision === input.scriptRevision &&
+      candidate.id.beatId === input.beatId,
+  );
+  if (card === undefined) return refuseCard("The card does not exist.");
+  if (!card.open) return refuseCard("The card is not open.");
+
+  if (input.op !== undefined) {
+    if (input.op.kind === "cut") {
+      const cut = card.options.cut;
+      if (cut === null || !sameTargets(input.op.targets, cut.targets, built.state)) {
+        return refuseCard("The cut targets are not the card's cut.");
+      }
+    } else {
+      if (input.attemptIndex === undefined) {
+        return refuseCard("The swap does not name the chosen attempt.");
+      }
+      const option = card.options.swap.find(
+        (candidate) => candidate.attemptIndex === input.attemptIndex,
+      );
+      if (option === undefined) {
+        return refuseCard("The swap does not name an offered attempt.");
+      }
+      if (
+        !sameTargets(input.op.restore, option.restore, built.state) ||
+        !sameTargets(input.op.cut, option.cut, built.state)
+      ) {
+        return refuseCard("The swap targets are not the offered attempt's targets.");
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    rangesFingerprint: built.fingerprintOf.get(input.beatId) ?? "none",
+  };
+}
+
+function readRevision(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ProjectError(
+      "invalid-document",
+      "expectedRevision must be a non-negative integer",
+    );
+  }
+  return value;
 }
 
 /**
@@ -187,7 +326,7 @@ function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
  */
 export function createReviewCardsApi() {
   return {
-    /** Returns the cards of one take at `root`. */
+    /** Returns the cards of one take at `root`, with the reviewed state. */
     async list(input: unknown): Promise<ApiResponse> {
       try {
         const body = asRecord(input);
@@ -201,7 +340,7 @@ export function createReviewCardsApi() {
           }
           const built = buildCards(db, take);
           if ("response" in built) return built.response;
-          return { status: 200, body: { takeId, cards: built.cards } };
+          return { status: 200, body: bodyOf(takeId, built) };
         } finally {
           db.close();
         }
@@ -212,7 +351,8 @@ export function createReviewCardsApi() {
 
     /**
      * Stores the Keep decision of one open card, with the beat's current
-     * ranges fingerprint. The card id is checked against the derived cards.
+     * fingerprint. The revision, the active source and the open card are
+     * checked inside the decision transaction (spec D9, S5-A03/A04).
      */
     async keep(input: unknown): Promise<ApiResponse> {
       try {
@@ -221,42 +361,41 @@ export function createReviewCardsApi() {
         const takeId = normalizeTakeId(body.takeId);
         const scriptRevision = requireString(body.scriptRevision, "scriptRevision");
         const beatId = requireString(body.beatId, "beatId");
+        const sequenceId = requireString(body.sequenceId, "sequenceId");
+        const expectedRevision = readRevision(body.expectedRevision);
         const db = ProjectDb.open(root);
         try {
           const take = db.take(takeId);
           if (take === null) {
             throw new ProjectError("not-found", `no take ${takeId}`);
           }
-          const built = buildCards(db, take);
-          if ("response" in built) return built.response;
-          const card = built.cards.find(
-            (candidate) =>
-              candidate.id.scriptRevision === scriptRevision &&
-              candidate.id.beatId === beatId,
+          const outcome = db.recordCardKeep(
+            { takeId, scriptRevision, beatId, sequenceId, expectedRevision },
+            (transaction) => {
+              const checked = checkCardDecision(transaction, {
+                takeId,
+                scriptRevision,
+                beatId,
+                sequenceId,
+                requireActiveSource: true,
+              });
+              return checked.ok
+                ? { ok: true, rangesFingerprint: checked.rangesFingerprint }
+                : { ok: false, code: checked.code, message: checked.message };
+            },
           );
-          if (card === undefined) {
+          if (outcome.status === 409) {
             return {
-              status: 422,
-              body: { code: "unknown-card", message: "The card does not exist." },
+              status: 409,
+              body: { code: "stale-revision", revision: outcome.revision },
             };
           }
-          if (!card.open) {
-            return {
-              status: 422,
-              body: { code: "closed-card", message: "The card is already closed." },
-            };
+          if (outcome.status === 422) {
+            return { status: 422, body: { code: outcome.code, message: outcome.message } };
           }
-
-          db.recordKeepDecision({
-            takeId,
-            scriptRevision,
-            beatId,
-            rangesFingerprint: built.fingerprintOf.get(beatId) ?? "",
-          });
-
           const after = buildCards(db, take);
           if ("response" in after) return after.response;
-          return { status: 200, body: { takeId, cards: after.cards } };
+          return { status: 200, body: bodyOf(takeId, after) };
         } finally {
           db.close();
         }

@@ -480,6 +480,157 @@ describe("ProjectDb.applyOperation", () => {
     }
   });
 
+  it("refuses a carded operation when the card check fails, in the same transaction", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      db.recordKeepDecision(
+        { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0", rangesFingerprint: "fp-1" },
+        NOW,
+      );
+      const request: OperationRequest = {
+        opId: "op-card",
+        sequenceId,
+        expectedRevision: 0,
+        op: {
+          kind: "cut",
+          targets: [{ itemId: `${sequenceId}:c0`, inSeconds: 2, outSeconds: 3 }],
+          card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+        },
+      };
+
+      const outcome = db.applyOperation(request, "Cut beat 1", NOW, (transaction) => {
+        expect(transaction).toBe(db);
+        return "The card is not open.";
+      });
+
+      expect(outcome).toMatchObject({
+        status: 422,
+        code: "invalid-operation",
+        message: "The card is not open.",
+      });
+      expect(db.view().revision).toBe(0);
+      expect(operationCount(root)).toBe(0);
+      expect(db.reviewDecisions("take-1")).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("applies a carded operation when the card check passes", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      const request: OperationRequest = {
+        opId: "op-card",
+        sequenceId,
+        expectedRevision: 0,
+        op: {
+          kind: "cut",
+          targets: [{ itemId: `${sequenceId}:c0`, inSeconds: 2, outSeconds: 3 }],
+          card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+        },
+      };
+
+      const outcome = db.applyOperation(request, "Cut beat 1", NOW, () => null);
+
+      expect(outcome.status).toBe(200);
+      expect(db.view().revision).toBe(1);
+      expect(db.reviewDecisions("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("answers 409 for a stale card Keep revision and stores nothing", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      db.completeStep("take-1", { step: "registered", sourceId: source.id });
+      const outcome = db.recordCardKeep(
+        {
+          takeId: "take-1",
+          scriptRevision: "rev-1",
+          beatId: "b0",
+          sequenceId,
+          expectedRevision: 5,
+        },
+        () => ({ ok: true, rangesFingerprint: "none" }),
+        NOW,
+      );
+
+      expect(outcome).toEqual({ status: 409, revision: 0 });
+      expect(db.reviewDecisions("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps a refused card Keep out of the decision rows", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      db.completeStep("take-1", { step: "registered", sourceId: source.id });
+      const outcome = db.recordCardKeep(
+        {
+          takeId: "take-1",
+          scriptRevision: "rev-1",
+          beatId: "b0",
+          sequenceId,
+          expectedRevision: 0,
+        },
+        () => ({ ok: false, code: "invalid-operation", message: "The card is not open." }),
+        NOW,
+      );
+
+      expect(outcome).toMatchObject({
+        status: 422,
+        code: "invalid-operation",
+        message: "The card is not open.",
+      });
+      expect(db.reviewDecisions("take-1")).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("stores a card Keep with the fingerprint the check returns", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = pairedProject(root);
+    try {
+      db.addTake(takeInput(), NOW);
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      db.completeStep("take-1", { step: "registered", sourceId: source.id });
+      const outcome = db.recordCardKeep(
+        {
+          takeId: "take-1",
+          scriptRevision: "rev-1",
+          beatId: "b0",
+          sequenceId,
+          expectedRevision: 0,
+        },
+        () => ({ ok: true, rangesFingerprint: "1000000-2000000" }),
+        NOW,
+      );
+
+      expect(outcome).toMatchObject({
+        status: 200,
+        decision: { takeId: "take-1", beatId: "b0", rangesFingerprint: "1000000-2000000" },
+      });
+      expect(db.reviewDecisions("take-1")).toMatchObject([
+        { choice: "keep", rangesFingerprint: "1000000-2000000" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("deletes the Keep row of a cut that carries a card", () => {
     const root = tempRoot();
     const { db, sequenceId } = pairedProject(root);

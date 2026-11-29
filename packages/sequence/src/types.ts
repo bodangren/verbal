@@ -72,6 +72,8 @@ export type CardIdentity = {
   takeId: string;
   scriptRevision: string;
   beatId: string;
+  /** The chosen alternative attempt of a Swap, one-based (spec D9). */
+  attemptIndex?: number;
 };
 
 export type CutOperation = { kind: "cut"; targets: Target[]; card?: CardIdentity };
