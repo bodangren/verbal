@@ -41,7 +41,7 @@
     - [x] Round 2: Sol, ACCEPT WITH FIXES (8 resolved, 10 partial, 0 open; new SF2-01 to SF2-13, 11 Major, 2 Minor). Every finding applied; record in `spec-review.md`.
     - [x] Round 3: Sol, ACCEPT; five Minor points fixed by default. Commits `32d2ad7`, `820e8ae`, `726e471`; record in `spec-review.md`.
 
-## Phase S1: Align Thai and English scripts correctly
+## Phase S1: Align Thai and English scripts correctly [checkpoint: fc7562e]
 _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
 
 - [x] Task: Thai-aware tokens (D3) `1bf34e3`
@@ -77,7 +77,7 @@ _Story ref: spec.md#story-s1-align-thai-and-english-scripts-correctly_
 ## Phase S2: Store the spoken language per project
 _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
 
-- [ ] Task: Schema version 3 (spec "Data")
+- [~] Task: Schema version 3 (spec "Data")
     - [ ] Files: `packages/core/src/project-db.ts`, `packages/core/src/project-db.test.ts`, `packages/core/src/project-db.crash.test.ts`, `packages/core/src/fixtures/project-db-writer.ts`, `packages/core/src/index.ts`.
     - [ ] Migration tests: a migrated project has NULL language and a new project stores `auto`; open a populated version 2 database; source IDs, transcript versions, sequence revisions and operation history unchanged; reopen without a second migration; roll back a failed migration; refuse unsupported versions; legacy take files untouched.
     - [ ] Store API: project language, takes, markers, decision rows (Keep superseded by Swap and Cut in one transaction), step commits with their artifacts, and one-transaction apply of several operations on an explicit sequence ID without selecting its source (D8).
