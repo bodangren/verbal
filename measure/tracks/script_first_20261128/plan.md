@@ -91,14 +91,16 @@ _Story ref: spec.md#story-s2-store-the-spoken-language-per-project_
 - [x] Task: The language control in the Studio and Ingest `2ceee83`
     Evidence: codex luna; `SpokenLanguageControl` (radio group, arrow keys, unset hint, save with revert and live region) in the Studio script panel (disabled while recording or uploading) and in Ingest, shared state in `pages/index.tsx`; orchestrator fixed a stale choice across views and duplicate description IDs (Red tests first); 368 tests, tsc and eslint exit 0; e2e PASS (worker run).
     - [ ] Files: `apps/web/components/StudioOverlay.tsx`, `apps/web/components/IngestWorkspace.tsx`, `apps/web/pages/index.tsx`, their tests.
-- [~] Task: Measure - User Manual Verification 'Phase S2: Store the spoken language per project' (Protocol in workflow.md)
-    - [~] Gate: `npm run check`, `npm run e2e`; Sol acceptance (store, server); Opus acceptance (control).
+- [x] Task: Measure - User Manual Verification 'Phase S2: Store the spoken language per project' (Protocol in workflow.md)
+    Evidence: Sol and Opus accepted (round 2); gate below; report in the git note of the checkpoint; manual steps offered to Daniel (no gate waits on them).
+    - [x] Gate: `npm run check`, `npm run e2e`; Sol acceptance (store, server); Opus acceptance (control).
     - [x] Opus round 1: REJECT (U01 no visible selected state, U02 save lands on the wrong project; U03–U06 Major; U07–U12 Minor). Fixes: codex luna.
     - [x] Sol round 1: REJECT (A01 cloud precedence, A02 replay ownership, A03 transcript version, A04 step transitions; A05–A07 Minor). D4 now defines the operator-mode precedence. Fixes: deepseek flash (store; resolver and route).
     - [x] Sol fixes: resolver operator mode and route body errors `dae6110`; store ownership, transcript version, step order, legacy transcript and Undo content tests `e5cac44` (deepseek flash). Evidence: 721 tests in `packages/core` and `apps/web/server`; tsc and eslint exit 0.
     - [x] Opus fixes U01–U10, U12 (codex luna; U11 optional, skipped) `a9fa4a0`: checked style, `use-project-language` hook (root and request guards, unknown and error states), `.field` wrapper, `aria-disabled` radios, null-state arrows, safe error copy; `pages/index.tsx` back to 844 lines. Orchestrator proved the save and load guards with Red runs (guards removed: 2 and 1 failures) and reordered the stale-load test so it catches the race. Evidence: 399 tests, page-size test, tsc, eslint, e2e PASS (worker run).
     - [x] Sol round 2: ACCEPT (A01–A07 resolved; three Minor points moved to the S4 draft-job task).
-    - [~] Gate and Opus round 2.
+    - [x] Opus round 2: ACCEPT (U01–U10, U12 resolved). Orchestrator fixed its Minor points `f43a4ab`: a failed open keeps the open project (regression from a9fa4a0; Red test first), a disabled checked option stays readable, the stylesheet test reads its file from `__dirname`.
+    - [x] Gate: `npm run check` 2,252 passed, 3 skipped; `npm run e2e` PASS.
 
 ## Phase S3: Retry a beat while recording
 _Story ref: spec.md#story-s3-retry-a-beat-while-recording_
