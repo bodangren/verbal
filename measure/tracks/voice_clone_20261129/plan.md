@@ -89,7 +89,8 @@ _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
     - [x] Gate on `4031bc0`: 2,869 tests pass, 7 skipped; typecheck, lint, build and both walkthroughs pass.
     - [x] Sol round 2 on `4031bc0`: REJECT. F1, F4–F9 resolved. F2 partial: cancel after awaited progress before send claim. F3 partial: publication must also check project voice identity. No new blockers.
     - [x] Fix F2/F3 `4b0b009`: recheck cancel immediately before send claim; shared context validator checks project, voice and consent before publication. Evidence: two Red failures; 223 targeted tests, 1,222 related tests pass, 5 skipped; typecheck and lint pass.
-    - [~] Final gate and Sol round 3 on committed fixes.
+    - [x] Sol round 3 on `e85a2d4`: ACCEPT. F2 and F3 resolved; all nine V1 findings closed; no new blockers.
+    - [~] Final gate on `e85a2d4`, then the V1 checkpoint.
     - Run the full `npm run check` through the heavy lock. All existing tests pass. No file outside `packages/ai` imports vendor speech code.
     - Measure: `Measure - User Manual Verification 'Phase V1'` (Protocol in `workflow.md`).
 
