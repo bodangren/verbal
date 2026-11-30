@@ -147,13 +147,14 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 ## Phase V3: Preview source, animatic and export
 _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
-- [~] Task V3-1: Batch preview quote, per-beat cache and partial failure
+- [x] Task V3-1: Batch preview quote, per-beat cache and partial failure `5411c5c`
+    Evidence: hy4 flash free; `preview-plan.ts` plans beats, distinct parts and ordered rows from the current editor script; `POST /api/preview/quote` (cached parts excluded, `all-cached` state, own first-use fee per missing part, `liveEnabled`/`liveNotice`); `POST /api/preview/build` validates and answers 503 `preview-build-unavailable` until V3-2 installs the runner; 1-sentence and 25-word limits; Red: two suites failed to load; 29 new tests; 2,910 tests, tsc, eslint pass. Choices: foreign quote gives 409 `quote-stale`; fake provider revision 0.
     - Files: `apps/web/server/preview-plan.ts`, `apps/web/server/preview-plan.test.ts`, `apps/web/server/speech-store.ts`, `apps/web/pages/api/preview/build.ts`.
     - Callers: `apps/web/components/StoryboardPreview.tsx`, `apps/web/lib/api-client.ts`.
     - Tests: one request key per distinct text/settings; repeated beats share one part and one price; ordered `speech_quote_beats`; per-beat settings in the key; each distinct missing part includes its own first-use fee; cached beats are excluded from the price; all-cached path needs no quote; one failed beat keeps the others ready; resume quotes only missing distinct parts; a changed script revision or pricing revision gives `quote-stale`; the batch is reconstructible from `speech_quote_parts` and `speech_quote_beats`; a new planned preview always reads the current `editor_scripts` snapshot, even with an earlier take; recorded resolution uses the take snapshot.
     - Edge cases: 40 beats; a repeated beat; one beat over 25 words; a beat with no text; all beats cached; a script save between quote and build.
 
-- [ ] Task V3-2: Preview job: per-beat generate, join, loudness, transcript, pointer
+- [~] Task V3-2: Preview job: per-beat generate, join, loudness, transcript, pointer
     - Files: `apps/web/server/preview-job.ts`, `apps/web/server/preview-job.test.ts`, `apps/web/server/preview-job.integration.test.ts`, `apps/web/server/project-sources.ts`.
     - Callers: `apps/web/pages/api/preview/build.ts`, `apps/web/server/speech-job.ts`.
     - Tests: 0.7 s joins at exact sample offsets; word offsets; -16 LUFS gain-only normalization; duration check; transcript engine and language; preview identity includes script revision, settings hash, ordered keys, beat keys, bytes hash and timing hash; a rebuild with different bytes or timings gets a new source; preview source not active; pointer replacement is atomic; a stale job discards publication only and deletes no file; `preview/build` refuses `speech-not-ready` and never synthesizes; missing beat never publishes a partial source; restart behavior.
