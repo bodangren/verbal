@@ -55,7 +55,7 @@ The worker and model rules of `script_first_20261128/plan.md` apply. In addition
 
 ---
 
-## Phase V1: Speech provider, schema 5 and the paid-call gate
+## Phase V1: Speech provider, schema 5 and the paid-call gate [checkpoint: abfca89]
 _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
 
 - [x] Task V1-1: `SpeechProvider` contract, MiniMax adapter and offline timing proof. `35a52b6`. Evidence: 52 speech tests, 238 AI package tests pass; typecheck, lint, formatting pass. Synthetic documented-shape English and Thai MP3 aggregates decode to PCM 44.1 kHz mono WAV (1.2 s and 1.5 s). Global word order, every word duration and usage validation have regression tests. No live provider calls; no product route is wired. The documented-shape gate passes; actual provider verification remains deferred.
@@ -99,7 +99,7 @@ _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
 ## Phase V2: Script anchors, cues and one media context
 _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
-- [ ] Task V2-1: Storyboard schema 2 with word and beat anchors
+- [~] Task V2-1: Storyboard schema 2 with word and beat anchors
     - Files: `packages/storyboard/src/types.ts`, `packages/storyboard/src/parse.ts`, `packages/storyboard/src/parse.test.ts`, `packages/storyboard/src/anchors.ts`, `packages/storyboard/src/anchors.test.ts`, `packages/storyboard/src/patches.ts`, `packages/storyboard/src/patches.test.ts`, `packages/storyboard/src/hash.ts`.
     - Callers: `apps/web/server/storyboard-api.ts`, `apps/web/server/image-api.ts`, `apps/web/server/resolve-api.ts`, `apps/web/server/look-api.ts`, `apps/web/components/StoryboardPreview.tsx`.
     - Tests: schema 1 parse to an unbound `WordAnchor`; schema 2 round trip; save writes schema 2; lock and disabled flags preserved; start beat after end beat refused; an absent token index stays absent; a present index must be a non-negative integer; a newer schema refused; content hash ignores `id` as today; a read-only GET keeps the canonical version after in-memory binding; an explicit save changes it.
