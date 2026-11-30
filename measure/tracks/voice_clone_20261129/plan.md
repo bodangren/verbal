@@ -96,7 +96,7 @@ _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
 
 ---
 
-## Phase V2: Script anchors, cues and one media context
+## Phase V2: Script anchors, cues and one media context [checkpoint: 6591434]
 _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
 - [x] Task V2-1: Storyboard schema 2 with word and beat anchors `3a12b81`
@@ -147,7 +147,7 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 ## Phase V3: Preview source, animatic and export
 _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
-- [ ] Task V3-1: Batch preview quote, per-beat cache and partial failure
+- [~] Task V3-1: Batch preview quote, per-beat cache and partial failure
     - Files: `apps/web/server/preview-plan.ts`, `apps/web/server/preview-plan.test.ts`, `apps/web/server/speech-store.ts`, `apps/web/pages/api/preview/build.ts`.
     - Callers: `apps/web/components/StoryboardPreview.tsx`, `apps/web/lib/api-client.ts`.
     - Tests: one request key per distinct text/settings; repeated beats share one part and one price; ordered `speech_quote_beats`; per-beat settings in the key; each distinct missing part includes its own first-use fee; cached beats are excluded from the price; all-cached path needs no quote; one failed beat keeps the others ready; resume quotes only missing distinct parts; a changed script revision or pricing revision gives `quote-stale`; the batch is reconstructible from `speech_quote_parts` and `speech_quote_beats`; a new planned preview always reads the current `editor_scripts` snapshot, even with an earlier take; recorded resolution uses the take snapshot.
