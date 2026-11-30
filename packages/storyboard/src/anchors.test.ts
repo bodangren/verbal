@@ -14,7 +14,13 @@ const index = anchorIndexFromTranscript(transcript);
 function scene(startWordId: string, endWordId: string): Scene {
   return {
     id: "s1",
-    anchor: { startWordId, endWordId },
+    anchor: {
+      kind: "words",
+      sourceId: "",
+      transcriptVersion: 0,
+      startWordId,
+      endWordId,
+    },
     visual: "talk",
     layer: "full-frame",
   };
@@ -54,5 +60,21 @@ describe("resolveScene", () => {
 
   it("rejects a reversed span", () => {
     expect(() => resolveScene(scene("w2", "w0"), index)).toThrow(/reversed/i);
+  });
+
+  it("refuses a beat anchor until the beat resolver runs", () => {
+    const beatScene: Scene = {
+      id: "s1",
+      anchor: {
+        kind: "beats",
+        scriptRevision: "r1",
+        startBeatId: "b0",
+        endBeatId: "b0",
+      } as never,
+      visual: "talk",
+      layer: "full-frame",
+    };
+
+    expect(() => resolveScene(beatScene, index)).toThrow(/unresolved-anchor|unresolved/i);
   });
 });

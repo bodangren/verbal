@@ -27,19 +27,19 @@ const WORDS: SourceWord[] = [
 const SCENES: Scene[] = [
   {
     id: "s0",
-    anchor: { startWordId: "w0", endWordId: "w0" },
+    anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
     visual: "talk",
     layer: "full-frame",
   },
   {
     id: "s1",
-    anchor: { startWordId: "w1", endWordId: "w1" },
+    anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w1", endWordId: "w1" },
     visual: "talk",
     layer: "full-frame",
   },
   {
     id: "s2",
-    anchor: { startWordId: "w2", endWordId: "w3" },
+    anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w3" },
     visual: "slide",
     layer: "speaker-inset",
     template: "title",

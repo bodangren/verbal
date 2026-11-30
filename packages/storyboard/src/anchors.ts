@@ -1,5 +1,5 @@
 import type { TranscriptDocument } from "@verbal/core";
-import { StoryboardError, type Scene } from "./types";
+import { StoryboardError, type Scene, type WordAnchor } from "./types";
 
 /** The immutable word timeline a storyboard anchors against. */
 export type AnchorWord = {
@@ -28,6 +28,17 @@ export function anchorIndexFromTranscript(transcript: TranscriptDocument): Ancho
   };
 }
 
+/** Returns a scene's word span, or refuses a beat anchor until V2-3 resolves it. */
+export function wordAnchorOf(scene: Scene): WordAnchor {
+  if (scene.anchor.kind === "beats") {
+    throw new StoryboardError(
+      "unresolved-anchor",
+      `scene ${scene.id}: a beat anchor is unresolved until the beat resolver runs`,
+    );
+  }
+  return scene.anchor;
+}
+
 /**
  * Resolves a scene's word span to a time range.
  *
@@ -35,22 +46,23 @@ export function anchorIndexFromTranscript(transcript: TranscriptDocument): Ancho
  * scene without anyone asking for it.
  */
 export function resolveScene(scene: Scene, index: AnchorIndex): ResolvedScene {
+  const anchor = wordAnchorOf(scene);
   const positions = new Map(index.words.map((word, position) => [word.id, position]));
 
-  const startPosition = positions.get(scene.anchor.startWordId);
-  const endPosition = positions.get(scene.anchor.endWordId);
+  const startPosition = positions.get(anchor.startWordId);
+  const endPosition = positions.get(anchor.endWordId);
 
   if (startPosition === undefined || endPosition === undefined) {
     throw new StoryboardError(
       "unknown-anchor",
-      `unknown anchor: ${scene.anchor.startWordId}..${scene.anchor.endWordId}`,
+      `unknown anchor: ${anchor.startWordId}..${anchor.endWordId}`,
     );
   }
 
   if (endPosition < startPosition) {
     throw new StoryboardError(
       "invalid-anchor",
-      `reversed anchor: ${scene.anchor.startWordId}..${scene.anchor.endWordId}`,
+      `reversed anchor: ${anchor.startWordId}..${anchor.endWordId}`,
     );
   }
 
@@ -60,7 +72,7 @@ export function resolveScene(scene: Scene, index: AnchorIndex): ResolvedScene {
   if (start === undefined || end === undefined) {
     throw new StoryboardError(
       "unknown-anchor",
-      `unknown anchor: ${scene.anchor.startWordId}..${scene.anchor.endWordId}`,
+      `unknown anchor: ${anchor.startWordId}..${anchor.endWordId}`,
     );
   }
 

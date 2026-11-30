@@ -15,7 +15,7 @@ import {
 function scene(id: string): Scene {
   return {
     id,
-    anchor: { startWordId: "w0", endWordId: "w1" },
+    anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
     visual: "talk",
     layer: "full-frame",
   };

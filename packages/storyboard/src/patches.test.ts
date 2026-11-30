@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { hashScene } from "./hash";
 import { applyPatch, invertPatch } from "./patches";
-import { serializeStoryboard } from "./parse";
+import { parseStoryboard, serializeStoryboard } from "./parse";
 import { STORYBOARD_SCHEMA_VERSION, type Scene, type StoryboardDocument } from "./types";
 
 function scene(id: string, overrides: Partial<Scene> = {}): Scene {
   return {
     id,
-    anchor: { startWordId: "w0", endWordId: "w1" },
+    anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
     visual: "slide",
     layer: "speaker-inset",
     template: "bullets",
@@ -167,5 +167,21 @@ describe("hashScene", () => {
 
   it("returns a stable hexadecimal digest", () => {
     expect(hashScene(scene("a"))).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("keeps the hash of a schema 2 scene stable across a round trip", () => {
+    const beat = scene("a", {
+      anchor: {
+        kind: "beats",
+        scriptRevision: "script-1",
+        startBeatId: "b0",
+        endBeatId: "b0",
+        startTokenIndex: 0,
+      },
+    } as never);
+    const parsed = parseStoryboard(JSON.stringify({ schemaVersion: 2, scenes: [beat] }));
+
+    expect(hashScene(parsed.scenes[0]!)).toBe(hashScene(beat));
+    expect(hashScene(parsed.scenes[0]!)).toBe(hashScene({ ...parsed.scenes[0]!, id: "other" }));
   });
 });

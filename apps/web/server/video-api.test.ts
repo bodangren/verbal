@@ -46,7 +46,7 @@ const STORYBOARD = {
   scenes: [
     {
       id: "v1",
-      anchor: { startWordId: "w0", endWordId: "w1" },
+      anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
       visual: "generated-video",
       layer: "full-frame",
     },
@@ -153,7 +153,7 @@ describe("generateSceneVideo", () => {
           ...STORYBOARD.scenes,
           {
             id: "s2",
-            anchor: { startWordId: "w2", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w2" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -191,7 +191,7 @@ describe("generateSceneVideo", () => {
         scenes: [
           {
             id: "s1",
-            anchor: { startWordId: "w0", endWordId: "w1" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
             visual: "slide",
             layer: "full-frame",
             template: "title",

@@ -19,7 +19,7 @@ function storyboard(assetIds: readonly string[]): StoryboardDocument {
     schemaVersion: 1,
     scenes: assetIds.map((assetId, index) => ({
       id: `s${index + 1}`,
-      anchor: { startWordId: "w0", endWordId: "w0" },
+      anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
       visual: "generated-image" as const,
       layer: "full-frame" as const,
       assetId,

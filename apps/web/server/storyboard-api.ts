@@ -23,7 +23,10 @@ import {
   effectiveVisual,
   parseStoryboard,
   serializeStoryboard,
+  serializeStoryboardAsRead,
+  upgradeStoryboard,
   validateStoryboard,
+  wordAnchorOf,
   type Scene,
   type StoryboardDocument,
   type VisualKind,
@@ -101,9 +104,9 @@ export type StoryboardSnapshot = {
 
 const VERSION_PATTERN = /^[0-9a-f]{64}$/;
 
-/** SHA-256 of the exact serialized document bytes this API reads and writes. */
+/** SHA-256 of the canonical bytes of the document as read, without in-memory binding. */
 export function storyboardVersion(document: StoryboardDocument): string {
-  return createHash("sha256").update(serializeStoryboard(document)).digest("hex");
+  return createHash("sha256").update(serializeStoryboardAsRead(document)).digest("hex");
 }
 
 /** Reads the document and the version of its serialized form. */
@@ -214,11 +217,37 @@ function requireRevisionField(value: unknown): number {
 
 /** Every scene of a storyboard, with the anchors that place it. */
 function sceneAnchors(storyboard: StoryboardDocument): SceneAnchor[] {
-  return storyboard.scenes.map((scene) => ({
-    id: scene.id,
-    startWordId: scene.anchor.startWordId,
-    endWordId: scene.anchor.endWordId,
-  }));
+  return storyboard.scenes.map((scene) => {
+    const anchor = wordAnchorOf(scene);
+    return {
+      id: scene.id,
+      startWordId: anchor.startWordId,
+      endWordId: anchor.endWordId,
+    };
+  });
+}
+
+/**
+ * Refuses scenes whose beat anchors need seconds before the resolver exists.
+ *
+ * A read still stores and returns beat anchors; only a caller that needs
+ * timeline seconds refuses them.
+ */
+export function unresolvedBeatAnchors(document: StoryboardDocument): ApiResponse | undefined {
+  const sceneIds = document.scenes
+    .filter((scene) => scene.anchor.kind === "beats")
+    .map((scene) => scene.id);
+  if (sceneIds.length === 0) {
+    return undefined;
+  }
+  return {
+    status: 422,
+    body: {
+      code: "unresolved-anchor",
+      error: `beat anchors are unresolved: ${sceneIds.join(", ")}`,
+      sceneIds,
+    },
+  };
 }
 
 /** The playable seconds of one slice. */
@@ -288,9 +317,9 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           if (current.version !== expectedVersion) {
             return { conflict: true as const, current };
           }
-          const document = validateStoryboard(body.document);
+          const document = upgradeStoryboard(validateStoryboard(body.document));
           const serialized = serializeStoryboard(document);
-          const version = createHash("sha256").update(serialized).digest("hex");
+          const version = storyboardVersion(document);
           await writeFileAtomic(fs, projectPaths(root).storyboard, serialized);
           return { conflict: false as const, document, version };
         });
@@ -330,6 +359,10 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
         }
         const { state, words, transcript } = loaded.snapshot.snapshot;
         const storyboard = await readStoryboard(fs, root);
+        const unresolved = unresolvedBeatAnchors(storyboard);
+        if (unresolved !== undefined) {
+          return unresolved;
+        }
         const cache = createFileSlideCache(fs, path.join(root, "cache", "slides"));
 
         // Each scene plays its compiled slice, the same length the export uses,
@@ -537,6 +570,10 @@ export async function startStoryboardExport(
     const { state, words } = snapshot.snapshot;
 
     const storyboard = await readStoryboard(deps.fs, root);
+    const unresolved = unresolvedBeatAnchors(storyboard);
+    if (unresolved !== undefined) {
+      return unresolved;
+    }
     for (const scene of storyboard.scenes) {
       assertExportable(scene);
     }

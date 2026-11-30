@@ -45,7 +45,13 @@ export function storyboardFromTranscript(
 
     scenes.push({
       id: `scene-${scenes.length + 1}`,
-      anchor: { startWordId: first, endWordId: last },
+      anchor: {
+        kind: "words",
+        sourceId: "",
+        transcriptVersion: 0,
+        startWordId: first,
+        endWordId: last,
+      },
       visual: options.visual ?? "talk",
       layer: options.layer ?? "full-frame",
     });

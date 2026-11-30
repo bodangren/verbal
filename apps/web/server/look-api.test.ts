@@ -15,7 +15,7 @@ const WORDS: SourceWord[] = [
 
 const SLIDE: Scene = {
   id: "s0",
-  anchor: { startWordId: "w0", endWordId: "w1" },
+  anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
   visual: "slide",
   layer: "speaker-inset",
   template: "title",
@@ -24,7 +24,7 @@ const SLIDE: Scene = {
 
 const TALK: Scene = {
   id: "talk",
-  anchor: { startWordId: "w0", endWordId: "w0" },
+  anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
   visual: "talk",
   layer: "full-frame",
 };
@@ -309,7 +309,7 @@ describe("startLook", () => {
   it("rejects a cue word that does not play in the called scene", async () => {
     const second: Scene = {
       id: "s1",
-      anchor: { startWordId: "w1", endWordId: "w1" },
+      anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w1", endWordId: "w1" },
       visual: "slide",
       layer: "speaker-inset",
       template: "title",
@@ -380,5 +380,32 @@ describe("startLook", () => {
 
     expect(job.status).toBe("failed");
     expect(job.error).toMatch(/missing or empty/i);
+  });
+});
+
+describe("beat cue input", () => {
+  it("accepts the shape of a beat cue and reports it unresolved", async () => {
+    const project = makeProject([SLIDE]);
+
+    const response = await runLook(project, {
+      sceneId: "s0",
+      cueBeatId: "b0",
+      cueTokenIndex: 1,
+      cueScriptRevision: "script-1",
+    });
+
+    expect(response.status).toBe(422);
+  });
+
+  it.each([
+    { cueBeatId: "b0" },
+    { cueBeatId: "b0", cueScriptRevision: "script-1", cueTokenIndex: -1 },
+    { cueBeatId: "b0", cueScriptRevision: "script-1", cueTokenIndex: 1.5 },
+  ])("refuses an invalid beat cue: %j", async (cue) => {
+    const project = makeProject([SLIDE]);
+
+    const response = await runLook(project, { sceneId: "s0", ...cue });
+
+    expect(response.status).toBe(400);
   });
 });

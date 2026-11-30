@@ -19,7 +19,7 @@ const STORYBOARD = JSON.stringify({
   scenes: [
     {
       id: "s1",
-      anchor: { startWordId: "w0", endWordId: "w0" },
+      anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
       visual: "generated-image",
       layer: "full-frame",
       assetId: KEEP_ID,

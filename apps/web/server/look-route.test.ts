@@ -51,7 +51,7 @@ function project(): TestProject {
       scenes: [
         {
           id: "s0",
-          anchor: { startWordId: "w0", endWordId: "w0" },
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
           visual: "slide",
           layer: "speaker-inset",
           template: "title",

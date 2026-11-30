@@ -18,9 +18,14 @@ import { JobRegistry, createMemoryJobStore, type FileSystem } from "@verbal/core
 import { LINKED_SOURCE_CHANGED_MESSAGE, ProjectDb } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
 import type { SlideManifest, SlideRenderer } from "@verbal/compose";
-import { serializeStoryboard, type StoryboardDocument } from "@verbal/storyboard";
+import {
+  STORYBOARD_SCHEMA_VERSION,
+  serializeStoryboard,
+  type StoryboardDocument,
+} from "@verbal/storyboard";
+
 import { ExportError, type MediaInfo } from "@verbal/media";
-import { createStoryboardApi, startStoryboardExport } from "./storyboard-api";
+import { createStoryboardApi, startStoryboardExport, storyboardVersion } from "./storyboard-api";
 import {
   makeTestProject,
   sampleWords,
@@ -54,11 +59,11 @@ const BRAND = {
 };
 
 const STORYBOARD: StoryboardDocument = {
-  schemaVersion: 1,
+  schemaVersion: STORYBOARD_SCHEMA_VERSION,
   scenes: [
     {
       id: "s1",
-      anchor: { startWordId: "w0", endWordId: "w1" },
+      anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
       visual: "slide",
       layer: "speaker-inset",
       template: "title",
@@ -68,11 +73,11 @@ const STORYBOARD: StoryboardDocument = {
 };
 
 const OTHER_STORYBOARD: StoryboardDocument = {
-  schemaVersion: 1,
+  schemaVersion: STORYBOARD_SCHEMA_VERSION,
   scenes: [
     {
       id: "s1",
-      anchor: { startWordId: "w0", endWordId: "w0" },
+      anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
       visual: "talk",
       layer: "full-frame",
     },
@@ -264,9 +269,9 @@ describe("storyboard document API", () => {
 
     expect(response.status).toBe(200);
     expect(response.body).toEqual({
-      document: { schemaVersion: 1, scenes: [] },
+      document: { schemaVersion: STORYBOARD_SCHEMA_VERSION, scenes: [] },
       version: createHash("sha256")
-        .update(serializeStoryboard({ schemaVersion: 1, scenes: [] }))
+        .update(serializeStoryboard({ schemaVersion: STORYBOARD_SCHEMA_VERSION, scenes: [] }))
         .digest("hex"),
     });
   });
@@ -419,6 +424,138 @@ describe("storyboard document API", () => {
   });
 });
 
+describe("storyboard schema 2 document API", () => {
+  const SCHEMA_1 = {
+    schemaVersion: 1,
+    scenes: [
+      {
+        id: "s1",
+        anchor: { startWordId: "w0", endWordId: "w0" },
+        visual: "slide",
+        layer: "speaker-inset",
+        template: "title",
+        locked: true,
+        disabled: true,
+      },
+    ],
+  };
+
+  it("keeps the canonical version of a schema 1 file on a read-only load", async () => {
+    const { fs, root } = seeded();
+    const api = createStoryboardApi({ fs });
+    await saveStoryboard(root, SCHEMA_1);
+    const file = path.join(root, "storyboard.json");
+    const before = await readFile(file, "utf8");
+
+    const loaded = await api.load({ root });
+    const after = await readFile(file, "utf8");
+
+    expect(loaded.status).toBe(200);
+    expect((loaded.body as { document: { schemaVersion: number } }).document.schemaVersion).toBe(1);
+    expect((loaded.body as { version: string }).version).toMatch(/^[0-9a-f]{64}$/);
+    expect(after).toBe(before);
+  });
+
+  it("ignores an in-memory binding when hashing a schema 1 document", async () => {
+    const { fs, root } = seeded();
+    const api = createStoryboardApi({ fs });
+    await saveStoryboard(root, SCHEMA_1);
+    const loaded = (await api.load({ root })).body as { document: StoryboardDocument };
+    const version = storyboardVersion(loaded.document);
+    const anchor = loaded.document.scenes[0]?.anchor;
+    if (anchor?.kind !== "words") {
+      throw new Error("the schema 1 scene must parse to a word anchor");
+    }
+    loaded.document.scenes[0]!.anchor = {
+      ...anchor,
+      sourceId: "recording-1",
+      transcriptVersion: 7,
+    };
+
+    expect(storyboardVersion(loaded.document)).toBe(version);
+  });
+
+  it("changes the version and writes schema 2 only on an explicit save", async () => {
+    const { fs, root } = seeded();
+    const api = createStoryboardApi({ fs });
+    await saveStoryboard(root, SCHEMA_1);
+    const loaded = await api.load({ root });
+    const readVersion = (loaded.body as { version: string }).version;
+
+    const saved = await api.save({
+      root,
+      document: (loaded.body as { document: unknown }).document,
+      expectedVersion: readVersion,
+    });
+
+    expect(saved.status).toBe(200);
+    const body = saved.body as { document: StoryboardDocument; version: string };
+    expect(body.document.schemaVersion).toBe(2);
+    expect(body.document.scenes[0]).toMatchObject({ locked: true, disabled: true });
+    expect(body.version).not.toBe(readVersion);
+    expect((await api.load({ root })).body).toMatchObject({ version: body.version });
+    const raw = JSON.parse(await readFile(path.join(root, "storyboard.json"), "utf8"));
+    expect(raw.schemaVersion).toBe(2);
+  });
+
+  it("round-trips a beat anchor through an explicit save without inventing token defaults", async () => {
+    const { fs, root } = seeded();
+    const api = createStoryboardApi({ fs });
+    const emptyVersion = ((await api.load({ root })).body as { version: string }).version;
+    const document = {
+      schemaVersion: 2,
+      scenes: [
+        {
+          id: "s1",
+          anchor: {
+            kind: "beats",
+            scriptRevision: "script-1",
+            startBeatId: "b0",
+            endBeatId: "b0",
+          },
+          visual: "talk",
+          layer: "full-frame",
+          locked: true,
+          disabled: true,
+        },
+      ],
+    };
+
+    const saved = await api.save({ root, document, expectedVersion: emptyVersion });
+    expect(saved.status).toBe(200);
+    const stored = ((await api.load({ root })).body as { document: StoryboardDocument }).document;
+    const anchor = stored.scenes[0]?.anchor as Record<string, unknown>;
+    expect(anchor).toEqual(document.scenes[0]?.anchor);
+    expect(stored.scenes[0]).toMatchObject({ locked: true, disabled: true });
+  });
+
+  it("refuses a beat anchor that needs seconds before the resolver exists", async () => {
+    const { fs, root } = seeded();
+    const api = createStoryboardApi({ fs });
+    await saveStoryboard(root, {
+      schemaVersion: 2,
+      scenes: [
+        {
+          id: "s1",
+          anchor: {
+            kind: "beats",
+            scriptRevision: "script-1",
+            startBeatId: "b0",
+            endBeatId: "b0",
+          },
+          visual: "talk",
+          layer: "full-frame",
+        },
+      ],
+    });
+
+    const response = await api.preview({ root });
+
+    expect(response.status).toBe(422);
+    expect(response.body).toMatchObject({ code: "unresolved-anchor" });
+  });
+});
+
 describe("storyboard preview API", () => {
   it("plans a fast preview with placeholders", async () => {
     const { fs, root } = seeded();
@@ -462,7 +599,7 @@ describe("storyboard preview API", () => {
       scenes: [
         {
           id: "t1",
-          anchor: { startWordId: "w0", endWordId: "w2" },
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w2" },
           visual: "talk",
           layer: "full-frame",
         },
@@ -504,7 +641,7 @@ describe("storyboard preview API", () => {
       scenes: [
         {
           id: "t1",
-          anchor: { startWordId: "w0", endWordId: "w3" },
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w3" },
           visual: "talk",
           layer: "full-frame",
         },
@@ -660,7 +797,7 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "talk",
-            anchor: { startWordId: "w0", endWordId: "w1" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -701,14 +838,14 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "s0",
-            anchor: { startWordId: "w0", endWordId: "w0" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
             visual: "slide",
             layer: "full-frame",
             template: "title",
           },
           {
             id: "off",
-            anchor: { startWordId: "w1", endWordId: "w1" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w1", endWordId: "w1" },
             visual: "slide",
             layer: "full-frame",
             template: "title",
@@ -717,7 +854,7 @@ describe("storyboard export API", () => {
           },
           {
             id: "s2",
-            anchor: { startWordId: "w2", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w2" },
             visual: "slide",
             layer: "full-frame",
             template: "title",
@@ -764,7 +901,7 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "off",
-            anchor: { startWordId: "w0", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w2" },
             visual: "generated-image",
             layer: "full-frame",
             disabled: true,
@@ -800,7 +937,7 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "night",
-            anchor: { startWordId: "w0", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w2" },
             visual: "slide",
             layer: "full-frame",
             template: "timeline",
@@ -876,7 +1013,7 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "talk",
-            anchor: { startWordId: "w0", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w2" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -925,7 +1062,7 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "talk",
-            anchor: { startWordId: "w0", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w2" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -1072,7 +1209,7 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "talk",
-            anchor: { startWordId: "w0", endWordId: "w1" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -1116,13 +1253,13 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "late",
-            anchor: { startWordId: "w2", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w2" },
             visual: "talk",
             layer: "full-frame",
           },
           {
             id: "early",
-            anchor: { startWordId: "w0", endWordId: "w0" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -1161,13 +1298,13 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "intro",
-            anchor: { startWordId: "w0", endWordId: "w0" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
             visual: "talk",
             layer: "full-frame",
           },
           {
             id: "title",
-            anchor: { startWordId: "w1", endWordId: "w1" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w1", endWordId: "w1" },
             visual: "slide",
             layer: "speaker-inset",
             template: "title",
@@ -1175,7 +1312,7 @@ describe("storyboard export API", () => {
           },
           {
             id: "outro",
-            anchor: { startWordId: "w2", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w2" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -1242,13 +1379,13 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "b",
-            anchor: { startWordId: "w0", endWordId: "w0" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
             visual: "talk",
             layer: "full-frame",
           },
           {
             id: "a",
-            anchor: { startWordId: "w1", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w1", endWordId: "w2" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -1312,7 +1449,7 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "talk",
-            anchor: { startWordId: "w0", endWordId: "w1" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -1509,7 +1646,7 @@ describe("storyboard export API", () => {
         scenes: [
           {
             id: "g1",
-            anchor: { startWordId: "w0", endWordId: "w1" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
             visual: "generated-image",
             layer: "full-frame",
             assetId: ASSET_ID,
@@ -1558,7 +1695,7 @@ describe("storyboard export API", () => {
   describe("scene kind support", () => {
     const scene = (id: string, visual: string, extra: Record<string, unknown> = {}) => ({
       id,
-      anchor: { startWordId: "w0", endWordId: "w1" },
+      anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
       visual,
       layer: "full-frame",
       ...extra,
@@ -1619,19 +1756,19 @@ describe("storyboard export API", () => {
         storyboard: {
           schemaVersion: 1,
           scenes: [
-            scene("talk", "talk", { anchor: { startWordId: "w0", endWordId: "w0" } }),
+            scene("talk", "talk", { anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" } }),
             scene("title", "slide", {
               template: "title",
               props: { title: "Hello" },
-              anchor: { startWordId: "w1", endWordId: "w1" },
+              anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w1", endWordId: "w1" },
             }),
             scene("hero", "generated-image", {
               assetId: ASSET_ID,
-              anchor: { startWordId: "w2", endWordId: "w2" },
+              anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w2" },
             }),
             scene("clip", "generated-video", {
               assetId: VIDEO_ID,
-              anchor: { startWordId: "w3", endWordId: "w3" },
+              anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w3", endWordId: "w3" },
             }),
           ],
         },
@@ -1676,18 +1813,18 @@ describe("storyboard export API", () => {
         storyboard: {
           schemaVersion: 1,
           scenes: [
-            scene("talk", "talk", { anchor: { startWordId: "w0", endWordId: "w0" } }),
+            scene("talk", "talk", { anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" } }),
             scene("full", "slide", {
               template: "title",
               props: { title: "Full" },
               layer: "full-frame",
-              anchor: { startWordId: "w1", endWordId: "w1" },
+              anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w1", endWordId: "w1" },
             }),
             scene("inset", "slide", {
               template: "title",
               props: { title: "Inset" },
               layer: "speaker-inset",
-              anchor: { startWordId: "w2", endWordId: "w2" },
+              anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w2" },
             }),
           ],
         },
@@ -1729,13 +1866,13 @@ describe("storyboard export API", () => {
           scenes: [
             {
               id: "talk",
-              anchor: { startWordId: "w0", endWordId: "w2" },
+              anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w2" },
               visual: "talk",
               layer: "full-frame",
             },
             scene("talk#2", "generated-image", {
               assetId: ASSET_ID,
-              anchor: { startWordId: "w3", endWordId: "w3" },
+              anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w3", endWordId: "w3" },
             }),
           ],
         },
@@ -1778,7 +1915,7 @@ describe("storyboard export API", () => {
       scenes: [
         {
           id: "hero",
-          anchor: { startWordId: "w0", endWordId: "w1" },
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
           visual: "generated-image",
           layer: "full-frame",
           assetId,
@@ -1860,7 +1997,7 @@ describe("storyboard export API", () => {
       scenes: [
         {
           id: "talk",
-          anchor: { startWordId: "w0", endWordId: "w1" },
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
           visual: "talk",
           layer: "full-frame",
         },
@@ -2260,7 +2397,7 @@ describe("storyboard export API", () => {
           scenes: [
             {
               id: "hero",
-              anchor: { startWordId: "w0", endWordId: "w1" },
+              anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
               visual: "generated-image",
               layer: "full-frame",
               assetId: ASSET_ID,

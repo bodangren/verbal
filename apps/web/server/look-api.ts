@@ -8,13 +8,14 @@ import {
   type SlideRenderer,
   type SlideRenderRequest,
 } from "@verbal/compose";
-import { effectiveVisual } from "@verbal/storyboard";
+import { effectiveVisual, wordAnchorOf } from "@verbal/storyboard";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { cueSecondsInSlice, resolvePropCues } from "./prop-cues";
 import {
   readProjectSequence,
   readStoryboard,
+  unresolvedBeatAnchors,
   type ProjectSequence,
   type SequenceAt,
 } from "./storyboard-api";
@@ -103,6 +104,27 @@ function readOptionalString(value: unknown, field: string): string | undefined {
   return value.trim();
 }
 
+/** Validates the shape of a beat cue. Resolution belongs to the anchor resolver. */
+function beatCueShape(body: Record<string, unknown>): "absent" | "valid" | "invalid" {
+  const hasCue = ["cueBeatId", "cueTokenIndex", "cueScriptRevision"].some(
+    (field) => body[field] !== undefined,
+  );
+  if (!hasCue) {
+    return "absent";
+  }
+  if (typeof body.cueBeatId !== "string" || body.cueBeatId.trim() === "") {
+    return "invalid";
+  }
+  if (typeof body.cueScriptRevision !== "string" || body.cueScriptRevision.trim() === "") {
+    return "invalid";
+  }
+  const index = body.cueTokenIndex;
+  if (index !== undefined && (typeof index !== "number" || !Number.isInteger(index) || index < 0)) {
+    return "invalid";
+  }
+  return "valid";
+}
+
 async function failJob(registry: JobRegistry, jobId: string, error: string): Promise<void> {
   try {
     await registry.fail(jobId, error);
@@ -185,6 +207,19 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
     const root = requireAbsolutePath(body.root, "root");
     const sceneId = requireString(body.sceneId, "sceneId");
     const cueWordId = readOptionalString(body.cueWordId, "cueWordId");
+    const beatCue = beatCueShape(body);
+    if (beatCue === "invalid") {
+      return {
+        status: 400,
+        body: { error: "a beat cue needs cueBeatId and cueScriptRevision with an optional cueTokenIndex" },
+      };
+    }
+    if (beatCue === "valid") {
+      return {
+        status: 422,
+        body: { code: "unresolved-anchor", error: "Beat cues are unresolved until the beat resolver runs." },
+      };
+    }
     const seconds = readSeconds(body.seconds);
     if (cueWordId !== undefined && seconds !== undefined) {
       return { status: 400, body: { error: "use cueWordId or seconds, not both" } };
@@ -229,11 +264,18 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
       };
     }
 
-    const anchors = storyboard.scenes.map((entry) => ({
-      id: entry.id,
-      startWordId: entry.anchor.startWordId,
-      endWordId: entry.anchor.endWordId,
-    }));
+    const unresolved = unresolvedBeatAnchors(storyboard);
+    if (unresolved !== undefined) {
+      return unresolved;
+    }
+    const anchors = storyboard.scenes.map((entry) => {
+      const anchor = wordAnchorOf(entry);
+      return {
+        id: entry.id,
+        startWordId: anchor.startWordId,
+        endWordId: anchor.endWordId,
+      };
+    });
     const slices = computeSceneSlices({
       state,
       words,

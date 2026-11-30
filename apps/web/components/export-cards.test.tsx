@@ -44,7 +44,7 @@ function storyboard() {
     scenes: [
       {
         id: "s1",
-        anchor: { startWordId: "w0", endWordId: "w0" },
+        anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
         visual: "talk",
         layer: "full-frame",
       },

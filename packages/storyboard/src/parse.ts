@@ -3,8 +3,11 @@ import {
   StoryboardError,
   isLayerMode,
   isVisualKind,
+  type BeatAnchor,
   type Scene,
+  type SceneAnchor,
   type StoryboardDocument,
+  type WordAnchor,
 } from "./types";
 
 /** A stored asset id is the SHA-256 hex digest of the asset bytes. */
@@ -24,7 +27,89 @@ function nonEmptyString(value: unknown, field: string): string {
   return value;
 }
 
-function parseScene(value: unknown, seenIds: Set<string>): Scene {
+/** Reads a string that may be empty, unlike a scene id or a word id. */
+function optionalScopeString(value: unknown, field: string): string {
+  if (typeof value !== "string") {
+    throw new StoryboardError("invalid-document", `${field} must be a string`);
+  }
+  return value;
+}
+
+function nonNegativeInteger(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new StoryboardError("invalid-document", `${field} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function parseTokenIndex(value: unknown, field: string): number | undefined {
+  return value === undefined ? undefined : nonNegativeInteger(value, field);
+}
+
+function parseAnchor(value: Record<string, unknown>, id: string, schemaVersion: number): SceneAnchor {
+  if (schemaVersion === 1) {
+    if (value.kind === "beats") {
+      throw new StoryboardError(
+        "invalid-document",
+        `scene ${id}: a schema 1 scene cannot hold a beat anchor`,
+      );
+    }
+    return {
+      kind: "words",
+      sourceId: "",
+      transcriptVersion: 0,
+      startWordId: nonEmptyString(value.startWordId, "anchor.startWordId"),
+      endWordId: nonEmptyString(value.endWordId, "anchor.endWordId"),
+    };
+  }
+
+  if (value.kind === "words") {
+    const anchor: WordAnchor = {
+      kind: "words",
+      sourceId: optionalScopeString(value.sourceId, "anchor.sourceId"),
+      transcriptVersion: nonNegativeInteger(value.transcriptVersion, "anchor.transcriptVersion"),
+      startWordId: nonEmptyString(value.startWordId, "anchor.startWordId"),
+      endWordId: nonEmptyString(value.endWordId, "anchor.endWordId"),
+    };
+    return anchor;
+  }
+
+  if (value.kind === "beats") {
+    const anchor: BeatAnchor = {
+      kind: "beats",
+      scriptRevision: nonEmptyString(value.scriptRevision, "anchor.scriptRevision"),
+      startBeatId: nonEmptyString(value.startBeatId, "anchor.startBeatId"),
+      endBeatId: nonEmptyString(value.endBeatId, "anchor.endBeatId"),
+    };
+    const startTokenIndex = parseTokenIndex(value.startTokenIndex, "anchor.startTokenIndex");
+    const endTokenIndex = parseTokenIndex(value.endTokenIndex, "anchor.endTokenIndex");
+    if (startTokenIndex !== undefined) {
+      anchor.startTokenIndex = startTokenIndex;
+    }
+    if (endTokenIndex !== undefined) {
+      anchor.endTokenIndex = endTokenIndex;
+    }
+
+    // Reversed bounds are decidable only inside one beat. Cross-beat order
+    // needs the script snapshot, so the resolver (V2-3) decides that case.
+    if (
+      anchor.startBeatId === anchor.endBeatId &&
+      startTokenIndex !== undefined &&
+      endTokenIndex !== undefined &&
+      startTokenIndex > endTokenIndex
+    ) {
+      throw new StoryboardError(
+        "invalid-anchor",
+        `scene ${id}: reversed token bounds in beat ${anchor.startBeatId}`,
+      );
+    }
+    return anchor;
+  }
+
+  throw new StoryboardError("invalid-document", `scene ${id}: unknown anchor kind`);
+}
+
+function parseScene(value: unknown, seenIds: Set<string>, schemaVersion: number): Scene {
   if (!isRecord(value)) {
     throw new StoryboardError("invalid-document", "scene must be an object");
   }
@@ -45,10 +130,7 @@ function parseScene(value: unknown, seenIds: Set<string>): Scene {
     throw new StoryboardError("invalid-document", `scene ${id}: anchor must be an object`);
   }
 
-  const anchor = {
-    startWordId: nonEmptyString(value.anchor.startWordId, "anchor.startWordId"),
-    endWordId: nonEmptyString(value.anchor.endWordId, "anchor.endWordId"),
-  };
+  const anchor = parseAnchor(value.anchor, id, schemaVersion);
 
   if (!isVisualKind(value.visual)) {
     throw new StoryboardError("invalid-document", `scene ${id}: unknown visual kind`);
@@ -118,9 +200,9 @@ function parseScene(value: unknown, seenIds: Set<string>): Scene {
   return scene;
 }
 
-/** Validates one untrusted scene value. */
+/** Validates one untrusted scene value against the current schema. */
 export function validateScene(value: unknown): Scene {
-  return parseScene(value, new Set());
+  return parseScene(value, new Set(), STORYBOARD_SCHEMA_VERSION);
 }
 
 /** Validates an untrusted value and returns a typed storyboard document. */
@@ -151,7 +233,7 @@ export function validateStoryboard(value: unknown): StoryboardDocument {
 
   return {
     schemaVersion,
-    scenes: scenes.map((scene) => parseScene(scene, seenIds)),
+    scenes: scenes.map((scene) => parseScene(scene, seenIds, schemaVersion)),
   };
 }
 
@@ -168,7 +250,35 @@ export function parseStoryboard(raw: string): StoryboardDocument {
   return validateStoryboard(value);
 }
 
-/** Serialises a storyboard with a stable, diff-friendly layout. */
+/** Returns the document a save writes: schema 2 with the same scenes and flags. */
+export function upgradeStoryboard(document: StoryboardDocument): StoryboardDocument {
+  return { schemaVersion: STORYBOARD_SCHEMA_VERSION, scenes: document.scenes };
+}
+
+/** Serialises a storyboard for storage with a stable, diff-friendly layout. */
 export function serializeStoryboard(document: StoryboardDocument): string {
-  return `${JSON.stringify(document, null, 2)}\n`;
+  return `${JSON.stringify(upgradeStoryboard(document), null, 2)}\n`;
+}
+
+/**
+ * Serialises the canonical bytes a document was read from.
+ *
+ * A schema 1 scene is written back as its flat word span, so an in-memory
+ * binding never changes the version of the stored document.
+ */
+export function serializeStoryboardAsRead(document: StoryboardDocument): string {
+  if (document.schemaVersion !== 1) {
+    return `${JSON.stringify(document, null, 2)}\n`;
+  }
+  const scenes = document.scenes.map((scene) => {
+    const anchor = scene.anchor;
+    return {
+      ...scene,
+      anchor:
+        anchor.kind === "words"
+          ? { startWordId: anchor.startWordId, endWordId: anchor.endWordId }
+          : anchor,
+    };
+  });
+  return `${JSON.stringify({ schemaVersion: 1, scenes }, null, 2)}\n`;
 }

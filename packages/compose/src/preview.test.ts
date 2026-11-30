@@ -32,7 +32,7 @@ const MANIFEST: SlideManifest = {
 function scene(id: string, overrides: Partial<Scene> = {}): Scene {
   return {
     id,
-    anchor: { startWordId: "w0", endWordId: "w1" },
+    anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
     visual: "slide",
     layer: "full-frame",
     template: "title",

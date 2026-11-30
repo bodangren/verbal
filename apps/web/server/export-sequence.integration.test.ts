@@ -665,7 +665,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
         scenes: [
           {
             id: "talk",
-            anchor: { startWordId: "w0", endWordId: "w0" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -764,7 +764,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
         scenes: [
           {
             id: "talk",
-            anchor: { startWordId: "w0", endWordId: "w0" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -923,7 +923,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
         scenes: [
           {
             id: "talk",
-            anchor: { startWordId: "w0", endWordId: "w0" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
             visual: "talk",
             layer: "full-frame",
           },
@@ -1017,13 +1017,13 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
         scenes: [
           {
             id: "talk",
-            anchor: { startWordId: "w0", endWordId: "w0" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w0" },
             visual: "talk",
             layer: "full-frame",
           },
           {
             id: "title",
-            anchor: { startWordId: "w1", endWordId: "w1" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w1", endWordId: "w1" },
             visual: "slide",
             layer: "speaker-inset",
             template: "title",
@@ -1031,7 +1031,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
           },
           {
             id: "hero",
-            anchor: { startWordId: "w2", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w2" },
             visual: "generated-image",
             layer: "speaker-inset",
             assetId,
@@ -1150,10 +1150,10 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
       JSON.stringify({
         schemaVersion: 1,
         scenes: [
-          { id: "talk", anchor: { startWordId: "w0", endWordId: "w1" }, visual: "talk", layer: "full-frame" },
+          { id: "talk", anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" }, visual: "talk", layer: "full-frame" },
           {
             id: "full",
-            anchor: { startWordId: "w2", endWordId: "w2" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w2" },
             visual: "slide",
             layer: "full-frame",
             template: "title",
@@ -1161,7 +1161,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
           },
           {
             id: "inset",
-            anchor: { startWordId: "w3", endWordId: "w3" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w3", endWordId: "w3" },
             visual: "slide",
             layer: "speaker-inset",
             template: "bullets",
@@ -1169,12 +1169,12 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
           },
           {
             id: "hero",
-            anchor: { startWordId: "w4", endWordId: "w4" },
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w4", endWordId: "w4" },
             visual: "generated-image",
             layer: "speaker-inset",
             assetId,
           },
-          { id: "talk-tail", anchor: { startWordId: "w5", endWordId: "w5" }, visual: "talk", layer: "full-frame" },
+          { id: "talk-tail", anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w5", endWordId: "w5" }, visual: "talk", layer: "full-frame" },
         ],
       }),
     );

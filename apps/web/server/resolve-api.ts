@@ -5,6 +5,7 @@ import {
   formatLink,
   parseLink,
   StoryboardError,
+  wordAnchorOf,
   type LinkGeometry,
   type LinkTarget,
   type Scene,
@@ -25,6 +26,7 @@ import {
   assertExportable,
   readProjectSequence,
   readStoryboard,
+  unresolvedBeatAnchors,
   type ProjectSequence,
   type SequenceAt,
 } from "./storyboard-api";
@@ -560,16 +562,23 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
         }
         const { state, words } = loaded.snapshot.snapshot;
         const storyboard = await readStoryboard(fs, root);
+        const unresolved = unresolvedBeatAnchors(storyboard);
+        if (unresolved !== undefined) {
+          return unresolved;
+        }
         for (const scene of storyboard.scenes) {
           assertExportable(scene);
         }
 
         const brand = settings.brand ?? defaultBrand(readProjectName(root));
-        const anchors = storyboard.scenes.map((scene) => ({
-          id: scene.id,
-          startWordId: scene.anchor.startWordId,
-          endWordId: scene.anchor.endWordId,
-        }));
+        const anchors = storyboard.scenes.map((scene) => {
+          const anchor = wordAnchorOf(scene);
+          return {
+            id: scene.id,
+            startWordId: anchor.startWordId,
+            endWordId: anchor.endWordId,
+          };
+        });
         const slices = computeSceneSlices({ state, words, scenes: anchors, fps });
         const { steps, scenes } = buildPlan({
           storyboard,

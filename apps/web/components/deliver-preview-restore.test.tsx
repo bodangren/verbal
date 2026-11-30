@@ -42,7 +42,7 @@ function sequenceView() {
 
 const SCENE = {
   id: "t1",
-  anchor: { startWordId: "w0", endWordId: "w2" },
+  anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w2" },
   visual: "talk",
   layer: "full-frame",
 };

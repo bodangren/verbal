@@ -1,5 +1,5 @@
 /** Schema version written by this build. Newer versions are refused, not guessed at. */
-export const STORYBOARD_SCHEMA_VERSION = 1;
+export const STORYBOARD_SCHEMA_VERSION = 2;
 
 export const VISUAL_KINDS = [
   "talk",
@@ -15,10 +15,32 @@ export const LAYER_MODES = ["full-frame", "speaker-inset", "side-by-side"] as co
 
 export type LayerMode = (typeof LAYER_MODES)[number];
 
-/** A scene covers an inclusive span of transcript words. */
-export type SceneAnchor = {
+/** A scene spans transcript words. An unbound anchor has an empty source and version 0. */
+export type WordAnchor = {
+  kind: "words";
+  sourceId: string;
+  transcriptVersion: number;
   startWordId: string;
   endWordId: string;
+};
+
+/** A scene spans script tokens. Absent token indexes stay absent until the resolver runs. */
+export type BeatAnchor = {
+  kind: "beats";
+  scriptRevision: string;
+  startBeatId: string;
+  endBeatId: string;
+  startTokenIndex?: number;
+  endTokenIndex?: number;
+};
+
+export type SceneAnchor = WordAnchor | BeatAnchor;
+
+/** A prop cue by script token. Resolution belongs to the anchor resolver. */
+export type BeatCue = {
+  cueBeatId: string;
+  cueTokenIndex?: number;
+  cueScriptRevision: string;
 };
 
 export type Scene = {
@@ -48,6 +70,7 @@ export type StoryboardErrorCode =
   | "invalid-document"
   | "unknown-anchor"
   | "invalid-anchor"
+  | "unresolved-anchor"
   | "unknown-scene"
   | "invalid-link"
   | "invalid-patch"
