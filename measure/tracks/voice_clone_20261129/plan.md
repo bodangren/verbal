@@ -85,7 +85,8 @@ _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
 - [~] Task V1-5: Phase V1 check
     - [x] Sol round 1 on `b0731b7`: REJECT. High F1–F4: asset provider scope, terminal unsent release, post-synthesis context check, fresh quote after every failure. Medium F5–F9: confirmed pricing revision, persisted voice fee, replay of confirmed parts, recovery lifecycle and empty legacy snapshot. No live calls. Fix after the current gate finishes.
     - [x] Gate attempt on `b0731b7` stopped before checks: heavy-run load hold (24.55 above 18, exit 1). No acceptance evidence from this run.
-    - [~] Resolve F1–F9 with regression tests; repeat the gate and Sol review.
+    - [x] Resolve F1–F9 `0624811`: provider scoped asset reads; finalization on every terminal path; stale context fails and retains charge/bytes for audit; failure revision binds fresh quote; confirmed pricing revision and voice fee persisted; confirmed result replay; first project-open recovery retries on failure; empty legacy snapshot persists. Evidence: 221 targeted tests and 1,220 related tests pass, 5 skipped; tsc and lint pass. No live calls.
+    - [~] Repeat gate and Sol review on committed fixes.
     - Run the full `npm run check` through the heavy lock. All existing tests pass. No file outside `packages/ai` imports vendor speech code.
     - Measure: `Measure - User Manual Verification 'Phase V1'` (Protocol in `workflow.md`).
 
