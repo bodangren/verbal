@@ -82,7 +82,7 @@ _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
     - Tests: route bodies and status codes from the Contracts table; job kind list; progress and cancel; abort after send records `unknown`; restart turns a stale `running` row into `failed`; missing key at quote; asset route serves only a stored speech asset and refuses traversal; confirm is the only route that starts a provider call; `hear` and `preview/build` refuse `speech-not-ready` and never synthesize; a cache hit needs no quote and starts no job; one confirmation starts one job for the exact batch.
     - Edge cases: confirm before quote; quote after cache hit; job restarted twice; media route with an unknown ID; a confirm after the pricing revision changed; a Hear with a missing part.
 
-- [~] Task V1-5: Phase V1 check
+- [x] Task V1-5: Phase V1 check. Evidence: Sol accepted round 3; final gate above; schema 5 deltas (`sent_at`, `failure_revision`, `voice_fee_incurred`) recorded in spec Data and tested fresh and migrated. No live calls.
     - [x] Sol round 1 on `b0731b7`: REJECT. High F1–F4: asset provider scope, terminal unsent release, post-synthesis context check, fresh quote after every failure. Medium F5–F9: confirmed pricing revision, persisted voice fee, replay of confirmed parts, recovery lifecycle and empty legacy snapshot. No live calls. Fix after the current gate finishes.
     - [x] Gate attempt on `b0731b7` stopped before checks: heavy-run load hold (24.55 above 18, exit 1). No acceptance evidence from this run.
     - [x] Resolve F1–F9 `0624811`: provider scoped asset reads; finalization on every terminal path; stale context fails and retains charge/bytes for audit; failure revision binds fresh quote; confirmed pricing revision and voice fee persisted; confirmed result replay; first project-open recovery retries on failure; empty legacy snapshot persists. Evidence: 221 targeted tests and 1,220 related tests pass, 5 skipped; tsc and lint pass. No live calls.
@@ -90,7 +90,7 @@ _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
     - [x] Sol round 2 on `4031bc0`: REJECT. F1, F4–F9 resolved. F2 partial: cancel after awaited progress before send claim. F3 partial: publication must also check project voice identity. No new blockers.
     - [x] Fix F2/F3 `4b0b009`: recheck cancel immediately before send claim; shared context validator checks project, voice and consent before publication. Evidence: two Red failures; 223 targeted tests, 1,222 related tests pass, 5 skipped; typecheck and lint pass.
     - [x] Sol round 3 on `e85a2d4`: ACCEPT. F2 and F3 resolved; all nine V1 findings closed; no new blockers.
-    - [~] Final gate on `e85a2d4`, then the V1 checkpoint.
+    - [x] Final gate on `e85a2d4`: `npm run check` 2,871 passed, 7 skipped; `npm run e2e` PASS; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en).
     - Run the full `npm run check` through the heavy lock. All existing tests pass. No file outside `packages/ai` imports vendor speech code.
     - Measure: `Measure - User Manual Verification 'Phase V1'` (Protocol in `workflow.md`).
 
