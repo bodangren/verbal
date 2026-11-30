@@ -241,7 +241,10 @@ export function resolveWordAnchor(
   if (!start.exists || !end.exists) {
     return { ok: false, reason: "unbound-words" };
   }
-  if (!start.kept && !end.kept) {
+  // A schema 1 anchor has no stored scope: D7 binds it in memory by word id
+  // existence. A later cut must not invalidate that legacy placement. A bound
+  // schema 2 anchor names its source and version, so it honours the kept state.
+  if (bound && !start.kept && !end.kept) {
     return { ok: false, reason: "words-removed" };
   }
   return {

@@ -563,6 +563,61 @@ describe("storyboard schema 2 document API", () => {
   });
 });
 
+describe("walkthrough regression: schema 1 anchors after edits", () => {
+  const WALKTHROUGH_DOCUMENT = {
+    schemaVersion: 1,
+    scenes: [
+      {
+        id: "s1",
+        anchor: { startWordId: "w0", endWordId: "w1" },
+        visual: "slide",
+        layer: "speaker-inset",
+        template: "title",
+        props: { title: "Walkthrough" },
+      },
+      {
+        id: "g1",
+        anchor: { startWordId: "w0", endWordId: "w0" },
+        visual: "generated-image",
+        layer: "full-frame",
+      },
+      {
+        id: "v1",
+        anchor: { startWordId: "w1", endWordId: "w1" },
+        visual: "generated-video",
+        layer: "full-frame",
+      },
+    ],
+  };
+
+  it("previews legacy anchors after cleanup and a deleted selection (Red)", async () => {
+    const { fs, root, project } = seeded({
+      words: [
+        { id: "w0", text: "hello", start: 0, end: 0.6 },
+        { id: "w1", text: "um", start: 0.6, end: 0.9 },
+        { id: "w2", text: "world", start: 0.9, end: 2 },
+      ],
+    });
+    await saveStoryboard(root, WALKTHROUGH_DOCUMENT);
+    const clipId = (() => {
+      const db = project.open();
+      try {
+        const item = db.view().items.find((candidate) => candidate.kind === "clip");
+        if (item === undefined) throw new Error("no clip");
+        return item.id;
+      } finally {
+        db.close();
+      }
+    })();
+    // Cleanup removes "um"; the deleted selection removes "hello" and "world".
+    editProject(project, { kind: "cut", targets: [{ itemId: clipId, inSeconds: 0.6, outSeconds: 0.9 }] });
+    editProject(project, { kind: "cut", targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 0.6 }] });
+
+    const response = await createStoryboardApi({ fs }).preview({ root, tier: "fast" });
+    expect(response.status).toBe(200);
+  });
+});
+
 describe("storyboard save binding (V2 A01, A02)", () => {
   it("binds an unbound word anchor on save and hashes the written bytes (A01)", async () => {
     const { fs, root, project } = seeded();

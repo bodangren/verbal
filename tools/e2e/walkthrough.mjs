@@ -235,7 +235,7 @@ try {
   // reads that as "nothing transcribed yet", so it is not a browser error.
   const EXPECTED_MISSING = ["/api/cleanup"];
 
-  page.on("response", (response) => {
+  page.on("response", async (response) => {
     if (response.status() < 400 || response.url().includes("favicon")) {
       return;
     }
@@ -245,7 +245,13 @@ try {
       return;
     }
 
-    errors.push(`http ${response.status()}: ${response.url()}`);
+    let body = "";
+    try {
+      body = (await response.text()).slice(0, 500);
+    } catch {
+      body = "<unreadable body>";
+    }
+    errors.push(`http ${response.status()}: ${response.url()} ${body}`);
   });
   page.on("requestfailed", (request) => {
     if (!request.url().includes("favicon")) {
