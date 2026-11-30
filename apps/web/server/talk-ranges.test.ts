@@ -8,7 +8,7 @@ import {
   type SequenceState,
   type SourceWord,
 } from "@verbal/sequence";
-import { frameRoundItems } from "./export-job";
+import { frameRoundItems, frameRoundTimeline } from "./export-job";
 import { computeSceneSlices } from "./talk-ranges";
 
 const WORDS: SourceWord[] = [
@@ -321,6 +321,36 @@ describe("computeSceneSlices", () => {
     const items = split.flatMap((scene) => scene.items);
     expectRangesClose(mergedVideos(items), mergedVideos(plainFrames));
     expect(totalSeconds(items)).toBeCloseTo(totalSeconds(plainFrames), 9);
+  });
+
+  it("uses export frame boundaries for the preview, not a microsecond split", () => {
+    const state = stateWith([
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 0.51 },
+      { kind: "clip", id: "c1", inSeconds: 0.51, outSeconds: 1.01 },
+      { kind: "clip", id: "c2", inSeconds: 1.01, outSeconds: 2.51 },
+    ]);
+    const anchors = [
+      { id: "a", startWordId: "w0", endWordId: "w0" },
+      { id: "b", startWordId: "w1", endWordId: "w2" },
+    ];
+    const frameRate = 24;
+
+    const preview = scenes(state, anchors, WORDS, frameRate);
+    const withoutFps = scenes(state, anchors, WORDS);
+    const exportFrames = frameRoundTimeline(compileSequence(state), frameRate).reduce(
+      (sum, entry) => sum + (entry.endFrame - entry.startFrame),
+      0,
+    );
+    const previewFrames = preview.reduce(
+      (sum, slice) => sum + Math.round(totalSeconds(slice.items) * frameRate),
+      0,
+    );
+
+    expect(previewFrames).toBe(exportFrames);
+    expect(totalSeconds(preview[0]?.items ?? [])).not.toBeCloseTo(
+      totalSeconds(withoutFps[0]?.items ?? []),
+      6,
+    );
   });
 
   it("splits at exact microseconds when no fps is given", () => {

@@ -1,6 +1,6 @@
 import { nodeFileSystem, type FileSystem } from "@verbal/core";
 import { ProjectDb } from "@verbal/core/project-db";
-import { planAssembly, validateBrandKit, type BrandKit } from "@verbal/compose";
+import { PREVIEW_CARD_LABEL, validateBrandKit, type BrandKit } from "@verbal/compose";
 import {
   formatLink,
   parseLink,
@@ -25,6 +25,7 @@ import { cueSecondsInSlice, cueWordIdsOf, type PropCueContext } from "./prop-cue
 import {
   assertExportable,
   parseMediaContext,
+  planPreviewOutput,
   readMediaContext,
   readProjectSequence,
   readStoryboard,
@@ -54,6 +55,14 @@ export type ResolveSceneResponse = {
 
 export type ResolveBrandResponse = {
   brand: "title" | "outro";
+  t: number;
+  start: number;
+  end: number;
+  link: string;
+};
+
+export type ResolvePreviewCardResponse = {
+  preview: string;
   t: number;
   start: number;
   end: number;
@@ -94,7 +103,13 @@ type BrandStep = {
   endUs: number;
 };
 
-type PlannedStep = SceneStep | BrandStep;
+type PreviewCardStep = {
+  kind: "preview-card";
+  startUs: number;
+  endUs: number;
+};
+
+type PlannedStep = SceneStep | BrandStep | PreviewCardStep;
 
 type WordOccurrence = {
   docId: string;
@@ -425,13 +440,36 @@ function brandResponse(input: {
   };
 }
 
+function previewCardResponse(input: {
+  root: string;
+  step: PreviewCardStep;
+  tUs: number;
+  geometry?: LinkGeometry;
+}): ResolvePreviewCardResponse {
+  const { root, step, tUs, geometry } = input;
+  const t = tUs / MICROSECONDS;
+  return {
+    preview: PREVIEW_CARD_LABEL,
+    t,
+    start: step.startUs / MICROSECONDS,
+    end: step.endUs / MICROSECONDS,
+    link: formatLink({
+      root,
+      target: { kind: "time", seconds: t },
+      ...(geometry === undefined ? {} : { geometry }),
+    }),
+  };
+}
+
 function buildPlan(input: {
   storyboard: StoryboardDocument;
   slices: ReturnType<typeof computeSceneSlices>;
   brand: BrandKit;
   includeBrand: boolean;
+  preview: boolean;
+  fps: number;
 }): { steps: PlannedStep[]; scenes: ScenePlan[] } {
-  const { storyboard, slices, brand, includeBrand } = input;
+  const { storyboard, slices, brand, includeBrand, preview, fps } = input;
   const byId = new Map(storyboard.scenes.map((scene) => [scene.id, scene] as const));
   const scenes: ScenePlan[] = [];
   const assemblyScenes: { sceneId: string; startSeconds: number; endSeconds: number }[] = [];
@@ -449,33 +487,42 @@ function buildPlan(input: {
     assemblyScenes.push({ sceneId: scene.id, startSeconds: 0, endSeconds: duration });
   });
 
-  if (assemblyScenes.length === 0) {
+  if (assemblyScenes.length === 0 && !preview) {
     return { steps: [], scenes: [] };
   }
 
-  const plan = planAssembly({ scenes: assemblyScenes, brand, includeBrand });
+  const output = planPreviewOutput({
+    scenes: assemblyScenes,
+    brand,
+    includeBrand,
+    preview,
+    fps,
+  });
   const bySceneId = new Map(scenes.map((entry) => [entry.scene.id, entry] as const));
   const steps: PlannedStep[] = [];
-  let elapsedUs = 0;
 
-  for (const step of plan) {
-    const endUs = elapsedUs + toMicroseconds(step.durationSeconds);
-    if (step.kind === "brand") {
-      steps.push({ kind: "brand", brand: step.role, startUs: elapsedUs, endUs });
-    } else {
-      const entry = bySceneId.get(step.sceneId);
-      if (entry !== undefined) {
-        steps.push({
-          kind: "scene",
-          sceneId: entry.scene.id,
-          sceneIndex: entry.sceneIndex,
-          startUs: elapsedUs,
-          endUs,
-          slice: entry.slice,
-        });
-      }
+  for (const step of output.steps) {
+    const startUs = toMicroseconds(step.startSeconds);
+    const endUs = toMicroseconds(step.endSeconds);
+    if (step.kind === "preview-card") {
+      steps.push({ kind: "preview-card", startUs, endUs });
+      continue;
     }
-    elapsedUs = endUs;
+    if (step.kind === "brand") {
+      steps.push({ kind: "brand", brand: step.id as "title" | "outro", startUs, endUs });
+      continue;
+    }
+    const entry = bySceneId.get(step.id);
+    if (entry !== undefined) {
+      steps.push({
+        kind: "scene",
+        sceneId: entry.scene.id,
+        sceneIndex: entry.sceneIndex,
+        startUs,
+        endUs,
+        slice: entry.slice,
+      });
+    }
   }
 
   return { steps, scenes };
@@ -590,6 +637,8 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
           slices,
           brand,
           includeBrand,
+          preview: media.context?.kind === "preview",
+          fps,
         });
         const unresolvedScenes = [...resolved.reasons].map(([sceneId, reason]) => ({
           sceneId,
@@ -616,6 +665,17 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
                 code: "out-of-range",
                 error: `time ${selector.target.seconds} is outside the exported video`,
               },
+            };
+          }
+          if (step.kind === "preview-card") {
+            return {
+              status: 200,
+              body: previewCardResponse({
+                root,
+                step,
+                tUs,
+                ...(selector.geometry === undefined ? {} : { geometry: selector.geometry }),
+              }),
             };
           }
           if (step.kind === "brand") {

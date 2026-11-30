@@ -13,6 +13,10 @@ import type { SlideRenderer, SlideRenderRequest } from "./types";
 
 export type PreviewTier = "fast" | "full";
 
+/** The first step of a synthetic-voice preview, outside the sequence timeline. */
+export const PREVIEW_CARD_SECONDS = 2;
+export const PREVIEW_CARD_LABEL = "PREVIEW — synthetic voice";
+
 export type PreviewSceneSource = "cached" | "render" | "placeholder" | "asset" | "talk";
 
 export type PreviewScene = {
@@ -32,6 +36,30 @@ export type PreviewScene = {
   assetId?: string;
   /** Present only for slide scenes that may need rendering. */
   request?: SlideRenderRequest;
+  /** The camera card a talk or disabled scene shows in a synthetic-voice preview. */
+  placeholderText?: string;
+  /** Set when a speaker picture is unavailable and the visual fills the frame. */
+  previewLayout?: "full-frame";
+};
+
+/** One step of the output timeline a synthetic-voice preview plays. */
+export type PreviewOutputStep = {
+  kind: "preview-card" | "brand" | "scene";
+  /** "preview" for the card, the brand role, or the scene id. */
+  id: string;
+  /** The brand role, present on title and outro steps. */
+  role?: "title" | "outro";
+  label?: string;
+  startSeconds: number;
+  endSeconds: number;
+  startFrame: number;
+  endFrame: number;
+};
+
+export type PreviewOutput = {
+  steps: PreviewOutputStep[];
+  totalFrames: number;
+  fps: number;
 };
 
 export type PreviewPlan = {
@@ -39,6 +67,8 @@ export type PreviewPlan = {
   version: number;
   storyboardHash: string;
   scenes: PreviewScene[];
+  /** Present only for a synthetic-voice preview; a recording plan has no output. */
+  output?: PreviewOutput;
 };
 
 export type PreviewGeometry = {
@@ -78,6 +108,8 @@ function stripRequest(entry: PreviewScene): Omit<PreviewScene, "request"> {
     ...(entry.hash === undefined ? {} : { hash: entry.hash }),
     ...(entry.directory === undefined ? {} : { directory: entry.directory }),
     ...(entry.assetId === undefined ? {} : { assetId: entry.assetId }),
+    ...(entry.placeholderText === undefined ? {} : { placeholderText: entry.placeholderText }),
+    ...(entry.previewLayout === undefined ? {} : { previewLayout: entry.previewLayout }),
   };
 }
 

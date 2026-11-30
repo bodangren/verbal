@@ -48,8 +48,12 @@ import {
   planPreview,
   serializeProvenance,
   validateBrandKit,
+  PREVIEW_CARD_LABEL,
+  PREVIEW_CARD_SECONDS,
   type BrandKit,
   type PreviewGeometry,
+  type PreviewOutput,
+  type PreviewOutputStep,
   type PreviewTier,
   type FfmpegRun,
   type SlideRenderer,
@@ -137,6 +141,77 @@ function parseGeometry(value: unknown): PreviewGeometry {
   const width = typeof record.width === "number" && record.width >= 2 ? record.width : 1920;
   const height = typeof record.height === "number" && record.height >= 2 ? record.height : 1080;
   return { fps, width, height };
+}
+
+/** The brand the preview shows: the project name as title and no outro. */
+export function defaultPreviewBrand(root: string): BrandKit {
+  const db = ProjectDb.open(root);
+  try {
+    return {
+      title: { text: db.project().name },
+      outro: { text: "" },
+      contact: { name: "" },
+      lowerThird: { name: "" },
+      loudnessLufs: -16,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * The one output timeline the preview plan and the resolver share.
+ *
+ * The PREVIEW card is first and outside the sequence timeline. Brand cards keep
+ * the position and duration `planAssembly` gives them. Cumulative frame
+ * boundaries round once, so a step's frames agree with the export's frame grid.
+ */
+export function planPreviewOutput(input: {
+  scenes: readonly { sceneId: string; startSeconds: number; endSeconds: number }[];
+  brand: BrandKit;
+  includeBrand: boolean;
+  preview: boolean;
+  fps: number;
+}): PreviewOutput {
+  const assembly = planAssembly({
+    scenes: input.scenes,
+    brand: input.brand,
+    includeBrand: input.includeBrand,
+  });
+  const steps: PreviewOutputStep[] = [];
+  let frame = 0;
+  let seconds = 0;
+
+  const push = (
+    step: Pick<PreviewOutputStep, "kind" | "id" | "label" | "role">,
+    durationSeconds: number,
+  ): void => {
+    const startSeconds = seconds;
+    const endSeconds = startSeconds + durationSeconds;
+    const endFrame = Math.round(endSeconds * input.fps);
+    steps.push({
+      ...step,
+      startSeconds,
+      endSeconds,
+      startFrame: frame,
+      endFrame,
+    });
+    frame = endFrame;
+    seconds = endSeconds;
+  };
+
+  if (input.preview) {
+    push({ kind: "preview-card", id: "preview", label: PREVIEW_CARD_LABEL }, PREVIEW_CARD_SECONDS);
+  }
+  for (const step of assembly) {
+    if (step.kind === "brand") {
+      push({ kind: "brand", id: step.role, role: step.role }, step.durationSeconds);
+    } else {
+      push({ kind: "scene", id: step.sceneId }, step.durationSeconds);
+    }
+  }
+
+  return { steps, totalFrames: frame, fps: input.fps };
 }
 
 /** The sequence state, source words and adapter view of one revision. */
@@ -582,6 +657,18 @@ function contextFor(root: string, sourceId: string | undefined): AnchorContext |
   return sourceId === undefined ? null : buildRecordingContext(root, sourceId);
 }
 
+/** The camera card text of one scene in a synthetic-voice preview. */
+function cameraText(scene: Scene, context: AnchorContext | null): string {
+  const anchor = scene.anchor;
+  if (anchor.kind === "beats" && context !== null) {
+    const beat = context.beats.find((candidate) => candidate.id === anchor.startBeatId);
+    if (beat !== undefined) {
+      return `Camera: ${beat.text}`;
+    }
+  }
+  return "Camera: this beat";
+}
+
 /**
  * Rewrites scene props with resolved cues and collects the dropped ones.
  *
@@ -716,6 +803,7 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
         const tier: PreviewTier = body.tier === "full" ? "full" : "fast";
         const version =
           typeof body.version === "number" && Number.isInteger(body.version) ? body.version : 1;
+        const includeBrand = body.includeBrand !== false;
         const geometry = parseGeometry(body.geometry);
         const media = readMediaContext(root, parseMediaContext(body.context), readProject);
         if (media.refused !== undefined) {
@@ -765,7 +853,49 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           playSeconds,
         });
 
-        return { status: 200, body: { ...plan, droppedCues: cued.dropped } };
+        const preview = media.context?.kind === "preview";
+        const planned = plan.scenes.map((entry) => {
+          const scene = storyboard.document.scenes.find((candidate) => candidate.id === entry.sceneId);
+          if (scene === undefined || !preview) {
+            return entry;
+          }
+          const visual = effectiveVisual(scene);
+          if (visual === "talk" || scene.disabled === true) {
+            return {
+              ...entry,
+              source: "placeholder" as const,
+              placeholderText: cameraText(scene, media.anchor),
+            };
+          }
+          if (scene.layer === "speaker-inset" || scene.layer === "side-by-side") {
+            return { ...entry, previewLayout: "full-frame" as const };
+          }
+          return entry;
+        });
+        const output = preview
+          ? planPreviewOutput({
+              scenes: slices.flatMap((slice) => {
+                const duration = sliceDurationSeconds(slice.items);
+                return duration > 0
+                  ? [{ sceneId: slice.id, startSeconds: 0, endSeconds: duration }]
+                  : [];
+              }),
+              brand: defaultPreviewBrand(root),
+              includeBrand,
+              preview: true,
+              fps: geometry.fps,
+            })
+          : undefined;
+
+        return {
+          status: 200,
+          body: {
+            ...plan,
+            scenes: planned,
+            ...(output === undefined ? {} : { output }),
+            droppedCues: cued.dropped,
+          },
+        };
       } catch (error) {
         return failure(error);
       }
