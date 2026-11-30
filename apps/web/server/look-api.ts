@@ -1,6 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { ProjectError, type FileSystem, type JobRegistry } from "@verbal/core";
+import { probeMedia, runCommand, type MediaInfo } from "@verbal/media";
 import {
   createFileSlideCache,
   renderSceneStill,
@@ -18,7 +19,9 @@ import {
   parseMediaContext,
   readMediaContext,
   readProjectSequence,
-  readStoryboard,
+  readSourceTiming,
+  readStoryboardSnapshot,
+  staleStoryboardVersionIfChanged,
   type ProjectSequence,
   type SequenceAt,
 } from "./storyboard-api";
@@ -46,6 +49,8 @@ export type LookDeps = {
   rendererIdentity: string;
   rendererReady?: () => boolean;
   readProject?: (root: string, at?: SequenceAt) => ProjectSequence;
+  /** Reads source streams. Defaults to ffprobe; injected in tests. */
+  probe?: (file: string) => Promise<MediaInfo>;
   now?: () => number;
 };
 
@@ -266,8 +271,18 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
     if (!media.loaded.snapshot.ok) {
       return media.loaded.snapshot.response;
     }
+    const snapshot = await readStoryboardSnapshot(deps.fs, root);
+    const stale = staleStoryboardVersionIfChanged(media.context, snapshot);
+    if (stale !== undefined) {
+      return stale;
+    }
     const { state, words } = media.loaded.snapshot.snapshot;
-    const storyboard = await readStoryboard(deps.fs, root);
+    const source = media.loaded.source;
+    const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
+    const timing = source === null
+      ? { hasAudio: true }
+      : await readSourceTiming(probe, root, source);
+    const storyboard = snapshot.document;
     const scene = storyboard.scenes.find((candidate) => candidate.id === sceneId);
 
     if (scene === undefined) {
@@ -298,6 +313,10 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
       words,
       scenes: resolved.anchors,
       fps: geometry.fps,
+      ...(timing.videoDurationSeconds === undefined
+        ? {}
+        : { sourceVideoDurationSeconds: timing.videoDurationSeconds }),
+      ...(timing.fps === undefined ? {} : { sourceFps: timing.fps }),
     });
     const slice = slices.find((candidate) => candidate.id === sceneId);
     if (slice === undefined || slice.items.length === 0) {

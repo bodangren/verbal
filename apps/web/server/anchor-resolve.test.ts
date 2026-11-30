@@ -22,7 +22,7 @@ import {
   unresolvedSceneReasons,
   type AnchorContext,
 } from "./anchor-resolve";
-import { seedDraftTake, type TestProject } from "./test-project";
+import { makeTestProject, sampleWords, seedDraftTake, type TestProject } from "./test-project";
 
 const EN_BEATS = [
   { id: "b0", text: "one two three four" },
@@ -308,6 +308,17 @@ describe("word anchors", () => {
     expect(result).toEqual({ ok: false, reason: "recording-words" });
   });
 
+  it("returns replaced-words for a word inside a live punch-in (A12)", () => {
+    const result = resolveWordAnchor(
+      wordAnchor(),
+      context({ replacedWordKeys: new Set(["w0@clip"]) }),
+    );
+    expect(result).toEqual({ ok: false, reason: "replaced-words" });
+    expect(
+      resolveWordAnchor(wordAnchor(), context({ replacedWordKeys: new Set(["w9@clip"]) })),
+    ).toMatchObject({ ok: true });
+  });
+
   it("dispatches both anchor kinds through resolveSceneAnchor", () => {
     expect(resolveSceneAnchor(wordAnchor(), context())).toMatchObject({ ok: true });
     expect(resolveSceneAnchor(beatAnchor(), context())).toMatchObject({ ok: true });
@@ -347,6 +358,18 @@ describe("beat cues", () => {
   it("returns stale-cue without a context", () => {
     expect(resolveCueWordId(cue(), null)).toEqual({ ok: false, reason: "stale-cue" });
   });
+
+  it("drops a beat cue on an ambiguous attempt (A08)", () => {
+    const ambiguous = context({
+      playback: new Map([
+        ["b0", beatPlayback([step(0, [0]), step(1, [1])], "ambiguous-attempt")],
+      ]),
+    });
+    expect(resolveCueWordId(cue(), ambiguous)).toEqual({
+      ok: false,
+      reason: "ambiguous-attempt",
+    });
+  });
 });
 
 describe("unresolvedSceneReasons", () => {
@@ -374,6 +397,15 @@ function seedDraft(script: string, takes: { words: string[] }[], language: "en" 
   const seeded = seedDraftTake({ script, takes, language });
   draftProjects.push(seeded.project);
   return seeded;
+}
+
+function makeProjectWithWords(): TestProject {
+  const project = makeTestProject({
+    media: { fileName: "take.mp4", durationSeconds: 10 },
+    words: sampleWords(["one", "two"]),
+  });
+  draftProjects.push(project);
+  return project;
 }
 
 function takePlan(project: TestProject, takeId: string, scriptRevision: string, beats: Beat[]): CardPlan {
@@ -479,6 +511,63 @@ describe("buildRecordingContext attempts", () => {
     expect(result).toMatchObject({ ok: true, startWordId: "w0", endWordId: "w3" });
     expect(ctx!.playback.get("b0")?.attempt).toBe(option.attemptIndex);
     expect(option.attemptIndex).toBe(1);
+  });
+
+  it("builds a word-anchor context without a drafted take (A03)", () => {
+    const project = makeProjectWithWords();
+    const ctx = buildRecordingContext(project.root, project.sourceId!, {
+      sequenceId: project.sequenceId!,
+      revision: 0,
+      transcriptVersion: 1,
+    });
+    expect(ctx).not.toBeNull();
+    expect(ctx!.kind).toBe("recording");
+    expect(ctx!.transcriptVersion).toBe(1);
+    expect(ctx!.playback.size).toBe(0);
+    const result = resolveWordAnchor(
+      {
+        kind: "words",
+        sourceId: project.sourceId!,
+        transcriptVersion: 1,
+        startWordId: "w0",
+        endWordId: "w1",
+      },
+      ctx,
+    );
+    expect(result).toMatchObject({ ok: true, startWordId: "w0", endWordId: "w1" });
+    expect(
+      resolveBeatAnchor({ kind: "beats", scriptRevision: "r", startBeatId: "b0", endBeatId: "b0" }, ctx),
+    ).toEqual({ ok: false, reason: "no-script-context" });
+  });
+
+  it("resolves an older revision after a Swap against the attempt that played then (A04)", () => {
+    const script = "one two three four.";
+    const { project, takeId, scriptRevision } = seedDraft(script, [
+      { words: ["one", "two", "three", "four"] },
+      { words: ["one", "two", "three", "four"] },
+    ]);
+    const plan = takePlan(project, takeId, scriptRevision, splitBeats(script, "en"));
+    const option = swapOption(project, plan);
+    const dbBefore = project.open();
+    let revision = 1;
+    try {
+      revision = dbBefore.view().revision;
+    } finally {
+      dbBefore.close();
+    }
+    applyOp(project, { kind: "swap", restore: option.restore, cut: option.cut });
+    const before = buildRecordingContext(project.root, project.sourceId!, {
+      sequenceId: project.sequenceId!,
+      revision,
+      transcriptVersion: 1,
+    });
+    const after = buildRecordingContext(project.root, project.sourceId!, {
+      sequenceId: project.sequenceId!,
+      revision: revision + 1,
+      transcriptVersion: 1,
+    });
+    expect(before!.playback.get("b0")?.attempt).not.toBe(after!.playback.get("b0")?.attempt);
+    expect(before!.state).not.toEqual(after!.state);
   });
 
   it("a manual restore leaves two playing attempts and is ambiguous", () => {

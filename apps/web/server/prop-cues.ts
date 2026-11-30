@@ -40,6 +40,8 @@ export type CueWord = SourceWord | WordPosition;
 export type PropCueContext = {
   scriptRevision: string;
   tokenMaps: ReadonlyMap<string, ScriptTokenMap>;
+  /** Beats whose attempt cannot be used for a cue, with the machine reason. */
+  beatIssues?: ReadonlyMap<string, "beat-skipped" | "ambiguous-attempt">;
   wordStarts: ReadonlyMap<string, number>;
 };
 
@@ -91,17 +93,23 @@ export function resolvePropCuesWithReport(
     }
   }
   const dropped: DroppedPropCue[] = [];
+  const drop = Symbol("drop");
 
   const visit = (value: unknown, path: string): unknown => {
     if (Array.isArray(value)) {
-      return value.map((child, index) => visit(child, `${path}[${index}]`));
+      return value
+        .map((child, index) => visit(child, `${path}[${index}]`))
+        .filter((child) => child !== drop);
     }
     if (!isRecord(value)) {
       return value;
     }
     const copy: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(value)) {
-      copy[key] = visit(child, path === "" ? key : `${path}.${key}`);
+      const visited = visit(child, path === "" ? key : `${path}.${key}`);
+      if (visited !== drop) {
+        copy[key] = visited;
+      }
     }
 
     let wordId: string | undefined;
@@ -124,7 +132,7 @@ export function resolvePropCuesWithReport(
       };
       const resolution = context === undefined
         ? { ok: false as const, reason: "stale-cue" as const }
-        : cueWordOf(cue, context.scriptRevision, context.tokenMaps);
+        : cueWordOf(cue, context.scriptRevision, context.tokenMaps, context.beatIssues);
       if (!resolution.ok) {
         reason = resolution.reason;
       } else {
@@ -145,22 +153,23 @@ export function resolvePropCuesWithReport(
 
     if (reason !== undefined) {
       dropped.push({ path, reason });
-      return copy;
+      return drop;
     }
     if (wordId === undefined) {
       return copy;
     }
     const start = starts.get(wordId);
     const cue = start === undefined ? null : cueSecondsInSlice(items, start);
-    if (cue !== null) {
-      copy.cueSeconds = Math.round(cue * 1000) / 1000;
-    } else {
+    if (cue === null) {
       dropped.push({ path, reason: "cue-not-in-scene" });
+      return drop;
     }
+    copy.cueSeconds = Math.round(cue * 1000) / 1000;
     return copy;
   };
 
-  return { props: visit(props, "") as Record<string, unknown>, dropped };
+  const result = visit(props, "");
+  return { props: result === drop ? {} : (result as Record<string, unknown>), dropped };
 }
 
 /** Word ids named by props, both by `cueWordId` and by a resolved beat cue. */
@@ -192,6 +201,7 @@ export function cueWordIdsOf(
         },
         context.scriptRevision,
         context.tokenMaps,
+        context.beatIssues,
       );
       if (resolution.ok) {
         found.add(resolution.wordId);

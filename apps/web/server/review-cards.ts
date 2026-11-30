@@ -67,6 +67,13 @@ export type TakePlanOutcome =
   | { kind: "empty"; base: PlanBase }
   | { kind: "response"; response: ApiResponse };
 
+/** The media snapshot a plan must use instead of the current draft state. */
+export type TakePlanAt = {
+  sequenceId?: string;
+  revision?: number;
+  transcriptVersion?: number;
+};
+
 const EMPTY_STATE: SequenceState = {
   sequenceId: "",
   sourceId: "",
@@ -166,22 +173,21 @@ function effectiveCardOps(log: readonly LogEntry[]): EffectiveCardOp[] {
  * The anchor resolver reuses this plan so it aligns tokens against the same
  * attempts the review cards show.
  */
-export function buildTakePlan(db: ProjectDb, take: TakeRow): TakePlanOutcome {
+export function buildTakePlan(db: ProjectDb, take: TakeRow, at: TakePlanAt = {}): TakePlanOutcome {
   const history = take.sourceId === null ? null : db.sequenceHistory(take.sourceId);
-  const base: PlanBase = {
-    take,
-    sourceId: take.sourceId,
-    sequenceId: history?.sequenceId ?? null,
-    revision: history?.revision ?? 0,
-    state: history?.state ?? EMPTY_STATE,
-    log: history?.log ?? [],
-  };
+  const sequenceId = at.sequenceId ?? history?.sequenceId ?? null;
+  const revision = at.revision ?? history?.revision ?? 0;
+  const state =
+    sequenceId === null ? (history?.state ?? EMPTY_STATE) : (db.stateAt(sequenceId, revision) ?? EMPTY_STATE);
+  const log = (history?.log ?? []).filter((entry) => entry.seq <= revision);
+  const base: PlanBase = { take, sourceId: take.sourceId, sequenceId, revision, state, log };
 
-  if (take.sourceId === null || take.draftTranscriptVersion === null) {
+  const transcriptVersion = at.transcriptVersion ?? take.draftTranscriptVersion;
+  if (take.sourceId === null || transcriptVersion === null) {
     return { kind: "empty", base };
   }
   const source = db.source(take.sourceId);
-  const transcript = db.transcriptVersion(take.sourceId, take.draftTranscriptVersion);
+  const transcript = db.transcriptVersion(take.sourceId, transcriptVersion);
   if (source === null || transcript === null || history === null) {
     return { kind: "empty", base };
   }
@@ -225,7 +231,7 @@ export function buildTakePlan(db: ProjectDb, take: TakeRow): TakePlanOutcome {
     bundle: {
       ...base,
       language,
-      transcriptVersion: take.draftTranscriptVersion,
+      transcriptVersion,
       words,
       beats,
       plan: {

@@ -865,7 +865,7 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
       db.addTranscriptVersion(registered.source.id, {
         engine: "test",
         language: "en",
-        words: [{ id: "w0", text: "all", start: 0.1, end: 0.9 }],
+        words: [{ id: "w0", text: "all", start: 3.01, end: 3.03 }],
       });
       const view = db.view();
       if (view.sequenceId === null) throw new Error("no sequence");

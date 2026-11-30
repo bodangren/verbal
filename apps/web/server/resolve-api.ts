@@ -1,4 +1,5 @@
 import { nodeFileSystem, type FileSystem } from "@verbal/core";
+import { probeMedia, runCommand, type MediaInfo } from "@verbal/media";
 import { ProjectDb } from "@verbal/core/project-db";
 import { PREVIEW_CARD_LABEL, validateBrandKit, type BrandKit } from "@verbal/compose";
 import {
@@ -28,7 +29,9 @@ import {
   planPreviewOutput,
   readMediaContext,
   readProjectSequence,
-  readStoryboard,
+  readSourceTiming,
+  readStoryboardSnapshot,
+  staleStoryboardVersionIfChanged,
   type ProjectSequence,
   type SequenceAt,
 } from "./storyboard-api";
@@ -85,6 +88,8 @@ export type ResolveQuery = {
 export type ResolveApiDeps = {
   fs: FileSystem;
   readProject?: (root: string, at?: SequenceAt) => ProjectSequence;
+  /** Reads source streams. Defaults to ffprobe; injected in tests. */
+  probe?: (file: string) => Promise<MediaInfo>;
 };
 
 type SceneStep = {
@@ -586,6 +591,7 @@ function wordOccurrences(
 export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
   const fs = overrides.fs ?? nodeFileSystem;
   const readProject = overrides.readProject ?? readProjectSequence;
+  const probe = overrides.probe ?? ((file: string) => probeMedia(runCommand, file));
 
   return {
     async get(query: ResolveQuery): Promise<ApiResponse> {
@@ -607,7 +613,16 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
           return media.loaded.snapshot.response;
         }
         const { state, words } = media.loaded.snapshot.snapshot;
-        const storyboard = await readStoryboard(fs, root);
+        const source = media.loaded.source;
+        const timing = source === null
+          ? { hasAudio: true }
+          : await readSourceTiming(probe, root, source);
+        const snapshot = await readStoryboardSnapshot(fs, root);
+        const stale = staleStoryboardVersionIfChanged(media.context, snapshot);
+        if (stale !== undefined) {
+          return stale;
+        }
+        const storyboard = snapshot.document;
         const context = media.anchor;
         const resolved = resolveStoryboard(storyboard, context);
         for (const scene of storyboard.scenes) {
@@ -631,7 +646,16 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
           }
         }
         const brand = settings.brand ?? defaultBrand(readProjectName(root));
-        const slices = computeSceneSlices({ state, words, scenes: resolved.anchors, fps });
+        const slices = computeSceneSlices({
+          state,
+          words,
+          scenes: resolved.anchors,
+          fps,
+          ...(timing.videoDurationSeconds === undefined
+            ? {}
+            : { sourceVideoDurationSeconds: timing.videoDurationSeconds }),
+          ...(timing.fps === undefined ? {} : { sourceFps: timing.fps }),
+        });
         const { steps, scenes } = buildPlan({
           storyboard: resolved.document,
           slices,

@@ -537,7 +537,7 @@ export function readMediaContext(
         loaded,
         context,
         anchor: null,
-        refused: { status: 422, body: { code: "unknown-revision", error: `the source ${context.sourceId} is not the preview source` } },
+        refused: staleContext(`the source ${context.sourceId} is not the preview source`),
       };
     }
     if (
@@ -562,6 +562,10 @@ export function readMediaContext(
     return { loaded, context, anchor };
   }
 
+  const refusal = recordingContextRefusal(root, context);
+  if (refusal !== undefined) {
+    return { loaded: readProject(root), context, anchor: null, refused: refusal };
+  }
   const loaded = readProject(root, {
     sequenceId: context.sequenceId,
     revision: context.revision,
@@ -578,23 +582,12 @@ export function readMediaContext(
       refused: { status: 400, body: { error: "project has no media" } },
     };
   }
-  if (context.sourceId !== loaded.source.id) {
-    return {
-      loaded,
-      context,
-      anchor: null,
-      refused: staleContext("the context names a different source than the active recording"),
-    };
-  }
-  const anchor = contextFor(root, loaded.source.id);
-  if (anchor !== null && anchor.transcriptVersion !== context.transcriptVersion) {
-    return {
-      loaded,
-      context,
-      anchor: null,
-      refused: staleContext("the context names a different transcript version"),
-    };
-  }
+  const anchor = contextFor(root, loaded.source.id, {
+    sequenceId: context.sequenceId,
+    revision: context.revision,
+    transcriptVersion: context.transcriptVersion,
+    scriptRevision: context.scriptRevision,
+  });
   return { loaded, context, anchor };
 }
 
@@ -652,9 +645,56 @@ export function unresolvedAnchorResponse(
   };
 }
 
-/** The context of one media reader: the take that owns the active source. */
-function contextFor(root: string, sourceId: string | undefined): AnchorContext | null {
-  return sourceId === undefined ? null : buildRecordingContext(root, sourceId);
+/** The context of one media reader at the requested media snapshot. */
+function contextFor(
+  root: string,
+  sourceId: string | undefined,
+  at?: Parameters<typeof buildRecordingContext>[2],
+): AnchorContext | null {
+  return sourceId === undefined ? null : buildRecordingContext(root, sourceId, at);
+}
+
+/**
+ * Validates every identity field of a recording context.
+ *
+ * Final refusal table: a foreign source, a sequence of another source, an
+ * unknown transcript version or a different script revision answers 409
+ * `stale-context`; an unknown revision of the right sequence answers 422
+ * `unknown-revision`; a project without a preview pointer answers 404
+ * `no-preview`. A snapshot with no take or editor revision is accepted and its
+ * beat anchors later resolve as `stale-script`.
+ */
+function recordingContextRefusal(root: string, context: MediaContext): ApiResponse | undefined {
+  const db = ProjectDb.open(root);
+  try {
+    const source = db.source(context.sourceId);
+    if (source === null || source.origin !== "recording") {
+      return staleContext("the context names a source that is not a recording");
+    }
+    const active = db.activeSource();
+    if (active === null || active.id !== context.sourceId) {
+      return staleContext("the context names a different source than the active recording");
+    }
+    if (db.sequenceIdForSource(source.id) !== context.sequenceId) {
+      return staleContext("the context names a sequence of another source");
+    }
+    if (db.stateAt(context.sequenceId, context.revision) === null) {
+      return unknownRevision(context.revision);
+    }
+    if (db.transcriptVersion(source.id, context.transcriptVersion) === null) {
+      return staleContext("the context names an unknown transcript version");
+    }
+    const take = db
+      .listTakes()
+      .find((candidate) => candidate.sourceId === source.id && candidate.draftStep === "drafted");
+    const snapshotRevision = take?.scriptRevision ?? db.editorScript()?.scriptRevision ?? null;
+    if (snapshotRevision !== null && snapshotRevision !== context.scriptRevision) {
+      return staleContext("the context names a different script revision");
+    }
+    return undefined;
+  } finally {
+    db.close();
+  }
 }
 
 /** The camera card text of one scene in a synthetic-voice preview. */
@@ -667,6 +707,102 @@ function cameraText(scene: Scene, context: AnchorContext | null): string {
     }
   }
   return "Camera: this beat";
+}
+
+/** Beats of one stored script snapshot, or null when the snapshot is unusable. */
+function snapshotBeats(json: string): { id: string; text: string }[] | null {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed.map((entry) => {
+      const record = entry as { beatId?: unknown; text?: unknown };
+      if (typeof record.beatId !== "string" || typeof record.text !== "string") {
+        throw new Error("invalid beat");
+      }
+      return { id: record.beatId, text: record.text };
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Refuses a beat anchor whose start beat comes after its end beat.
+ *
+ * The order comes from the script snapshot with the anchor's revision: the
+ * editor snapshot or a take snapshot with that revision. With no snapshot of
+ * that revision the anchor is accepted; the resolver then reports `stale-script`.
+ */
+function beatOrderRefusal(document: StoryboardDocument, root: string): ApiResponse | undefined {
+  const db = ProjectDb.open(root);
+  try {
+    const snapshots = new Map<string, { id: string; text: string }[]>();
+    const editor = db.editorScript();
+    if (editor !== null) {
+      snapshots.set(editor.scriptRevision, snapshotBeats(editor.snapshotJson) ?? []);
+    }
+    for (const take of db.listTakes()) {
+      if (!snapshots.has(take.scriptRevision)) {
+        snapshots.set(take.scriptRevision, snapshotBeats(take.scriptJson) ?? []);
+      }
+    }
+    for (const scene of document.scenes) {
+      const anchor = scene.anchor;
+      if (anchor.kind !== "beats") {
+        continue;
+      }
+      const beats = snapshots.get(anchor.scriptRevision);
+      if (beats === undefined) {
+        continue;
+      }
+      const start = beats.findIndex((beat) => beat.id === anchor.startBeatId);
+      const end = beats.findIndex((beat) => beat.id === anchor.endBeatId);
+      if (start >= 0 && end >= 0 && start > end) {
+        return {
+          status: 422,
+          body: {
+            code: "invalid-anchor",
+            error: `scene ${scene.id}: the start beat comes after the end beat`,
+          },
+        };
+      }
+    }
+    return undefined;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Binds unbound word anchors on an explicit save. Binding uses the active
+ * recording and its latest transcript, and only when both word ids exist there.
+ * A read never writes this binding back to the document.
+ */
+function bindWordAnchors(document: StoryboardDocument, root: string): StoryboardDocument {
+  const loaded = readProjectSequence(root);
+  if (!loaded.snapshot.ok || loaded.source === null) {
+    return document;
+  }
+  const { words, transcriptVersion } = loaded.snapshot.snapshot;
+  const ids = new Set(words.map((word) => word.id));
+  return {
+    ...document,
+    scenes: document.scenes.map((scene) => {
+      const anchor = scene.anchor;
+      if (anchor.kind !== "words" || anchor.sourceId !== "" || anchor.transcriptVersion !== 0) {
+        return scene;
+      }
+      if (!ids.has(anchor.startWordId) || !ids.has(anchor.endWordId)) {
+        return scene;
+      }
+      return {
+        ...scene,
+        anchor: { ...anchor, sourceId: loaded.source!.id, transcriptVersion },
+      };
+    }),
+  };
 }
 
 /**
@@ -725,12 +861,15 @@ export type StoryboardApiDeps = {
   fs: FileSystem;
   /** Reads the active source and one sequence revision. */
   readProject?: (root: string, at?: SequenceAt) => ProjectSequence;
+  /** Reads source streams. Defaults to ffprobe; injected in tests. */
+  probe?: (file: string) => Promise<MediaInfo>;
 };
 
 /** Storyboard document and preview endpoints. */
 export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) {
   const fs = overrides.fs ?? nodeFileSystem;
   const readProject = overrides.readProject ?? readProjectSequence;
+  const probe = overrides.probe ?? ((file: string) => probeMedia(runCommand, file));
 
   return {
     async load(input: unknown): Promise<ApiResponse> {
@@ -764,12 +903,18 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           return guard;
         }
 
+        const parsed = upgradeStoryboard(validateStoryboard(body.document));
+        const order = beatOrderRefusal(parsed, root);
+        if (order !== undefined) {
+          return order;
+        }
+
         const outcome = await withProjectLock(root, async () => {
           const current = await readStoryboardSnapshot(fs, root);
           if (current.version !== expectedVersion) {
             return { conflict: true as const, current };
           }
-          const document = upgradeStoryboard(validateStoryboard(body.document));
+          const document = bindWordAnchors(parsed, root);
           const serialized = serializeStoryboard(document);
           const version = storyboardVersion(document);
           await writeFileAtomic(fs, projectPaths(root).storyboard, serialized);
@@ -805,7 +950,17 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           typeof body.version === "number" && Number.isInteger(body.version) ? body.version : 1;
         const includeBrand = body.includeBrand !== false;
         const geometry = parseGeometry(body.geometry);
-        const media = readMediaContext(root, parseMediaContext(body.context), readProject);
+        const contextValue = parseMediaContext(body.context);
+        if (contextValue !== undefined && contextValue.storyboardVersion === undefined) {
+          return {
+            status: 422,
+            body: {
+              code: "storyboard-version-required",
+              error: "a context must carry the storyboardVersion it read",
+            },
+          };
+        }
+        const media = readMediaContext(root, contextValue, readProject);
         if (media.refused !== undefined) {
           return media.refused;
         }
@@ -813,6 +968,10 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           return media.loaded.snapshot.response;
         }
         const { state, words, transcript } = media.loaded.snapshot.snapshot;
+        const source = media.loaded.source;
+        const timing = source === null
+          ? { hasAudio: true }
+          : await readSourceTiming(probe, root, source);
         const storyboard = await readStoryboardSnapshot(fs, root);
         const stale = staleStoryboardVersionIfChanged(media.context, storyboard);
         if (stale !== undefined) {
@@ -834,6 +993,10 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           words,
           scenes: resolved.anchors,
           fps: geometry.fps,
+          ...(timing.videoDurationSeconds === undefined
+            ? {}
+            : { sourceVideoDurationSeconds: timing.videoDurationSeconds }),
+          ...(timing.fps === undefined ? {} : { sourceFps: timing.fps }),
         });
         const cued = cueProps(resolved, state, words, slices, context);
         const playSeconds = new Map(
@@ -922,32 +1085,42 @@ export type StartStoryboardExportDeps = {
   probeStep?: (file: string) => Promise<MediaInfo>;
 };
 
-/** The source properties an export needs: audio presence, frame rate and video length. */
-type SourceStreams = {
+/** The source timing facts every media reader uses for frame rounding (A09). */
+export type SourceTiming = {
   hasAudio: boolean;
-  /** The source's own frame rate, for the last-frame rule (spec S6-13). */
+  /** The source video's own frame rate, for the last-frame rule (spec S6-13). */
   fps?: number;
   /** The video stream's own length, not the container's (spec S6-20). */
   videoDurationSeconds?: number;
 };
 
-/** Reads a source's audio presence and frame rate in one probe. A failed probe counts as audio. */
-async function probeSourceStreams(
+/** The playable path of one stored source. */
+export function sourceMediaPath(root: string, source: SourceRow): string {
+  return source.mode === "copy" ? resolveInsideProject(root, source.path) : source.path;
+}
+
+/**
+ * Reads one source's timing facts through one probe.
+ *
+ * All five media readers call this helper, so preview, resolve, look and export
+ * split the compiled timeline at the same frame boundaries. A failed probe
+ * falls back to the stored source duration and the output frame rate.
+ */
+export async function readSourceTiming(
   probe: (file: string) => Promise<MediaInfo>,
-  file: string,
-): Promise<SourceStreams> {
+  root: string,
+  source: SourceRow,
+): Promise<SourceTiming> {
   try {
-    const info = await probe(file);
+    const info = await probe(sourceMediaPath(root, source));
     const video = info.streams.find((stream) => stream.kind === "video");
     return {
       hasAudio: info.streams.some((stream) => stream.kind === "audio"),
       ...(video?.frameRate === undefined ? {} : { fps: video.frameRate }),
-      ...(video?.durationSeconds === undefined
-        ? {}
-        : { videoDurationSeconds: video.durationSeconds }),
+      videoDurationSeconds: video?.durationSeconds ?? source.durationSeconds,
     };
   } catch {
-    return { hasAudio: true };
+    return { hasAudio: true, videoDurationSeconds: source.durationSeconds };
   }
 }
 
@@ -1043,6 +1216,15 @@ export async function startStoryboardExport(
     }
     const geometry = parseGeometry(body.geometry);
     const mediaContext = parseMediaContext(body.context);
+    if (mediaContext !== undefined && mediaContext.storyboardVersion === undefined) {
+      return {
+        status: 422,
+        body: {
+          code: "storyboard-version-required",
+          error: "a context must carry the storyboardVersion it read",
+        },
+      };
+    }
     if (mediaContext?.kind === "preview") {
       return {
         status: 422,
@@ -1092,10 +1274,7 @@ export async function startStoryboardExport(
     if (!linked.ok) {
       return { status: 409, body: { code: "source-changed", error: linked.message } };
     }
-    const mediaPath =
-      loaded.source.mode === "copy"
-        ? resolveInsideProject(root, loaded.source.path)
-        : loaded.source.path;
+    const mediaPath = sourceMediaPath(root, loaded.source);
     const sourceConflict = await checkDestination(mediaPath, outputPath, deps.realpath);
     if (sourceConflict !== undefined) {
       return sourceConflict;
@@ -1137,7 +1316,7 @@ export async function startStoryboardExport(
     }
 
     const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
-    const streams = await probeSourceStreams(probe, mediaPath);
+    const streams = await readSourceTiming(probe, root, loaded.source);
     const hasAudio = streams.hasAudio;
 
     const scenes = new Map<string, StepScene>();

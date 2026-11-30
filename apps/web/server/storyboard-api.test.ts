@@ -15,9 +15,10 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, type FileSystem } from "@verbal/core";
-import { LINKED_SOURCE_CHANGED_MESSAGE, ProjectDb } from "@verbal/core/project-db";
+import { hashScriptSnapshot, LINKED_SOURCE_CHANGED_MESSAGE, ProjectDb } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
 import type { SlideManifest, SlideRenderer } from "@verbal/compose";
+import { splitBeats } from "@verbal/takes";
 import {
   STORYBOARD_SCHEMA_VERSION,
   serializeStoryboard,
@@ -40,6 +41,7 @@ const now = () => new Date("2026-11-20T00:00:00.000Z");
 const identity = async (value: string) => value;
 const jobRegistry = () => JobRegistry.open(createMemoryJobStore(), now);
 const ASSET_ID = "b".repeat(64);
+const HASH_A = "a".repeat(64);
 
 const MANIFEST: SlideManifest = {
   frames: 10,
@@ -290,16 +292,20 @@ describe("storyboard document API", () => {
     });
 
     expect(saved.status).toBe(200);
-    const version = (saved.body as { version: string }).version;
+    const savedBody = saved.body as { document: StoryboardDocument; version: string };
+    const version = savedBody.version;
     expect(version).toMatch(/^[0-9a-f]{64}$/);
     expect(version).not.toBe(emptyVersion);
-    expect(saved.body).toMatchObject({ document: STORYBOARD, version });
+    expect(savedBody.document.scenes[0]?.anchor).toMatchObject({
+      kind: "words",
+      transcriptVersion: 1,
+    });
     expect(await api.load({ root })).toMatchObject({
       status: 200,
-      body: { document: STORYBOARD, version },
+      body: { document: savedBody.document, version },
     });
     const raw = await readFile(path.join(root, "storyboard.json"), "utf8");
-    expect(raw).toBe(serializeStoryboard(STORYBOARD));
+    expect(raw).toBe(serializeStoryboard(savedBody.document));
   });
 
   it("answers 409 for a stale expectedVersion and writes nothing", async () => {
@@ -313,7 +319,8 @@ describe("storyboard document API", () => {
       document: STORYBOARD,
       expectedVersion: emptyVersion,
     });
-    const currentVersion = (first.body as { version: string }).version;
+    const firstBody = first.body as { document: StoryboardDocument; version: string };
+    const currentVersion = firstBody.version;
 
     const stale = await api.save({
       root,
@@ -324,11 +331,11 @@ describe("storyboard document API", () => {
     expect(stale.status).toBe(409);
     expect(stale.body).toMatchObject({
       code: "stale-version",
-      document: STORYBOARD,
+      document: firstBody.document,
       version: currentVersion,
     });
     const raw = await readFile(path.join(root, "storyboard.json"), "utf8");
-    expect(raw).toBe(serializeStoryboard(STORYBOARD));
+    expect(raw).toBe(serializeStoryboard(firstBody.document));
   });
 
   it("refuses a missing or malformed expectedVersion and writes nothing", async () => {
@@ -553,6 +560,75 @@ describe("storyboard schema 2 document API", () => {
 
     expect(response.status).toBe(422);
     expect(response.body).toMatchObject({ code: "unresolved-anchor" });
+  });
+});
+
+describe("storyboard save binding (V2 A01, A02)", () => {
+  it("binds an unbound word anchor on save and hashes the written bytes (A01)", async () => {
+    const { fs, root, project } = seeded();
+    const api = createStoryboardApi({ fs });
+    await saveStoryboard(root, STORYBOARD);
+    const loaded = (await api.load({ root })).body as { document: StoryboardDocument; version: string };
+    const before = loaded.document.scenes[0]?.anchor;
+    expect(before).toMatchObject({ kind: "words", sourceId: "", transcriptVersion: 0 });
+
+    const saved = await api.save({
+      root,
+      document: loaded.document,
+      expectedVersion: loaded.version,
+    });
+    expect(saved.status).toBe(200);
+    const body = saved.body as { document: StoryboardDocument; version: string };
+    expect(body.document.scenes[0]?.anchor).toMatchObject({
+      kind: "words",
+      sourceId: project.sourceId,
+      transcriptVersion: 1,
+    });
+    expect(body.version).toBe(storyboardVersion(body.document));
+    expect((await api.load({ root })).body).toMatchObject({ version: body.version });
+  });
+
+  it("refuses reversed beats across different beats (A02)", async () => {
+    const { fs, root } = seeded();
+    const beats = splitBeats("One two. Three four.", "en");
+    const snapshotJson = JSON.stringify(beats.map((beat) => ({ beatId: beat.id, text: beat.text })));
+    const scriptRevision = hashScriptSnapshot(snapshotJson);
+    const db = ProjectDb.open(root);
+    try {
+      db.saveEditorScript({
+        scriptText: "One two. Three four.",
+        snapshotJson,
+        scriptRevision,
+        speechSettingsJson: "{}",
+        settingsHash: HASH_A,
+      });
+    } finally {
+      db.close();
+    }
+    const api = createStoryboardApi({ fs });
+    const emptyVersion = ((await api.load({ root })).body as { version: string }).version;
+    const response = await api.save({
+      root,
+      expectedVersion: emptyVersion,
+      document: {
+        schemaVersion: 2,
+        scenes: [
+          {
+            id: "s1",
+            anchor: {
+              kind: "beats",
+              scriptRevision,
+              startBeatId: beats[1]!.id,
+              endBeatId: beats[0]!.id,
+            },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      },
+    });
+    expect(response.status).toBe(422);
+    expect(response.body).toMatchObject({ code: "invalid-anchor" });
   });
 });
 

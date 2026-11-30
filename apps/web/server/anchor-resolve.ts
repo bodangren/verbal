@@ -18,7 +18,7 @@ import {
   type TakeWord,
 } from "@verbal/takes";
 import type { PropCueContext } from "./prop-cues";
-import { buildTakePlan } from "./review-cards";
+import { buildTakePlan, type TakePlanAt } from "./review-cards";
 
 /** Every reason a scene, word anchor or cue can fail to resolve. */
 export type AnchorUnresolvedReason =
@@ -68,6 +68,8 @@ export type AnchorContext = {
   playback: ReadonlyMap<string, BeatPlayback>;
   /** `<wordId>@<itemId>` keys of words replaced by a punch-in whose generated item remains. */
   replacedWordKeys?: ReadonlySet<string>;
+  /** True when the context was built without a take; beat anchors then have no script. */
+  wordScopeOnly?: boolean;
 };
 
 const invalid: AnchorResolution = { ok: false, reason: "invalid-anchor" };
@@ -128,7 +130,7 @@ export function resolveBeatAnchor(
   anchor: BeatAnchor,
   context: AnchorContext | null,
 ): AnchorResolution {
-  if (context === null) {
+  if (context === null || context.wordScopeOnly === true) {
     return { ok: false, reason: "no-script-context" };
   }
   if (
@@ -231,6 +233,9 @@ export function resolveWordAnchor(
     return { ok: false, reason: "stale-words" };
   }
 
+  if (replaced(context, [anchor.startWordId, anchor.endWordId])) {
+    return { ok: false, reason: "replaced-words" };
+  }
   const start = wordInfo(context, anchor.startWordId);
   const end = wordInfo(context, anchor.endWordId);
   if (!start.exists || !end.exists) {
@@ -267,7 +272,12 @@ export function cueWordOf(
   cue: BeatCue,
   scriptRevision: string,
   tokenMaps: ReadonlyMap<string, ScriptTokenMap>,
+  beatIssues?: ReadonlyMap<string, "beat-skipped" | "ambiguous-attempt">,
 ): CueResolution {
+  const issue = beatIssues?.get(cue.cueBeatId);
+  if (issue !== undefined) {
+    return { ok: false, reason: issue };
+  }
   if (cue.cueScriptRevision !== scriptRevision) {
     return { ok: false, reason: "stale-cue" };
   }
@@ -290,10 +300,14 @@ export function resolveCueWordId(cue: BeatCue, context: AnchorContext | null): C
     return { ok: false, reason: "stale-cue" };
   }
   const maps = new Map<string, ScriptTokenMap>();
+  const issues = new Map<string, "beat-skipped" | "ambiguous-attempt">();
   for (const [beatId, playback] of context.playback) {
     maps.set(beatId, playback.tokenMap);
+    if (playback.issue !== undefined) {
+      issues.set(beatId, playback.issue);
+    }
   }
-  return cueWordOf(cue, context.scriptRevision, maps);
+  return cueWordOf(cue, context.scriptRevision, maps, issues);
 }
 
 /** Per-scene reasons for the scenes that cannot resolve. Resolved scenes are absent. */
@@ -323,71 +337,115 @@ function alignBeat(
 }
 
 /**
- * Builds the recording context from the take whose draft owns `sourceId`.
+ * Builds the recording context for the requested media snapshot.
  *
- * The plan comes from `review-cards.ts`, so the attempts and word ids match the
- * cards the creator saw. A manual restore that keeps two attempts is refused as
- * ambiguous; a Swap that cuts the old attempt resolves against the new one.
+ * Beat anchors need the drafted take that owns the source. Word anchors do not:
+ * they resolve against the requested sequence revision and transcript version
+ * even when no take owns the source. The take plan reuses `review-cards.ts`, so
+ * a historical revision selects the attempt that played at that revision.
  */
-export function buildRecordingContext(root: string, sourceId: string): AnchorContext | null {
+export function buildRecordingContext(
+  root: string,
+  sourceId: string,
+  at: TakePlanAt & { scriptRevision?: string } = {},
+): AnchorContext | null {
   const db = ProjectDb.open(root);
   try {
     const take = db
       .listTakes()
       .find((candidate) => candidate.sourceId === sourceId && candidate.draftStep === "drafted");
-    if (take === undefined || take.draftTranscriptVersion === null) {
-      return null;
-    }
-    const planned = buildTakePlan(db, take);
-    if (planned.kind !== "ok") {
-      return null;
-    }
-    const { bundle } = planned;
-    const playback = new Map<string, BeatPlayback>();
+    if (take !== undefined) {
+      const planned = buildTakePlan(db, take, at);
+      if (planned.kind === "ok") {
+        const { bundle } = planned;
+        const playback = new Map<string, BeatPlayback>();
 
-    for (const decision of bundle.plan.beats) {
-      const beat = bundle.beats[decision.beatIndex];
-      const usable = bundle.plan.attempts.filter(
-        (attempt) => attempt.beatId === decision.beatId && attempt.usable,
-      );
-      if (decision.attempt === null || usable.length === 0) {
-        playback.set(decision.beatId, { attempt: null, tokenMap: [], issue: "beat-skipped" });
-        continue;
+        for (const decision of bundle.plan.beats) {
+          const beat = bundle.beats[decision.beatIndex];
+          const usable = bundle.plan.attempts.filter(
+            (attempt) => attempt.beatId === decision.beatId && attempt.usable,
+          );
+          if (decision.attempt === null || usable.length === 0) {
+            playback.set(decision.beatId, { attempt: null, tokenMap: [], issue: "beat-skipped" });
+            continue;
+          }
+
+          const keeping = usable.filter((attempt) => {
+            const extent = keptExtent(attempt);
+            return extent !== null && rangesFingerprint([extent], bundle.state) !== "none";
+          });
+          if (keeping.length > 1) {
+            playback.set(decision.beatId, {
+              attempt: decision.attempt.attempt,
+              tokenMap: alignBeat(beat, decision.attempt.words, bundle.language),
+              issue: "ambiguous-attempt",
+            });
+            continue;
+          }
+          const playing = keeping[0] ?? decision.attempt;
+          playback.set(decision.beatId, {
+            attempt: playing.attempt,
+            tokenMap: alignBeat(beat, playing.words, bundle.language),
+          });
+        }
+
+        return {
+          kind: "recording",
+          sourceId,
+          scriptRevision: take.scriptRevision,
+          language: bundle.language,
+          transcriptVersion: bundle.transcriptVersion,
+          beats: bundle.beats,
+          state: bundle.state,
+          projection: project(bundle.state, bundle.words),
+          playback,
+        };
       }
-
-      const keeping = usable.filter((attempt) => {
-        const extent = keptExtent(attempt);
-        return extent !== null && rangesFingerprint([extent], bundle.state) !== "none";
-      });
-      if (keeping.length > 1) {
-        playback.set(decision.beatId, {
-          attempt: decision.attempt.attempt,
-          tokenMap: alignBeat(beat, decision.attempt.words, bundle.language),
-          issue: "ambiguous-attempt",
-        });
-        continue;
-      }
-      const playing = keeping[0] ?? decision.attempt;
-      playback.set(decision.beatId, {
-        attempt: playing.attempt,
-        tokenMap: alignBeat(beat, playing.words, bundle.language),
-      });
     }
-
-    return {
-      kind: "recording",
-      sourceId,
-      scriptRevision: take.scriptRevision,
-      language: bundle.language,
-      transcriptVersion: take.draftTranscriptVersion,
-      beats: bundle.beats,
-      state: bundle.state,
-      projection: project(bundle.state, bundle.words),
-      playback,
-    };
+    return wordOnlyContext(db, sourceId, at);
   } finally {
     db.close();
   }
+}
+
+/** A recording scope for word anchors when no drafted take owns the source. */
+function wordOnlyContext(
+  db: ProjectDb,
+  sourceId: string,
+  at: TakePlanAt & { scriptRevision?: string },
+): AnchorContext | null {
+  const sequenceId = at.sequenceId ?? db.sequenceIdForSource(sourceId);
+  if (sequenceId === null) {
+    return null;
+  }
+  const revision = at.revision ?? db.sequenceHistory(sourceId)?.revision ?? 0;
+  const state = db.stateAt(sequenceId, revision);
+  if (state === null) {
+    return null;
+  }
+  const version = at.transcriptVersion ?? db.latestTranscript(sourceId)?.version;
+  if (version === undefined) {
+    return null;
+  }
+  const transcript = db.transcriptVersion(sourceId, version);
+  if (transcript === null) {
+    return null;
+  }
+  const language = transcript.language === "th" || transcript.language === "en"
+    ? transcript.language
+    : "en";
+  return {
+    kind: "recording",
+    sourceId,
+    scriptRevision: at.scriptRevision ?? db.editorScript()?.scriptRevision ?? "",
+    language,
+    transcriptVersion: version,
+    beats: [],
+    wordScopeOnly: true,
+    state,
+    projection: project(state, transcript.words),
+    playback: new Map(),
+  };
 }
 
 /**
@@ -453,6 +511,13 @@ export function cueContextOf(context: AnchorContext | null): PropCueContext | un
     scriptRevision: context.scriptRevision,
     tokenMaps: new Map(
       [...context.playback].map(([beatId, playback]) => [beatId, playback.tokenMap]),
+    ),
+    beatIssues: new Map(
+      [...context.playback]
+        .filter((entry): entry is [string, BeatPlayback & { issue: NonNullable<BeatPlayback["issue"]> }] =>
+          entry[1].issue !== undefined,
+        )
+        .map(([beatId, playback]) => [beatId, playback.issue]),
     ),
     wordStarts: new Map(
       context.projection

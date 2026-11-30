@@ -5,16 +5,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, nodeFileSystem, type FileSystem } from "@verbal/core";
 import { hashScriptSnapshot } from "@verbal/core/project-db";
 import { STORYBOARD_SCHEMA_VERSION, type StoryboardDocument } from "@verbal/storyboard";
+import type { MediaInfo } from "@verbal/media";
+import { compileSequence } from "@verbal/sequence";
 import { splitBeats } from "@verbal/takes";
 import { createCommentsApi } from "./comments-api";
 import { createResolveApi } from "./resolve-api";
 import {
   createStoryboardApi,
   readProjectSequence,
+  readSourceTiming,
   startStoryboardExport,
   storyboardVersion,
 } from "./storyboard-api";
 import { makeTestProject, sampleWords, type TestProject } from "./test-project";
+import { computeSceneSlices } from "./talk-ranges";
+import { frameRoundTimeline } from "./export-job";
 
 const HASH = "a".repeat(64);
 const MEDIA_HASH = "b".repeat(64);
@@ -49,6 +54,12 @@ function diskFs(): FileSystem {
 
 function saveStoryboard(root: string, document: StoryboardDocument): Promise<void> {
   return writeFile(path.join(root, "storyboard.json"), JSON.stringify(document));
+}
+
+/** The version a client would read before sending an explicit context. */
+async function ctxVersion(root: string): Promise<string> {
+  const loaded = await createStoryboardApi({ fs: nodeFileSystem }).load({ root });
+  return (loaded.body as { version: string }).version;
 }
 
 function wordScene(id = "s1", startWordId = "w0", endWordId = "w1"): StoryboardDocument {
@@ -180,6 +191,7 @@ describe("media context reading (Red: V2-4)", () => {
       root: seed.root,
       tier: "fast",
       context: {
+        storyboardVersion: await ctxVersion(seed.root),
         kind: "preview",
         sourceId: seed.sourceId,
         sequenceId: seed.sequenceId,
@@ -205,11 +217,11 @@ describe("media context reading (Red: V2-4)", () => {
       transcriptVersion: 1,
       scriptRevision: seed.scriptRevision,
     };
-    const foreign = await api.preview({ root: seed.root, context: { ...base, sourceId: "src_other" } });
-    expect(foreign.status).toBe(422);
-    expect(foreign.body).toMatchObject({ code: "unknown-revision" });
+    const foreign = await api.preview({ root: seed.root, context: { ...base, storyboardVersion: await ctxVersion(seed.root), sourceId: "src_other" } });
+    expect(foreign.status).toBe(409);
+    expect(foreign.body).toMatchObject({ code: "stale-context" });
 
-    const stale = await api.preview({ root: seed.root, context: { ...base, scriptRevision: HASH } });
+    const stale = await api.preview({ root: seed.root, context: { ...base, storyboardVersion: await ctxVersion(seed.root), scriptRevision: HASH } });
     expect(stale.status).toBe(409);
     expect(stale.body).toMatchObject({ code: "stale-context" });
   });
@@ -220,6 +232,7 @@ describe("media context reading (Red: V2-4)", () => {
     const response = await api.preview({
       root: project.root,
       context: {
+        storyboardVersion: await ctxVersion(project.root),
         kind: "preview",
         sourceId: "src_missing",
         sequenceId: "seq_missing",
@@ -239,6 +252,7 @@ describe("media context reading (Red: V2-4)", () => {
     const valid = await api.preview({
       root: project.root,
       context: {
+        storyboardVersion: await ctxVersion(project.root),
         kind: "recording",
         sourceId: project.sourceId!,
         sequenceId: project.sequenceId!,
@@ -252,6 +266,7 @@ describe("media context reading (Red: V2-4)", () => {
     const foreignSource = await api.preview({
       root: project.root,
       context: {
+        storyboardVersion: await ctxVersion(project.root),
         kind: "recording",
         sourceId: "src_foreign",
         sequenceId: project.sequenceId!,
@@ -266,6 +281,7 @@ describe("media context reading (Red: V2-4)", () => {
     const foreignSequence = await api.preview({
       root: project.root,
       context: {
+        storyboardVersion: await ctxVersion(project.root),
         kind: "recording",
         sourceId: project.sourceId!,
         sequenceId: "seq_foreign",
@@ -274,8 +290,8 @@ describe("media context reading (Red: V2-4)", () => {
         scriptRevision: HASH,
       },
     });
-    expect(foreignSequence.status).toBe(422);
-    expect(foreignSequence.body).toMatchObject({ code: "unknown-revision" });
+    expect(foreignSequence.status).toBe(409);
+    expect(foreignSequence.body).toMatchObject({ code: "stale-context" });
   });
 
   it("refuses a storyboard version that changed since the context was read", async () => {
@@ -311,6 +327,7 @@ describe("media context reading (Red: V2-4)", () => {
       root: seed.root,
       tier: "fast",
       context: {
+        storyboardVersion: await ctxVersion(seed.root),
         kind: "preview",
         sourceId: seed.sourceId,
         sequenceId: seed.sequenceId,
@@ -369,6 +386,7 @@ describe("media context reading (Red: V2-4)", () => {
     const response = await api.preview({
       root: project.root,
       context: {
+        storyboardVersion: await ctxVersion(project.root),
         kind: "recording",
         sourceId: project.sourceId!,
         sequenceId: project.sequenceId!,
@@ -377,8 +395,8 @@ describe("media context reading (Red: V2-4)", () => {
         scriptRevision: HASH,
       },
     });
-    expect(response.status).toBe(404);
-    expect(String((response.body as { error?: unknown }).error)).toContain("transcript version");
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ code: "stale-context" });
   });
 
   it("answers a clear refusal when the pointer names a missing transcript version", async () => {
@@ -440,6 +458,7 @@ describe("media context reading (Red: V2-4)", () => {
           loudnessLufs: -16,
         },
         context: {
+          storyboardVersion: await ctxVersion(seed.root),
           kind: "preview",
           sourceId: seed.sourceId,
           sequenceId: seed.sequenceId,
@@ -479,6 +498,7 @@ describe("media context reading (Red: V2-4)", () => {
           loudnessLufs: -16,
         },
         context: {
+          storyboardVersion: await ctxVersion(project.root),
           kind: "recording",
           sourceId: project.sourceId!,
           sequenceId: project.sequenceId!,
@@ -547,17 +567,6 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
     };
   }
 
-  function recordingContext(project: TestProject) {
-    return {
-      kind: "recording" as const,
-      sourceId: project.sourceId!,
-      sequenceId: project.sequenceId!,
-      revision: 0,
-      transcriptVersion: 1,
-      scriptRevision: HASH,
-    };
-  }
-
   function beatSceneWith(seed: PreviewSeed, patch: Record<string, unknown>): StoryboardDocument {
     return {
       schemaVersion: STORYBOARD_SCHEMA_VERSION,
@@ -587,7 +596,7 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
       root: seed.root,
       tier: "fast",
       geometry: GEOMETRY,
-      context: previewContext(seed),
+      context: { ...previewContext(seed), storyboardVersion: await ctxVersion(seed.root) },
     });
     expect(response.status).toBe(200);
     const body = response.body as PlanBody;
@@ -630,7 +639,7 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
       tier: "fast",
       geometry: GEOMETRY,
       includeBrand: false,
-      context: previewContext(seed),
+      context: { ...previewContext(seed), storyboardVersion: await ctxVersion(seed.root) },
     });
     expect(response.status).toBe(200);
     const steps = (response.body as PlanBody).output?.steps ?? [];
@@ -643,7 +652,7 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
     const seed = seedPreview();
     const api = createStoryboardApi({ fs: diskFs() });
     await saveStoryboard(seed.root, beatSceneWith(seed, { visual: "talk", layer: "full-frame" }));
-    const talk = await api.preview({ root: seed.root, tier: "fast", geometry: GEOMETRY, context: previewContext(seed) });
+    const talk = await api.preview({ root: seed.root, tier: "fast", geometry: GEOMETRY, context: { ...previewContext(seed), storyboardVersion: await ctxVersion(seed.root) } });
     expect((talk.body as PlanBody).scenes[0]).toMatchObject({
       source: "placeholder",
       placeholderText: "Camera: Hello world",
@@ -653,7 +662,7 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
       seed.root,
       beatSceneWith(seed, { visual: "slide", layer: "speaker-inset", template: "title", disabled: true }),
     );
-    const disabled = await api.preview({ root: seed.root, tier: "fast", geometry: GEOMETRY, context: previewContext(seed) });
+    const disabled = await api.preview({ root: seed.root, tier: "fast", geometry: GEOMETRY, context: { ...previewContext(seed), storyboardVersion: await ctxVersion(seed.root) } });
     expect((disabled.body as PlanBody).scenes[0]).toMatchObject({
       source: "placeholder",
       placeholderText: "Camera: Hello world",
@@ -665,7 +674,7 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
     const api = createStoryboardApi({ fs: diskFs() });
     for (const layer of ["speaker-inset", "side-by-side"]) {
       await saveStoryboard(seed.root, beatSceneWith(seed, { layer, template: "title" }));
-      const response = await api.preview({ root: seed.root, tier: "fast", geometry: GEOMETRY, context: previewContext(seed) });
+      const response = await api.preview({ root: seed.root, tier: "fast", geometry: GEOMETRY, context: { ...previewContext(seed), storyboardVersion: await ctxVersion(seed.root) } });
       expect((response.body as PlanBody).scenes[0]?.previewLayout).toBe("full-frame");
     }
   });
@@ -679,7 +688,7 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
       root: seed.root,
       tier: "fast",
       geometry: GEOMETRY,
-      context: previewContext(seed),
+      context: { ...previewContext(seed), storyboardVersion: await ctxVersion(seed.root) },
     });
     expect(response.status).toBe(200);
     expect((response.body as { droppedCues: unknown[] }).droppedCues).toEqual([]);
@@ -698,7 +707,7 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
       root: seed.root,
       tier: "fast",
       geometry: GEOMETRY,
-      context: previewContext(seed),
+      context: { ...previewContext(seed), storyboardVersion: await ctxVersion(seed.root) },
     });
     expect((stale.body as { droppedCues: { reason: string }[] }).droppedCues[0]?.reason).toBe(
       "stale-cue",
@@ -727,36 +736,77 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
     expect(title.body).toMatchObject({ brand: "title", start: 2, end: 5 });
   });
 
-  it("agrees with the recording export timeline on one frame rounding", async () => {
+  it("joined slices equal the compiled frame grid in both contexts (A10)", async () => {
+    const fps = 30;
     const seed = seedPreview();
     await saveStoryboard(seed.root, beatScene(seed.scriptRevision, seed.beatId));
-    const preview = await createResolveApi({ fs: diskFs() }).get({
-      root: seed.root,
-      scene: "s1",
-      fps: 30,
-      context: JSON.stringify(previewContext(seed)),
-    });
-    expect(preview.status).toBe(200);
-    const previewBody = preview.body as ResolveBody;
-
     const recording = newProject({
       media: { fileName: "take.mp4", durationSeconds: 5 },
       words: sampleWords(["Hello", "world"], 0),
     });
     await saveStoryboard(recording.root, wordScene());
+    const loaded = [
+      readProjectSequence(seed.root, { source: "preview" }),
+      readProjectSequence(recording.root, {
+        sequenceId: recording.sequenceId!,
+        revision: 0,
+        transcriptVersion: 1,
+      }),
+    ];
+    for (const entry of loaded) {
+      expect(entry.snapshot.ok).toBe(true);
+      if (!entry.snapshot.ok) continue;
+      const { state, words } = entry.snapshot.snapshot;
+      const slices = computeSceneSlices({
+        state,
+        words,
+        scenes: [{ id: "s1", startWordId: "w0", endWordId: "w1" }],
+        fps,
+      });
+      const joinedSeconds = slices.reduce(
+        (sum, slice) =>
+          sum +
+          slice.items.reduce(
+            (part, item) =>
+              part + (item.kind === "video" ? item.endSeconds - item.startSeconds : item.durationSeconds),
+            0,
+          ),
+        0,
+      );
+      const exportFrames = frameRoundTimeline(compileSequence(state), fps).reduce(
+        (sum, frame) => sum + (frame.endFrame - frame.startFrame),
+        0,
+      );
+      expect(Math.round(joinedSeconds * fps)).toBe(exportFrames);
+    }
+
+    const preview = await createResolveApi({ fs: diskFs() }).get({
+      root: seed.root,
+      scene: "s1",
+      fps,
+      context: JSON.stringify(previewContext(seed)),
+    });
     const exported = await createResolveApi({ fs: diskFs() }).get({
       root: recording.root,
       scene: "s1",
-      fps: 30,
-      context: JSON.stringify(recordingContext(recording)),
+      fps,
+      context: JSON.stringify({
+        kind: "recording",
+        sourceId: recording.sourceId!,
+        sequenceId: recording.sequenceId!,
+        revision: 0,
+        transcriptVersion: 1,
+        scriptRevision: HASH,
+        storyboardVersion: await ctxVersion(recording.root),
+      }),
     });
+    expect(preview.status).toBe(200);
     expect(exported.status).toBe(200);
+    const previewBody = preview.body as ResolveBody;
     const exportedBody = exported.body as ResolveBody;
-
-    expect(Math.round(exportedBody.sceneStart! * 30)).toBe(90);
-    expect(Math.round(previewBody.sceneStart! * 30)).toBe(150);
+    expect(Math.round(exportedBody.sceneStart! * fps)).toBe(90);
+    expect(Math.round(previewBody.sceneStart! * fps)).toBe(150);
     expect(previewBody.sceneStart! - exportedBody.sceneStart!).toBeCloseTo(2, 9);
-    expect(previewBody.sceneEnd! - exportedBody.sceneEnd!).toBeCloseTo(2, 9);
   });
 
   it("answers 409 with the current document when a storyboard is saved during the read", async () => {
@@ -780,3 +830,259 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
     expect((response.body as { document: StoryboardDocument }).document).toEqual(changed);
   });
 });
+
+describe("shared source timing (A09)", () => {
+  const GEOMETRY = { fps: 30, width: 320, height: 180 };
+  const probe = async (): Promise<MediaInfo> => ({
+    durationSeconds: 4.8,
+    formatName: "mov",
+    sizeBytes: 1,
+    streams: [
+      { index: 0, kind: "video", codec: "h264", frameRate: 24, durationSeconds: 4.8 },
+      { index: 1, kind: "audio", codec: "aac", sampleRate: 48_000, channels: 2 },
+    ],
+  });
+
+  it("uses stored source facts and one frame grid in every reader", async () => {
+    const project = newProject({
+      media: { fileName: "take.mp4", durationSeconds: 4.8 },
+      words: sampleWords(["one", "two"]),
+    });
+    const document: StoryboardDocument = {
+      schemaVersion: STORYBOARD_SCHEMA_VERSION,
+      scenes: [
+        {
+          id: "s1",
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
+          visual: "slide",
+          layer: "full-frame",
+          template: "title",
+          props: {},
+        },
+      ],
+    };
+    await saveStoryboard(project.root, document);
+    const version = await ctxVersion(project.root);
+    const context = {
+      kind: "recording" as const,
+      sourceId: project.sourceId!,
+      sequenceId: project.sequenceId!,
+      revision: 0,
+      transcriptVersion: 1,
+      scriptRevision: HASH,
+      storyboardVersion: version,
+    };
+    const db = project.open();
+    let source;
+    let state;
+    let words;
+    try {
+      source = db.source(project.sourceId!)!;
+      const snapshot = readProjectSequence(project.root, {
+        sequenceId: project.sequenceId!,
+        revision: 0,
+        transcriptVersion: 1,
+      });
+      if (!snapshot.snapshot.ok) throw new Error("no snapshot");
+      state = snapshot.snapshot.snapshot.state;
+      words = snapshot.snapshot.snapshot.words;
+    } finally {
+      db.close();
+    }
+    const timing = await readSourceTiming(probe, project.root, source!);
+    expect(timing.fps).toBe(24);
+    expect(timing.videoDurationSeconds).toBeCloseTo(4.8, 6);
+
+    const expected = computeSceneSlices({
+      state: state!,
+      words: words!,
+      scenes: [{ id: "s1", startWordId: "w0", endWordId: "w1" }],
+      fps: 30,
+      sourceVideoDurationSeconds: timing.videoDurationSeconds,
+      sourceFps: timing.fps,
+    });
+    const expectedSeconds = expected[0]?.items.reduce(
+      (sum, item) => sum + (item.kind === "video" ? item.endSeconds - item.startSeconds : item.durationSeconds),
+      0,
+    );
+    expect(expectedSeconds).toBeGreaterThan(0);
+
+    const preview = await createStoryboardApi({ fs: diskFs(), probe }).preview({
+      root: project.root,
+      tier: "fast",
+      geometry: GEOMETRY,
+      context,
+    });
+    const resolveApi = await createResolveApi({ fs: diskFs(), probe }).get({
+      root: project.root,
+      scene: "s1",
+      context: JSON.stringify(context),
+    });
+    const look = await startLookDirect(diskFs(), probe, { root: project.root, sceneId: "s1" });
+
+    expect(preview.status).toBe(200);
+    expect(resolveApi.status).toBe(200);
+    expect(look.status).toBe(202);
+    const previewScene = (preview.body as { scenes: { playSeconds?: number }[] }).scenes[0];
+    expect(previewScene?.playSeconds).toBeCloseTo(expectedSeconds!, 6);
+    const resolved = resolveApi.body as { sceneEnd: number; sceneStart: number };
+    expect(resolved.sceneEnd - resolved.sceneStart).toBeCloseTo(expectedSeconds!, 6);
+  });
+});
+
+describe("V2 context findings (Red)", () => {
+  const GEOMETRY = { fps: 30, width: 320, height: 180 };
+
+  function recordingContext(project: TestProject, version: string) {
+    return {
+      kind: "recording" as const,
+      sourceId: project.sourceId!,
+      sequenceId: project.sequenceId!,
+      revision: 0,
+      transcriptVersion: 1,
+      scriptRevision: HASH,
+      storyboardVersion: version,
+    };
+  }
+
+  it("answers the final context identity table (A05)", async () => {
+    const project = newProject({ media: { fileName: "take.mp4" }, words: sampleWords(["one", "two"]) });
+    await saveStoryboard(project.root, wordScene());
+    const api = createStoryboardApi({ fs: diskFs() });
+    const version = await ctxVersion(project.root);
+    const base = recordingContext(project, version);
+
+    expect((await api.preview({ root: project.root, context: base })).status).toBe(200);
+    expect(
+      (await api.preview({ root: project.root, context: { ...base, sourceId: "src_other" } })).status,
+    ).toBe(409);
+    expect(
+      (await api.preview({ root: project.root, context: { ...base, revision: 7 } })).status,
+    ).toBe(422);
+    expect(
+      (await api.preview({ root: project.root, context: { ...base, transcriptVersion: 9 } })).status,
+    ).toBe(409);
+
+    const db = project.open();
+    let otherSequence = "";
+    try {
+      const other = db.addSource({
+        contentHash: "c".repeat(64),
+        path: "assets/sources/other.mp4",
+        mode: "copy",
+        sizeBytes: 1,
+        mtimeMs: 0,
+        durationSeconds: 2,
+        hasVideo: true,
+        hasAudio: true,
+      }, now, { activate: false });
+      otherSequence = other.sequenceId;
+    } finally {
+      db.close();
+    }
+    const cross = await api.preview({
+      root: project.root,
+      context: { ...base, sequenceId: otherSequence },
+    });
+    expect(cross.status).toBe(409);
+    expect(cross.body).toMatchObject({ code: "stale-context" });
+  });
+
+  it("needs a storyboard version when a preview or export sends a context (A06)", async () => {
+    const project = newProject({ media: { fileName: "take.mp4" }, words: sampleWords(["one", "two"]) });
+    await saveStoryboard(project.root, wordScene());
+    const api = createStoryboardApi({ fs: diskFs() });
+    const context = { ...recordingContext(project, ""), storyboardVersion: undefined };
+    const preview = await api.preview({ root: project.root, context, geometry: GEOMETRY });
+    expect(preview.status).toBe(422);
+    expect(preview.body).toMatchObject({ code: "storyboard-version-required" });
+
+    const exported = await startStoryboardExport(
+      {
+        fs: diskFs(),
+        registry: await JobRegistry.open(createMemoryJobStore(), now),
+        renderer: { render: vi.fn() },
+        run: vi.fn(),
+        now,
+        rendererReady: () => true,
+      },
+      {
+        root: project.root,
+        outputPath: path.join(project.root, "exports", "out.mp4"),
+        sequenceId: project.sequenceId!,
+        revision: 0,
+        brand: {
+          title: { text: "Title" },
+          outro: { text: "" },
+          contact: { name: "" },
+          lowerThird: { name: "" },
+          loudnessLufs: -16,
+        },
+        context,
+      },
+    );
+    expect(exported.status).toBe(422);
+    expect(exported.body).toMatchObject({ code: "storyboard-version-required" });
+  });
+
+  it("guards a stale storyboard version in resolve and look (A11)", async () => {
+    const project = newProject({ media: { fileName: "take.mp4" }, words: sampleWords(["one", "two"]) });
+    const document = beatSceneWithForTest();
+    await saveStoryboard(project.root, document);
+    const staleVersion = HASH;
+    const context = JSON.stringify(recordingContext(project, staleVersion));
+    const resolved = await createResolveApi({ fs: diskFs() }).get({
+      root: project.root,
+      t: "0",
+      context,
+    });
+    expect(resolved.status).toBe(409);
+    expect(resolved.body).toMatchObject({ code: "stale-version" });
+    expect((resolved.body as { document: StoryboardDocument }).document).toEqual(document);
+
+    const looked = await startLookForTest(diskFs(), {
+      root: project.root,
+      sceneId: "s1",
+      context,
+    });
+    expect(looked.status).toBe(409);
+    expect(looked.body).toMatchObject({ code: "stale-version" });
+  });
+});
+
+function beatSceneWithForTest(): StoryboardDocument {
+  return wordScene();
+}
+
+async function startLookDirect(
+  fs: FileSystem,
+  probe: (file: string) => Promise<MediaInfo>,
+  body: Record<string, unknown>,
+) {
+  const { startLook } = await import("./look-api");
+  return startLook(
+    {
+      fs,
+      registry: await JobRegistry.open(createMemoryJobStore(), now),
+      renderer: { render: vi.fn(), renderStill: vi.fn() },
+      rendererIdentity: "test",
+      rendererReady: () => true,
+      probe,
+    },
+    body,
+  );
+}
+
+async function startLookForTest(fs: FileSystem, body: Record<string, unknown>) {
+  const { startLook } = await import("./look-api");
+  return startLook(
+    {
+      fs,
+      registry: await JobRegistry.open(createMemoryJobStore(), now),
+      renderer: { render: vi.fn(), renderStill: vi.fn() },
+      rendererIdentity: "test",
+      rendererReady: () => true,
+    },
+    body,
+  );
+}
