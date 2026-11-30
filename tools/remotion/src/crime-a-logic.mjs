@@ -432,6 +432,11 @@ function cueProp(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? cueSeconds(value.cueSeconds) : undefined;
 }
 
+/** A cue that did not resolve carries no time; the owning visual stays hidden. */
+export function cueRevealFrame(cueSeconds, suppressed, fps, total, fallback) {
+  return suppressed === true ? null : (cueFrame(cueSeconds, fps, total) ?? fallback);
+}
+
 export function normalizeCrimeTitleProps(props) {
   const source = props ?? {};
   return {
@@ -439,6 +444,7 @@ export function normalizeCrimeTitleProps(props) {
     kicker: optionalText(source.kicker),
     stamp: optionalText(source.stamp),
     stampCueSeconds: cueProp(source.stampCue),
+    ...(source.stampCueSuppressed === true ? { stampCueSuppressed: true } : {}),
   };
 }
 
@@ -469,6 +475,7 @@ export function normalizeCaseFileProps(props) {
     stamp: optionalText(source.stamp),
     photoLabel: optionalText(source.photoLabel),
     stampCueSeconds: cueProp(source.stampCue),
+    ...(source.stampCueSuppressed === true ? { stampCueSuppressed: true } : {}),
   };
 }
 

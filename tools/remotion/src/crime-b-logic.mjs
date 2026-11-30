@@ -82,6 +82,7 @@ export function normalizeMapPinProps(props) {
     sublabel: toText(input.sublabel),
     coords: toText(input.coords),
     pinCueSeconds: toCue(asRecord(input.pinCue).cueSeconds),
+    ...(input.pinCueSuppressed === true ? { pinCueSuppressed: true } : {}),
   };
 }
 
@@ -102,6 +103,18 @@ export function toCue(value) {
   }
   const seconds = typeof value === "number" ? value : Number(value);
   return Number.isFinite(seconds) ? seconds : null;
+}
+
+/** A suppressed cue has no drop frame, so the pin is not drawn. */
+export function pinDropFrame(cueSeconds, suppressed, frames, fps) {
+  if (suppressed === true) {
+    return null;
+  }
+  const cue = toCue(cueSeconds);
+  if (cue === null) {
+    return Math.round(frames * 0.2);
+  }
+  return Math.max(1, Math.min(Math.floor(frames * 0.92), Math.round(cue * fps)));
 }
 
 /** Clamp a cue into the range from zero to 0.92 of the scene duration. */

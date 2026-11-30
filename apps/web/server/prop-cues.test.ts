@@ -64,8 +64,20 @@ describe("resolvePropCues", () => {
 
   it("removes a single unresolved cue object and keeps the report", () => {
     const result = resolvePropCuesWithReport({ card: { cueWordId: "missing" } }, words, items);
-    expect(result.props).toEqual({});
+    expect(result.props).toEqual({ cardSuppressed: true });
     expect(result.dropped).toEqual([{ path: "card", reason: "unknown-cue-word" }]);
+  });
+
+  it("emits a stable suppression marker for template cues (B02)", () => {
+    const stamp = resolvePropCuesWithReport({ stampCue: { cueWordId: "missing" } }, words, items);
+    expect(stamp.props).toEqual({ stampCueSuppressed: true });
+    const pin = resolvePropCuesWithReport(
+      { pinCue: { cueBeatId: "b0", cueScriptRevision: "rev-old" } },
+      words,
+      items,
+      cueContext,
+    );
+    expect(pin.props).toEqual({ pinCueSuppressed: true });
   });
 
   it("does not change the input", () => {
@@ -101,7 +113,7 @@ describe("beat cues", () => {
       items,
       cueContext,
     );
-    expect(stale.props).toEqual({});
+    expect(stale.props).toEqual({ cardSuppressed: true });
     expect(stale.dropped[0]?.reason).toBe("stale-cue");
 
     const ambiguous = resolvePropCuesWithReport(
@@ -110,7 +122,7 @@ describe("beat cues", () => {
       items,
       { ...cueContext, beatIssues: new Map([["b0", "ambiguous-attempt" as const]]) },
     );
-    expect(ambiguous.props).toEqual({});
+    expect(ambiguous.props).toEqual({ cardSuppressed: true });
     expect(ambiguous.dropped[0]?.reason).toBe("ambiguous-attempt");
   });
 
@@ -147,8 +159,8 @@ describe("beat cues", () => {
     const different = { card: { cueBeatId: "b0", cueTokenIndex: 1, cueScriptRevision: "rev-old" } };
     const first = resolvePropCuesWithReport(missing, words, items, cueContext);
     const second = resolvePropCuesWithReport(different, words, items, cueContext);
-    expect(first.props).toEqual({});
-    expect(second.props).toEqual({});
+    expect(first.props).toEqual({ cardSuppressed: true });
+    expect(second.props).toEqual({ cardSuppressed: true });
     expect(first.dropped).toEqual([{ path: "card", reason: "stale-cue" }]);
     expect(second.dropped).toEqual([{ path: "card", reason: "stale-cue" }]);
   });
@@ -163,14 +175,14 @@ describe("beat cues", () => {
   it("drops and reports a cue word that the slice does not play", () => {
     const props = { card: { cueWordId: "w3" } };
     const result = resolvePropCuesWithReport(props, words, items);
-    expect(result.props).toEqual({});
+    expect(result.props).toEqual({ cardSuppressed: true });
     expect(result.dropped).toEqual([{ path: "card", reason: "cue-not-in-scene" }]);
   });
 
   it("leaves a removed cue word without cueSeconds", () => {
     const removed = [{ ...words[1]!, state: "removed" as const, key: "w1@removed", itemId: "removed" }];
     const result = resolvePropCuesWithReport({ card: { cueWordId: "w1" } }, removed as never, items);
-    expect(result.props).toEqual({});
+    expect(result.props).toEqual({ cardSuppressed: true });
     expect(result.dropped).toEqual([{ path: "card", reason: "words-removed" }]);
   });
 });

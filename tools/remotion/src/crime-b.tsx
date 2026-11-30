@@ -19,6 +19,7 @@ import {
   normalizeRedactedDocumentProps,
   normalizeTypewriterLetterProps,
   parseRedactions,
+  pinDropFrame,
   revealEndFrame,
   toPositive,
   typedCharactersAt,
@@ -672,11 +673,8 @@ export const MapPin: React.FC<MapPinProps> = (props) => {
   const label = view.label || "Location";
   const sublabel = view.sublabel;
   const coords = view.coords || "41°29′N 71°19′W";
-  const defaultDrop = Math.round(s.frames * 0.2);
-  const dropAt =
-    view.pinCueSeconds === null
-      ? defaultDrop
-      : Math.max(1, Math.min(Math.floor(s.frames * 0.92), Math.round(view.pinCueSeconds * s.fps)));
+  const pinSuppressed = view.pinCueSuppressed === true;
+  const dropAt = pinDropFrame(view.pinCueSeconds, pinSuppressed, s.frames, s.fps) ?? Math.round(s.frames * 0.2);
   const zoomEnd = Math.max(2, dropAt - Math.max(2, Math.round(s.fps * 0.2)));
   const zoom = progress(s.frame, 0, zoomEnd);
   const scale = 1 + 0.75 * zoom;
@@ -754,7 +752,7 @@ export const MapPin: React.FC<MapPinProps> = (props) => {
             <text x="1500" y="930" opacity="0.6">PORT ELLERY</text>
           </g>
           <rect width="1920" height="1080" fill="url(#crime-b-map-glow)" />
-          {pinShown > 0 && (
+          {pinShown > 0 && !pinSuppressed && (
             <g>
               {[0, 1].map((ring) => {
                 const phase = ((s.frame - dropAt + (ring * pulsePeriod) / 2) % pulsePeriod) / pulsePeriod;

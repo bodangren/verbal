@@ -15,6 +15,7 @@ import {
 } from "@verbal/takes";
 import {
   buildRecordingContext,
+  cueContextOf,
   resolveBeatAnchor,
   resolveCueWordId,
   resolveSceneAnchor,
@@ -357,6 +358,27 @@ describe("beat cues", () => {
 
   it("returns stale-cue without a context", () => {
     expect(resolveCueWordId(cue(), null)).toEqual({ ok: false, reason: "stale-cue" });
+  });
+
+  it("passes the attempt issue into the prop cue context (A08)", () => {
+    const ambiguous = context({
+      playback: new Map([
+        ["b0", beatPlayback([step(0, [0]), step(1, [1])], "ambiguous-attempt")],
+      ]),
+    });
+    expect(cueContextOf(ambiguous)?.beatIssues?.get("b0")).toBe("ambiguous-attempt");
+  });
+
+  it("returns stale-cue first when the revision is stale and the attempt is ambiguous (B01)", () => {
+    const ambiguous = context({
+      playback: new Map([
+        ["b0", beatPlayback([step(0, [0]), step(1, [1])], "ambiguous-attempt")],
+      ]),
+    });
+    expect(resolveCueWordId(cue({ cueScriptRevision: "rev-old" }), ambiguous)).toEqual({
+      ok: false,
+      reason: "stale-cue",
+    });
   });
 
   it("drops a beat cue on an ambiguous attempt (A08)", () => {

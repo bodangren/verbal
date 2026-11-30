@@ -274,12 +274,12 @@ export function cueWordOf(
   tokenMaps: ReadonlyMap<string, ScriptTokenMap>,
   beatIssues?: ReadonlyMap<string, "beat-skipped" | "ambiguous-attempt">,
 ): CueResolution {
+  if (cue.cueScriptRevision !== scriptRevision) {
+    return { ok: false, reason: "stale-cue" };
+  }
   const issue = beatIssues?.get(cue.cueBeatId);
   if (issue !== undefined) {
     return { ok: false, reason: issue };
-  }
-  if (cue.cueScriptRevision !== scriptRevision) {
-    return { ok: false, reason: "stale-cue" };
   }
   const map = tokenMaps.get(cue.cueBeatId);
   const index = cue.cueTokenIndex ?? 0;

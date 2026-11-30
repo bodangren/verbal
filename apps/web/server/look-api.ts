@@ -340,7 +340,12 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
       const resolution =
         cueContext === undefined
           ? { ok: false as const, reason: "stale-cue" }
-          : cueWordOf(beatCue.cue, cueContext.scriptRevision, cueContext.tokenMaps);
+          : cueWordOf(
+              beatCue.cue,
+              cueContext.scriptRevision,
+              cueContext.tokenMaps,
+              cueContext.beatIssues,
+            );
       if (!resolution.ok) {
         return {
           status: 422,

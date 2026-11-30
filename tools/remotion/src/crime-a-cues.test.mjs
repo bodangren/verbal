@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   cameraWindows,
   cueFrame,
+  cueRevealFrame,
   cuedWindows,
   fitTitle,
   interpolateKeys,
@@ -60,6 +61,23 @@ describe("cueFrame", () => {
     expect(cueFrame(undefined, FPS, LONG)).toBeUndefined();
     expect(cueFrame("soon", FPS, LONG)).toBeUndefined();
     expect(cueFrame(Number.NaN, FPS, LONG)).toBeUndefined();
+  });
+});
+
+describe("suppressed stamp cue (B02)", () => {
+  it("keeps the default reveal when no suppression marker is present", () => {
+    expect(cueRevealFrame(undefined, false, FPS, LONG, 71)).toBe(71);
+    expect(cueRevealFrame(1, undefined, FPS, LONG, 71)).toBe(10);
+  });
+
+  it("returns no reveal frame when the cue was suppressed", () => {
+    expect(cueRevealFrame(1, true, FPS, LONG, 71)).toBeNull();
+  });
+
+  it("accepts the marker in both stamp templates", () => {
+    expect(normalizeCrimeTitleProps({ stampCueSuppressed: true }).stampCueSuppressed).toBe(true);
+    expect(normalizeCaseFileProps({ stampCueSuppressed: true }).stampCueSuppressed).toBe(true);
+    expect(normalizeCrimeTitleProps({}).stampCueSuppressed).toBeUndefined();
   });
 });
 

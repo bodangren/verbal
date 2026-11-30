@@ -1,13 +1,21 @@
+import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, nodeFileSystem, type FileSystem } from "@verbal/core";
-import { hashScriptSnapshot } from "@verbal/core/project-db";
+import { hashScriptSnapshot, ProjectDb } from "@verbal/core/project-db";
 import { STORYBOARD_SCHEMA_VERSION, type StoryboardDocument } from "@verbal/storyboard";
 import type { MediaInfo } from "@verbal/media";
 import { compileSequence } from "@verbal/sequence";
-import { splitBeats } from "@verbal/takes";
+import {
+  attemptIntervals,
+  buildAttempts,
+  chooseAttempts,
+  deriveCards,
+  mapMarkerTimes,
+  splitBeats,
+} from "@verbal/takes";
 import { createCommentsApi } from "./comments-api";
 import { createResolveApi } from "./resolve-api";
 import {
@@ -17,7 +25,7 @@ import {
   startStoryboardExport,
   storyboardVersion,
 } from "./storyboard-api";
-import { makeTestProject, sampleWords, type TestProject } from "./test-project";
+import { makeTestProject, sampleWords, seedDraftTake, type TestProject } from "./test-project";
 import { computeSceneSlices } from "./talk-ranges";
 import { frameRoundTimeline } from "./export-job";
 
@@ -828,6 +836,301 @@ describe("media context preview output (Red: V2-4 part 2)", () => {
     expect(response.status).toBe(409);
     expect(response.body).toMatchObject({ code: "stale-version" });
     expect((response.body as { document: StoryboardDocument }).document).toEqual(changed);
+  });
+});
+
+describe("Sol round 2 (Red)", () => {
+  const GEOMETRY = { fps: 24, width: 320, height: 180 };
+
+  function versionedContext(project: TestProject, version: string) {
+    return {
+      kind: "recording" as const,
+      sourceId: project.sourceId!,
+      sequenceId: project.sequenceId!,
+      revision: 0,
+      transcriptVersion: 1,
+      scriptRevision: HASH,
+      storyboardVersion: version,
+    };
+  }
+
+  it("builds the legacy context from one sequence read (A04)", async () => {
+    const project = newProject({
+      media: { fileName: "take.mp4", durationSeconds: 5 },
+      words: sampleWords(["one", "two"]),
+    });
+    await saveStoryboard(project.root, wordScene("s1", "w1", "w1"));
+    let mutated = false;
+    const api = createStoryboardApi({
+      fs: diskFs(),
+      readProject: (root, at) => {
+        const loaded = readProjectSequence(root, at);
+        if (!mutated && loaded.snapshot.ok) {
+          mutated = true;
+          const db = ProjectDb.open(root);
+          try {
+            const view = db.view();
+            const clip = view.items.find((item) => item.kind === "clip");
+            if (clip !== undefined) {
+              db.applyOperation(
+                { opId: randomUUID(), sequenceId: view.sequenceId!, expectedRevision: view.revision, op: {
+                  kind: "cut",
+                  targets: [{ itemId: clip.id, inSeconds: 0.5, outSeconds: 0.9 }],
+                } },
+                "test edit",
+              );
+            }
+          } finally {
+            db.close();
+          }
+        }
+        return loaded;
+      },
+    });
+    const response = await api.preview({ root: project.root, tier: "fast", geometry: GEOMETRY });
+    expect(response.status).toBe(200);
+  });
+
+  it("checks preview identity before revision and transcript (A05)", async () => {
+    const seed = seedPreview();
+    await saveStoryboard(seed.root, beatScene(seed.scriptRevision, seed.beatId));
+    const api = createStoryboardApi({ fs: diskFs() });
+    const version = await ctxVersion(seed.root);
+    const base = {
+      kind: "preview" as const,
+      sourceId: seed.sourceId,
+      sequenceId: seed.sequenceId,
+      revision: 0,
+      transcriptVersion: 1,
+      scriptRevision: seed.scriptRevision,
+      storyboardVersion: version,
+    };
+    for (const override of [
+      { sourceId: "src_other" },
+      { sequenceId: "seq_other" },
+      { transcriptVersion: 9 },
+      { scriptRevision: HASH },
+    ]) {
+      const response = await api.preview({ root: seed.root, context: { ...base, ...override } });
+      expect(response.status).toBe(409);
+      expect(response.body).toMatchObject({ code: "stale-context" });
+    }
+    const unknown = await api.preview({ root: seed.root, context: { ...base, revision: 7 } });
+    expect(unknown.status).toBe(422);
+    expect(unknown.body).toMatchObject({ code: "unknown-revision" });
+
+    const db = seed.project.open();
+    try {
+      const pointer = db.previewPointer()!;
+      db.setPreviewPointer({ ...pointer, transcriptVersion: 99 }, now);
+    } finally {
+      db.close();
+    }
+    const missing = await api.preview({
+      root: seed.root,
+      context: { ...base, transcriptVersion: 99 },
+    });
+    expect(missing.status).toBe(404);
+    expect(missing.body).toMatchObject({ code: "no-preview-transcript" });
+  });
+
+  it("drops an ambiguous beat cue in look (A08)", async () => {
+    const script = "one two three four.";
+    const seeded = seedDraftTake({ script, takes: [{ words: ["one", "two", "three", "four"] }, { words: ["one", "two", "three", "four"] }] });
+    const db = seeded.project.open();
+    try {
+      const take = db.take(seeded.takeId)!;
+      const transcript = db.transcriptVersion(seeded.project.sourceId!, 1)!;
+      const source = db.source(seeded.project.sourceId!)!;
+      const markers = db.markers(seeded.takeId).map((marker) => ({
+        kind: marker.kind,
+        beatId: marker.beatId,
+        attempt: marker.attempt,
+        recordedSeconds: marker.recordedSeconds,
+      }));
+      const mapped = mapMarkerTimes(markers, take.recordedSeconds, source.durationSeconds);
+      const checked = attemptIntervals(mapped, source.durationSeconds);
+      if (!checked.ok) throw new Error(checked.reason);
+      const intervals = checked.intervals.map((interval, index) => ({
+        beatId: mapped[index]!.beatId,
+        attempt: mapped[index]!.attempt,
+        start: interval.start,
+        end: interval.end,
+      }));
+      const attempts = buildAttempts({
+        beats: seeded.beats,
+        words: transcript.words,
+        sourceSeconds: source.durationSeconds,
+        language: "en",
+        intervals,
+      });
+      const plan = {
+        takeId: seeded.takeId,
+        scriptRevision: seeded.scriptRevision,
+        beats: chooseAttempts(seeded.beats, attempts),
+        attempts,
+      };
+      const cards = deriveCards({
+        plan,
+        state: db.sequenceHistory(seeded.project.sourceId!)!.state,
+        effectiveCardOps: [],
+        keepRows: [],
+      });
+      const option = cards[0]?.options.swap[0];
+      if (option === undefined) throw new Error("no swap option");
+      const view = db.view();
+      db.applyOperation(
+        { opId: randomUUID(), sequenceId: view.sequenceId!, expectedRevision: view.revision, op: {
+          kind: "restore",
+          targets: option.restore,
+        } },
+        "test edit",
+      );
+    } finally {
+      db.close();
+    }
+    await saveStoryboard(seeded.project.root, {
+      schemaVersion: STORYBOARD_SCHEMA_VERSION,
+      scenes: [
+        {
+          id: "s1",
+          anchor: { kind: "beats", scriptRevision: seeded.scriptRevision, startBeatId: seeded.beats[0]!.id, endBeatId: seeded.beats[0]!.id },
+          visual: "slide",
+          layer: "full-frame",
+          template: "title",
+          props: { card: { cueBeatId: seeded.beats[0]!.id, cueScriptRevision: seeded.scriptRevision } },
+        },
+      ],
+    });
+    const response = await startLookForTest(diskFs(), { root: seeded.project.root, sceneId: "s1" });
+    expect(response.status).toBe(422);
+    expect(response.body).toMatchObject({ code: "unresolved-anchor" });
+    expect((response.body as { reasons: Record<string, string> }).reasons.s1).toBe("ambiguous-attempt");
+  });
+
+  it("compares every fractional scene boundary with the frame grid (A10)", async () => {
+    const fps = 24;
+    const words = [
+      { id: "w0", text: "one", start: 0.1, end: 0.4 },
+      { id: "w1", text: "two", start: 0.51, end: 0.99 },
+      { id: "w2", text: "three", start: 1.4, end: 1.99 },
+      { id: "w3", text: "four", start: 2.51, end: 3.01 },
+      { id: "w4", text: "five", start: 3.7, end: 4.6 },
+    ];
+    const document: StoryboardDocument = {
+      schemaVersion: STORYBOARD_SCHEMA_VERSION,
+      scenes: [
+        { id: "a", anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" }, visual: "talk", layer: "full-frame" },
+        { id: "b", anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w3" }, visual: "talk", layer: "full-frame" },
+        { id: "c", anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w4", endWordId: "w4" }, visual: "talk", layer: "full-frame" },
+      ],
+    };
+    const project = newProject({ media: { fileName: "take.mp4", durationSeconds: 4.8 }, words });
+    await saveStoryboard(project.root, document);
+    const version = await ctxVersion(project.root);
+    const context = JSON.stringify(versionedContext(project, version));
+    const resolved = await createResolveApi({ fs: diskFs() }).get({ root: project.root, scene: "c", fps, context });
+    expect(resolved.status).toBe(200);
+    const last = resolved.body as { sceneStart: number; sceneEnd: number };
+    const loaded = readProjectSequence(project.root, { sequenceId: project.sequenceId!, revision: 0, transcriptVersion: 1 });
+    expect(loaded.snapshot.ok).toBe(true);
+    if (!loaded.snapshot.ok) return;
+    const { state, words: snapshotWords } = loaded.snapshot.snapshot;
+    const grid = frameRoundTimeline(compileSequence(state), fps, { durationSeconds: 4.8, fps });
+    const totalFrames = grid.reduce((sum, entry) => sum + (entry.endFrame - entry.startFrame), 0);
+    const slices = computeSceneSlices({
+      state,
+      words: snapshotWords,
+      scenes: document.scenes.map((scene) => {
+        const anchor = scene.anchor as { startWordId: string; endWordId: string };
+        return { id: scene.id, startWordId: anchor.startWordId, endWordId: anchor.endWordId };
+      }),
+      fps,
+      sourceVideoDurationSeconds: 4.8,
+      sourceFps: fps,
+    });
+    const boundaryFrames = slices.map((slice) => Math.round(slice.startUs * fps / 1_000_000));
+    expect(boundaryFrames[2]).toBeGreaterThan(0);
+    expect(Math.round((last.sceneEnd - last.sceneStart) * fps)).toBe(totalFrames - (boundaryFrames[2] ?? 0));
+    for (const [index, id] of ["a", "b", "c"].entries()) {
+      const response = await createResolveApi({ fs: diskFs() }).get({
+        root: project.root,
+        scene: id,
+        fps,
+        context,
+      });
+      expect(response.status).toBe(200);
+      const body = response.body as { sceneStart: number };
+      expect(Math.round(body.sceneStart * fps)).toBe(3 * fps + (boundaryFrames[index] ?? 0));
+    }
+
+    const seed = seedPreview({ script: "One. Two. Three. Four. Five." });
+    const rawDb = new DatabaseSync(path.join(seed.root, "project.db"));
+    try {
+      rawDb.prepare("UPDATE sources SET duration_seconds = ? WHERE id = ?").run(4.8, seed.sourceId);
+    } finally {
+      rawDb.close();
+    }
+    const beats = splitBeats("One. Two. Three. Four. Five.", "en");
+    const snapshotJson = JSON.stringify(beats.map((beat) => ({ beatId: beat.id, text: beat.text })));
+    const scriptRevision = hashScriptSnapshot(snapshotJson);
+    const db = seed.project.open();
+    try {
+      const version = db.addTranscriptVersion(seed.sourceId, {
+        engine: "fake-t2a",
+        language: "en",
+        words,
+      });
+      const pointer = db.previewPointer()!;
+      db.setPreviewPointer(
+        { ...pointer, transcriptVersion: version.version, scriptRevision, snapshotJson },
+        now,
+      );
+    } finally {
+      db.close();
+    }
+    const beatDocument: StoryboardDocument = {
+      schemaVersion: STORYBOARD_SCHEMA_VERSION,
+      scenes: [
+        { id: "a", anchor: { kind: "beats", scriptRevision, startBeatId: beats[0]!.id, endBeatId: beats[1]!.id }, visual: "talk", layer: "full-frame" },
+        { id: "b", anchor: { kind: "beats", scriptRevision, startBeatId: beats[2]!.id, endBeatId: beats[3]!.id }, visual: "talk", layer: "full-frame" },
+        { id: "c", anchor: { kind: "beats", scriptRevision, startBeatId: beats[4]!.id, endBeatId: beats[4]!.id }, visual: "talk", layer: "full-frame" },
+      ],
+    };
+    await saveStoryboard(seed.root, beatDocument);
+    const previewVersion = await ctxVersion(seed.root);
+    const preview = await createStoryboardApi({ fs: diskFs() }).preview({
+      root: seed.root,
+      tier: "fast",
+      geometry: GEOMETRY,
+      context: {
+        kind: "preview",
+        sourceId: seed.sourceId,
+        sequenceId: seed.sequenceId,
+        revision: 0,
+        transcriptVersion: 2,
+        scriptRevision,
+        storyboardVersion: previewVersion,
+      },
+    });
+    expect(preview.status).toBe(200);
+    const steps = (preview.body as { output: { steps: { kind: string; endFrame: number; startFrame: number }[]; totalFrames: number } }).output.steps;
+    expect(steps[0]?.kind).toBe("preview-card");
+    const sceneSteps = steps.filter((step) => step.kind === "scene");
+    expect(sceneSteps).toHaveLength(3);
+    sceneSteps.forEach((step, index) => {
+      expect(step.startFrame).toBe(2 * fps + 3 * fps + (boundaryFrames[index] ?? 0));
+    });
+    const previewLoaded = readProjectSequence(seed.root, { source: "preview" });
+    expect(previewLoaded.snapshot.ok).toBe(true);
+    if (previewLoaded.snapshot.ok) {
+      const previewState = previewLoaded.snapshot.snapshot.state;
+      const previewGrid = frameRoundTimeline(compileSequence(previewState), fps, {
+        durationSeconds: previewState.sourceDurationSeconds,
+        fps,
+      }).reduce((sum, entry) => sum + (entry.endFrame - entry.startFrame), 0);
+      expect(steps.at(-1)?.endFrame).toBe(2 * fps + 3 * fps + previewGrid);
+    }
   });
 });
 

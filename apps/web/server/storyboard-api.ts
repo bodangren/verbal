@@ -246,6 +246,8 @@ export type SequenceAt = {
   sequenceId?: string;
   revision?: number;
   transcriptVersion?: number;
+  /** Identity fields checked before revision and transcript lookups (A05). */
+  context?: MediaContext;
 };
 
 export type SequenceSnapshotResult =
@@ -435,6 +437,16 @@ function readPreviewSequence(root: string, at: SequenceAt): ProjectSequence {
     if (source === null || source.origin !== "preview") {
       return { source: null, pointer, snapshot: { ok: false, response: missingPreviewSource(pointer.sourceId) } };
     }
+    const identity = at.context;
+    if (
+      identity !== undefined &&
+      (identity.sourceId !== pointer.sourceId ||
+        identity.sequenceId !== pointer.sequenceId ||
+        identity.transcriptVersion !== pointer.transcriptVersion ||
+        identity.scriptRevision !== pointer.scriptRevision)
+    ) {
+      return { source, pointer, snapshot: { ok: false, response: staleContext("the context does not name the published preview") } };
+    }
     const history = db.sequenceHistory(source.id);
     if (history === null) {
       return {
@@ -515,7 +527,7 @@ export function readMediaContext(
     if (!loaded.snapshot.ok) {
       return { loaded, context: null, anchor: null, refused: loaded.snapshot.response };
     }
-    return { loaded, context: null, anchor: contextFor(root, loaded.source?.id) };
+    return { loaded, context: null, anchor: anchorFromLoaded(root, loaded) };
   }
 
   if (context.kind === "preview") {
@@ -524,6 +536,7 @@ export function readMediaContext(
       sequenceId: context.sequenceId,
       revision: context.revision,
       transcriptVersion: context.transcriptVersion,
+      context,
     });
     if (!loaded.snapshot.ok) {
       return { loaded, context, anchor: null, refused: loaded.snapshot.response };
@@ -654,6 +667,40 @@ function contextFor(
   return sourceId === undefined ? null : buildRecordingContext(root, sourceId, at);
 }
 
+/** The script revision a take or the editor snapshot uses for one source. */
+function snapshotRevisionForSource(root: string, sourceId: string): string | null {
+  const db = ProjectDb.open(root);
+  try {
+    const take = db
+      .listTakes()
+      .find((candidate) => candidate.sourceId === sourceId && candidate.draftStep === "drafted");
+    return take?.scriptRevision ?? db.editorScript()?.scriptRevision ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Builds the anchor context from the snapshot one reader already loaded.
+ *
+ * A legacy preview or export reads the active source, sequence revision and
+ * transcript once, then passes those facts to the anchor context. An edit that
+ * lands after the read cannot split the slice timing from the anchor state (A04).
+ */
+function anchorFromLoaded(root: string, loaded: ProjectSequence): AnchorContext | null {
+  if (!loaded.snapshot.ok || loaded.source === null) {
+    return null;
+  }
+  const { state, revision, transcriptVersion } = loaded.snapshot.snapshot;
+  const scriptRevision = snapshotRevisionForSource(root, loaded.source.id);
+  return contextFor(root, loaded.source.id, {
+    sequenceId: state.sequenceId,
+    revision,
+    transcriptVersion,
+    ...(scriptRevision === null ? {} : { scriptRevision }),
+  });
+}
+
 /**
  * Validates every identity field of a recording context.
  *
@@ -747,6 +794,10 @@ function beatOrderRefusal(document: StoryboardDocument, root: string): ApiRespon
       if (!snapshots.has(take.scriptRevision)) {
         snapshots.set(take.scriptRevision, snapshotBeats(take.scriptJson) ?? []);
       }
+    }
+    const pointer = db.previewPointer();
+    if (pointer !== null && !snapshots.has(pointer.scriptRevision)) {
+      snapshots.set(pointer.scriptRevision, snapshotBeats(pointer.snapshotJson) ?? []);
     }
     for (const scene of document.scenes) {
       const anchor = scene.anchor;
@@ -1255,7 +1306,7 @@ export async function startStoryboardExport(
       media = {
         loaded,
         context: null,
-        anchor: contextFor(root, loaded.source?.id),
+        anchor: anchorFromLoaded(root, loaded),
       };
     } else {
       media = readMediaContext(root, mediaContext, readProject);

@@ -9,6 +9,7 @@ import type { SceneProps } from "./templates";
 import { CRIME, Stamp, StoryBackground, unit, useCrimeFonts } from "./crime-theme";
 import {
   blinkOn,
+  cueRevealFrame,
   cameraIndexAt,
   cameraWindows,
   caseFieldLayout,
@@ -79,7 +80,7 @@ const Cursor: React.FC<{ on: boolean; size: number; color: string }> = ({ on, si
 /** Cold-open title: RGB split and slice jitter settle in the first half second, then a slow push-in. */
 export const CrimeTitle: React.FC<SceneProps & { title?: string; kicker?: string; stamp?: string }> = (props) => {
   useCrimeFonts();
-  const { title, kicker, stamp, stampCueSeconds } = normalizeCrimeTitleProps(props);
+  const { title, kicker, stamp, stampCueSeconds, stampCueSuppressed } = normalizeCrimeTitleProps(props);
   const { frame, fps, width, total, u } = useScene(props);
   const safe = safeInset(width);
   const usable = width - 2 * safe;
@@ -87,7 +88,7 @@ export const CrimeTitle: React.FC<SceneProps & { title?: string; kicker?: string
   const titleSize = condensedFontSize(title, usable, 230 * u, 2);
   const kickerWindow = shareWindow(total, 0.12, 0.3);
   const ruleWindow = shareWindow(total, 0.35, 0.55);
-  const stampAt = cueFrame(stampCueSeconds, fps, total) ?? Math.round(total * 0.55);
+  const stampAt = cueRevealFrame(stampCueSeconds, stampCueSuppressed, fps, total, Math.round(total * 0.55));
   const push = interpolate(frame, [0, Math.max(1, total - 1)], [1, 1.06], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
@@ -179,7 +180,7 @@ export const CrimeTitle: React.FC<SceneProps & { title?: string; kicker?: string
               width: usable * 0.5 * easeOutCubic(windowProgress(frame, ruleWindow)),
             }}
           />
-          {stamp !== undefined && (
+          {stamp !== undefined && stampAt !== null && (
             <div style={{ display: "flex", justifyContent: "center", marginTop: 34 * u, position: "relative" }}>
               {/* The hidden copy reserves the stamp box from frame 0, so the title never moves when the stamp lands. */}
               <div style={{ visibility: "hidden" }}>
@@ -304,7 +305,7 @@ export const CaseFile: React.FC<
   SceneProps & { title?: string; fields?: { label: string; value: string }[]; stamp?: string; photoLabel?: string }
 > = (props) => {
   useCrimeFonts();
-  const { title, fields, stamp, photoLabel, stampCueSeconds } = normalizeCaseFileProps(props);
+  const { title, fields, stamp, photoLabel, stampCueSeconds, stampCueSuppressed } = normalizeCaseFileProps(props);
   const { frame, fps, width, height, total, u } = useScene(props);
   const safe = safeInset(width);
   const padding = 56 * u;
@@ -322,7 +323,7 @@ export const CaseFile: React.FC<
     fps,
     revealWindows(fields.length, total, 0.3, 0.6),
   );
-  const stampAt = cueFrame(stampCueSeconds, fps, total) ?? Math.round(total * 0.64);
+  const stampAt = cueRevealFrame(stampCueSeconds, stampCueSuppressed, fps, total, Math.round(total * 0.64));
   const ink = "#0B0D10";
   const inkMuted = "#5A4A2F";
   const titleFit = fitTitle(title, columnWidth, 150 * u, 2);
@@ -471,7 +472,7 @@ export const CaseFile: React.FC<
             })}
           </div>
         </div>
-        {stamp !== undefined && (
+        {stamp !== undefined && stampAt !== null && (
           <div
             style={{
               isolation: "isolate",

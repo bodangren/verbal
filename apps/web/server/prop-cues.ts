@@ -107,7 +107,14 @@ export function resolvePropCuesWithReport(
     const copy: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(value)) {
       const visited = visit(child, path === "" ? key : `${path}.${key}`);
-      if (visited !== drop) {
+      if (visited === drop) {
+        if (
+          isRecord(child) &&
+          (typeof child.cueWordId === "string" || typeof child.cueBeatId === "string")
+        ) {
+          copy[`${key}Suppressed`] = true;
+        }
+      } else {
         copy[key] = visited;
       }
     }
@@ -169,7 +176,10 @@ export function resolvePropCuesWithReport(
   };
 
   const result = visit(props, "");
-  return { props: result === drop ? {} : (result as Record<string, unknown>), dropped };
+  return {
+    props: result === drop ? { cueSuppressed: true } : (result as Record<string, unknown>),
+    dropped,
+  };
 }
 
 /** Word ids named by props, both by `cueWordId` and by a resolved beat cue. */

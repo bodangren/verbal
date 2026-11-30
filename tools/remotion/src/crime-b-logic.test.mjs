@@ -11,6 +11,7 @@ import {
   normalizeRedactedDocumentProps,
   normalizeTypewriterLetterProps,
   parseRedactions,
+  pinDropFrame,
   revealEndFrame,
   revealSchedule,
   sceneLengthFrames,
@@ -102,6 +103,21 @@ describe("wrapLine", () => {
 
   it("keeps an empty line as one row", () => {
     expect(wrapLine("", 10)).toEqual([""]);
+  });
+});
+
+describe("suppressed pin cue (B02)", () => {
+  it("keeps the default drop when no cue is present", () => {
+    expect(pinDropFrame(null, false, 100, 10)).toBe(20);
+  });
+
+  it("returns no drop frame when the pin cue was suppressed", () => {
+    expect(pinDropFrame(2, true, 100, 10)).toBeNull();
+  });
+
+  it("accepts the marker in the map pin normalizer", () => {
+    expect(normalizeMapPinProps({ pinCueSuppressed: true }).pinCueSuppressed).toBe(true);
+    expect(normalizeMapPinProps({}).pinCueSuppressed).toBeUndefined();
   });
 });
 

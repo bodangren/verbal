@@ -588,6 +588,68 @@ describe("storyboard save binding (V2 A01, A02)", () => {
     expect((await api.load({ root })).body).toMatchObject({ version: body.version });
   });
 
+  it("refuses reversed beats against the preview pointer snapshot (A02)", async () => {
+    const { fs, root } = seeded();
+    const beats = splitBeats("One two. Three four.", "en");
+    const snapshotJson = JSON.stringify(beats.map((beat) => ({ beatId: beat.id, text: beat.text })));
+    const scriptRevision = hashScriptSnapshot(snapshotJson);
+    const db = ProjectDb.open(root);
+    try {
+      const preview = db.addPreviewSource({
+        previewIdentity: HASH_A,
+        mediaHash: HASH_A,
+        path: "cache/preview.wav",
+        sizeBytes: 1,
+        mtimeMs: 0,
+        durationSeconds: 4,
+      });
+      db.addTranscriptVersion(preview.source.id, {
+        engine: "fake-t2a",
+        language: "en",
+        words: sampleWords(["One", "two", "Three", "four"]),
+      });
+      db.setPreviewPointer({
+        sourceId: preview.source.id,
+        sequenceId: preview.sequenceId,
+        transcriptVersion: 1,
+        scriptRevision,
+        settingsHash: HASH_A,
+        orderedKeysHash: HASH_A,
+        beatKeysHash: HASH_A,
+        bytesHash: HASH_A,
+        timingHash: HASH_A,
+        previewIdentity: HASH_A,
+        snapshotJson,
+      });
+    } finally {
+      db.close();
+    }
+    const api = createStoryboardApi({ fs });
+    const emptyVersion = ((await api.load({ root })).body as { version: string }).version;
+    const response = await api.save({
+      root,
+      expectedVersion: emptyVersion,
+      document: {
+        schemaVersion: 2,
+        scenes: [
+          {
+            id: "s1",
+            anchor: {
+              kind: "beats",
+              scriptRevision,
+              startBeatId: beats[1]!.id,
+              endBeatId: beats[0]!.id,
+            },
+            visual: "talk",
+            layer: "full-frame",
+          },
+        ],
+      },
+    });
+    expect(response.status).toBe(422);
+    expect(response.body).toMatchObject({ code: "invalid-anchor" });
+  });
+
   it("refuses reversed beats across different beats (A02)", async () => {
     const { fs, root } = seeded();
     const beats = splitBeats("One two. Three four.", "en");
