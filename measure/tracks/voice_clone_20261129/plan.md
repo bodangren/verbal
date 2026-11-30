@@ -86,7 +86,10 @@ _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
     - [x] Sol round 1 on `b0731b7`: REJECT. High F1–F4: asset provider scope, terminal unsent release, post-synthesis context check, fresh quote after every failure. Medium F5–F9: confirmed pricing revision, persisted voice fee, replay of confirmed parts, recovery lifecycle and empty legacy snapshot. No live calls. Fix after the current gate finishes.
     - [x] Gate attempt on `b0731b7` stopped before checks: heavy-run load hold (24.55 above 18, exit 1). No acceptance evidence from this run.
     - [x] Resolve F1–F9 `0624811`: provider scoped asset reads; finalization on every terminal path; stale context fails and retains charge/bytes for audit; failure revision binds fresh quote; confirmed pricing revision and voice fee persisted; confirmed result replay; first project-open recovery retries on failure; empty legacy snapshot persists. Evidence: 221 targeted tests and 1,220 related tests pass, 5 skipped; tsc and lint pass. No live calls.
-    - [~] Repeat gate and Sol review on committed fixes.
+    - [x] Gate on `4031bc0`: 2,869 tests pass, 7 skipped; typecheck, lint, build and both walkthroughs pass.
+    - [x] Sol round 2 on `4031bc0`: REJECT. F1, F4–F9 resolved. F2 partial: cancel after awaited progress before send claim. F3 partial: publication must also check project voice identity. No new blockers.
+    - [x] Fix F2/F3 `4b0b009`: recheck cancel immediately before send claim; shared context validator checks project, voice and consent before publication. Evidence: two Red failures; 223 targeted tests, 1,222 related tests pass, 5 skipped; typecheck and lint pass.
+    - [~] Final gate and Sol round 3 on committed fixes.
     - Run the full `npm run check` through the heavy lock. All existing tests pass. No file outside `packages/ai` imports vendor speech code.
     - Measure: `Measure - User Manual Verification 'Phase V1'` (Protocol in `workflow.md`).
 
