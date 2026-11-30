@@ -17,6 +17,13 @@ import {
 import { canonicalJson } from "@verbal/storyboard/hash";
 import { countWords, splitBeats } from "@verbal/takes";
 import type { SequenceState, SourceWord } from "@verbal/sequence";
+import {
+  planPreviewBeats,
+  PreviewPlanError,
+  previewRequestKey,
+  previewRequestKeyFor,
+  type PreviewPlan,
+} from "./preview-plan";
 import type { ProjectSpeechContext } from "./speech-db";
 import {
   inTransaction,
@@ -70,7 +77,9 @@ export type SpeechStoreErrorCode =
   | "already-sent"
   | "unknown-charge"
   | "unexpected-usage"
-  | "prior-incomplete";
+  | "prior-incomplete"
+  | "speech-not-ready"
+  | "preview-build-unavailable";
 
 export class SpeechStoreError extends Error {
   readonly code: SpeechStoreErrorCode;
@@ -118,6 +127,7 @@ export type SpeechQuotePart = {
 
 export type SpeechQuoteResult = {
   quoteId: string | null;
+  state: "quoted" | "all-cached";
   parts: SpeechQuotePart[];
   characters: number;
   priceCents: number;
@@ -127,6 +137,8 @@ export type SpeechQuoteResult = {
   voiceConsentAt: string | null;
   expiresAt: string | null;
   cached: boolean;
+  liveEnabled: boolean;
+  liveNotice: string | null;
   breakdown: unknown;
 };
 
@@ -284,34 +296,7 @@ function zeroPricing(model: string): SpeechPricingRow {
   };
 }
 
-export function speechRequestKey(
-  providerId: "minimax" | "fake",
-  request: SpeechRequest,
-  defaultModel: string = DEFAULT_SPEECH_MODEL,
-): string {
-  const resolved = resolveSpeechRequest(request, defaultModel);
-  return speechRequestKeyFor(providerId, resolved);
-}
-
-function speechRequestKeyFor(
-  providerId: "minimax" | "fake",
-  request: ReturnType<typeof resolveSpeechRequest>,
-): string {
-  const settings = request.settings;
-  return sha256(
-    `speech-v1\n${canonicalJson([
-      providerId,
-      settings.model,
-      request.voiceId,
-      request.language,
-      request.text,
-      settings.speed,
-      settings.volume,
-      settings.pitch,
-      settings.emotion ?? null,
-    ])}`,
-  );
-}
+export { previewRequestKey as speechRequestKey } from "./preview-plan";
 
 function asStoreError(error: unknown): unknown {
   if (error instanceof SpeechStoreError) return error;
@@ -838,6 +823,24 @@ function punchContext(
   };
 }
 
+function planPreviewOrThrow(input: {
+  beats: readonly { beatId: string; text: string; settings?: Partial<SpeechSettings> }[];
+  language: SpeechLanguage;
+  voiceId: string;
+  providerId: "minimax" | "fake";
+  settings: Partial<SpeechSettings>;
+  defaultModel: string;
+}): PreviewPlan {
+  try {
+    return planPreviewBeats(input);
+  } catch (error) {
+    if (error instanceof PreviewPlanError) {
+      throw new SpeechStoreError(error.code as SpeechStoreErrorCode, error.message, error.status);
+    }
+    throw error;
+  }
+}
+
 function prepareQuote(
   db: DatabaseSync,
   input: SpeechQuoteInput,
@@ -856,55 +859,28 @@ function prepareQuote(
       throw new SpeechStoreError("voice-missing", "Set the project voice first.", 422);
     }
     const baseSettings = context.baseSettings;
-    const parts: PreparedPart[] = [];
-    const byKey = new Map<string, PreparedPart>();
-    const texts: string[] = [];
-    const beatLinks: PreparedQuote["beatLinks"] = [];
-
-    input.beats.forEach((beat, ordinal) => {
-      if (beat.settings !== undefined) {
-        for (const key of Object.keys(beat.settings)) {
-          if (key !== "speed" && key !== "emotion") {
-            throw new SpeechStoreError(
-              "invalid-request",
-              "A beat may override only speed and emotion.",
-              422,
-            );
-          }
-        }
-      }
-      const resolved = resolveRequestOrThrow(
-        {
-          text: beat.text,
-          voiceId,
-          language: input.language,
-          settings: { ...baseSettings, ...(beat.settings ?? {}) },
-        },
-        defaultModel,
-      );
-      const requestKey = speechRequestKeyFor(providerId, resolved);
-      let part = byKey.get(requestKey);
-      if (part === undefined) {
-        part = {
-          requestKey,
-          text: resolved.text,
-          settingsJson: canonicalJson(resolved.settings),
-          characters: Array.from(resolved.text).length,
-          firstOrdinal: ordinal,
-        };
-        byKey.set(requestKey, part);
-        parts.push(part);
-        texts.push(resolved.text);
-      }
-      beatLinks.push({ ordinal, beatId: beat.beatId, requestKey });
+    const plan = planPreviewOrThrow({
+      beats: input.beats,
+      language: input.language,
+      voiceId,
+      providerId,
+      settings: baseSettings,
+      defaultModel,
     });
+    const parts: PreparedPart[] = plan.parts.map((part) => ({
+      requestKey: part.requestKey,
+      text: part.text,
+      settingsJson: part.settingsJson,
+      characters: part.characters,
+      firstOrdinal: part.firstOrdinal,
+    }));
 
     return {
       model: baseSettings.model,
       language: input.language,
       voiceId,
       parts,
-      texts,
+      texts: plan.parts.map((part) => part.text),
       context: {
         projectId: project.id,
         scriptRevision: context.scriptRevision,
@@ -917,7 +893,7 @@ function prepareQuote(
       scriptRevision: context.scriptRevision,
       settingsHash: context.settingsHash,
       kind: "batch",
-      beatLinks,
+      beatLinks: plan.beatRows,
     };
   }
 
@@ -933,7 +909,7 @@ function prepareQuote(
     voiceId,
     parts: [
       {
-        requestKey: speechRequestKeyFor(providerId, resolved),
+        requestKey: previewRequestKeyFor(providerId, resolved),
         text: resolved.text,
         settingsJson: canonicalJson(resolved.settings),
         characters: Array.from(resolved.text).length,
@@ -992,11 +968,13 @@ function quoteResult(
   expiresAt: string | null,
   cached: boolean,
   breakdown: unknown,
+  liveEnabled: boolean,
 ): SpeechQuoteResult {
   const characters = parts.reduce((sum, part) => sum + part.characters, 0);
   const priceCents = parts.reduce((sum, part) => sum + part.priceCents, 0);
   return {
     quoteId,
+    state: cached ? "all-cached" : "quoted",
     parts,
     characters,
     priceCents,
@@ -1006,6 +984,8 @@ function quoteResult(
     voiceConsentAt,
     expiresAt,
     cached,
+    liveEnabled,
+    liveNotice: liveEnabled ? null : "Live speech is off. The owner must enable it.",
     breakdown,
   };
 }
@@ -1285,10 +1265,11 @@ export function createSpeechStore(config: SpeechStoreConfig) {
 
   return {
     requestKey(request: SpeechRequest): string {
-      return speechRequestKey(providerId, request, model);
+      return previewRequestKey(providerId, request, model);
     },
 
     quote(input: SpeechQuoteInput): SpeechQuoteResult {
+      const liveEnabled = env["SPEECH_LIVE"] === "1";
       const db = openSpeechDatabase(root);
       try {
         const project = readProjectSpeechContext(db);
@@ -1356,6 +1337,7 @@ export function createSpeechStore(config: SpeechStoreConfig) {
               null,
               true,
               breakdown,
+              liveEnabled,
             );
           }
 
@@ -1475,8 +1457,204 @@ export function createSpeechStore(config: SpeechStoreConfig) {
             expiresAt,
             false,
             breakdown,
+            liveEnabled,
           );
         });
+      } finally {
+        db.close();
+      }
+    },
+
+    quoteFromEditor(input: {
+      language: SpeechLanguage;
+      scriptRevision?: string;
+      beats?: readonly { beatId: string; text: string; settings?: Partial<SpeechSettings> }[];
+      settings?: Partial<SpeechSettings>;
+    }): SpeechQuoteResult {
+      const db = openSpeechDatabase(root);
+      let snapshot: ReturnType<typeof parseScriptSnapshot>;
+      let scriptRevision: string;
+      try {
+        const project = readProjectSpeechContext(db);
+        const editor = readEditorScriptRow(db, project.id);
+        if (editor === null) {
+          throw new SpeechStoreError("empty-script", "The script has no saved editor snapshot.", 422);
+        }
+        scriptRevision = editor.script_revision;
+        snapshot = parseScriptSnapshot(editor.snapshot_json);
+      } finally {
+        db.close();
+      }
+      if (input.scriptRevision !== undefined && input.scriptRevision !== scriptRevision) {
+        throw new SpeechStoreError(
+          "stale-preview-script",
+          "The script changed. Save it again before the preview.",
+          409,
+        );
+      }
+      if (input.beats !== undefined) {
+        if (input.beats.length !== snapshot.length) {
+          throw new SpeechStoreError(
+            "stale-preview-script",
+            "The preview beats do not match the saved script.",
+            409,
+          );
+        }
+        input.beats.forEach((beat, index) => {
+          const expected = snapshot[index];
+          if (
+            expected === undefined ||
+            beat.beatId !== expected.beatId ||
+            beat.text !== expected.text
+          ) {
+            throw new SpeechStoreError(
+              "stale-preview-script",
+              "The preview beats do not match the saved script.",
+              409,
+            );
+          }
+        });
+      }
+      return this.quote({
+        purpose: "preview",
+        language: input.language,
+        scriptRevision,
+        beats: snapshot.map((beat, index) => {
+          const supplied = input.beats?.[index];
+          return {
+            beatId: beat.beatId,
+            text: beat.text,
+            ...(supplied?.settings === undefined ? {} : { settings: supplied.settings }),
+          };
+        }),
+        ...(input.settings === undefined ? {} : { settings: input.settings }),
+      });
+    },
+
+    previewBuildContext(input: {
+      language: SpeechLanguage;
+      scriptRevision: string;
+      beats: { beatId: string; text: string; settings?: Partial<SpeechSettings> }[];
+      settings?: Partial<SpeechSettings>;
+      quoteId?: string | null;
+    }): {
+      quoteId: string | null;
+      requestKeys: string[];
+      parts: SpeechQuotePart[];
+      beatRows: { ordinal: number; beatId: string; requestKey: string }[];
+    } {
+      const db = openSpeechDatabase(root);
+      try {
+        const project = readProjectSpeechContext(db);
+        const context = previewContext(
+          db,
+          project,
+          {
+            purpose: "preview",
+            language: input.language,
+            scriptRevision: input.scriptRevision,
+            beats: input.beats,
+            ...(input.settings === undefined ? {} : { settings: input.settings }),
+          },
+          model,
+        );
+        const voiceId = project.voiceId;
+        if (voiceId === null) {
+          throw new SpeechStoreError("voice-missing", "Set the project voice first.", 422);
+        }
+        const plan = planPreviewOrThrow({
+          beats: input.beats,
+          language: input.language,
+          voiceId,
+          providerId,
+          settings: context.baseSettings,
+          defaultModel: model,
+        });
+
+        let quote: QuoteRow | null = null;
+        let orderedKeys = plan.parts.map((part) => part.requestKey);
+        let parts: SpeechQuotePart[] = plan.parts.map((part) => ({
+          ordinal: part.firstOrdinal,
+          requestKey: part.requestKey,
+          characters: part.characters,
+          priceCents: 0,
+          cached: true,
+          assetId: null,
+          durationSeconds: null,
+        }));
+
+        if (input.quoteId !== undefined && input.quoteId !== null && input.quoteId !== "") {
+          quote = readQuoteRow(db, input.quoteId);
+          if (quote === null) {
+            throw new SpeechStoreError(
+              "quote-stale",
+              "The quote is not available for this project. Make a new quote.",
+              409,
+            );
+          }
+          if (quote.project_id !== project.id) {
+            throw new SpeechStoreError("quote-stale", "The quote belongs to another project.", 409);
+          }
+          if (
+            quote.purpose !== "preview" ||
+            quote.script_revision !== context.scriptRevision ||
+            quote.settings_hash !== context.settingsHash
+          ) {
+            throw new SpeechStoreError("quote-stale", "The script or settings changed.", 409);
+          }
+          const currentRevision =
+            providerId === "fake" ? 0 : (pricingFromDb(db, quote.model)?.revision ?? 0);
+          if (quote.pricing_revision !== currentRevision) {
+            throw new SpeechStoreError("quote-stale", "The pricing changed. Make a new quote.", 409);
+          }
+          const beatKeys = db
+            .prepare(
+              "SELECT request_key FROM speech_quote_beats WHERE quote_id = ? ORDER BY ordinal",
+            )
+            .all(quote.id) as { request_key: string }[];
+          if (
+            beatKeys.length !== plan.beatRows.length ||
+            beatKeys.some((row, index) => row.request_key !== plan.beatRows[index]?.requestKey)
+          ) {
+            throw new SpeechStoreError("quote-stale", "The preview beats changed.", 409);
+          }
+          const rows = readQuotePartRows(db, quote.id);
+          if (rows.length !== plan.parts.length) {
+            throw new SpeechStoreError("quote-stale", "The quote parts changed.", 409);
+          }
+          orderedKeys = rows.map((row) => String(row.request_key));
+          parts = rows.map(quotePartView);
+        }
+
+        const nowIso = now().toISOString();
+        const missing: string[] = [];
+        for (const [index, requestKey] of orderedKeys.entries()) {
+          const cache = evaluateCache(db, root, providerId, requestKey, nowIso);
+          if (!cache.cached) {
+            missing.push(requestKey);
+            continue;
+          }
+          const part = parts[index];
+          if (part !== undefined) {
+            part.cached = true;
+            part.assetId = cache.assetId;
+            part.durationSeconds = cache.durationSeconds;
+          }
+        }
+        if (missing.length > 0) {
+          throw new SpeechStoreError(
+            "speech-not-ready",
+            `These speech request keys are not ready: ${missing.join(", ")}. Make a new quote.`,
+            409,
+          );
+        }
+
+        return {
+          quoteId: quote?.id ?? null,
+          requestKeys: orderedKeys,
+          parts,
+          beatRows: plan.beatRows,
+        };
       } finally {
         db.close();
       }

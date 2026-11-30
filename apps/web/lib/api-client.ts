@@ -521,6 +521,7 @@ export type SpeechQuotePartView = {
 /** The owner-approved price of one exact speech batch. */
 export type SpeechQuoteView = {
   quoteId: string | null;
+  state: "quoted" | "all-cached";
   parts: SpeechQuotePartView[];
   characters: number;
   priceCents: number;
@@ -530,6 +531,8 @@ export type SpeechQuoteView = {
   voiceConsentAt: string | null;
   expiresAt: string | null;
   cached: boolean;
+  liveEnabled: boolean;
+  liveNotice: string | null;
   breakdown: unknown;
 };
 
@@ -564,6 +567,20 @@ export type SpeechQuoteRequest =
 /** Quotes one exact speech batch. No provider call runs here. */
 export function quoteSpeech(input: SpeechQuoteRequest): Promise<SpeechQuoteView> {
   return postJson<SpeechQuoteView>("/api/speech/quote", input);
+}
+
+/** The body of POST /api/preview/quote. The server reads the current editor snapshot. */
+export type PreviewQuoteRequest = {
+  root: string;
+  language: "th" | "en";
+  scriptRevision?: string;
+  beats?: { beatId: string; text: string; settings?: Record<string, unknown> }[];
+  settings?: Record<string, unknown>;
+};
+
+/** Quotes the current planned preview. No provider call runs here. */
+export function quotePreview(input: PreviewQuoteRequest): Promise<SpeechQuoteView> {
+  return postJson<SpeechQuoteView>("/api/preview/quote", input);
 }
 
 /** Confirms one quote. This is the only client call that may start a paid job. */
