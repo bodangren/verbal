@@ -135,7 +135,10 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - [x] Fix round 2 `e31ce1b`: preview pointer snapshot in the beat-order check; legacy preview/export anchor from the state already read; preview identity checked before revision (404/409/422/404); unresolved cues emit a `*CueSuppressed` marker and crime-a/crime-b draw no stamp or pin; look passes `beatIssues`; frame test uses 3 scenes, fractional boundaries, 24 fps, mutation proof (floor fails); stale cue wins over ambiguous. 2,872 tests, tsc, eslint pass.
     - [x] Sol round 3 on `f91b8ec`: REJECT. A02, A04, A05, A08, A10, B01 resolved; A07/B02 partial (count-up default schedule); C01 `.d.mts` gaps.
     - [x] Fix round 3 `1b33049`: `StatCounter` shows the final value statically when `countCueSuppressed`; every cue reader audited (stamp, count, pin suppressed; content-timing cues drop unresolved items); both `.d.mts` complete with an export-list test; 2,880 tests, tsc, eslint pass.
-    - [~] Gate and Sol round 4 on `1b33049`.
+    - [x] Sol round 4 on `f10b483`: ACCEPT (A07, B02, C01 resolved).
+    - [x] Gate on `f10b483`: `npm run check` 3,024 passed; `npm run e2e` FAIL: preview 422 `words-removed` for the walkthrough's unbound schema 1 anchors (the word-only context applied the kept-state rule to unbound anchors).
+    - [x] Fix `df085fb`: `resolveWordAnchor` applies `words-removed` only to bound (schema 2) anchors; unbound anchors keep legacy placement when both ids exist; server regression test for the walkthrough sequence (Red 422→200); walkthrough prints the 422 body. e2e PASS, e2e:draft PASS (th, en), 2,881 tests.
+    - [~] Clean gate and a short Sol check on `df085fb` (the fix narrows A03).
     - Full `npm run check`; old storyboard schema 1 tests and exports pass.
     - Measure - User Manual Verification 'Phase V2'.
 
