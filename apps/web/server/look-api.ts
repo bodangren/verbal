@@ -8,18 +8,25 @@ import {
   type SlideRenderer,
   type SlideRenderRequest,
 } from "@verbal/compose";
-import { effectiveVisual, wordAnchorOf } from "@verbal/storyboard";
+import { effectiveVisual, type BeatCue } from "@verbal/storyboard";
+import { project } from "@verbal/sequence";
+import {
+  buildRecordingContext,
+  cueContextOf,
+  cueWordOf,
+  resolveStoryboard,
+  type AnchorContext,
+} from "./anchor-resolve";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { cueSecondsInSlice, resolvePropCues } from "./prop-cues";
 import {
   readProjectSequence,
   readStoryboard,
-  unresolvedBeatAnchors,
   type ProjectSequence,
   type SequenceAt,
 } from "./storyboard-api";
-import { computeSceneSlices } from "./talk-ranges";
+import { computeSceneSlices, wordPositions } from "./talk-ranges";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
 export type LookResult = {
@@ -105,24 +112,42 @@ function readOptionalString(value: unknown, field: string): string | undefined {
 }
 
 /** Validates the shape of a beat cue. Resolution belongs to the anchor resolver. */
-function beatCueShape(body: Record<string, unknown>): "absent" | "valid" | "invalid" {
+function beatCueShape(body: Record<string, unknown>): { cue?: BeatCue; invalid?: true } {
   const hasCue = ["cueBeatId", "cueTokenIndex", "cueScriptRevision"].some(
     (field) => body[field] !== undefined,
   );
   if (!hasCue) {
-    return "absent";
+    return {};
   }
   if (typeof body.cueBeatId !== "string" || body.cueBeatId.trim() === "") {
-    return "invalid";
+    return { invalid: true };
   }
   if (typeof body.cueScriptRevision !== "string" || body.cueScriptRevision.trim() === "") {
-    return "invalid";
+    return { invalid: true };
   }
   const index = body.cueTokenIndex;
   if (index !== undefined && (typeof index !== "number" || !Number.isInteger(index) || index < 0)) {
-    return "invalid";
+    return { invalid: true };
   }
-  return "valid";
+  return {
+    cue: {
+      cueBeatId: body.cueBeatId,
+      cueScriptRevision: body.cueScriptRevision,
+      ...(index === undefined ? {} : { cueTokenIndex: index }),
+    },
+  };
+}
+
+function unresolvedResponse(sceneId: string, reason: string): ApiResponse {
+  return {
+    status: 422,
+    body: {
+      code: "unresolved-anchor",
+      error: `scene ${sceneId}: ${reason}`,
+      sceneIds: [sceneId],
+      reasons: { [sceneId]: reason },
+    },
+  };
 }
 
 async function failJob(registry: JobRegistry, jobId: string, error: string): Promise<void> {
@@ -208,21 +233,16 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
     const sceneId = requireString(body.sceneId, "sceneId");
     const cueWordId = readOptionalString(body.cueWordId, "cueWordId");
     const beatCue = beatCueShape(body);
-    if (beatCue === "invalid") {
+    if (beatCue.invalid === true) {
       return {
         status: 400,
         body: { error: "a beat cue needs cueBeatId and cueScriptRevision with an optional cueTokenIndex" },
       };
     }
-    if (beatCue === "valid") {
-      return {
-        status: 422,
-        body: { code: "unresolved-anchor", error: "Beat cues are unresolved until the beat resolver runs." },
-      };
-    }
     const seconds = readSeconds(body.seconds);
-    if (cueWordId !== undefined && seconds !== undefined) {
-      return { status: 400, body: { error: "use cueWordId or seconds, not both" } };
+    const selectorCount = [cueWordId, beatCue.cue, seconds].filter((value) => value !== undefined).length;
+    if (selectorCount > 1) {
+      return { status: 400, body: { error: "use one of cueWordId, a beat cue, or seconds" } };
     }
     const geometry = readGeometry(body.geometry);
 
@@ -264,22 +284,19 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
       };
     }
 
-    const unresolved = unresolvedBeatAnchors(storyboard);
-    if (unresolved !== undefined) {
-      return unresolved;
+    const context: AnchorContext | null =
+      loaded.source === undefined || loaded.source === null
+        ? null
+        : buildRecordingContext(root, loaded.source.id);
+    const resolved = resolveStoryboard(storyboard, context);
+    const reason = resolved.reasons.get(sceneId);
+    if (reason !== undefined) {
+      return unresolvedResponse(sceneId, reason);
     }
-    const anchors = storyboard.scenes.map((entry) => {
-      const anchor = wordAnchorOf(entry);
-      return {
-        id: entry.id,
-        startWordId: anchor.startWordId,
-        endWordId: anchor.endWordId,
-      };
-    });
     const slices = computeSceneSlices({
       state,
       words,
-      scenes: anchors,
+      scenes: resolved.anchors,
       fps: geometry.fps,
     });
     const slice = slices.find((candidate) => candidate.id === sceneId);
@@ -298,13 +315,34 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
       };
     }
 
+    let cueWord: string | undefined = cueWordId;
+    if (beatCue.cue !== undefined) {
+      const cueContext = cueContextOf(context);
+      const resolution =
+        cueContext === undefined
+          ? { ok: false as const, reason: "stale-cue" }
+          : cueWordOf(beatCue.cue, cueContext.scriptRevision, cueContext.tokenMaps);
+      if (!resolution.ok) {
+        return {
+          status: 422,
+          body: {
+            code: "unresolved-anchor",
+            error: `scene ${sceneId}: ${resolution.reason}`,
+            sceneIds: [sceneId],
+            reasons: { [sceneId]: resolution.reason },
+          },
+        };
+      }
+      cueWord = resolution.wordId;
+    }
+
     let resolvedSeconds: number;
-    if (cueWordId !== undefined) {
-      const word = words.find((candidate) => candidate.id === cueWordId);
+    if (cueWord !== undefined) {
+      const word = words.find((candidate) => candidate.id === cueWord);
       if (word === undefined) {
         return {
           status: 422,
-          body: { code: "unknown-cue-word", error: `unknown cue word: ${cueWordId}` },
+          body: { code: "unknown-cue-word", error: `unknown cue word: ${cueWord}` },
         };
       }
       const cue = cueSecondsInSlice(slice.items, word.start);
@@ -313,7 +351,7 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
           status: 422,
           body: {
             code: "cue-not-in-scene",
-            error: `cue word does not play in scene ${sceneId}: ${cueWordId}`,
+            error: `cue word does not play in scene ${sceneId}: ${cueWord}`,
           },
         };
       }
@@ -338,7 +376,12 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
     const request: SlideRenderRequest = {
       sceneId,
       template: scene.template,
-      props: resolvePropCues(scene.props ?? {}, words, slice.items),
+      props: resolvePropCues(
+        scene.props ?? {},
+        wordPositions(state, project(state, words)),
+        slice.items,
+        cueContextOf(context),
+      ),
       durationSeconds: duration,
       fps: geometry.fps,
       width: geometry.width,
@@ -354,7 +397,7 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
       request,
       frame,
       seconds: resolvedSeconds,
-      ...(cueWordId === undefined ? {} : { cueWordId }),
+      ...(cueWord === undefined ? {} : { cueWordId: cueWord }),
       signal,
     });
 

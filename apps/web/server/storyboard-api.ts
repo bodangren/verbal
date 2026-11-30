@@ -26,7 +26,6 @@ import {
   serializeStoryboardAsRead,
   upgradeStoryboard,
   validateStoryboard,
-  wordAnchorOf,
   type Scene,
   type StoryboardDocument,
   type VisualKind,
@@ -66,14 +65,22 @@ import {
   type SequenceState,
   type SourceWord,
 } from "@verbal/sequence";
+import {
+  buildRecordingContext,
+  cueContextOf,
+  resolveStoryboard,
+  type AnchorContext,
+  type AnchorUnresolvedReason,
+  type ResolvedStoryboard,
+} from "./anchor-resolve";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { requireCurrentProject } from "./project-guard";
 import { withProjectLock } from "./project-lock";
 import { rendererDependenciesInstalled, resolveRendererPath } from "./remotion-renderer";
 import { runStoryboardExport } from "./storyboard-export";
-import { resolvePropCues } from "./prop-cues";
-import { computeSceneSlices, type SceneAnchor } from "./talk-ranges";
+import { resolvePropCuesWithReport, type DroppedPropCue } from "./prop-cues";
+import { computeSceneSlices, wordPositions } from "./talk-ranges";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
 function isNotFound(error: unknown): boolean {
@@ -215,39 +222,61 @@ function requireRevisionField(value: unknown): number {
   return value;
 }
 
-/** Every scene of a storyboard, with the anchors that place it. */
-function sceneAnchors(storyboard: StoryboardDocument): SceneAnchor[] {
-  return storyboard.scenes.map((scene) => {
-    const anchor = wordAnchorOf(scene);
-    return {
-      id: scene.id,
-      startWordId: anchor.startWordId,
-      endWordId: anchor.endWordId,
-    };
-  });
-}
-
-/**
- * Refuses scenes whose beat anchors need seconds before the resolver exists.
- *
- * A read still stores and returns beat anchors; only a caller that needs
- * timeline seconds refuses them.
- */
-export function unresolvedBeatAnchors(document: StoryboardDocument): ApiResponse | undefined {
-  const sceneIds = document.scenes
-    .filter((scene) => scene.anchor.kind === "beats")
-    .map((scene) => scene.id);
-  if (sceneIds.length === 0) {
+/** A 422 that names every unresolved scene and its reason. */
+export function unresolvedAnchorResponse(
+  reasons: Map<string, AnchorUnresolvedReason>,
+): ApiResponse | undefined {
+  if (reasons.size === 0) {
     return undefined;
   }
+  const sceneIds = [...reasons.keys()];
   return {
     status: 422,
     body: {
       code: "unresolved-anchor",
-      error: `beat anchors are unresolved: ${sceneIds.join(", ")}`,
+      error: `unresolved scenes: ${sceneIds.join(", ")}`,
       sceneIds,
+      reasons: Object.fromEntries(reasons),
     },
   };
+}
+
+/** The context of one media reader: the take that owns the active source. */
+function contextFor(root: string, sourceId: string | undefined): AnchorContext | null {
+  return sourceId === undefined ? null : buildRecordingContext(root, sourceId);
+}
+
+/**
+ * Rewrites scene props with resolved cues and collects the dropped ones.
+ *
+ * Cues use the same frame-rounded slices as the export, never an even
+ * schedule. A cue that cannot resolve is reported, not guessed.
+ */
+function cueProps(
+  resolved: ResolvedStoryboard,
+  state: SequenceState,
+  words: readonly SourceWord[],
+  slices: ReturnType<typeof computeSceneSlices>,
+  context: AnchorContext | null,
+): { document: StoryboardDocument; dropped: (DroppedPropCue & { sceneId: string })[] } {
+  const cueContext = cueContextOf(context);
+  const positions = wordPositions(state, projectWords(state, words));
+  const dropped: (DroppedPropCue & { sceneId: string })[] = [];
+  const scenes = resolved.document.scenes.map((scene) => {
+    if (scene.props === undefined) {
+      return scene;
+    }
+    const slice = slices.find((candidate) => candidate.id === scene.id);
+    const outcome = resolvePropCuesWithReport(
+      scene.props,
+      positions,
+      slice?.items ?? [],
+      cueContext,
+    );
+    dropped.push(...outcome.dropped.map((entry) => ({ ...entry, sceneId: scene.id })));
+    return { ...scene, props: outcome.props };
+  });
+  return { document: { ...resolved.document, scenes }, dropped };
 }
 
 /** The playable seconds of one slice. */
@@ -359,7 +388,9 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
         }
         const { state, words, transcript } = loaded.snapshot.snapshot;
         const storyboard = await readStoryboard(fs, root);
-        const unresolved = unresolvedBeatAnchors(storyboard);
+        const context = contextFor(root, loaded.source?.id);
+        const resolved = resolveStoryboard(storyboard, context);
+        const unresolved = unresolvedAnchorResponse(resolved.reasons);
         if (unresolved !== undefined) {
           return unresolved;
         }
@@ -371,9 +402,10 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
         const slices = computeSceneSlices({
           state,
           words,
-          scenes: sceneAnchors(storyboard),
+          scenes: resolved.anchors,
           fps: geometry.fps,
         });
+        const cued = cueProps(resolved, state, words, slices, context);
         const playSeconds = new Map(
           storyboard.scenes.map((scene) => {
             const slice = slices.find((candidate) => candidate.id === scene.id);
@@ -382,7 +414,7 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
         );
 
         const plan = await planPreview({
-          storyboard,
+          storyboard: cued.document,
           anchors: anchorIndexFromTranscript(transcript),
           cache,
           tier,
@@ -391,7 +423,7 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           playSeconds,
         });
 
-        return { status: 200, body: plan };
+        return { status: 200, body: { ...plan, droppedCues: cued.dropped } };
       } catch (error) {
         return failure(error);
       }
@@ -570,11 +602,13 @@ export async function startStoryboardExport(
     const { state, words } = snapshot.snapshot;
 
     const storyboard = await readStoryboard(deps.fs, root);
-    const unresolved = unresolvedBeatAnchors(storyboard);
+    const context = contextFor(root, loaded.source?.id ?? undefined);
+    const anchored = resolveStoryboard(storyboard, context);
+    const unresolved = unresolvedAnchorResponse(anchored.reasons);
     if (unresolved !== undefined) {
       return unresolved;
     }
-    for (const scene of storyboard.scenes) {
+    for (const scene of anchored.document.scenes) {
       assertExportable(scene);
     }
     const otherInputs: string[] = [];
@@ -605,16 +639,17 @@ export async function startStoryboardExport(
     const slices = computeSceneSlices({
       state,
       words,
-      scenes: sceneAnchors(storyboard),
+      scenes: anchored.anchors,
       fps: geometry.fps,
       ...(streams.videoDurationSeconds === undefined
         ? {}
         : { sourceVideoDurationSeconds: streams.videoDurationSeconds }),
       ...(streams.fps === undefined ? {} : { sourceFps: streams.fps }),
     });
+    const cued = cueProps(anchored, state, words, slices, context);
 
     for (const slice of slices) {
-      const scene = storyboard.scenes.find((candidate) => candidate.id === slice.id);
+      const scene = cued.document.scenes.find((candidate) => candidate.id === slice.id);
       if (scene === undefined || slice.items.length === 0) {
         continue;
       }
@@ -660,8 +695,8 @@ export async function startStoryboardExport(
       if (visual === "slide" && scene.template !== undefined) {
         scenes.set(scene.id, {
           template: scene.template,
-          // Items that name a cue word reveal on that word (`cueSeconds`).
-          props: resolvePropCues(scene.props ?? {}, words, slice.items),
+          // Items that name a cue word or beat token reveal on that word (`cueSeconds`).
+          props: scene.props ?? {},
           layout: scene.layer,
           sliceMedia: { input: mediaPath, items: slice.items, hasAudio },
         });
@@ -819,15 +854,18 @@ export async function startStoryboardExport(
         return { files: result.files };
       },
       writeProvenance: async (out) => {
-        const manifest = buildProvenanceManifest({
-          createdAt: deps.now().toISOString(),
-          outputPath: out,
-          brandKit: brand,
-          scenes: [...scenes.entries()].map(([sceneId, scene]) => ({
-            sceneId,
-            template: scene.template,
-          })),
-        });
+        const manifest = {
+          ...buildProvenanceManifest({
+            createdAt: deps.now().toISOString(),
+            outputPath: out,
+            brandKit: brand,
+            scenes: [...scenes.entries()].map(([sceneId, scene]) => ({
+              sceneId,
+              template: scene.template,
+            })),
+          }),
+          droppedCues: cued.dropped,
+        };
         const manifestPath = `${out}.provenance.json`;
         await writeFileAtomic(deps.fs, manifestPath, serializeProvenance(manifest));
         return manifestPath;

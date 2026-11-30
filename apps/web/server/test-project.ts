@@ -9,8 +9,17 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ProjectDb } from "@verbal/core/project-db";
+import { ProjectDb, hashScriptSnapshot } from "@verbal/core/project-db";
 import type { SourceWord } from "@verbal/sequence";
+import {
+  attemptCutStep,
+  attemptIntervals,
+  mapMarkerTimes,
+  pauseCutStep,
+  planDraft,
+  splitBeats,
+  type Beat,
+} from "@verbal/takes";
 
 export type TestProjectOptions = {
   name?: string;
@@ -105,4 +114,110 @@ export function makeTestProject(options: TestProjectOptions = {}): TestProject {
     open: () => ProjectDb.open(root),
     cleanup: () => rmSync(parent, { recursive: true, force: true }),
   };
+}
+
+export type DraftTakeFixture = {
+  project: TestProject;
+  takeId: string;
+  scriptRevision: string;
+  beats: Beat[];
+  words: SourceWord[];
+};
+
+/**
+ * A real project with a drafted take that owns the active source.
+ *
+ * Each take entry is one attempt of the first beat. The words carry stable
+ * ids so a storyboard beat anchor can resolve through `alignScriptTokens`.
+ */
+export function seedDraftTake(options: {
+  script: string;
+  takes: { words: string[] }[];
+  language?: "en" | "th";
+}): DraftTakeFixture {
+  const language = options.language ?? "en";
+  const beats = splitBeats(options.script, language);
+  const words: SourceWord[] = [];
+  options.takes.forEach((take, takeIndex) => {
+    take.words.forEach((text, position) => {
+      const start = takeIndex * 10 + position * 0.5;
+      words.push({
+        id: `w${words.length}`,
+        text,
+        start: Number(start.toFixed(6)),
+        end: Number((start + 0.4).toFixed(6)),
+      });
+    });
+  });
+  const project = makeTestProject({
+    media: { fileName: "clip.mp4", durationSeconds: options.takes.length * 10 },
+    words,
+    language,
+  });
+  const takeId = "take-1";
+  const snapshotJson = JSON.stringify(
+    beats.map((beat) => ({ beatId: beat.id, text: beat.text })),
+  );
+  const scriptRevision = hashScriptSnapshot(snapshotJson);
+  const markers = options.takes.map((_, index) => ({
+    seq: index,
+    kind: (index === 0 ? "start" : "retry") as "start" | "retry",
+    beatId: beats[0]!.id,
+    attempt: index + 1,
+    recordedSeconds: index * 10,
+  }));
+  const db = project.open();
+  try {
+    db.recordTakeUpload({
+      take: {
+        id: takeId,
+        uploadPath: "takes/take-1.webm",
+        scriptJson: snapshotJson,
+        language,
+        recordedSeconds: options.takes.length * 10,
+      },
+      markers,
+    });
+    db.completeStep(takeId, { step: "normalized", normalizedPath: "takes/take-1.mp4" });
+    db.completeStep(takeId, { step: "registered", sourceId: project.sourceId! });
+    db.completeStep(takeId, { step: "transcribed", transcriptVersion: 1 });
+    const mapped = mapMarkerTimes(
+      db.markers(takeId).map((marker) => ({
+        kind: marker.kind,
+        beatId: marker.beatId,
+        attempt: marker.attempt,
+        recordedSeconds: marker.recordedSeconds,
+      })),
+      options.takes.length * 10,
+      options.takes.length * 10,
+    );
+    const checked = attemptIntervals(mapped, options.takes.length * 10);
+    if (!checked.ok) throw new Error(checked.reason);
+    const input = checked.unmarked
+      ? { beats, words, sourceSeconds: options.takes.length * 10, language, unmarked: true as const }
+      : {
+          beats,
+          words,
+          sourceSeconds: options.takes.length * 10,
+          language,
+          intervals: checked.intervals.map((interval, index) => ({
+            beatId: mapped[index]!.beatId,
+            attempt: mapped[index]!.attempt,
+            start: interval.start,
+            end: interval.end,
+          })),
+        };
+    const plan = planDraft(input);
+    const applied = db.applyDraft({
+      takeId,
+      sequenceId: project.sequenceId!,
+      expectedRevision: 0,
+      transcriptVersion: 1,
+      steps: [attemptCutStep(takeId, plan.attemptRanges), pauseCutStep(takeId, plan.pauseRanges)],
+    });
+    if (applied.status !== 200) throw new Error(`draft refused: ${applied.code}`);
+  } finally {
+    db.close();
+  }
+  return { project, takeId, scriptRevision, beats, words };
 }

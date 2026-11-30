@@ -5,7 +5,6 @@ import {
   formatLink,
   parseLink,
   StoryboardError,
-  wordAnchorOf,
   type LinkGeometry,
   type LinkTarget,
   type Scene,
@@ -21,12 +20,12 @@ import {
 } from "@verbal/sequence";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
-import { cueSecondsInSlice } from "./prop-cues";
+import { buildRecordingContext, cueContextOf, resolveStoryboard } from "./anchor-resolve";
+import { cueSecondsInSlice, cueWordIdsOf, type PropCueContext } from "./prop-cues";
 import {
   assertExportable,
   readProjectSequence,
   readStoryboard,
-  unresolvedBeatAnchors,
   type ProjectSequence,
   type SequenceAt,
 } from "./storyboard-api";
@@ -46,6 +45,8 @@ export type ResolveSceneResponse = {
   wordIds: string[];
   sequenceItemId: string | null;
   cueWordIds: string[];
+  /** Scenes that could not resolve, each with its machine reason. */
+  unresolvedScenes?: readonly { sceneId: string; reason: string }[];
   link: string;
 };
 
@@ -241,28 +242,17 @@ function parseSelector(
     : { target: parsed.target, geometry: parsed.geometry };
 }
 
-function collectCueWordIds(value: unknown, found: Set<string>): void {
-  if (Array.isArray(value)) {
-    value.forEach((child) => collectCueWordIds(child, found));
-    return;
-  }
-  if (typeof value !== "object" || value === null) {
-    return;
-  }
-  const record = value as Record<string, unknown>;
-  if (typeof record.cueWordId === "string") {
-    found.add(record.cueWordId);
-  }
-  Object.values(record).forEach((child) => collectCueWordIds(child, found));
-}
-
-function cueWordIdsFor(scene: Scene, slice: SceneSlice, words: readonly SourceWord[]): string[] {
+function cueWordIdsFor(
+  scene: Scene,
+  slice: SceneSlice,
+  words: readonly SourceWord[],
+  cueContext?: PropCueContext,
+): string[] {
   if (scene.disabled === true) {
     return [];
   }
 
-  const ids = new Set<string>();
-  collectCueWordIds(scene.props ?? {}, ids);
+  const ids = cueWordIdsOf(scene.props ?? {}, cueContext);
   const starts = new Map(words.map((word) => [word.id, word.start] as const));
   return [...ids].filter((id) => {
     const start = starts.get(id);
@@ -388,6 +378,7 @@ function sceneResponse(input: {
   occurrences: readonly WordOccurrence[];
   clips: readonly ClipPlay[];
   cueWordIds: readonly string[];
+  unresolvedScenes?: readonly { sceneId: string; reason: string }[];
 }): ResolveSceneResponse {
   const { root, step, tUs, target, geometry, occurrences, clips, cueWordIds } = input;
   const t = tUs / MICROSECONDS;
@@ -400,6 +391,7 @@ function sceneResponse(input: {
     wordIds: wordIdsFor(occurrences, step.sceneIndex),
     sequenceItemId: sequenceItemAt(step, tUs, clips),
     cueWordIds: [...cueWordIds],
+    ...(input.unresolvedScenes === undefined ? {} : { unresolvedScenes: input.unresolvedScenes }),
     link: formatLink({
       root,
       target,
@@ -562,30 +554,41 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
         }
         const { state, words } = loaded.snapshot.snapshot;
         const storyboard = await readStoryboard(fs, root);
-        const unresolved = unresolvedBeatAnchors(storyboard);
-        if (unresolved !== undefined) {
-          return unresolved;
-        }
+        const context =
+          loaded.source === null ? null : buildRecordingContext(root, loaded.source.id);
+        const resolved = resolveStoryboard(storyboard, context);
         for (const scene of storyboard.scenes) {
           assertExportable(scene);
         }
 
+        const cueContext = cueContextOf(context);
+        if (selector.target.kind === "scene") {
+          const reason = resolved.reasons.get(selector.target.sceneId);
+          if (reason !== undefined) {
+            const sceneId = selector.target.sceneId;
+            return {
+              status: 422,
+              body: {
+                code: "unresolved-anchor",
+                error: `scene ${sceneId}: ${reason}`,
+                sceneIds: [sceneId],
+                reasons: { [sceneId]: reason },
+              },
+            };
+          }
+        }
         const brand = settings.brand ?? defaultBrand(readProjectName(root));
-        const anchors = storyboard.scenes.map((scene) => {
-          const anchor = wordAnchorOf(scene);
-          return {
-            id: scene.id,
-            startWordId: anchor.startWordId,
-            endWordId: anchor.endWordId,
-          };
-        });
-        const slices = computeSceneSlices({ state, words, scenes: anchors, fps });
+        const slices = computeSceneSlices({ state, words, scenes: resolved.anchors, fps });
         const { steps, scenes } = buildPlan({
-          storyboard,
+          storyboard: resolved.document,
           slices,
           brand,
           includeBrand,
         });
+        const unresolvedScenes = [...resolved.reasons].map(([sceneId, reason]) => ({
+          sceneId,
+          reason,
+        }));
 
         if (steps.length === 0) {
           return {
@@ -624,6 +627,7 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
             scenes.find((entry) => entry.sceneIndex === step.sceneIndex)!.scene,
             step.slice,
             words,
+            cueContext,
           );
           return {
             status: 200,
@@ -636,6 +640,7 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
               occurrences,
               clips,
               cueWordIds,
+              unresolvedScenes,
             }),
           };
         }
@@ -658,6 +663,7 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
             scenes.find((entry) => entry.sceneIndex === step.sceneIndex)!.scene,
             step.slice,
             words,
+            cueContext,
           );
           return {
             status: 200,
@@ -670,6 +676,7 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
               occurrences,
               clips,
               cueWordIds,
+              unresolvedScenes,
             }),
           };
         }
@@ -698,6 +705,7 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
           scenes.find((entry) => entry.sceneIndex === step.sceneIndex)!.scene,
           step.slice,
           words,
+          cueContext,
         );
         return {
           status: 200,
@@ -710,6 +718,7 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
             occurrences,
             clips,
             cueWordIds,
+            unresolvedScenes,
           }),
         };
       } catch (error) {

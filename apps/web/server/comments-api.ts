@@ -166,7 +166,7 @@ export function createCommentsApi(overrides: Partial<CommentsApiDeps> = {}) {
             });
             continue;
           }
-          if (response.status === 404) {
+          if (response.status === 404 || response.status === 422) {
             const problem = errorOf(response.body);
             comments.push({
               ...entry.comment,

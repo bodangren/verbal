@@ -1,6 +1,6 @@
 import { ProjectError } from "@verbal/core";
 import { ProjectDb, type TakeRow } from "@verbal/core/project-db";
-import type { LogEntry, SequenceState, Target } from "@verbal/sequence";
+import type { LogEntry, SequenceState, SourceWord, Target } from "@verbal/sequence";
 import {
   attemptIntervals,
   buildAttempts,
@@ -43,6 +43,29 @@ type BuiltCards = {
 };
 
 type BuildFailure = { response: ApiResponse };
+
+type PlanBase = {
+  take: TakeRow;
+  sourceId: string | null;
+  sequenceId: string | null;
+  revision: number;
+  state: SequenceState;
+  log: readonly LogEntry[];
+};
+
+/** The inputs the draft plan needs, shared by cards and the anchor resolver. */
+export type TakePlanBundle = PlanBase & {
+  language: "th" | "en";
+  transcriptVersion: number;
+  words: SourceWord[];
+  beats: Beat[];
+  plan: CardPlan;
+};
+
+export type TakePlanOutcome =
+  | { kind: "ok"; bundle: TakePlanBundle }
+  | { kind: "empty"; base: PlanBase }
+  | { kind: "response"; response: ApiResponse };
 
 const EMPTY_STATE: SequenceState = {
   sequenceId: "",
@@ -137,28 +160,41 @@ function effectiveCardOps(log: readonly LogEntry[]): EffectiveCardOp[] {
   );
 }
 
-/** Rebuilds the cards of one take from stored data only (spec D9). */
-function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
+/**
+ * Builds one take's draft plan from stored data only (spec D9, D7).
+ *
+ * The anchor resolver reuses this plan so it aligns tokens against the same
+ * attempts the review cards show.
+ */
+export function buildTakePlan(db: ProjectDb, take: TakeRow): TakePlanOutcome {
   const history = take.sourceId === null ? null : db.sequenceHistory(take.sourceId);
-  const base = {
+  const base: PlanBase = {
+    take,
     sourceId: take.sourceId,
     sequenceId: history?.sequenceId ?? null,
     revision: history?.revision ?? 0,
     state: history?.state ?? EMPTY_STATE,
+    log: history?.log ?? [],
   };
-  const empty: BuiltCards = { ...base, cards: [], fingerprintOf: new Map() };
 
-  if (take.sourceId === null || take.draftTranscriptVersion === null) return empty;
+  if (take.sourceId === null || take.draftTranscriptVersion === null) {
+    return { kind: "empty", base };
+  }
   const source = db.source(take.sourceId);
   const transcript = db.transcriptVersion(take.sourceId, take.draftTranscriptVersion);
-  if (source === null || transcript === null || history === null) return empty;
+  if (source === null || transcript === null || history === null) {
+    return { kind: "empty", base };
+  }
 
   const language = take.language !== "auto" ? take.language : transcript.language;
-  if (language !== "th" && language !== "en") return empty;
+  if (language !== "th" && language !== "en") {
+    return { kind: "empty", base };
+  }
 
   const beats = readScriptSnapshot(take, language);
   if (beats === null) {
     return {
+      kind: "response",
       response: {
         status: 422,
         body: { code: "invalid-script", message: "The take's script snapshot is not valid." },
@@ -167,6 +203,7 @@ function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
   }
 
   const words = transcript.words.map((word) => ({
+    id: word.id,
     text: word.text,
     start: word.start,
     end: word.end,
@@ -174,6 +211,7 @@ function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
   const built = attemptsInputFor(db, take, source.durationSeconds, beats, words, language);
   if ("message" in built) {
     return {
+      kind: "response",
       response: {
         status: 422,
         body: { code: "invalid-markers", message: built.message },
@@ -182,26 +220,55 @@ function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
   }
 
   const attempts = buildAttempts(built.input);
-  const plan: CardPlan = {
-    takeId: take.id,
-    scriptRevision: take.scriptRevision,
-    beats: chooseAttempts(beats, attempts),
-    attempts,
+  return {
+    kind: "ok",
+    bundle: {
+      ...base,
+      language,
+      transcriptVersion: take.draftTranscriptVersion,
+      words,
+      beats,
+      plan: {
+        takeId: take.id,
+        scriptRevision: take.scriptRevision,
+        beats: chooseAttempts(beats, attempts),
+        attempts,
+      },
+    },
   };
-  const state: SequenceState = history.state;
+}
+
+/** Rebuilds the cards of one take from stored data only (spec D9). */
+function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
+  const planned = buildTakePlan(db, take);
+  if (planned.kind === "response") return { response: planned.response };
+  if (planned.kind === "empty") {
+    const { sourceId, sequenceId, revision, state } = planned.base;
+    return { cards: [], fingerprintOf: new Map(), sourceId, sequenceId, revision, state };
+  }
+
+  const { bundle } = planned;
+  const { plan, state } = bundle;
   const cards = deriveCards({
     plan,
     state,
-    effectiveCardOps: effectiveCardOps(history.log),
+    effectiveCardOps: effectiveCardOps(bundle.log),
     keepRows: db.reviewDecisions(take.id),
   });
   const fingerprintOf = new Map(
     plan.beats.map((decision) => [
       decision.beatId,
-      rangesFingerprint(beatRanges(decision, attempts), state),
+      rangesFingerprint(beatRanges(decision, plan.attempts), state),
     ]),
   );
-  return { ...base, cards, fingerprintOf };
+  return {
+    cards,
+    fingerprintOf,
+    sourceId: bundle.sourceId,
+    sequenceId: bundle.sequenceId,
+    revision: bundle.revision,
+    state,
+  };
 }
 
 function bodyOf(takeId: string, built: BuiltCards): TakeCardsBody {
