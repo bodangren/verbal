@@ -129,6 +129,8 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - Edge cases: a pointer whose source or transcript row is missing; a context revision from another sequence; a storyboard saved during the read; a context with a foreign source; a scene at frame 0.
 
 - [~] Task V2-5: Phase V2 check
+    - [x] Sol round 1 on `dd53867`: REJECT. High: V2-A01 save never binds word anchors; A02 reversed cross-beat order accepted at save; A03 word anchors skip scope checks without a take; A04 context built from current state, not the requested snapshot; A05 recording context misses script revision and uses 422 for foreign source; A06 preview/export accept a context without `storyboardVersion`; A07 unresolved cues stay in render props; A08 ambiguous attempt still resolves cues; A09 only export supplies source video duration and fps; A10 frame-agreement test never reads an export timeline. Medium: A11 resolve and look ignore the version; A12 word anchors skip `replacedWordKeys`; A13 skill `storyboard-example.mjs` merges legacy anchors. Accepted: version-preserving reads, schema 2 serialization, token alignment, pointer isolation, PREVIEW card placement.
+    - [~] Fix V2-A01..A13, then the gate and Sol round 2. (The gate started on `dd53867` before this review; its result does not close the phase.)
     - Full `npm run check`; old storyboard schema 1 tests and exports pass.
     - Measure - User Manual Verification 'Phase V2'.
 
