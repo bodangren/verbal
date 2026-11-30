@@ -175,7 +175,11 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
      * stored path must be the canonical speech path. The file bytes must still
      * hash to the asset id. No other path is ever read.
      */
-    async resolveSpeechAsset(root: string, assetId: string): Promise<MediaFile> {
+    async resolveSpeechAsset(
+      root: string,
+      assetId: string,
+      providerId: "minimax" | "fake",
+    ): Promise<MediaFile> {
       const unknown = (): ProjectError => new ProjectError("not-found", "unknown speech asset");
 
       if (!isSpeechAssetId(assetId)) {
@@ -192,9 +196,12 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
              FROM speech_assets a
              JOIN speech_requests r ON r.asset_id = a.asset_id
              WHERE a.asset_id = ? AND a.kind = 'provider' AND r.project_id = ?
+               AND a.provider = ? AND r.provider = ? AND r.status = 'ready'
              LIMIT 1`,
           )
-          .get(assetId, project.id) as Record<string, unknown> | undefined;
+          .get(assetId, project.id, providerId, providerId) as
+          | Record<string, unknown>
+          | undefined;
         if (row !== undefined && row["media_type"] === "audio/wav") {
           storedPath = String(row["path"]);
         }

@@ -1386,7 +1386,14 @@ describe("ProjectDb speech schema", () => {
         .prepare("PRAGMA table_info(speech_requests)")
         .all()
         .map((row) => String(row["name"]));
-      expect(requestColumns).toContain("sent_at");
+      expect(requestColumns).toEqual(
+        expect.arrayContaining(["sent_at", "voice_fee_incurred", "failure_revision"]),
+      );
+      const partColumns = db
+        .prepare("PRAGMA table_info(speech_quote_parts)")
+        .all()
+        .map((row) => String(row["name"]));
+      expect(partColumns).toContain("failure_revision");
 
       db.prepare(
         "INSERT INTO speech_pricing (model, revision, currency, usd_per_character, first_use_fee_usd, approved_by, approved_at) VALUES (?, 1, 'USD', 0.0001, 0.01, 'owner', ?)",

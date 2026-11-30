@@ -3,6 +3,7 @@ import { ProjectError } from "@verbal/core";
 import { failure } from "../../../../server/api-errors";
 import { methodNotAllowed, sendJson } from "../../../../server/http";
 import { createMediaFileApi } from "../../../../server/media-file";
+import { configuredSpeechProviderId } from "../../../../server/speech-provider";
 import { requireAbsolutePath } from "../../../../server/validation";
 
 function assetIdFromUrl(url: string | undefined): string {
@@ -26,7 +27,11 @@ export default async function handler(
     const url = new URL(request.url ?? "/", "http://localhost");
     const root = requireAbsolutePath(url.searchParams.get("root"), "root");
     const api = createMediaFileApi();
-    const file = await api.resolveSpeechAsset(root, assetIdFromUrl(request.url));
+    const file = await api.resolveSpeechAsset(
+      root,
+      assetIdFromUrl(request.url),
+      configuredSpeechProviderId(),
+    );
     await api.send(request, response, file);
   } catch (error) {
     if (error instanceof ProjectError && error.code === "not-found") {

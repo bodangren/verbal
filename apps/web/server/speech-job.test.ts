@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { JobRegistry, createMemoryJobStore } from "@verbal/core";
+import { JobError, JobRegistry, createMemoryJobStore } from "@verbal/core";
 import {
   AiError,
   createFakeSpeechProvider,
@@ -17,7 +17,8 @@ import { scriptSnapshot } from "@verbal/takes";
 import { createSpeechStore, SpeechStoreError, type SpeechStore } from "./speech-store";
 import { approveSpeechLanguage, setSpeechPricing } from "./speech-pricing";
 import { runSpeechJob, startSpeechConfirmation } from "./speech-job";
-import { resetSpeechRecoveryForTests, setSpeechProviderForTests } from "./speech-provider";
+import { resetSpeechRecoveryForTests } from "./speech-db";
+import { setSpeechProviderForTests } from "./speech-provider";
 import { makeTestProject, type TestProject } from "./test-project";
 import quoteHandler from "../pages/api/speech/quote";
 import confirmHandler from "../pages/api/speech/confirm";
@@ -128,6 +129,7 @@ function spyProvider(
     usage?: (index: number, request: SpeechRequest) => number | null;
     onSynthesize?: (index: number, request: SpeechRequest) => Promise<void> | void;
     fail?: (index: number) => Error | null;
+    voiceFeeIncurred?: boolean;
     id?: "fake" | "minimax";
   } = {},
 ): Spy {
@@ -151,6 +153,7 @@ function spyProvider(
         language: request.language,
         settings: { model: MODEL, speed: 1, volume: 1, pitch: 0, ...request.settings },
         usageCharacters: usage === undefined ? result.usageCharacters : usage,
+        voiceFeeIncurred: options.voiceFeeIncurred ?? result.voiceFeeIncurred,
       };
     },
   };
@@ -610,6 +613,279 @@ describe("speech job", () => {
 
     storeError(() => store.claimSend({ requestKey: second, jobId }), "unexpected-usage");
     expect(requestRow(project, second)?.sent_at).toBeNull();
+  });
+
+  it("releases every unsent claim when cancellation lands during progress", async () => {
+    const spy = spyProvider();
+    const { project, store, registry } = await setup({ provider: spy.provider });
+    const quote = quotePreview(store, project, ["Hello.", "World."]);
+    const job = await registry.create("speech");
+    const confirmed = store.confirm({
+      quoteId: quote.quoteId!,
+      confirmationId: "c1",
+      jobId: job.id,
+    });
+    if (confirmed.status !== "job") throw new Error("expected a job");
+
+    const gated = Object.assign(Object.create(registry) as JobRegistry, {
+      progress: async (id: string) => {
+        await registry.cancel(id);
+        throw new JobError("illegal-transition", "cancelled during progress");
+      },
+    });
+
+    await runSpeechJob({ registry: gated, store, provider: spy.provider }, { jobId: job.id });
+
+    for (const key of confirmed.requestKeys) {
+      expect(requestRow(project, key)).toMatchObject({
+        status: "failed",
+        charge_state: "none",
+        error_code: "not-sent",
+      });
+    }
+    expect(spy.calls).toHaveLength(0);
+    expect(registry.get(job.id)?.status).toBe("cancelled");
+  });
+
+  it("fails a stale publication, keeps the charge and bytes, and never retries", async () => {
+    const projectRef: { current: TestProject | null } = { current: null };
+    const spy = spyProvider({
+      id: "minimax",
+      usage: () => 6,
+      onSynthesize: () => {
+        if (projectRef.current === null) throw new Error("no project");
+        saveEditor(projectRef.current, ["Changed."]);
+      },
+    });
+    const env = await setup({ provider: spy.provider, live: true });
+    projectRef.current = env.project;
+    const project = env.project;
+    const quote = quotePreview(env.store, project, ["Hello."]);
+    const outcome = await confirmAndRun({
+      registry: env.registry,
+      store: env.store,
+      provider: spy.provider,
+      quoteId: quote.quoteId!,
+      confirmationId: "c1",
+    });
+    const jobId = (outcome.body as { jobId: string }).jobId;
+    expect(env.registry.get(jobId)?.status).toBe("failed");
+    expect(env.registry.get(jobId)?.result).toBeNull();
+
+    const key = (outcome.body as { requestKeys: string[] }).requestKeys[0]!;
+    const row = requestRow(project, key)!;
+    expect(row).toMatchObject({
+      status: "failed",
+      charge_state: "charged",
+      error_code: "stale-context",
+      failure_revision: 1,
+    });
+    expect(row.cost_usd).toBeCloseTo(0.06);
+    expect(typeof row.asset_id).toBe("string");
+    expect(
+      existsSync(path.join(project.root, "assets", "speech", `${String(row.asset_id)}.wav`)),
+    ).toBe(true);
+    const db = raw(project);
+    try {
+      expect(
+        db
+          .prepare("SELECT provider, kind FROM speech_assets WHERE asset_id = ?")
+          .get(String(row.asset_id)),
+      ).toMatchObject({ provider: "minimax", kind: "provider" });
+    } finally {
+      db.close();
+    }
+    expect(spy.calls).toHaveLength(1);
+
+    const fresh = quotePreview(env.store, project, ["Hello."]);
+    expect(fresh.cached).toBe(false);
+    expect(fresh.parts[0]?.cached).toBe(false);
+    expect(fresh.priceCents).toBeGreaterThan(0);
+    expect(spy.calls).toHaveLength(1);
+  });
+
+  it("invalidates an earlier quote after a failure at the same clock time", async () => {
+    const spy = spyProvider();
+    const { project, store } = await setup({ provider: spy.provider });
+    const earlier = quotePreview(store, project, ["Hello."]);
+    const later = quotePreview(store, project, ["Hello."]);
+    const jobId = "job-earlier";
+    const confirmed = store.confirm({
+      quoteId: later.quoteId!,
+      confirmationId: "c1",
+      jobId,
+    });
+    if (confirmed.status !== "job") throw new Error("expected a job");
+    const key = confirmed.requestKeys[0]!;
+
+    store.claimSend({ requestKey: key, jobId });
+    store.failRequest({ requestKey: key, jobId, chargeState: "none" });
+
+    storeError(
+      () =>
+        store.confirm({
+          quoteId: earlier.quoteId!,
+          confirmationId: "c2",
+          jobId: "job-2",
+        }),
+      "quote-stale",
+    );
+
+    const fresh = quotePreview(store, project, ["Hello."]);
+    const retry = store.confirm({
+      quoteId: fresh.quoteId!,
+      confirmationId: "c3",
+      jobId: "job-3",
+    });
+    expect(retry.status).toBe("job");
+  });
+
+  it("stores the confirmed pricing revision when a claim starts", async () => {
+    const spy = spyProvider({ id: "minimax" });
+    const { project, store } = await setup({ provider: spy.provider, live: true });
+    quotePreview(store, project, ["Hello."]);
+    setSpeechPricing(project.root, {
+      model: MODEL,
+      usdPerCharacter: 0.02,
+      firstUseFeeUsd: 0,
+      approvedBy: "owner",
+    });
+    const second = quotePreview(store, project, ["Hello."]);
+    const confirmed = store.confirm({
+      quoteId: second.quoteId!,
+      confirmationId: "c1",
+      jobId: "job-1",
+    });
+    if (confirmed.status !== "job") throw new Error("expected a job");
+    expect(requestRow(project, confirmed.requestKeys[0]!)?.pricing_revision).toBe(2);
+  });
+
+  it("persists the actual voice fee incurred", async () => {
+    const spy = spyProvider({ id: "minimax", usage: () => 6, voiceFeeIncurred: true });
+    const { project, store } = await setup({ provider: spy.provider, live: true });
+    setSpeechPricing(project.root, {
+      model: MODEL,
+      usdPerCharacter: 0.01,
+      firstUseFeeUsd: 0.01,
+      approvedBy: "owner",
+    });
+    const quote = quotePreview(store, project, ["Hello."]);
+    const jobId = "job-fee";
+    const confirmed = store.confirm({
+      quoteId: quote.quoteId!,
+      confirmationId: "c1",
+      jobId,
+    });
+    if (confirmed.status !== "job") throw new Error("expected a job");
+    const key = confirmed.requestKeys[0]!;
+    const claim = store.claimSend({ requestKey: key, jobId });
+    const result = await spy.provider.synthesize(
+      {
+        text: claim.text,
+        voiceId: claim.voiceId,
+        language: claim.language,
+        settings: JSON.parse(claim.settingsJson),
+      },
+      {},
+    );
+    const outcome = await store.publish({ requestKey: key, jobId, result });
+
+    expect(outcome.stopBatch).toBe(false);
+    expect(requestRow(project, key)).toMatchObject({
+      status: "ready",
+      charge_state: "charged",
+      voice_fee_incurred: 1,
+      usage_characters: 6,
+    });
+    expect(requestRow(project, key)?.cost_usd).toBeCloseTo(0.07);
+  });
+
+  it("keeps the original quote while a ready part reports cached and zero", async () => {
+    const spy = spyProvider({ id: "minimax" });
+    const { project, store } = await setup({ provider: spy.provider, live: true });
+    const earlier = quotePreview(store, project, ["Hello."]);
+    const later = quotePreview(store, project, ["Hello."]);
+    const jobId = "job-ready";
+    const confirmed = store.confirm({
+      quoteId: later.quoteId!,
+      confirmationId: "c1",
+      jobId,
+    });
+    if (confirmed.status !== "job") throw new Error("expected a job");
+    const key = confirmed.requestKeys[0]!;
+    const claim = store.claimSend({ requestKey: key, jobId });
+    const result = await spy.provider.synthesize(
+      {
+        text: claim.text,
+        voiceId: claim.voiceId,
+        language: claim.language,
+        settings: JSON.parse(claim.settingsJson),
+      },
+      {},
+    );
+    await store.publish({ requestKey: key, jobId, result });
+
+    const ready = store.confirm({
+      quoteId: earlier.quoteId!,
+      confirmationId: "c2",
+      jobId: "job-2",
+    });
+    expect(ready).toMatchObject({ status: "ready", confirmedPriceCents: 0 });
+    expect(ready.status === "ready" ? ready.parts[0] : null).toMatchObject({
+      cached: true,
+      priceCents: 0,
+    });
+    const replay = store.confirm({
+      quoteId: earlier.quoteId!,
+      confirmationId: "c2",
+      jobId: "job-3",
+    });
+    expect(replay).toEqual(ready);
+
+    const db = raw(project);
+    try {
+      expect(
+        db
+          .prepare(
+            "SELECT price_cents, cached, confirmed_price_cents FROM speech_quote_parts WHERE quote_id = ? AND request_key = ?",
+          )
+          .get(earlier.quoteId!, earlier.parts[0]!.requestKey),
+      ).toMatchObject({ price_cents: earlier.parts[0]!.priceCents, cached: 0, confirmed_price_cents: 0 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("replays the same confirmed amount after later usage", async () => {
+    const spy = spyProvider({ id: "minimax", usage: () => 6 });
+    const { project, store } = await setup({ provider: spy.provider, live: true });
+    const quote = quotePreview(store, project, ["Hello."]);
+    const jobId = "job-replay";
+    const confirmed = store.confirm({
+      quoteId: quote.quoteId!,
+      confirmationId: "c1",
+      jobId,
+    });
+    if (confirmed.status !== "job") throw new Error("expected a job");
+    const key = confirmed.requestKeys[0]!;
+    const claim = store.claimSend({ requestKey: key, jobId });
+    const result = await spy.provider.synthesize(
+      {
+        text: claim.text,
+        voiceId: claim.voiceId,
+        language: claim.language,
+        settings: JSON.parse(claim.settingsJson),
+      },
+      {},
+    );
+    await store.publish({ requestKey: key, jobId, result });
+
+    expect(
+      store.confirm({ quoteId: quote.quoteId!, confirmationId: "c1", jobId: "job-other" }),
+    ).toEqual(confirmed);
+    expect(quoteRow(project, quote.quoteId!)?.confirmed_price_cents).toBe(
+      confirmed.status === "job" ? confirmed.confirmedPriceCents : -1,
+    );
   });
 
   it("does not consume a quote or start a job when the key is missing at confirm", async () => {

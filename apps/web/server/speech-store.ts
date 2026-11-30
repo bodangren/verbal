@@ -22,6 +22,7 @@ import {
   inTransaction,
   openSpeechDatabase,
   readProjectSpeechContext,
+  recoverSpeechClaims,
   resolveSpeechAssetPath,
   speechAssetRelativePath,
   SPEECH_ASSET_DIR,
@@ -264,6 +265,7 @@ type QuotePartRow = Record<string, unknown> & {
   cached: number;
   asset_id: string | null;
   duration_seconds: number | null;
+  failure_revision: number;
 };
 
 function sha256(value: string | Uint8Array): string {
@@ -362,7 +364,7 @@ function readQuotePartRows(db: DatabaseSync, quoteId: string): QuotePartRow[] {
 
 function markAssetMissing(db: DatabaseSync, requestKey: string, nowIso: string): void {
   db.prepare(
-    "UPDATE speech_requests SET status = 'failed', error_code = 'asset-missing', error_message = ?, updated_at = ? WHERE request_key = ?",
+    "UPDATE speech_requests SET status = 'failed', error_code = 'asset-missing', error_message = ?, failure_revision = failure_revision + 1, updated_at = ? WHERE request_key = ?",
   ).run("The cached speech file is missing or corrupt. Make a new quote.", nowIso, requestKey);
 }
 
@@ -1158,7 +1160,8 @@ function confirmationKeys(quote: QuoteRow): string[] | null {
 function withConfirmation(
   breakdownJson: string,
   requestKeys: readonly string[],
-  jobId: string,
+  jobId: string | null,
+  parts: readonly SpeechQuotePart[],
 ): string {
   let breakdown: Record<string, unknown> = {};
   try {
@@ -1167,7 +1170,58 @@ function withConfirmation(
   } catch {
     breakdown = {};
   }
-  return JSON.stringify({ ...breakdown, confirmation: { requestKeys, jobId } });
+  return JSON.stringify({
+    ...breakdown,
+    confirmation: {
+      requestKeys,
+      jobId,
+      parts: parts.map((part) => ({
+        ordinal: part.ordinal,
+        requestKey: part.requestKey,
+        characters: part.characters,
+        priceCents: part.priceCents,
+        cached: part.cached,
+        assetId: part.assetId,
+        durationSeconds: part.durationSeconds,
+      })),
+    },
+  });
+}
+
+/** The confirmed part views stored with the quote, or null when absent. */
+function confirmationParts(quote: QuoteRow): SpeechQuotePart[] | null {
+  try {
+    const breakdown = JSON.parse(quote.breakdown_json) as unknown;
+    if (!isRecord(breakdown) || !isRecord(breakdown["confirmation"])) return null;
+    const raw = breakdown["confirmation"]["parts"];
+    if (!Array.isArray(raw)) return null;
+    const parts: SpeechQuotePart[] = [];
+    for (const item of raw) {
+      if (!isRecord(item)) return null;
+      if (
+        typeof item["ordinal"] !== "number" ||
+        typeof item["requestKey"] !== "string" ||
+        typeof item["characters"] !== "number" ||
+        typeof item["priceCents"] !== "number" ||
+        typeof item["cached"] !== "boolean"
+      ) {
+        return null;
+      }
+      parts.push({
+        ordinal: item["ordinal"],
+        requestKey: item["requestKey"],
+        characters: item["characters"],
+        priceCents: item["priceCents"],
+        cached: item["cached"],
+        assetId: typeof item["assetId"] === "string" ? item["assetId"] : null,
+        durationSeconds:
+          typeof item["durationSeconds"] === "number" ? item["durationSeconds"] : null,
+      });
+    }
+    return parts;
+  } catch {
+    return null;
+  }
 }
 
 function pricingFromQuote(
@@ -1364,14 +1418,16 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           const insertPart = db.prepare(
             `INSERT INTO speech_quote_parts
                (quote_id, request_key, first_ordinal, text, settings_json, characters,
-                price_cents, confirmed_price_cents, cached, asset_id, duration_seconds)
-             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+                price_cents, confirmed_price_cents, cached, asset_id, duration_seconds,
+                failure_revision)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
           );
           for (const part of parts) {
             const preparedPart = prepared.parts.find(
               (candidate) => candidate.requestKey === part.requestKey,
             );
             if (preparedPart === undefined) throw new Error("missing prepared part");
+            const request = readRequestRow(db, part.requestKey);
             insertPart.run(
               quoteId,
               part.requestKey,
@@ -1383,6 +1439,7 @@ export function createSpeechStore(config: SpeechStoreConfig) {
               part.cached ? 1 : 0,
               part.assetId,
               part.durationSeconds,
+              typeof request?.failure_revision === "number" ? request.failure_revision : 0,
             );
           }
           const insertBeat = db.prepare(
@@ -1420,9 +1477,10 @@ export function createSpeechStore(config: SpeechStoreConfig) {
             if (quote.confirmation_id !== input.confirmationId) {
               throw new SpeechStoreError("quote-used", "This quote was already used.", 409);
             }
-            const parts = readQuotePartRows(db, quote.id).map(quotePartView);
             const confirmed = quote.confirmed_price_cents ?? 0;
             if (quote.job_id === null) {
+              const parts =
+                confirmationParts(quote) ?? readQuotePartRows(db, quote.id).map(quotePartView);
               return { status: "ready", parts, confirmedPriceCents: 0 };
             }
             const keys = confirmationKeys(quote);
@@ -1504,21 +1562,25 @@ export function createSpeechStore(config: SpeechStoreConfig) {
               if (!cache.cached) {
                 throw new SpeechStoreError("quote-stale", "A cached part is missing.", 409);
               }
+              part.cached = true;
               part.priceCents = 0;
               part.assetId = cache.assetId;
               part.durationSeconds = cache.durationSeconds;
               continue;
             }
-            if (
-              request.status === "failed" &&
-              (request.charge_state === "unknown" || request.charge_state === "charged")
-            ) {
-              const updatedAt =
-                typeof request.updated_at === "string" ? Date.parse(request.updated_at) : NaN;
-              const quoteAt = Date.parse(quote.created_at);
-              if (!Number.isFinite(updatedAt) || !Number.isFinite(quoteAt) || updatedAt > quoteAt) {
-                throw new SpeechStoreError("quote-stale", "A failed part needs a new quote.", 409);
-              }
+            const partRow = partRows.find(
+              (candidate) => candidate.request_key === part.requestKey,
+            );
+            const recordedRevision =
+              partRow === undefined ? 0 : Number(partRow.failure_revision ?? 0);
+            const currentRevision =
+              typeof request.failure_revision === "number" ? request.failure_revision : 0;
+            if (currentRevision !== recordedRevision) {
+              throw new SpeechStoreError(
+                "quote-stale",
+                "A part failed after this quote. Make a new quote.",
+                409,
+              );
             }
             missing.push(part);
           }
@@ -1565,10 +1627,19 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           const confirmedPriceCents = missing.reduce((sum, part) => sum + part.priceCents, 0);
           const jobId = missing.length === 0 ? null : input.jobId!.trim();
           const requestKeys = missing.map((part) => part.requestKey);
-          const breakdownJson =
-            jobId === null
-              ? quote.breakdown_json
-              : withConfirmation(quote.breakdown_json, requestKeys, jobId);
+          const confirmedParts = parts.map((part) => ({
+            ...part,
+            priceCents: missing.some((candidate) => candidate.requestKey === part.requestKey)
+              ? part.priceCents
+              : 0,
+            cached: part.cached,
+          }));
+          const breakdownJson = withConfirmation(
+            quote.breakdown_json,
+            requestKeys,
+            jobId,
+            confirmedParts,
+          );
 
           db.prepare(
             `UPDATE speech_quotes SET consumed_at = ?, confirmation_id = ?, job_id = ?,
@@ -1586,18 +1657,24 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           }
 
           if (missing.length === 0) {
-            return { status: "ready", parts, confirmedPriceCents: 0 };
+            return { status: "ready", parts: confirmedParts, confirmedPriceCents: 0 };
           }
 
           const startRequest = db.prepare(
-            `UPDATE speech_requests SET status = 'running', job_id = ?, sent_at = NULL,
-               charge_state = 'none', asset_id = NULL, duration_seconds = NULL, words_json = NULL,
+            `UPDATE speech_requests SET status = 'running', job_id = ?, pricing_revision = ?,
+               sent_at = NULL, charge_state = 'none', voice_fee_incurred = 0,
+               asset_id = NULL, duration_seconds = NULL, words_json = NULL,
                usage_characters = NULL, trace_id = NULL, cost_usd = NULL, error_code = NULL,
                error_message = NULL, updated_at = ?
              WHERE request_key = ? AND status IN ('reserved', 'failed')`,
           );
           for (const part of missing) {
-            const result = startRequest.run(jobId, nowIso, part.requestKey);
+            const result = startRequest.run(
+              jobId,
+              quote.pricing_revision,
+              nowIso,
+              part.requestKey,
+            );
             if (Number(result.changes) !== 1) {
               throw new SpeechStoreError("request-in-progress", "The speech request changed.", 409);
             }
@@ -1682,6 +1759,7 @@ export function createSpeechStore(config: SpeechStoreConfig) {
       const nowDate = now();
       const nowIso = nowDate.toISOString();
       let outcome: SpeechPublishResult | null = null;
+      let staleReason: string | null = null;
 
       const dbWrite = openSpeechDatabase(root);
       try {
@@ -1741,6 +1819,26 @@ export function createSpeechStore(config: SpeechStoreConfig) {
               : reason === "unexpected-usage"
                 ? "The recorded or reported cost exceeded the confirmed amount. Stop the batch."
                 : null;
+
+          const quote = readQuoteRow(dbWrite, confirmed.quoteId);
+          if (quote === null) {
+            throw new SpeechStoreError(
+              "invalid-state",
+              "The confirmed quote is missing.",
+              409,
+            );
+          }
+          let staleMessage: string | null = null;
+          try {
+            assertQuoteContextStillValid(dbWrite, readProjectSpeechContext(dbWrite), quote);
+          } catch (error) {
+            if (error instanceof SpeechStoreError) {
+              staleMessage = error.message;
+            } else {
+              throw error;
+            }
+          }
+
           const existingAsset = dbWrite
             .prepare("SELECT * FROM speech_assets WHERE asset_id = ?")
             .get(assetId) as Record<string, unknown> | undefined;
@@ -1772,11 +1870,39 @@ export function createSpeechStore(config: SpeechStoreConfig) {
                 nowIso,
               );
           }
+
+          if (staleMessage !== null) {
+            staleReason = staleMessage;
+            dbWrite
+              .prepare(
+                `UPDATE speech_requests SET status = 'failed', asset_id = ?,
+                 duration_seconds = ?, words_json = ?, usage_characters = ?,
+                 voice_fee_incurred = ?, trace_id = ?, cost_usd = ?, charge_state = ?,
+                 error_code = 'stale-context', error_message = ?,
+                 failure_revision = failure_revision + 1, updated_at = ?
+               WHERE request_key = ?`,
+              )
+              .run(
+                assetId,
+                input.result.durationSeconds,
+                JSON.stringify(input.result.words),
+                usage,
+                input.result.voiceFeeIncurred ? 1 : 0,
+                input.result.traceId,
+                partCost,
+                chargeState,
+                "The context changed before publication. The result is kept for audit only.",
+                nowIso,
+                input.requestKey,
+              );
+            return;
+          }
+
           dbWrite
             .prepare(
               `UPDATE speech_requests SET status = 'ready', asset_id = ?, duration_seconds = ?,
-               words_json = ?, usage_characters = ?, trace_id = ?, cost_usd = ?,
-               charge_state = ?, error_code = ?, error_message = ?, updated_at = ?
+               words_json = ?, usage_characters = ?, voice_fee_incurred = ?, trace_id = ?,
+               cost_usd = ?, charge_state = ?, error_code = ?, error_message = ?, updated_at = ?
              WHERE request_key = ?`,
             )
             .run(
@@ -1784,6 +1910,7 @@ export function createSpeechStore(config: SpeechStoreConfig) {
               input.result.durationSeconds,
               JSON.stringify(input.result.words),
               usage,
+              input.result.voiceFeeIncurred ? 1 : 0,
               input.result.traceId,
               partCost,
               chargeState,
@@ -1798,6 +1925,9 @@ export function createSpeechStore(config: SpeechStoreConfig) {
         dbWrite.close();
       }
 
+      if (staleReason !== null) {
+        throw new SpeechStoreError("quote-stale", staleReason, 409);
+      }
       if (outcome === null) {
         throw new SpeechStoreError("invalid-state", "The speech result was not published.", 409);
       }
@@ -1892,7 +2022,7 @@ export function createSpeechStore(config: SpeechStoreConfig) {
       try {
         const result = db
           .prepare(
-            "UPDATE speech_requests SET status = 'failed', charge_state = ?, error_code = ?, error_message = ?, updated_at = ? WHERE request_key = ? AND status = 'running' AND job_id = ?",
+            "UPDATE speech_requests SET status = 'failed', charge_state = ?, error_code = ?, error_message = ?, failure_revision = failure_revision + 1, updated_at = ? WHERE request_key = ? AND status = 'running' AND job_id = ?",
           )
           .run(
             input.chargeState,
@@ -2119,11 +2249,46 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           const result = db
             .prepare(
               `UPDATE speech_requests SET status = 'failed', charge_state = 'none',
-                 error_code = 'not-sent', error_message = ?, updated_at = ?
+                 error_code = 'not-sent', error_message = ?, updated_at = ?,
+                 failure_revision = failure_revision + 1
                WHERE request_key = ? AND status = 'running' AND job_id = ? AND sent_at IS NULL`,
             )
             .run(
               "This part was not sent. Make a new quote before retrying.",
+              now().toISOString(),
+              requestKey,
+              input.jobId,
+            );
+          count += Number(result.changes);
+        }
+        return count;
+      } finally {
+        db.close();
+      }
+    },
+
+    /**
+     * Fails every still-running claim of one job.
+     *
+     * An unsent claim becomes `none`; a sent claim becomes `unknown`. This runs
+     * on every terminal path so no visible running claim is left behind.
+     */
+    finalizeJobClaims(input: { requestKeys: readonly string[]; jobId: string }): number {
+      if (input.requestKeys.length === 0) return 0;
+      const db = openSpeechDatabase(root);
+      try {
+        let count = 0;
+        for (const requestKey of input.requestKeys) {
+          const result = db
+            .prepare(
+              `UPDATE speech_requests SET status = 'failed',
+                 charge_state = CASE WHEN sent_at IS NULL THEN 'none' ELSE 'unknown' END,
+                 error_code = CASE WHEN sent_at IS NULL THEN 'not-sent' ELSE 'interrupted' END,
+                 error_message = ?, failure_revision = failure_revision + 1, updated_at = ?
+               WHERE request_key = ? AND status = 'running' AND job_id = ?`,
+            )
+            .run(
+              "The speech job stopped before this claim finished. Check the provider before retrying.",
               now().toISOString(),
               requestKey,
               input.jobId,
@@ -2180,42 +2345,11 @@ export function createSpeechStore(config: SpeechStoreConfig) {
     recoverStaleRunning(
       options: { activeJobIds?: readonly string[]; olderThanMs?: number } = {},
     ): number {
-      const active = new Set(options.activeJobIds ?? []);
-      const olderThanMs = Math.max(0, options.olderThanMs ?? STALE_RUNNING_MS);
-      const nowDate = now();
-      const cutoff = new Date(nowDate.getTime() - olderThanMs).toISOString();
-      const nowIso = nowDate.toISOString();
-      const db = openSpeechDatabase(root);
-      try {
-        return inTransaction(db, () => {
-          const rows = db
-            .prepare(
-              "SELECT request_key, job_id FROM speech_requests WHERE status = 'running' AND updated_at <= ?",
-            )
-            .all(cutoff) as { request_key: string; job_id: string | null }[];
-          const update = db.prepare(
-            `UPDATE speech_requests SET status = 'failed',
-               charge_state = CASE WHEN sent_at IS NULL THEN 'none' ELSE 'unknown' END,
-               error_code = CASE WHEN sent_at IS NULL THEN 'not-sent' ELSE 'interrupted' END,
-               error_message = ?, updated_at = ?
-             WHERE request_key = ? AND status = 'running'`,
-          );
-          let count = 0;
-          for (const row of rows) {
-            if (typeof row.job_id === "string" && active.has(row.job_id)) continue;
-            count += Number(
-              update.run(
-                "The speech request was interrupted. Check the provider before retrying.",
-                nowIso,
-                row.request_key,
-              ).changes,
-            );
-          }
-          return count;
-        });
-      } finally {
-        db.close();
-      }
+      return recoverSpeechClaims(root, {
+        activeJobIds: options.activeJobIds,
+        olderThanMs: options.olderThanMs ?? STALE_RUNNING_MS,
+        now: now(),
+      });
     },
 
     listOrphans(): string[] {

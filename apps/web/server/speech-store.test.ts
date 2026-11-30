@@ -476,7 +476,7 @@ describe("speech confirmation", () => {
     const db = raw(project);
     try {
       db.prepare(
-        "UPDATE speech_requests SET status = 'failed', charge_state = 'unknown', updated_at = ? WHERE request_key = ?",
+        "UPDATE speech_requests SET status = 'failed', charge_state = 'unknown', failure_revision = failure_revision + 1, updated_at = ? WHERE request_key = ?",
       ).run(new Date(NOW.getTime() + 1000).toISOString(), key);
     } finally {
       db.close();

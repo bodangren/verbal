@@ -9,6 +9,8 @@ import {
 import { ProjectDb, type ProjectLanguage } from "@verbal/core/project-db";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
+import { getJobRegistry } from "./registry";
+import { recoverSpeechClaimsOnce } from "./speech-db";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
 /** A project document with its stored spoken language. */
@@ -34,8 +36,25 @@ function requireProjectLanguage(value: unknown): ProjectLanguage {
   throw new ProjectError("invalid-document", "language must be th, en or auto");
 }
 
+export type ProjectApiDeps = {
+  /** First-access recovery of interrupted speech claims. */
+  recoverSpeech?: (root: string) => Promise<number>;
+};
+
+/** Recovers speech claims with the live in-process job ids. */
+async function recoverSpeechOnOpen(root: string): Promise<number> {
+  const registry = await getJobRegistry();
+  const activeJobIds = registry
+    .list()
+    .filter((job) => job.status === "queued" || job.status === "running")
+    .map((job) => job.id);
+  return recoverSpeechClaimsOnce(root, activeJobIds);
+}
+
 /** Project lifecycle endpoints. */
-export function createProjectApi(fs: FileSystem = nodeFileSystem) {
+export function createProjectApi(fs: FileSystem = nodeFileSystem, deps: ProjectApiDeps = {}) {
+  const recoverSpeech = deps.recoverSpeech ?? recoverSpeechOnOpen;
+
   return {
     async create(input: unknown): Promise<ApiResponse> {
       try {
@@ -53,7 +72,11 @@ export function createProjectApi(fs: FileSystem = nodeFileSystem) {
       try {
         const root = requireAbsolutePath(asRecord(input).root, "root");
         const document = await openProject(fs, root);
-        return { status: 200, body: { ...document, language: readLanguage(root) } };
+        const language = readLanguage(root);
+        // Recovery never blocks a project read. A failed recovery is retried on
+        // the next access because the per-process mark is written only on success.
+        await recoverSpeech(root).catch(() => undefined);
+        return { status: 200, body: { ...document, language } };
       } catch (error) {
         return failure(error);
       }

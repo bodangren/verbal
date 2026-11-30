@@ -65,6 +65,84 @@ export function inTransaction<T>(db: DatabaseSync, fn: () => T): T {
   }
 }
 
+export type SpeechRecoveryOptions = {
+  /** Jobs that this process still runs. Their claims are never recovered. */
+  activeJobIds?: readonly string[];
+  /** Only rows updated at or before now minus this age are recovered. */
+  olderThanMs?: number;
+  now?: Date;
+};
+
+/**
+ * Fails interrupted speech claims.
+ *
+ * A sent claim becomes `unknown`; an unsent claim becomes `none`. Each failure
+ * increments `failure_revision`, so an earlier quote cannot reuse the attempt.
+ */
+export function recoverSpeechClaims(root: string, options: SpeechRecoveryOptions = {}): number {
+  const active = new Set(options.activeJobIds ?? []);
+  const olderThanMs = Math.max(0, options.olderThanMs ?? 0);
+  const nowDate = options.now ?? new Date();
+  const cutoff = new Date(nowDate.getTime() - olderThanMs).toISOString();
+  const nowIso = nowDate.toISOString();
+  const db = openSpeechDatabase(root);
+  try {
+    return inTransaction(db, () => {
+      const rows = db
+        .prepare(
+          "SELECT request_key, job_id FROM speech_requests WHERE status = 'running' AND updated_at <= ?",
+        )
+        .all(cutoff) as { request_key: string; job_id: string | null }[];
+      const update = db.prepare(
+        `UPDATE speech_requests SET status = 'failed',
+           charge_state = CASE WHEN sent_at IS NULL THEN 'none' ELSE 'unknown' END,
+           error_code = CASE WHEN sent_at IS NULL THEN 'not-sent' ELSE 'interrupted' END,
+           error_message = ?, updated_at = ?, failure_revision = failure_revision + 1
+         WHERE request_key = ? AND status = 'running'`,
+      );
+      let count = 0;
+      for (const row of rows) {
+        if (typeof row.job_id === "string" && active.has(row.job_id)) continue;
+        count += Number(
+          update.run(
+            "The speech request was interrupted. Check the provider before retrying.",
+            nowIso,
+            row.request_key,
+          ).changes,
+        );
+      }
+      return count;
+    });
+  } finally {
+    db.close();
+  }
+}
+
+const recoveredProjects = new Set<string>();
+
+/**
+ * Recovers a project once per server process.
+ *
+ * The mark is written only after recovery succeeds, so a failed recovery is
+ * retried on the next access. A live in-process job is excluded by id.
+ */
+export function recoverSpeechClaimsOnce(
+  root: string,
+  activeJobIds: readonly string[] = [],
+  now: Date = new Date(),
+): number {
+  const key = path.resolve(root);
+  if (recoveredProjects.has(key)) return 0;
+  const count = recoverSpeechClaims(root, { activeJobIds, olderThanMs: 0, now });
+  recoveredProjects.add(key);
+  return count;
+}
+
+/** Test seam: clear the per-process recovery marks. */
+export function resetSpeechRecoveryForTests(): void {
+  recoveredProjects.clear();
+}
+
 /** Resolves a stored speech asset path, refusing traversal outside `assets/speech`. */
 export function resolveSpeechAssetPath(root: string, relative: string): string | null {
   if (typeof relative !== "string" || relative.trim() === "") {

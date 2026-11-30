@@ -1,4 +1,3 @@
-import path from "node:path";
 import {
   AiError,
   DEFAULT_SPEECH_MODEL,
@@ -24,6 +23,12 @@ let providerOverride: SpeechProvider | null = null;
 /** Test seam: replace the provider selection. Production never calls this. */
 export function setSpeechProviderForTests(provider: SpeechProvider | null): void {
   providerOverride = provider;
+}
+
+/** The configured provider id, without reading a key or building a provider. */
+export function configuredSpeechProviderId(env: SpeechEnv = process.env): "minimax" | "fake" {
+  if (providerOverride !== null) return providerOverride.id;
+  return env["SPEECH_PROVIDER"] === "fake" ? "fake" : "minimax";
 }
 
 function unconfiguredProvider(): SpeechProvider {
@@ -73,29 +78,4 @@ export function createSpeechRuntime(root: string, env: SpeechEnv = process.env):
     (env["SPEECH_PROVIDER"] !== "fake" && (env["MINIMAX_API_KEY"] ?? "").trim() !== "");
   const store = createSpeechStore({ root, provider, model, env, configured });
   return { root, model, provider, store, configured };
-}
-
-const recoveredProjects = new Set<string>();
-
-/**
- * Recovers interrupted speech claims once per project in this server process.
- *
- * A later request never recovers again, so a genuinely active long send is
- * never turned into a failure. Claims owned by a live in-process job are
- * excluded. A past-process claim fails as `unknown` when sent and `none` when
- * unsent. No claim resumes.
- */
-export function recoverSpeechProjectOnce(
-  runtime: SpeechRuntime,
-  activeJobIds: readonly string[] = [],
-): number {
-  const key = path.resolve(runtime.root);
-  if (recoveredProjects.has(key)) return 0;
-  recoveredProjects.add(key);
-  return runtime.store.recoverStaleRunning({ activeJobIds, olderThanMs: 0 });
-}
-
-/** Test seam: clear the per-process recovery marks. */
-export function resetSpeechRecoveryForTests(): void {
-  recoveredProjects.clear();
 }

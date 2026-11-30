@@ -6,7 +6,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import handler from "../pages/api/media/file";
 import speechHandler from "../pages/api/media/speech/[assetId]";
 import {
@@ -274,6 +274,7 @@ describe("speech asset route", () => {
   let otherProject: TestProject;
 
   beforeAll(async () => {
+    vi.stubEnv("SPEECH_PROVIDER", "fake");
     project = makeTestProject();
     const db = project.open();
     const projectId = db.project().id;
@@ -325,6 +326,7 @@ describe("speech asset route", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    vi.unstubAllEnvs();
     project.cleanup();
     otherProject.cleanup();
   });
@@ -360,6 +362,27 @@ describe("speech asset route", () => {
   it("refuses an asset from another project", async () => {
     const response = await fetch(url(otherProject.root, assetId));
     expect(response.status).toBe(404);
+  });
+
+  it("requires the asset and request provider to match the runtime provider", async () => {
+    vi.stubEnv("SPEECH_PROVIDER", "");
+    expect((await fetch(url(project.root, assetId))).status).toBe(404);
+    vi.stubEnv("SPEECH_PROVIDER", "fake");
+
+    const raw = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      raw.prepare("UPDATE speech_requests SET provider = 'minimax' WHERE request_key = 'k1'").run();
+    } finally {
+      raw.close();
+    }
+    expect((await fetch(url(project.root, assetId))).status).toBe(404);
+
+    const restore = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      restore.prepare("UPDATE speech_requests SET provider = 'fake' WHERE request_key = 'k1'").run();
+    } finally {
+      restore.close();
+    }
   });
 
   it("refuses a missing or a corrupt file", async () => {

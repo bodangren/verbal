@@ -92,7 +92,7 @@ export function createScriptApi(overrides: Partial<ScriptApiDeps> = {}) {
         }
 
         const script = await readScriptFile(fs, path.join(safeRoot, SCRIPT_FILE));
-        if (db === null || scriptSnapshot(script).beats.length === 0) {
+        if (db === null) {
           return script;
         }
 

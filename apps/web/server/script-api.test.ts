@@ -142,6 +142,23 @@ describe("script api", () => {
     expect(await createScriptApi().read(root)).toBe("Legacy script.");
   });
 
+  it("stores an empty legacy snapshot on the first read of an initialized project", async () => {
+    const root = projectRoot();
+    await writeFile(path.join(root, "script.md"), "   \n");
+
+    expect(await createScriptApi().read(root)).toBe("   \n");
+
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.editorScript()).toMatchObject({
+        scriptText: "   \n",
+        snapshotJson: "[]",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   it("keeps existing speech settings when a save sends only text", async () => {
     const root = projectRoot();
     const api = createScriptApi();

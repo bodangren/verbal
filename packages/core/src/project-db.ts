@@ -387,6 +387,7 @@ CREATE TABLE speech_quote_parts (
   cached INTEGER NOT NULL CHECK (cached IN (0, 1)),
   asset_id TEXT,
   duration_seconds REAL,
+  failure_revision INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (quote_id, request_key)
 );
 
@@ -415,12 +416,14 @@ CREATE TABLE speech_requests (
   duration_seconds REAL,
   words_json TEXT,
   usage_characters INTEGER,
+  voice_fee_incurred INTEGER NOT NULL DEFAULT 0 CHECK (voice_fee_incurred IN (0, 1)),
   trace_id TEXT,
   cost_usd REAL,
   error_code TEXT,
   error_message TEXT,
   job_id TEXT,
   sent_at TEXT,
+  failure_revision INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

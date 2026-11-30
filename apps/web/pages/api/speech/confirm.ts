@@ -2,11 +2,9 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { failure } from "../../../server/api-errors";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
 import { getJobRegistry } from "../../../server/registry";
+import { recoverSpeechClaimsOnce } from "../../../server/speech-db";
 import { startSpeechConfirmation } from "../../../server/speech-job";
-import {
-  createSpeechRuntime,
-  recoverSpeechProjectOnce,
-} from "../../../server/speech-provider";
+import { createSpeechRuntime } from "../../../server/speech-provider";
 import { asRecord, requireAbsolutePath, requireString } from "../../../server/validation";
 
 export default async function handler(
@@ -30,7 +28,7 @@ export default async function handler(
       .list()
       .filter((job) => job.status === "queued" || job.status === "running")
       .map((job) => job.id);
-    recoverSpeechProjectOnce(runtime, activeJobIds);
+    recoverSpeechClaimsOnce(runtime.root, activeJobIds);
 
     const outcome = await startSpeechConfirmation({
       registry,

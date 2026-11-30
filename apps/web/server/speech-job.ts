@@ -35,11 +35,6 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function errorCodeOf(error: unknown): string {
-  if (error instanceof SpeechStoreError) return error.code;
-  return "provider-failed";
-}
-
 /** Builds the request from the persisted row, never from a browser body. */
 function requestFromClaim(claim: SpeechSendClaim): SpeechRequest {
   let settings: Partial<SpeechSettings>;
@@ -79,17 +74,22 @@ export async function runSpeechJob(deps: SpeechJobDeps, input: SpeechJobInput): 
     throw new Error(`job ${jobId} has no abort signal`);
   }
 
+  let keys: string[] = [];
+  const finalize = (): void => {
+    store.finalizeJobClaims({ requestKeys: keys, jobId });
+  };
+
   try {
-    await registry.start(jobId);
     const batch = store.claimConfirmedBatch(jobId);
-    const keys = batch.requestKeys;
+    keys = batch.requestKeys;
+    await registry.start(jobId);
 
     for (let index = 0; index < keys.length; index += 1) {
       const requestKey = keys[index];
       if (requestKey === undefined) break;
 
       if (signal.aborted) {
-        store.releaseUnsent({ requestKeys: keys.slice(index), jobId });
+        finalize();
         await stopCancelled(registry, jobId);
         return;
       }
@@ -104,7 +104,7 @@ export async function runSpeechJob(deps: SpeechJobDeps, input: SpeechJobInput): 
       try {
         claim = store.claimSend({ requestKey, jobId, providerId: provider.id });
       } catch (error) {
-        store.releaseUnsent({ requestKeys: keys.slice(index), jobId });
+        finalize();
         throw error;
       }
 
@@ -118,35 +118,12 @@ export async function runSpeechJob(deps: SpeechJobDeps, input: SpeechJobInput): 
           },
         });
       } catch (error) {
-        try {
-          store.failRequest({
-            requestKey,
-            jobId,
-            chargeState: "unknown",
-            errorCode: errorCodeOf(error),
-            errorMessage: messageOf(error),
-          });
-        } catch {
-          // The claim is already gone; recovery handles it.
-        }
-        store.releaseUnsent({ requestKeys: keys.slice(index + 1), jobId });
+        finalize();
         throw error;
       }
 
       if (signal.aborted) {
-        try {
-          store.failRequest({
-            requestKey,
-            jobId,
-            chargeState: "unknown",
-            errorCode: "interrupted",
-            errorMessage:
-              "The speech request was cancelled after it was sent. The provider may bill it.",
-          });
-        } catch {
-          // The claim is already gone; recovery handles it.
-        }
-        store.releaseUnsent({ requestKeys: keys.slice(index + 1), jobId });
+        finalize();
         await stopCancelled(registry, jobId);
         return;
       }
@@ -164,14 +141,14 @@ export async function runSpeechJob(deps: SpeechJobDeps, input: SpeechJobInput): 
             errorMessage: messageOf(error),
           });
         } catch {
-          // The claim is already gone; recovery handles it.
+          // The claim is already gone or was recorded as a stale audit row.
         }
-        store.releaseUnsent({ requestKeys: keys.slice(index + 1), jobId });
+        finalize();
         throw error;
       }
 
       if (outcome.stopBatch) {
-        store.releaseUnsent({ requestKeys: keys.slice(index + 1), jobId });
+        finalize();
         throw new SpeechStoreError(
           "unexpected-usage",
           outcome.reason === "usage-missing"
@@ -183,7 +160,7 @@ export async function runSpeechJob(deps: SpeechJobDeps, input: SpeechJobInput): 
     }
 
     if (signal.aborted) {
-      store.releaseUnsent({ requestKeys: [], jobId });
+      finalize();
       await stopCancelled(registry, jobId);
       return;
     }
@@ -195,6 +172,7 @@ export async function runSpeechJob(deps: SpeechJobDeps, input: SpeechJobInput): 
       charged: summary.charged,
     } satisfies SpeechJobResult);
   } catch (error) {
+    finalize();
     const status = registry.get(jobId)?.status;
     if (status === "queued" || status === "running") {
       await registry.fail(jobId, messageOf(error)).catch(() => undefined);
