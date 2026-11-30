@@ -106,13 +106,14 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - Tests: schema 1 parse to an unbound `WordAnchor`; schema 2 round trip; save writes schema 2; lock and disabled flags preserved; start beat after end beat refused; an absent token index stays absent; a present index must be a non-negative integer; a newer schema refused; content hash ignores `id` as today; a read-only GET keeps the canonical version after in-memory binding; an explicit save changes it.
     - Edge cases: a schema 1 document with a stale word id; a schema 2 scene with only one token; an empty beat; a token index beyond the beat.
 
-- [~] Task V2-2: Pure `alignScriptTokens` and token spans
+- [x] Task V2-2: Pure `alignScriptTokens` and token spans `48972ce`
+    Evidence: hy4 flash free; one alignment pass over the whole script reuses `alignTokens`, joins, number steps and the Thai repeat mark; steps carry `tokenIndex`, `takeWordIds`, times and `matched`; 15 English and 3 Thai tests (Red 15 failed); `alignTake` unchanged; 230 package tests, tsc, eslint pass. Risk for V2-3: pass transcript words with `id`; attempt ownership is the resolver's job.
     - Files: `packages/takes/src/align.ts`, `packages/takes/src/align.test.ts`, `packages/takes/src/align-thai.test.ts`, `packages/takes/src/index.ts`.
     - Callers: `apps/web/server/anchor-resolve.ts` (V2-3), `packages/takes/src/cards.ts` (V4-4).
     - Tests: one-to-one; 2–4 token join in each direction; number step; a name mismatch step; repeated token; Thai repeat mark; missing token; skipped beat; extra take word; token indexes count from zero; English unchanged fixtures.
     - Edge cases: a token that joins across a beat boundary is not joined; a number expression; overlapping take words; an empty beat.
 
-- [ ] Task V2-3: Anchor and cue resolver with visible unresolved reasons
+- [~] Task V2-3: Anchor and cue resolver with visible unresolved reasons
     - Files: `apps/web/server/anchor-resolve.ts`, `apps/web/server/anchor-resolve.test.ts`, `apps/web/server/prop-cues.ts`, `apps/web/server/prop-cues.test.ts`.
     - Callers: `apps/web/server/storyboard-api.ts`, `apps/web/server/talk-ranges.ts`, `apps/web/server/storyboard-export.ts`, `apps/web/server/look-api.ts`, `apps/web/server/comments-api.ts`.
     - Tests: every row of the D7 table; absent token defaults from context; stale revision; locked scene; skipped beat; cut start word with kept end word; both removed; swap changes the attempt and leaves one; unmatched end token gives `end-token-missing`; two playing attempts give `ambiguous-attempt`; reversed intra-beat indexes refuse at save; a punch-in-replaced word gives `replaced-words`; preview word anchor gives `recording-words`; a schema 1 word anchor binds in memory when both ids exist; it stays `unbound-words` otherwise; a different transcript version gives `stale-words`; the read-only version does not change; cue by word; cue by beat token; a cue without or with a different `cueScriptRevision` gives `stale-cue`; a generated word gives no take-token cue; unresolved cue dropped and reported.
