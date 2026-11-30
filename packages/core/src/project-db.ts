@@ -34,7 +34,7 @@ import type { TranscriptDocument } from "./transcript";
 export const PROJECT_DB_FILE = "project.db";
 
 /** The database schema version written by this build. */
-export const PROJECT_DB_VERSION = 4;
+export const PROJECT_DB_VERSION = 5;
 
 /** The message for a project.db this build cannot read (spec "Database schema"). */
 export const UNSUPPORTED_VERSION_MESSAGE =
@@ -56,6 +56,9 @@ export type ProjectRow = {
   activeSourceId: string | null;
 };
 
+/** Where a source came from: a recording or a synthetic preview. */
+export type SourceOrigin = "recording" | "preview";
+
 /** One immutable media source. */
 export type SourceRow = {
   id: string;
@@ -67,11 +70,49 @@ export type SourceRow = {
   durationSeconds: number;
   hasVideo: boolean;
   hasAudio: boolean;
+  origin: SourceOrigin;
+  /** Plain sha256 for a preview source; null for a recording. */
+  mediaHash: string | null;
   createdAt: string;
 };
 
 /** The fields a caller gives when it adds a source; the store makes the id and the time. */
-export type NewSource = Omit<SourceRow, "id" | "createdAt">;
+export type NewSource = Omit<SourceRow, "id" | "createdAt" | "origin" | "mediaHash"> & {
+  origin?: SourceOrigin;
+  mediaHash?: string | null;
+};
+
+/** The voice facts stored on the one project row. */
+export type ProjectVoice = {
+  voiceId: string | null;
+  voiceConsentAt: string | null;
+};
+
+/** The sentence a creator accepts before a voice is used. */
+export const VOICE_CONSENT_SENTENCE = "Use only your own voice. This app does not clone voices.";
+
+/** One saved editor script snapshot. */
+export type EditorScriptRow = {
+  projectId: string;
+  scriptText: string;
+  snapshotJson: string;
+  scriptRevision: string;
+  speechSettingsJson: string;
+  settingsHash: string;
+  updatedAt: string;
+};
+
+export type SaveEditorScriptInput = Omit<EditorScriptRow, "projectId" | "updatedAt">;
+
+/** The fields a caller gives when it registers a synthetic preview source. */
+export type NewPreviewSource = {
+  previewIdentity: string;
+  mediaHash: string;
+  path: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  durationSeconds: number;
+};
 
 /** One stored transcript version. The words never change after the insert. */
 export type TranscriptVersionRow = {
@@ -268,6 +309,172 @@ export type FreezeRow = {
 /** A database row, before mapping to the exported types. */
 type Row = Record<string, unknown>;
 
+const SPEECH_SCHEMA_SQL = `
+CREATE TABLE editor_scripts (
+  project_id TEXT PRIMARY KEY,
+  script_text TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  script_revision TEXT NOT NULL,
+  speech_settings_json TEXT NOT NULL,
+  settings_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_pricing (
+  model TEXT PRIMARY KEY,
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  currency TEXT NOT NULL CHECK (currency = 'USD'),
+  usd_per_character REAL NOT NULL CHECK (usd_per_character > 0),
+  first_use_fee_usd REAL NOT NULL CHECK (first_use_fee_usd >= 0),
+  approved_by TEXT NOT NULL,
+  approved_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_live_languages (
+  language TEXT PRIMARY KEY CHECK (language IN ('th', 'en')),
+  model TEXT NOT NULL,
+  probe_id TEXT NOT NULL,
+  approved_by TEXT NOT NULL,
+  approved_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_live_texts (
+  text_hash TEXT PRIMARY KEY,
+  language TEXT NOT NULL CHECK (language = 'th'),
+  approved_by TEXT NOT NULL,
+  approved_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_quotes (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK (purpose IN ('punch-in', 'preview')),
+  kind TEXT NOT NULL CHECK (kind IN ('single', 'batch')),
+  voice_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en')),
+  context_json TEXT NOT NULL,
+  context_hash TEXT NOT NULL,
+  script_revision TEXT,
+  settings_hash TEXT,
+  characters INTEGER NOT NULL CHECK (characters > 0),
+  part_count INTEGER NOT NULL CHECK (part_count >= 1),
+  beat_count INTEGER NOT NULL CHECK (beat_count >= 0),
+  ordered_keys_hash TEXT NOT NULL,
+  quote_hash TEXT NOT NULL,
+  pricing_revision INTEGER NOT NULL,
+  voice_consent_at TEXT NOT NULL,
+  price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+  confirmed_price_cents INTEGER CHECK (confirmed_price_cents >= 0),
+  currency TEXT NOT NULL CHECK (currency = 'USD'),
+  breakdown_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT,
+  confirmation_id TEXT UNIQUE,
+  job_id TEXT
+);
+
+CREATE TABLE speech_quote_parts (
+  quote_id TEXT NOT NULL REFERENCES speech_quotes(id),
+  request_key TEXT NOT NULL,
+  first_ordinal INTEGER NOT NULL CHECK (first_ordinal >= 0),
+  text TEXT NOT NULL,
+  settings_json TEXT NOT NULL,
+  characters INTEGER NOT NULL CHECK (characters > 0),
+  price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+  confirmed_price_cents INTEGER CHECK (confirmed_price_cents >= 0),
+  cached INTEGER NOT NULL CHECK (cached IN (0, 1)),
+  asset_id TEXT,
+  duration_seconds REAL,
+  PRIMARY KEY (quote_id, request_key)
+);
+
+CREATE TABLE speech_quote_beats (
+  quote_id TEXT NOT NULL REFERENCES speech_quotes(id),
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  beat_id TEXT NOT NULL,
+  request_key TEXT NOT NULL,
+  PRIMARY KEY (quote_id, ordinal)
+);
+
+CREATE TABLE speech_requests (
+  request_key TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK (provider IN ('minimax', 'fake')),
+  project_id TEXT NOT NULL,
+  voice_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en')),
+  text TEXT NOT NULL,
+  settings_json TEXT NOT NULL,
+  characters INTEGER NOT NULL CHECK (characters > 0),
+  pricing_revision INTEGER,
+  status TEXT NOT NULL CHECK (status IN ('reserved', 'running', 'ready', 'failed')),
+  charge_state TEXT NOT NULL CHECK (charge_state IN ('none', 'unknown', 'charged')),
+  asset_id TEXT,
+  duration_seconds REAL,
+  words_json TEXT,
+  usage_characters INTEGER,
+  trace_id TEXT,
+  cost_usd REAL,
+  error_code TEXT,
+  error_message TEXT,
+  job_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_assets (
+  asset_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK (provider IN ('minimax', 'fake')),
+  kind TEXT NOT NULL CHECK (kind IN ('provider', 'matched')),
+  path TEXT NOT NULL UNIQUE,
+  media_type TEXT NOT NULL,
+  duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
+  sample_rate INTEGER NOT NULL CHECK (sample_rate > 0),
+  channels INTEGER NOT NULL CHECK (channels IN (1, 2)),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE hear_records (
+  heard_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  sequence_id TEXT NOT NULL,
+  transcript_version INTEGER NOT NULL CHECK (transcript_version >= 1),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  targets_json TEXT NOT NULL,
+  card_json TEXT,
+  text_hash TEXT NOT NULL,
+  settings_hash TEXT NOT NULL,
+  asset_id TEXT NOT NULL,
+  provider_asset_id TEXT NOT NULL,
+  duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
+  words_json TEXT NOT NULL,
+  cover_source_seconds REAL NOT NULL CHECK (cover_source_seconds >= 0),
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+CREATE TABLE preview_sources (
+  project_id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL REFERENCES sources(id),
+  sequence_id TEXT NOT NULL REFERENCES sequences(id),
+  transcript_version INTEGER NOT NULL CHECK (transcript_version >= 1),
+  script_revision TEXT NOT NULL,
+  settings_hash TEXT NOT NULL,
+  ordered_keys_hash TEXT NOT NULL,
+  beat_keys_hash TEXT NOT NULL,
+  bytes_hash TEXT NOT NULL,
+  timing_hash TEXT NOT NULL,
+  preview_identity TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX speech_requests_status ON speech_requests(status);
+`;
+
 const SCHEMA_SQL = `
 CREATE TABLE sources (
   id TEXT PRIMARY KEY,
@@ -279,6 +486,8 @@ CREATE TABLE sources (
   duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
   has_video INTEGER NOT NULL CHECK (has_video IN (0, 1)),
   has_audio INTEGER NOT NULL CHECK (has_audio IN (0, 1)),
+  origin TEXT NOT NULL DEFAULT 'recording' CHECK (origin IN ('recording', 'preview')),
+  media_hash TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -288,7 +497,9 @@ CREATE TABLE project (
   created_at TEXT NOT NULL,
   active_source_id TEXT REFERENCES sources(id),
   single_row INTEGER NOT NULL DEFAULT 1 CHECK (single_row = 1) UNIQUE,
-  language TEXT CHECK (language IN ('th', 'en', 'auto'))
+  language TEXT CHECK (language IN ('th', 'en', 'auto')),
+  voice_id TEXT,
+  voice_consent_at TEXT
 );
 
 CREATE TABLE transcripts (
@@ -371,6 +582,8 @@ CREATE TABLE review_decisions (
   decided_at TEXT NOT NULL,
   PRIMARY KEY (take_id, script_revision, beat_id)
 );
+
+${SPEECH_SCHEMA_SQL}
 `;
 
 /** The version 2 to 3 migration. One transaction, version last (spec "Data"). */
@@ -420,6 +633,18 @@ CREATE TABLE review_decisions (
 /** The version 3 to 4 migration: the draft error code. One transaction (spec "Schema version 4"). */
 const MIGRATION_V3_TO_V4_SQL = `
 ALTER TABLE takes ADD COLUMN draft_error_code TEXT;
+`;
+
+/** The version 4 to 5 migration: voice, source origin, and the speech schema. */
+const MIGRATION_V4_TO_V5_SQL = `
+ALTER TABLE project ADD COLUMN voice_id TEXT;
+ALTER TABLE project ADD COLUMN voice_consent_at TEXT;
+
+ALTER TABLE sources ADD COLUMN origin TEXT NOT NULL DEFAULT 'recording'
+  CHECK (origin IN ('recording', 'preview'));
+ALTER TABLE sources ADD COLUMN media_hash TEXT;
+
+${SPEECH_SCHEMA_SQL}
 `;
 
 /** Reads one text column and fails loudly when the database is not what the schema says. */
@@ -522,6 +747,15 @@ function requireNumber(value: unknown, field: string): number {
   return value;
 }
 
+/** Reads one lowercase sha256 and refuses any other shape. */
+function requireHash(value: unknown, field: string): string {
+  const text = requireText(value, field);
+  if (!/^[0-9a-f]{64}$/.test(text)) {
+    throw new ProjectError("invalid-document", `${field} must be a lowercase sha256`);
+  }
+  return text;
+}
+
 /** Reads one caller integer and refuses a non-integer. */
 function requireInteger(value: unknown, field: string): number {
   const number = requireNumber(value, field);
@@ -531,15 +765,15 @@ function requireInteger(value: unknown, field: string): number {
   return number;
 }
 
-/** Checks the script snapshot: a non-empty array of unique beats. */
-function validateScriptSnapshot(raw: string): void {
+/** Checks the script snapshot: an array of unique beats, empty only when allowed. */
+function validateScriptSnapshot(raw: string, options: { allowEmpty?: boolean } = {}): void {
   let value: unknown;
   try {
     value = JSON.parse(raw);
   } catch {
     throw new ProjectError("invalid-document", "scriptJson is not valid JSON");
   }
-  if (!Array.isArray(value) || value.length === 0) {
+  if (!Array.isArray(value) || (value.length === 0 && options.allowEmpty !== true)) {
     throw new ProjectError("invalid-document", "scriptJson must be a non-empty array");
   }
   const beatIds = new Set<string>();
@@ -628,6 +862,10 @@ function mapSourceRow(row: Row): SourceRow {
   if (mode !== "copy" && mode !== "external") {
     throw new Error(`column mode holds an unknown value: ${mode}`);
   }
+  const origin = readText(row, "origin");
+  if (origin !== "recording" && origin !== "preview") {
+    throw new Error(`column origin holds an unknown value: ${origin}`);
+  }
   return {
     id: readText(row, "id"),
     contentHash: readText(row, "content_hash"),
@@ -638,7 +876,21 @@ function mapSourceRow(row: Row): SourceRow {
     durationSeconds: readNumber(row, "duration_seconds"),
     hasVideo: readBoolean(row, "has_video"),
     hasAudio: readBoolean(row, "has_audio"),
+    origin,
+    mediaHash: readNullableText(row, "media_hash"),
     createdAt: readText(row, "created_at"),
+  };
+}
+
+function mapEditorScriptRow(row: Row): EditorScriptRow {
+  return {
+    projectId: readText(row, "project_id"),
+    scriptText: readText(row, "script_text"),
+    snapshotJson: readText(row, "snapshot_json"),
+    scriptRevision: readText(row, "script_revision"),
+    speechSettingsJson: readText(row, "speech_settings_json"),
+    settingsHash: readText(row, "settings_hash"),
+    updatedAt: readText(row, "updated_at"),
   };
 }
 
@@ -713,6 +965,11 @@ function mapDecisionRow(row: Row): ReviewDecisionRow {
   };
 }
 
+/** The script revision of one canonical snapshot. */
+export function hashScriptSnapshot(snapshotJson: string): string {
+  return createHash("sha256").update(snapshotJson).digest("hex");
+}
+
 /** Parses a stored sequence state. The store wrote it, so it is trusted. */
 function parseState(raw: string): SequenceState {
   return JSON.parse(raw) as SequenceState;
@@ -757,6 +1014,19 @@ function migrateV3ToV4(db: DatabaseSync): void {
   try {
     db.exec(MIGRATION_V3_TO_V4_SQL);
     db.exec("PRAGMA user_version = 4");
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+/** Migrates a version 4 database in place, in one transaction. Rolls back on any error. */
+function migrateV4ToV5(db: DatabaseSync): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(MIGRATION_V4_TO_V5_SQL);
+    db.exec("PRAGMA user_version = 5");
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
@@ -898,8 +1168,12 @@ export class ProjectDb {
       if (version === 2) {
         migrateV2ToV3(db);
         migrateV3ToV4(db);
+        migrateV4ToV5(db);
       } else if (version === 3) {
         migrateV3ToV4(db);
+        migrateV4ToV5(db);
+      } else if (version === 4) {
+        migrateV4ToV5(db);
       } else if (version !== PROJECT_DB_VERSION) {
         throw new ProjectError("invalid-document", UNSUPPORTED_VERSION_MESSAGE);
       }
@@ -965,6 +1239,115 @@ export class ProjectDb {
     return language;
   }
 
+  /** Reads the stored voice and the own-voice consent time. */
+  voice(): ProjectVoice {
+    const row = this.statement("SELECT voice_id, voice_consent_at FROM project").get();
+    if (!row) {
+      throw new ProjectError("not-found", "the project row is missing");
+    }
+    return {
+      voiceId: readNullableText(row, "voice_id"),
+      voiceConsentAt: readNullableText(row, "voice_consent_at"),
+    };
+  }
+
+  /**
+   * Stores the project voice. A changed voice clears the consent time; the same
+   * voice keeps it. Passing null removes the voice and its consent.
+   */
+  setVoiceId(voiceId: string | null): ProjectVoice {
+    const normalized = voiceId === null ? null : requireText(voiceId, "voiceId");
+    const current = this.voice();
+    if (current.voiceId === normalized) {
+      return current;
+    }
+    this.statement("UPDATE project SET voice_id = ?, voice_consent_at = NULL").run(normalized);
+    return this.voice();
+  }
+
+  /** Records the own-voice consent time for the stored voice. */
+  recordVoiceConsent(sentence: string, now: () => Date = () => new Date()): ProjectVoice {
+    if (sentence !== VOICE_CONSENT_SENTENCE) {
+      throw new ProjectError(
+        "invalid-document",
+        "accept the own-voice sentence before saving the voice",
+      );
+    }
+    const current = this.voice();
+    if (current.voiceId === null) {
+      throw new ProjectError("invalid-document", "set the project voice before consent");
+    }
+    const consentedAt = now().toISOString();
+    this.statement("UPDATE project SET voice_consent_at = ?").run(consentedAt);
+    return { voiceId: current.voiceId, voiceConsentAt: consentedAt };
+  }
+
+  /** Reads the saved editor script row, or null when it was never saved. */
+  editorScript(): EditorScriptRow | null {
+    const row = this.statement("SELECT * FROM editor_scripts WHERE project_id = ?").get(
+      this.project().id,
+    );
+    return row ? mapEditorScriptRow(row) : null;
+  }
+
+  /** Saves or replaces the editor script snapshot in one row. */
+  saveEditorScript(
+    input: SaveEditorScriptInput,
+    now: () => Date = () => new Date(),
+  ): EditorScriptRow {
+    const projectId = this.project().id;
+    if (typeof input.scriptText !== "string") {
+      throw new ProjectError("invalid-document", "scriptText must be a string");
+    }
+    const scriptText = input.scriptText;
+    const snapshotJson = requireText(input.snapshotJson, "snapshotJson");
+    validateScriptSnapshot(snapshotJson, { allowEmpty: true });
+    const scriptRevision = requireHash(input.scriptRevision, "scriptRevision");
+    if (hashScriptSnapshot(snapshotJson) !== scriptRevision) {
+      throw new ProjectError("invalid-document", "scriptRevision does not match snapshotJson");
+    }
+    const speechSettingsJson = requireText(input.speechSettingsJson, "speechSettingsJson");
+    try {
+      JSON.parse(speechSettingsJson);
+    } catch {
+      throw new ProjectError("invalid-document", "speechSettingsJson is not valid JSON");
+    }
+    const settingsHash = requireHash(input.settingsHash, "settingsHash");
+    const updatedAt = now().toISOString();
+
+    this.statement(
+      `INSERT INTO editor_scripts
+         (project_id, script_text, snapshot_json, script_revision, speech_settings_json,
+          settings_hash, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (project_id) DO UPDATE SET
+         script_text = excluded.script_text,
+         snapshot_json = excluded.snapshot_json,
+         script_revision = excluded.script_revision,
+         speech_settings_json = excluded.speech_settings_json,
+         settings_hash = excluded.settings_hash,
+         updated_at = excluded.updated_at`,
+    ).run(
+      projectId,
+      scriptText,
+      snapshotJson,
+      scriptRevision,
+      speechSettingsJson,
+      settingsHash,
+      updatedAt,
+    );
+
+    return {
+      projectId,
+      scriptText,
+      snapshotJson,
+      scriptRevision,
+      speechSettingsJson,
+      settingsHash,
+      updatedAt,
+    };
+  }
+
   /**
    * Adds a source and its sequence, or reuses the source with the same content hash.
    * Either way the new source becomes active. One transaction.
@@ -977,6 +1360,14 @@ export class ProjectDb {
     const contentHash = input.contentHash.trim();
     if (contentHash === "") {
       throw new ProjectError("invalid-document", "contentHash must not be empty");
+    }
+    const origin = input.origin ?? "recording";
+    if (origin !== "recording" && origin !== "preview") {
+      throw new ProjectError("invalid-document", "origin must be recording or preview");
+    }
+    const mediaHash = input.mediaHash ?? null;
+    if (mediaHash !== null && mediaHash.trim() === "") {
+      throw new ProjectError("invalid-document", "mediaHash must not be empty");
     }
 
     this.db.exec("BEGIN IMMEDIATE");
@@ -1002,29 +1393,21 @@ export class ProjectDb {
       const sequenceId = `seq_${suffix}`;
       const createdAt = now().toISOString();
 
-      this.statement(
-        `INSERT INTO sources
-           (id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds,
-            has_video, has_audio, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
+      this.insertSourceRow({
         id,
         contentHash,
-        input.path,
-        input.mode,
-        input.sizeBytes,
-        input.mtimeMs,
-        input.durationSeconds,
-        input.hasVideo ? 1 : 0,
-        input.hasAudio ? 1 : 0,
+        path: input.path,
+        mode: input.mode,
+        sizeBytes: input.sizeBytes,
+        mtimeMs: input.mtimeMs,
+        durationSeconds: input.durationSeconds,
+        hasVideo: input.hasVideo,
+        hasAudio: input.hasAudio,
+        origin,
+        mediaHash,
         createdAt,
-      );
-
-      const state = createSequence(sequenceId, id, input.durationSeconds);
-      this.statement(
-        `INSERT INTO sequences (id, source_id, revision, state_json, updated_at)
-         VALUES (?, ?, 0, ?, ?)`,
-      ).run(sequenceId, id, JSON.stringify(state), createdAt);
+      });
+      this.insertSequenceRow(sequenceId, id, input.durationSeconds, createdAt);
       if (options.activate !== false) {
         this.setActiveSource(id);
       }
@@ -1041,6 +1424,97 @@ export class ProjectDb {
           durationSeconds: input.durationSeconds,
           hasVideo: input.hasVideo,
           hasAudio: input.hasAudio,
+          origin,
+          mediaHash,
+          createdAt,
+        },
+        sequenceId,
+        reused: false,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Registers one synthetic preview source. It never becomes the active source.
+   * The content hash uses the preview identity; the media hash names the bytes.
+   */
+  addPreviewSource(
+    input: NewPreviewSource,
+    now: () => Date = () => new Date(),
+  ): { source: SourceRow; sequenceId: string; reused: boolean } {
+    const previewIdentity = requireHash(input.previewIdentity, "previewIdentity");
+    const mediaHash = requireHash(input.mediaHash, "mediaHash");
+    const sourcePath = requireText(input.path, "path");
+    const sizeBytes = requireNumber(input.sizeBytes, "sizeBytes");
+    const mtimeMs = requireNumber(input.mtimeMs, "mtimeMs");
+    const durationSeconds = requireNumber(input.durationSeconds, "durationSeconds");
+    if (sizeBytes < 0 || mtimeMs < 0) {
+      throw new ProjectError(
+        "invalid-document",
+        "preview source size and time must not be negative",
+      );
+    }
+    if (durationSeconds <= 0) {
+      throw new ProjectError("invalid-document", "preview source needs a positive duration");
+    }
+
+    const contentHash = `preview:${previewIdentity}`;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.statement("SELECT * FROM sources WHERE content_hash = ?").get(
+        contentHash,
+      );
+      if (existing) {
+        const source = mapSourceRow(existing);
+        if (source.origin !== "preview") {
+          throw new ProjectError("invalid-document", "the content hash belongs to a recording");
+        }
+        const sequence = this.sequenceForSource(source.id);
+        if (!sequence) {
+          throw new Error(`source ${source.id} has no sequence`);
+        }
+        this.db.exec("COMMIT");
+        return { source, sequenceId: sequence.id, reused: true };
+      }
+
+      const suffix = previewIdentity.slice(0, 12);
+      const id = `src_${suffix}`;
+      const sequenceId = `seq_${suffix}`;
+      const createdAt = now().toISOString();
+
+      this.insertSourceRow({
+        id,
+        contentHash,
+        path: sourcePath,
+        mode: "copy",
+        sizeBytes,
+        mtimeMs,
+        durationSeconds,
+        hasVideo: false,
+        hasAudio: true,
+        origin: "preview",
+        mediaHash,
+        createdAt,
+      });
+      this.insertSequenceRow(sequenceId, id, durationSeconds, createdAt);
+      this.db.exec("COMMIT");
+
+      return {
+        source: {
+          id,
+          contentHash,
+          path: sourcePath,
+          mode: "copy",
+          sizeBytes,
+          mtimeMs,
+          durationSeconds,
+          hasVideo: false,
+          hasAudio: true,
+          origin: "preview",
+          mediaHash,
           createdAt,
         },
         sequenceId,
@@ -1222,7 +1696,7 @@ export class ProjectDb {
       id,
       uploadPath,
       scriptJson: input.scriptJson,
-      scriptRevision: createHash("sha256").update(input.scriptJson).digest("hex"),
+      scriptRevision: hashScriptSnapshot(input.scriptJson),
       language: input.language,
       recordedSeconds,
       createdAt: now().toISOString(),
@@ -1953,11 +2427,19 @@ export class ProjectDb {
       }
       if (input.steps.length > 2) {
         this.db.exec("COMMIT");
-        return { status: 422, code: "draft-refused", message: "A draft can contain at most two steps." };
+        return {
+          status: 422,
+          code: "draft-refused",
+          message: "A draft can contain at most two steps.",
+        };
       }
       if (take.draftStep !== "transcribed" && take.draftStep !== "drafted") {
         this.db.exec("COMMIT");
-        return { status: 422, code: "draft-refused", message: "The take is not ready for drafting." };
+        return {
+          status: 422,
+          code: "draft-refused",
+          message: "The take is not ready for drafting.",
+        };
       }
       if (
         take.draftTranscriptVersion === null ||
@@ -1992,7 +2474,11 @@ export class ProjectDb {
       }
       if (sequence.source_id !== take.sourceId) {
         this.db.exec("COMMIT");
-        return { status: 422, code: "draft-refused", message: "The sequence does not belong to this take." };
+        return {
+          status: 422,
+          code: "draft-refused",
+          message: "The sequence does not belong to this take.",
+        };
       }
       if (take.draftStep === "drafted") {
         this.db.exec("COMMIT");
@@ -2005,7 +2491,11 @@ export class ProjectDb {
       }
       if (sequence.revision !== 0) {
         this.db.exec("COMMIT");
-        return { status: 422, code: "draft-refused", message: "The source has edits, so the draft was not applied." };
+        return {
+          status: 422,
+          code: "draft-refused",
+          message: "The source has edits, so the draft was not applied.",
+        };
       }
       if (sequence.revision !== input.expectedRevision) {
         this.db.exec("COMMIT");
@@ -2039,7 +2529,9 @@ export class ProjectDb {
               message: "The operation id belongs to another sequence.",
             };
           }
-          const saved = this.statement("SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?").get(sequence.id, readNumber(known, "revision"));
+          const saved = this.statement(
+            "SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?",
+          ).get(sequence.id, readNumber(known, "revision"));
           if (saved) state = parseState(readText(saved, "state_json"));
           revision = Math.max(revision, readNumber(known, "revision"));
           continue;
@@ -2079,7 +2571,9 @@ export class ProjectDb {
     opId: string,
     label: string | null,
     now: () => Date,
-  ): { ok: true; state: SequenceState; revision: number } | { ok: false; code: RefusalCode; message: string } {
+  ):
+    | { ok: true; state: SequenceState; revision: number }
+    | { ok: false; code: RefusalCode; message: string } {
     const applied = apply(parseState(sequence.state_json), op, opId);
     if (!applied.ok) return applied;
     const revision = sequence.revision + 1;
@@ -2215,8 +2709,68 @@ export class ProjectDb {
     };
   }
 
-  /** Points the project at one source. */
+  /** Inserts one source row. The caller owns the transaction. */
+  private insertSourceRow(input: {
+    id: string;
+    contentHash: string;
+    path: string;
+    mode: "copy" | "external";
+    sizeBytes: number;
+    mtimeMs: number;
+    durationSeconds: number;
+    hasVideo: boolean;
+    hasAudio: boolean;
+    origin: SourceOrigin;
+    mediaHash: string | null;
+    createdAt: string;
+  }): void {
+    this.statement(
+      `INSERT INTO sources
+         (id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds,
+          has_video, has_audio, origin, media_hash, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.id,
+      input.contentHash,
+      input.path,
+      input.mode,
+      input.sizeBytes,
+      input.mtimeMs,
+      input.durationSeconds,
+      input.hasVideo ? 1 : 0,
+      input.hasAudio ? 1 : 0,
+      input.origin,
+      input.mediaHash,
+      input.createdAt,
+    );
+  }
+
+  /** Inserts one one-clip sequence for a source. The caller owns the transaction. */
+  private insertSequenceRow(
+    sequenceId: string,
+    sourceId: string,
+    durationSeconds: number,
+    createdAt: string,
+  ): void {
+    const state = createSequence(sequenceId, sourceId, durationSeconds);
+    this.statement(
+      `INSERT INTO sequences (id, source_id, revision, state_json, updated_at)
+       VALUES (?, ?, 0, ?, ?)`,
+    ).run(sequenceId, sourceId, JSON.stringify(state), createdAt);
+  }
+
+  /** Points the project at one recording source. A preview is refused. */
   private setActiveSource(sourceId: string): void {
+    const source = this.source(sourceId);
+    if (!source) {
+      throw new ProjectError("not-found", `no source ${sourceId}`);
+    }
+    if (source.origin === "preview") {
+      throw new ProjectError(
+        "preview-not-a-recording",
+        "A preview source cannot become the active recording.",
+      );
+    }
     this.statement("UPDATE project SET active_source_id = ?").run(sourceId);
   }
 

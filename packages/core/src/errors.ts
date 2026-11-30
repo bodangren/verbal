@@ -7,7 +7,9 @@ export type ProjectErrorCode =
   | "not-found"
   | "already-exists"
   | "old-project"
-  | "conflict";
+  | "conflict"
+  | "empty-script"
+  | "preview-not-a-recording";
 
 /** Error raised when a project document or path fails validation. */
 export class ProjectError extends Error {

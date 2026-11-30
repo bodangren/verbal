@@ -17,7 +17,7 @@ import {
   type TakeRow,
   type TakeUpload,
 } from "@verbal/core/project-db";
-import { splitBeats, validateMarkers } from "@verbal/takes";
+import { scriptSnapshot, validateMarkers } from "@verbal/takes";
 import { failure } from "./api-errors";
 import { takeLanguage } from "./asr-resolve";
 import { PayloadTooLargeError } from "./http";
@@ -311,7 +311,8 @@ export function createTakeApi(overrides: TakeApiDeps) {
 
         // The take data is checked before the bytes reach the disk.
         const recordedSeconds = readRecordedSeconds(input.recordedSeconds);
-        const scriptBeats = splitBeats(readScript(input.script));
+        const snapshot = scriptSnapshot(readScript(input.script));
+        const scriptBeats = snapshot.beats;
         if (scriptBeats.length === 0) {
           throw new ProjectError("invalid-document", "script must have at least one beat");
         }
@@ -321,9 +322,6 @@ export function createTakeApi(overrides: TakeApiDeps) {
             `a script holds at most ${MAX_SCRIPT_BEATS.toLocaleString("en-US")} beats`,
           );
         }
-        const snapshot = JSON.stringify(
-          scriptBeats.map((beat) => ({ beatId: beat.id, text: beat.text })),
-        );
         const language = takeLanguage(readLanguage(input.language), env.VERBAL_ASR_LANGUAGE);
         const parsedMarkers = readMarkers(input.markers);
         const markerCheck = parsedMarkers.ok
@@ -354,7 +352,7 @@ export function createTakeApi(overrides: TakeApiDeps) {
               const take = {
                 id: takeId,
                 uploadPath: uploadRelativePath,
-                scriptJson: snapshot,
+                scriptJson: snapshot.snapshotJson,
                 language,
                 recordedSeconds,
               };

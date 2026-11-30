@@ -13,7 +13,9 @@ import {
   PROJECT_DB_FILE,
   PROJECT_DB_VERSION,
   ProjectDb,
+  VOICE_CONSENT_SENTENCE,
   checkLinkedSource,
+  hashScriptSnapshot,
   initialState,
   type NewSource,
   type NewTake,
@@ -21,6 +23,7 @@ import {
   type SequenceView,
   type SourceRow,
 } from "./project-db";
+import { scriptSnapshot } from "@verbal/takes";
 import { validateTranscript } from "./transcript";
 
 const SCRATCH = process.env.TMPDIR ?? tmpdir();
@@ -1041,7 +1044,14 @@ describe("ProjectDb freezes", () => {
 
 describe("checkLinkedSource", () => {
   function storedSource(overrides: Partial<SourceRow> = {}): SourceRow {
-    return { id: "src_test", createdAt: NOW().toISOString(), ...sourceOf(), ...overrides };
+    return {
+      id: "src_test",
+      createdAt: NOW().toISOString(),
+      origin: "recording",
+      mediaHash: null,
+      ...sourceOf(),
+      ...overrides,
+    };
   }
 
   /** A real file outside the project, plus the source row that links it. */
@@ -1108,13 +1118,394 @@ describe("checkLinkedSource", () => {
   });
 });
 
+describe("ProjectDb source origin", () => {
+  it("defaults a new source to recording with no media hash", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const added = db.addSource(sourceOf(), NOW);
+
+      expect(added.source.origin).toBe("recording");
+      expect(added.source.mediaHash).toBeNull();
+      expect(db.source(added.source.id)).toMatchObject({
+        origin: "recording",
+        mediaHash: null,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses to activate a preview source and keeps the recording active", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const recording = db.addSource(sourceOf(), NOW);
+
+      expect(
+        errorCode(() =>
+          db.addSource(
+            sourceOf({
+              contentHash: `preview:${HASH_B}`,
+              origin: "preview",
+              mediaHash: HASH_A,
+            }),
+            NOW,
+            { activate: true },
+          ),
+        ),
+      ).toBe("preview-not-a-recording");
+      expect(db.project().activeSourceId).toBe(recording.source.id);
+      expect(db.sourceByHash(`preview:${HASH_B}`)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("stores a preview source next to the same bytes as a recording", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const recording = db.addSource(sourceOf({ contentHash: HASH_A }), NOW);
+      const preview = db.addPreviewSource(
+        {
+          previewIdentity: HASH_B,
+          mediaHash: HASH_A,
+          path: "cache/preview.wav",
+          sizeBytes: 512,
+          mtimeMs: 1_700_000_100_000,
+          durationSeconds: 4,
+        },
+        NOW,
+      );
+
+      expect(preview.reused).toBe(false);
+      expect(preview.source).toMatchObject({
+        contentHash: `preview:${HASH_B}`,
+        origin: "preview",
+        mediaHash: HASH_A,
+        mode: "copy",
+        hasVideo: false,
+        hasAudio: true,
+      });
+      expect(preview.sequenceId).not.toBe(recording.sequenceId);
+      expect(db.project().activeSourceId).toBe(recording.source.id);
+      expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM sources"))).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses to activate a take whose source is a preview", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const recording = db.addSource(sourceOf(), NOW);
+      const preview = db.addPreviewSource(
+        {
+          previewIdentity: HASH_B,
+          mediaHash: HASH_A,
+          path: "cache/preview.wav",
+          sizeBytes: 512,
+          mtimeMs: 1_700_000_100_000,
+          durationSeconds: 4,
+        },
+        NOW,
+      );
+      db.addTake(takeInput(), NOW);
+      db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
+      db.completeStep("take-1", { step: "registered", sourceId: preview.source.id });
+
+      expect(errorCode(() => db.activateTakeSource("take-1"))).toBe("preview-not-a-recording");
+      expect(db.project().activeSourceId).toBe(recording.source.id);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb editor script", () => {
+  it("saves and replaces the editor script row", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", id: "p-1", now: NOW });
+    try {
+      const first = scriptSnapshot("Hello.\nWorld.");
+      const firstRevision = hashScriptSnapshot(first.snapshotJson);
+      const firstSettings = JSON.stringify({ speed: 1.1 });
+      const firstSettingsHash = createHash("sha256").update(firstSettings).digest("hex");
+
+      const saved = db.saveEditorScript(
+        {
+          scriptText: "Hello.\nWorld.",
+          snapshotJson: first.snapshotJson,
+          scriptRevision: firstRevision,
+          speechSettingsJson: firstSettings,
+          settingsHash: firstSettingsHash,
+        },
+        NOW,
+      );
+
+      expect(saved).toEqual({
+        projectId: "p-1",
+        scriptText: "Hello.\nWorld.",
+        snapshotJson: first.snapshotJson,
+        scriptRevision: firstRevision,
+        speechSettingsJson: firstSettings,
+        settingsHash: firstSettingsHash,
+        updatedAt: NOW().toISOString(),
+      });
+      expect(db.editorScript()).toEqual(saved);
+
+      const second = scriptSnapshot("Only one.");
+      const replaced = db.saveEditorScript(
+        {
+          scriptText: "Only one.",
+          snapshotJson: second.snapshotJson,
+          scriptRevision: hashScriptSnapshot(second.snapshotJson),
+          speechSettingsJson: "{}",
+          settingsHash: createHash("sha256").update("{}").digest("hex"),
+        },
+        () => new Date("2026-11-29T10:00:00.000Z"),
+      );
+
+      expect(replaced.scriptText).toBe("Only one.");
+      expect(replaced.updatedAt).toBe("2026-11-29T10:00:00.000Z");
+      expect(db.editorScript()).toEqual(replaced);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("returns null before the first editor save and refuses an invalid snapshot", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      expect(db.editorScript()).toBeNull();
+      expect(
+        errorCode(() =>
+          db.saveEditorScript({
+            scriptText: "Hi.",
+            snapshotJson: "{}",
+            scriptRevision: "a".repeat(64),
+            speechSettingsJson: "{}",
+            settingsHash: "b".repeat(64),
+          }),
+        ),
+      ).toBe("invalid-document");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb voice consent", () => {
+  it("starts empty and records consent for the stored voice", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      expect(db.voice()).toEqual({ voiceId: null, voiceConsentAt: null });
+
+      expect(db.setVoiceId("  moss_audio_1  ")).toEqual({
+        voiceId: "moss_audio_1",
+        voiceConsentAt: null,
+      });
+      expect(db.recordVoiceConsent(VOICE_CONSENT_SENTENCE, NOW)).toEqual({
+        voiceId: "moss_audio_1",
+        voiceConsentAt: NOW().toISOString(),
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses consent without a voice and a different sentence", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      expect(errorCode(() => db.recordVoiceConsent(VOICE_CONSENT_SENTENCE, NOW))).toBe(
+        "invalid-document",
+      );
+
+      db.setVoiceId("moss_audio_1");
+      expect(errorCode(() => db.recordVoiceConsent("I accept.", NOW))).toBe("invalid-document");
+      expect(db.voice().voiceConsentAt).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps consent for the same voice and clears it on a change", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      db.setVoiceId("moss_audio_1");
+      db.recordVoiceConsent(VOICE_CONSENT_SENTENCE, NOW);
+      const consented = db.voice();
+      expect(consented.voiceConsentAt).toBe(NOW().toISOString());
+
+      expect(db.setVoiceId("moss_audio_1")).toEqual(consented);
+      expect(db.setVoiceId("moss_audio_2")).toEqual({
+        voiceId: "moss_audio_2",
+        voiceConsentAt: null,
+      });
+
+      db.recordVoiceConsent(VOICE_CONSENT_SENTENCE, NOW);
+      expect(db.setVoiceId(null)).toEqual({ voiceId: null, voiceConsentAt: null });
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb speech schema", () => {
+  it("creates every speech table and keeps the documented constraints", () => {
+    const root = tempRoot();
+    ProjectDb.create(root, { name: "Demo", now: NOW }).close();
+    const db = raw(root);
+    try {
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((row) => String(row["name"]));
+      expect(tables).toEqual(
+        expect.arrayContaining([
+          "editor_scripts",
+          "speech_pricing",
+          "speech_live_languages",
+          "speech_live_texts",
+          "speech_quotes",
+          "speech_quote_parts",
+          "speech_quote_beats",
+          "speech_requests",
+          "speech_assets",
+          "hear_records",
+          "preview_sources",
+        ]),
+      );
+
+      db.prepare(
+        "INSERT INTO speech_pricing (model, revision, currency, usd_per_character, first_use_fee_usd, approved_by, approved_at) VALUES (?, 1, 'USD', 0.0001, 0.01, 'owner', ?)",
+      ).run("speech-2.8-hd", NOW().toISOString());
+      expect(() =>
+        db
+          .prepare(
+            "INSERT INTO speech_pricing (model, revision, currency, usd_per_character, first_use_fee_usd, approved_by, approved_at) VALUES (?, 0, 'USD', 0.0001, 0.01, 'owner', ?)",
+          )
+          .run("bad-model", NOW().toISOString()),
+      ).toThrow();
+
+      db.prepare(
+        "INSERT INTO speech_live_languages (language, model, probe_id, approved_by, approved_at) VALUES ('en', 'speech-2.8-hd', 'probe-1', 'owner', ?)",
+      ).run(NOW().toISOString());
+      expect(() =>
+        db
+          .prepare(
+            "INSERT INTO speech_live_languages (language, model, probe_id, approved_by, approved_at) VALUES ('fr', 'speech-2.8-hd', 'probe-2', 'owner', ?)",
+          )
+          .run(NOW().toISOString()),
+      ).toThrow();
+
+      db.prepare(
+        "INSERT INTO speech_live_texts (text_hash, language, approved_by, approved_at) VALUES (?, 'th', 'owner', ?)",
+      ).run("c".repeat(64), NOW().toISOString());
+      expect(() =>
+        db
+          .prepare(
+            "INSERT INTO speech_live_texts (text_hash, language, approved_by, approved_at) VALUES (?, 'en', 'owner', ?)",
+          )
+          .run("d".repeat(64), NOW().toISOString()),
+      ).toThrow();
+
+      db.prepare(
+        `INSERT INTO speech_quotes
+           (id, project_id, purpose, kind, voice_id, model, language, context_json,
+            context_hash, characters, part_count, beat_count, ordered_keys_hash,
+            quote_hash, pricing_revision, voice_consent_at, price_cents,
+            confirmed_price_cents, currency, breakdown_json, created_at, expires_at)
+         VALUES ('q1', 'p1', 'preview', 'batch', 'v1', 'speech-2.8-hd', 'en', '{}',
+                 ?, 10, 1, 1, ?, ?, 1, ?, 5, 3, 'USD', '{}', ?, ?)`,
+      ).run(
+        "e".repeat(64),
+        "f".repeat(64),
+        "a".repeat(64),
+        NOW().toISOString(),
+        NOW().toISOString(),
+        NOW().toISOString(),
+      );
+      db.prepare(
+        "INSERT INTO speech_quote_parts (quote_id, request_key, first_ordinal, text, settings_json, characters, price_cents, confirmed_price_cents, cached) VALUES ('q1', 'k1', 0, 'Hello.', '{}', 6, 5, 3, 0)",
+      ).run();
+      db.prepare(
+        "INSERT INTO speech_quote_beats (quote_id, ordinal, beat_id, request_key) VALUES ('q1', 0, 'b0', 'k1')",
+      ).run();
+
+      expect(
+        db.prepare("SELECT confirmed_price_cents FROM speech_quotes WHERE id = 'q1'").get(),
+      ).toEqual({
+        confirmed_price_cents: 3,
+      });
+      expect(
+        db.prepare("SELECT request_key FROM speech_quote_beats WHERE quote_id = 'q1'").get(),
+      ).toEqual({
+        request_key: "k1",
+      });
+
+      db.prepare(
+        `INSERT INTO speech_requests
+           (request_key, provider, project_id, voice_id, model, language, text,
+            settings_json, characters, status, charge_state, created_at, updated_at)
+         VALUES ('k1', 'minimax', 'p1', 'v1', 'speech-2.8-hd', 'en', 'Hello.', '{}', 6, 'reserved', 'none', ?, ?)`,
+      ).run(NOW().toISOString(), NOW().toISOString());
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO speech_requests
+               (request_key, provider, project_id, voice_id, model, language, text,
+                settings_json, characters, status, charge_state, created_at, updated_at)
+             VALUES ('k2', 'minimax', 'p1', 'v1', 'speech-2.8-hd', 'en', 'Hello.', '{}', 6, 'new', 'none', ?, ?)`,
+          )
+          .run(NOW().toISOString(), NOW().toISOString()),
+      ).toThrow();
+
+      db.prepare(
+        `INSERT INTO speech_assets
+           (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate, channels, created_at)
+         VALUES ('asset-1', 'fake', 'provider', 'assets/speech/asset-1.wav', 'audio/wav', 1.2, 44100, 1, ?)`,
+      ).run(NOW().toISOString());
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO speech_assets
+               (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate, channels, created_at)
+             VALUES ('asset-2', 'other', 'provider', 'assets/speech/asset-2.wav', 'audio/wav', 1.2, 44100, 1, ?)`,
+          )
+          .run(NOW().toISOString()),
+      ).toThrow();
+
+      db.prepare(
+        `INSERT INTO hear_records
+           (heard_id, project_id, source_id, sequence_id, transcript_version, revision,
+            targets_json, text_hash, settings_hash, asset_id, provider_asset_id,
+            duration_seconds, words_json, cover_source_seconds, created_at, expires_at)
+         VALUES ('h1', 'p1', 's1', 'q1', 1, 0, '[]', ?, ?, 'asset-1', 'asset-1',
+                 1.2, '[]', 0, ?, ?)`,
+      ).run("a".repeat(64), "b".repeat(64), NOW().toISOString(), NOW().toISOString());
+      expect(db.prepare("SELECT asset_id FROM hear_records WHERE heard_id = 'h1'").get()).toEqual({
+        asset_id: "asset-1",
+      });
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("ProjectDb language", () => {
   it("stores 'auto' in a new project", () => {
     const root = tempRoot();
     const db = ProjectDb.create(root, { name: "Demo", now: NOW });
     try {
       expect(db.projectLanguage()).toBe("auto");
-      expect(userVersion(root)).toBe(4);
+      expect(userVersion(root)).toBe(PROJECT_DB_VERSION);
     } finally {
       db.close();
     }
@@ -1286,9 +1677,10 @@ describe("ProjectDb takes", () => {
         draftStep: "normalized",
         draftError: null,
       });
-      expect(
-        db.completeStep("take-1", { step: "registered", sourceId: source.id }),
-      ).toMatchObject({ sourceId: source.id, draftStep: "registered" });
+      expect(db.completeStep("take-1", { step: "registered", sourceId: source.id })).toMatchObject({
+        sourceId: source.id,
+        draftStep: "registered",
+      });
       expect(
         db.completeStep("take-1", { step: "transcribed", transcriptVersion: transcript.version }),
       ).toMatchObject({ draftStep: "transcribed", draftTranscriptVersion: 1 });
@@ -1369,9 +1761,7 @@ describe("ProjectDb takes", () => {
 
       db.addTake(takeInput(), NOW);
       expect(
-        errorCode(() =>
-          db.completeStep("take-1", { step: "normalized", normalizedPath: "  " }),
-        ),
+        errorCode(() => db.completeStep("take-1", { step: "normalized", normalizedPath: "  " })),
       ).toBe("invalid-document");
       db.completeStep("take-1", { step: "normalized", normalizedPath: "cache/take-1.wav" });
       expect(
@@ -1382,7 +1772,10 @@ describe("ProjectDb takes", () => {
       expect(
         errorCode(() => db.completeStep("take-1", { step: "transcribed", transcriptVersion: 1 })),
       ).toBe("not-found");
-      expect(db.take("take-1")).toMatchObject({ draftStep: "registered", draftTranscriptVersion: null });
+      expect(db.take("take-1")).toMatchObject({
+        draftStep: "registered",
+        draftTranscriptVersion: null,
+      });
     } finally {
       db.close();
     }
@@ -1436,17 +1829,19 @@ describe("ProjectDb takes", () => {
     const db = ProjectDb.create(root, { name: "Demo", now: NOW });
     try {
       db.addTake(takeInput(), NOW);
-      expect(db.recordDraftError("take-1", "  Normalization failed.  ", "normalize")).toMatchObject({
-        draftError: "Normalization failed.",
-        draftErrorCode: "normalize",
-        draftStep: "uploaded",
-      });
+      expect(db.recordDraftError("take-1", "  Normalization failed.  ", "normalize")).toMatchObject(
+        {
+          draftError: "Normalization failed.",
+          draftErrorCode: "normalize",
+          draftStep: "uploaded",
+        },
+      );
       expect(errorCode(() => db.recordDraftError("take-1", "   ", "normalize"))).toBe(
         "invalid-document",
       );
-      expect(
-        errorCode(() => db.recordDraftError("take-1", "Failed.", "nope" as never)),
-      ).toBe("invalid-document");
+      expect(errorCode(() => db.recordDraftError("take-1", "Failed.", "nope" as never))).toBe(
+        "invalid-document",
+      );
       expect(errorCode(() => db.recordDraftError("take-missing", "Failed.", "apply"))).toBe(
         "not-found",
       );
@@ -1480,7 +1875,7 @@ describe("ProjectDb recordTakeUpload", () => {
       expect(db.markers("take-1")).toEqual(
         UPLOAD_MARKERS.map((marker) => ({ takeId: "take-1", ...marker })),
       );
-      expect(userVersion(root)).toBe(4);
+      expect(userVersion(root)).toBe(PROJECT_DB_VERSION);
     } finally {
       db.close();
     }
@@ -1501,7 +1896,10 @@ describe("ProjectDb recordTakeUpload", () => {
       expect(db.markers("take-1")).toEqual([]);
       expect(
         errorCode(() =>
-          db.recordTakeUpload({ take: takeInput(), markers: UPLOAD_MARKERS, error: "refused" }, NOW),
+          db.recordTakeUpload(
+            { take: takeInput(), markers: UPLOAD_MARKERS, error: "refused" },
+            NOW,
+          ),
         ),
       ).toBe("invalid-document");
     } finally {
@@ -1619,7 +2017,9 @@ describe("ProjectDb take markers", () => {
       for (const markers of refusals) {
         expect(errorCode(() => db.replaceMarkers("take-1", markers))).toBe("invalid-document");
       }
-      expect(db.markers("take-1")).toEqual(MARKERS.map((marker) => ({ takeId: "take-1", ...marker })));
+      expect(db.markers("take-1")).toEqual(
+        MARKERS.map((marker) => ({ takeId: "take-1", ...marker })),
+      );
       expect(errorCode(() => db.replaceMarkers("take-missing", []))).toBe("not-found");
       expect(errorCode(() => db.markers("take-missing"))).toBe("not-found");
     } finally {
@@ -1754,15 +2154,13 @@ describe("ProjectDb.activateTakeSource", () => {
       db.completeStep("take-1", { step: "registered", sourceId: source.id });
 
       expect(
-        errorCode(() =>
-          db.activateTakeSource("take-1", { expectedActiveSourceId: source.id }),
-        ),
+        errorCode(() => db.activateTakeSource("take-1", { expectedActiveSourceId: source.id })),
       ).toBe("conflict");
       expect(db.project().activeSourceId).toBe(second.source.id);
 
-      expect(
-        db.activateTakeSource("take-1", { expectedActiveSourceId: second.source.id }),
-      ).toEqual({ sourceId: source.id });
+      expect(db.activateTakeSource("take-1", { expectedActiveSourceId: second.source.id })).toEqual(
+        { sourceId: source.id },
+      );
       expect(db.project().activeSourceId).toBe(source.id);
 
       // null expects the project to still have no active source.
@@ -1858,18 +2256,18 @@ describe("ProjectDb review decisions", () => {
         beatId: "b0",
         rangesFingerprint: "fp-1",
       };
-      expect(errorCode(() => db.recordKeepDecision({ ...decision, takeId: "take-missing" }, NOW))).toBe(
-        "not-found",
-      );
+      expect(
+        errorCode(() => db.recordKeepDecision({ ...decision, takeId: "take-missing" }, NOW)),
+      ).toBe("not-found");
       expect(errorCode(() => db.recordKeepDecision({ ...decision, beatId: "  " }, NOW))).toBe(
         "invalid-document",
       );
       expect(
         errorCode(() => db.recordKeepDecision({ ...decision, rangesFingerprint: "" }, NOW)),
       ).toBe("invalid-document");
-      expect(
-        errorCode(() => db.recordKeepDecision({ ...decision, scriptRevision: "" }, NOW)),
-      ).toBe("invalid-document");
+      expect(errorCode(() => db.recordKeepDecision({ ...decision, scriptRevision: "" }, NOW))).toBe(
+        "invalid-document",
+      );
       expect(db.reviewDecisions("take-1")).toEqual([]);
       expect(errorCode(() => db.reviewDecisions("take-missing"))).toBe("not-found");
     } finally {
@@ -2002,7 +2400,12 @@ describe("stored operation states", () => {
         const cut = cutFor(view);
         if (cut === null || view.sequenceId === null) throw new Error("no clip to cut");
         const outcome = db.applyOperation(
-          { opId: `t-${index}`, sequenceId: view.sequenceId, expectedRevision: view.revision, op: cut },
+          {
+            opId: `t-${index}`,
+            sequenceId: view.sequenceId,
+            expectedRevision: view.revision,
+            op: cut,
+          },
           "cut",
         );
         if (outcome.status !== 200) throw new Error(`cut ${index} refused`);
@@ -2025,7 +2428,12 @@ describe("stored operation states", () => {
         const kind = index % 2 === 0 ? "undo" : "redo";
         const started = performance.now();
         const outcome = db.applyOperation(
-          { opId: `h-${index}`, sequenceId: view.sequenceId!, expectedRevision: view.revision, op: { kind } },
+          {
+            opId: `h-${index}`,
+            sequenceId: view.sequenceId!,
+            expectedRevision: view.revision,
+            op: { kind },
+          },
           null,
         );
         const ms = performance.now() - started;

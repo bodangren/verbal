@@ -198,7 +198,11 @@ function snapshotRows(root: string): string {
       project: db
         .prepare("SELECT id, name, created_at, active_source_id FROM project ORDER BY id")
         .all(),
-      sources: db.prepare("SELECT * FROM sources ORDER BY id").all(),
+      sources: db
+        .prepare(
+          "SELECT id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds, has_video, has_audio, created_at FROM sources ORDER BY id",
+        )
+        .all(),
       transcripts: db.prepare("SELECT * FROM transcripts ORDER BY id").all(),
       sequences: db.prepare("SELECT * FROM sequences ORDER BY id").all(),
       operations: db.prepare("SELECT * FROM operations ORDER BY seq").all(),
@@ -370,6 +374,35 @@ function takeColumns(root: string): string[] {
   }
 }
 
+function sourceColumns(root: string): string[] {
+  const db = openRaw(root);
+  try {
+    return db
+      .prepare("PRAGMA table_info(sources)")
+      .all()
+      .map((row) => String(row["name"]));
+  } finally {
+    db.close();
+  }
+}
+
+/** Builds a populated version 4 database with the version 4 draft error column. */
+function buildVersion4(root: string): void {
+  buildVersion3(root);
+  const raw = new DatabaseSync(projectFile(root));
+  try {
+    raw.exec("ALTER TABLE takes ADD COLUMN draft_error_code TEXT");
+    raw
+      .prepare(
+        "INSERT INTO review_decisions (take_id, script_revision, beat_id, choice, ranges_fingerprint, decided_at) VALUES (?, ?, ?, 'keep', ?, ?)",
+      )
+      .run("take-v3", "a".repeat(64), "b0", "fp-v4", "2026-11-30T08:00:00.000Z");
+    raw.exec("PRAGMA user_version = 4");
+  } finally {
+    raw.close();
+  }
+}
+
 /** Every row of one table the file holds, or none when the table is absent yet. */
 function tableRows(db: DatabaseSync, table: string): unknown[] {
   const exists = db
@@ -413,11 +446,29 @@ describe("project.db version 3 migration", () => {
       db.close();
     }
 
-    expect(userVersion(root)).toBe(4);
-    expect(PROJECT_DB_VERSION).toBe(4);
-    expect(projectColumns(root)).toContain("language");
+    expect(userVersion(root)).toBe(5);
+    expect(PROJECT_DB_VERSION).toBe(5);
+    expect(projectColumns(root)).toEqual(
+      expect.arrayContaining(["language", "voice_id", "voice_consent_at"]),
+    );
+    expect(sourceColumns(root)).toEqual(expect.arrayContaining(["origin", "media_hash"]));
     expect(tableNames(root)).toEqual(
-      expect.arrayContaining(["takes", "take_markers", "review_decisions"]),
+      expect.arrayContaining([
+        "takes",
+        "take_markers",
+        "review_decisions",
+        "editor_scripts",
+        "speech_pricing",
+        "speech_live_languages",
+        "speech_live_texts",
+        "speech_quotes",
+        "speech_quote_parts",
+        "speech_quote_beats",
+        "speech_requests",
+        "speech_assets",
+        "hear_records",
+        "preview_sources",
+      ]),
     );
     expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM takes"))).toBe(0);
     expect(snapshotRows(root)).toBe(before);
@@ -431,7 +482,7 @@ describe("project.db version 3 migration", () => {
     const migrated = snapshotRows(root);
     ProjectDb.open(root).close();
 
-    expect(userVersion(root)).toBe(4);
+    expect(userVersion(root)).toBe(5);
     expect(snapshotRows(root)).toBe(migrated);
   });
 
@@ -450,6 +501,7 @@ describe("project.db version 3 migration", () => {
     expect(projectColumns(root)).not.toContain("language");
     expect(tableNames(root)).not.toContain("take_markers");
     expect(tableNames(root)).not.toContain("review_decisions");
+    expect(tableNames(root)).not.toContain("speech_quotes");
     expect(snapshotRows(root)).toBe(before);
 
     const raw = openRaw(root);
@@ -464,11 +516,11 @@ describe("project.db version 3 migration", () => {
     } finally {
       db.close();
     }
-    expect(userVersion(root)).toBe(4);
+    expect(userVersion(root)).toBe(5);
     expect(snapshotRows(root)).toBe(before);
   });
 
-  it("refuses versions 1 and 5 as before", () => {
+  it("refuses versions 1 and 6 as before", () => {
     const root = tempRoot();
     buildVersion2(root);
     const before = snapshotRows(root);
@@ -487,18 +539,18 @@ describe("project.db version 3 migration", () => {
 
     const newer = openRaw(root);
     try {
-      newer.exec("PRAGMA user_version = 5");
+      newer.exec("PRAGMA user_version = 6");
     } finally {
       newer.close();
     }
     expect(errorCode(() => ProjectDb.open(root))).toBe("invalid-document");
     expect(errorMessage(() => ProjectDb.open(root))).toBe(UNSUPPORTED_VERSION_MESSAGE);
-    expect(userVersion(root)).toBe(5);
+    expect(userVersion(root)).toBe(6);
     expect(projectColumns(root)).not.toContain("language");
     expect(snapshotRows(root)).toBe(before);
   });
 
-  it("migrates a populated version 3 database to 4 and changes no row", () => {
+  it("migrates a populated version 3 database to 5 and changes no row", () => {
     const root = tempRoot();
     buildVersion3(root);
     const before = snapshotRows(root);
@@ -517,8 +569,12 @@ describe("project.db version 3 migration", () => {
       db.close();
     }
 
-    expect(userVersion(root)).toBe(4);
+    expect(userVersion(root)).toBe(5);
     expect(takeColumns(root)).toContain("draft_error_code");
+    expect(projectColumns(root)).toEqual(
+      expect.arrayContaining(["language", "voice_id", "voice_consent_at"]),
+    );
+    expect(sourceColumns(root)).toEqual(expect.arrayContaining(["origin", "media_hash"]));
     expect(snapshotRows(root)).toBe(before);
   });
 
@@ -530,7 +586,7 @@ describe("project.db version 3 migration", () => {
     const migrated = snapshotRows(root);
     ProjectDb.open(root).close();
 
-    expect(userVersion(root)).toBe(4);
+    expect(userVersion(root)).toBe(5);
     expect(snapshotRows(root)).toBe(migrated);
   });
 
@@ -557,11 +613,11 @@ describe("project.db version 3 migration", () => {
     } finally {
       db.close();
     }
-    expect(userVersion(root)).toBe(4);
+    expect(userVersion(root)).toBe(5);
     expect(snapshotRows(root)).toBe(before);
   });
 
-  it("migrates a version 2 database through 3 to 4", () => {
+  it("migrates a version 2 database through 3 and 4 to 5", () => {
     const root = tempRoot();
     buildVersion2(root);
 
@@ -572,9 +628,75 @@ describe("project.db version 3 migration", () => {
       db.close();
     }
 
-    expect(userVersion(root)).toBe(4);
+    expect(userVersion(root)).toBe(5);
     expect(projectColumns(root)).toContain("language");
     expect(takeColumns(root)).toContain("draft_error_code");
+    expect(sourceColumns(root)).toContain("origin");
+  });
+
+  it("migrates a populated version 4 database to 5 and preserves takes and decisions", () => {
+    const root = tempRoot();
+    buildVersion4(root);
+    const before = snapshotRows(root);
+
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.voice()).toEqual({ voiceId: null, voiceConsentAt: null });
+      expect(db.source(SOURCE_A)).toMatchObject({ origin: "recording", mediaHash: null });
+      expect(db.editorScript()).toBeNull();
+      expect(db.take("take-v3")?.draftErrorCode).toBeNull();
+      expect(db.reviewDecisions("take-v3")).toEqual([
+        {
+          takeId: "take-v3",
+          scriptRevision: "a".repeat(64),
+          beatId: "b0",
+          choice: "keep",
+          rangesFingerprint: "fp-v4",
+          decidedAt: "2026-11-30T08:00:00.000Z",
+        },
+      ]);
+    } finally {
+      db.close();
+    }
+
+    expect(userVersion(root)).toBe(5);
+    expect(snapshotRows(root)).toBe(before);
+  });
+
+  it("rolls back a failed version 4 to 5 step", () => {
+    const root = tempRoot();
+    buildVersion4(root);
+    const raw = openRaw(root);
+    try {
+      raw.exec("CREATE TABLE editor_scripts (stray TEXT)");
+    } finally {
+      raw.close();
+    }
+    const before = snapshotRows(root);
+
+    expect(errorCode(() => ProjectDb.open(root))).toBe("invalid-document");
+    expect(userVersion(root)).toBe(4);
+    expect(projectColumns(root)).not.toContain("voice_id");
+    expect(projectColumns(root)).not.toContain("voice_consent_at");
+    expect(sourceColumns(root)).not.toContain("origin");
+    expect(sourceColumns(root)).not.toContain("media_hash");
+    expect(tableNames(root)).not.toContain("speech_quotes");
+    expect(snapshotRows(root)).toBe(before);
+
+    const cleanup = openRaw(root);
+    try {
+      cleanup.exec("DROP TABLE editor_scripts");
+    } finally {
+      cleanup.close();
+    }
+    const db = ProjectDb.open(root);
+    try {
+      expect(db.voice()).toEqual({ voiceId: null, voiceConsentAt: null });
+    } finally {
+      db.close();
+    }
+    expect(userVersion(root)).toBe(5);
+    expect(snapshotRows(root)).toBe(before);
   });
 
   it("leaves legacy take files on disk unchanged", () => {

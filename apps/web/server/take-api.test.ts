@@ -13,6 +13,7 @@ import {
   type JobRecord,
 } from "@verbal/core";
 import { ProjectDb, type ProjectLanguage } from "@verbal/core/project-db";
+import { scriptSnapshot } from "@verbal/takes";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NormalizeJobInput } from "./normalize-job";
 import {
@@ -482,6 +483,9 @@ describe("take api", () => {
         draftError: "No local speech engine is installed, so install one or edit the take manually.",
         scriptRevision: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
+      expect(take?.scriptJson).toBe(
+        scriptSnapshot("First beat.\nSecond beat.").snapshotJson,
+      );
       expect(JSON.parse(take?.scriptJson ?? "")).toEqual([
         { beatId: "b0", text: "First beat." },
         { beatId: "b1", text: "Second beat." },

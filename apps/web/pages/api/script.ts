@@ -19,13 +19,13 @@ export default async function handler(
       return;
     }
 
-    if (method === "PUT") {
-      const script = await api.write(await readJsonBody(request));
-      sendJson(response, { status: 200, body: { script } });
+    if (method === "PUT" || method === "POST") {
+      const result = await api.write(await readJsonBody(request));
+      sendJson(response, { status: 200, body: result });
       return;
     }
 
-    methodNotAllowed(response, "GET, PUT");
+    methodNotAllowed(response, "GET, PUT, POST");
   } catch (error) {
     sendJson(response, failure(error));
   }

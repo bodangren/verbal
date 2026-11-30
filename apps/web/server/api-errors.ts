@@ -21,6 +21,9 @@ export function statusFor(error: unknown): number {
       case "unsupported-version":
       case "conflict":
         return 409;
+      case "empty-script":
+      case "preview-not-a-recording":
+        return 422;
       default:
         return 400;
     }
