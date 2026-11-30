@@ -4,6 +4,7 @@ export * from "./images";
 export * from "./local";
 export * from "./openai";
 export * from "./process";
+export * from "./speech";
 export * from "./typhoon";
 export * from "./typhoon-engine";
 export * from "./typhoon-features";
