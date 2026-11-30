@@ -99,13 +99,14 @@ _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
 ## Phase V2: Script anchors, cues and one media context
 _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
-- [~] Task V2-1: Storyboard schema 2 with word and beat anchors
+- [x] Task V2-1: Storyboard schema 2 with word and beat anchors `3a12b81`
+    Evidence: hy4 flash free; schema 1 parses to an unbound word anchor, schema 2 round trip, optional token indexes, reversed bounds inside one beat refused, flags preserved; a read keeps the as-read version (`serializeStoryboardAsRead`), a save writes schema 2 (`upgradeStoryboard`); preview, export, resolve and look refuse beat anchors with `unresolved-anchor` until V2-3; Red 15 failed; 2,284 server/package tests, tsc and eslint pass. Note: image and video asset writes upgrade a schema 1 file on that explicit write.
     - Files: `packages/storyboard/src/types.ts`, `packages/storyboard/src/parse.ts`, `packages/storyboard/src/parse.test.ts`, `packages/storyboard/src/anchors.ts`, `packages/storyboard/src/anchors.test.ts`, `packages/storyboard/src/patches.ts`, `packages/storyboard/src/patches.test.ts`, `packages/storyboard/src/hash.ts`.
     - Callers: `apps/web/server/storyboard-api.ts`, `apps/web/server/image-api.ts`, `apps/web/server/resolve-api.ts`, `apps/web/server/look-api.ts`, `apps/web/components/StoryboardPreview.tsx`.
     - Tests: schema 1 parse to an unbound `WordAnchor`; schema 2 round trip; save writes schema 2; lock and disabled flags preserved; start beat after end beat refused; an absent token index stays absent; a present index must be a non-negative integer; a newer schema refused; content hash ignores `id` as today; a read-only GET keeps the canonical version after in-memory binding; an explicit save changes it.
     - Edge cases: a schema 1 document with a stale word id; a schema 2 scene with only one token; an empty beat; a token index beyond the beat.
 
-- [ ] Task V2-2: Pure `alignScriptTokens` and token spans
+- [~] Task V2-2: Pure `alignScriptTokens` and token spans
     - Files: `packages/takes/src/align.ts`, `packages/takes/src/align.test.ts`, `packages/takes/src/align-thai.test.ts`, `packages/takes/src/index.ts`.
     - Callers: `apps/web/server/anchor-resolve.ts` (V2-3), `packages/takes/src/cards.ts` (V4-4).
     - Tests: one-to-one; 2–4 token join in each direction; number step; a name mismatch step; repeated token; Thai repeat mark; missing token; skipped beat; extra take word; token indexes count from zero; English unchanged fixtures.
