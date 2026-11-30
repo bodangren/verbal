@@ -83,6 +83,8 @@ _Story ref: spec.md#story-v1-a-speech-provider-with-quote-cost-and-cache_
     - Edge cases: confirm before quote; quote after cache hit; job restarted twice; media route with an unknown ID; a confirm after the pricing revision changed; a Hear with a missing part.
 
 - [~] Task V1-5: Phase V1 check
+    - [x] Sol round 1 on `b0731b7`: REJECT. High F1–F4: asset provider scope, terminal unsent release, post-synthesis context check, fresh quote after every failure. Medium F5–F9: confirmed pricing revision, persisted voice fee, replay of confirmed parts, recovery lifecycle and empty legacy snapshot. No live calls. Fix after the current gate finishes.
+    - [ ] Resolve F1–F9 with regression tests; repeat the gate and Sol review.
     - Run the full `npm run check` through the heavy lock. All existing tests pass. No file outside `packages/ai` imports vendor speech code.
     - Measure: `Measure - User Manual Verification 'Phase V1'` (Protocol in `workflow.md`).
 
