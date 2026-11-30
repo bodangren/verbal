@@ -420,6 +420,7 @@ CREATE TABLE speech_requests (
   error_code TEXT,
   error_message TEXT,
   job_id TEXT,
+  sent_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

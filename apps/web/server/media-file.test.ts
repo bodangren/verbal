@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import handler from "../pages/api/media/file";
+import speechHandler from "../pages/api/media/speech/[assetId]";
 import {
   createMediaFileApi,
   mimeTypeFor,
@@ -260,5 +262,123 @@ describe("media file route", () => {
     const empty = newProject();
     const response = await fetch(`${base}/api/media/file?root=${encodeURIComponent(empty.root)}`);
     expect(response.status).toBe(404);
+  });
+});
+
+describe("speech asset route", () => {
+  const BYTES = Buffer.from("speech bytes for the route");
+  const assetId = createHash("sha256").update(BYTES).digest("hex");
+  let server: ReturnType<typeof createServer>;
+  let base = "";
+  let project: TestProject;
+  let otherProject: TestProject;
+
+  beforeAll(async () => {
+    project = makeTestProject();
+    const db = project.open();
+    const projectId = db.project().id;
+    db.close();
+
+    const relative = path.posix.join("assets", "speech", `${assetId}.wav`);
+    const file = path.join(project.root, relative);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, BYTES);
+
+    const raw = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      raw
+        .prepare(
+          `INSERT INTO speech_assets
+             (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+              channels, created_at)
+           VALUES (?, 'fake', 'provider', ?, 'audio/wav', 0.5, 44100, 1, ?)`,
+        )
+        .run(assetId, relative, new Date().toISOString());
+      raw
+        .prepare(
+          `INSERT INTO speech_requests
+             (request_key, provider, project_id, voice_id, model, language, text,
+              settings_json, characters, status, charge_state, asset_id, duration_seconds,
+              created_at, updated_at, sent_at)
+           VALUES ('k1', 'fake', ?, 'voice-1', 'speech-2.8-hd', 'en', 'Hello.', '{}', 6,
+                   'ready', 'none', ?, 0.5, ?, ?, ?)`,
+        )
+        .run(
+          projectId,
+          assetId,
+          new Date().toISOString(),
+          new Date().toISOString(),
+          new Date().toISOString(),
+        );
+    } finally {
+      raw.close();
+    }
+
+    otherProject = makeTestProject();
+    server = createServer((request, response) => {
+      void speechHandler(request, response);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as AddressInfo;
+    base = `http://127.0.0.1:${address.port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    project.cleanup();
+    otherProject.cleanup();
+  });
+
+  function url(root: string, id: string): string {
+    return `${base}/api/media/speech/${id}?root=${encodeURIComponent(root)}`;
+  }
+
+  it("serves the stored WAV and its ranges", async () => {
+    const response = await fetch(url(project.root, assetId));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("audio/wav");
+    expect(Buffer.from(await response.arrayBuffer()).equals(BYTES)).toBe(true);
+
+    const range = await fetch(url(project.root, assetId), {
+      headers: { Range: "bytes=0-4" },
+    });
+    expect(range.status).toBe(206);
+    expect(Buffer.from(await range.arrayBuffer()).equals(BYTES.subarray(0, 5))).toBe(true);
+  });
+
+  it("refuses an invalid id, an unknown id and a path traversal", async () => {
+    expect((await fetch(url(project.root, "not-a-hash"))).status).toBe(404);
+    const unknown = await fetch(url(project.root, "a".repeat(64)));
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({ code: "unknown-asset" });
+    const traversal = await fetch(
+      `${base}/api/media/speech/${encodeURIComponent("../../project.json")}?root=${encodeURIComponent(project.root)}`,
+    );
+    expect(traversal.status).toBe(404);
+  });
+
+  it("refuses an asset from another project", async () => {
+    const response = await fetch(url(otherProject.root, assetId));
+    expect(response.status).toBe(404);
+  });
+
+  it("refuses a missing or a corrupt file", async () => {
+    const file = path.join(project.root, "assets", "speech", `${assetId}.wav`);
+    const original = Buffer.from(BYTES);
+    writeFileSync(file, Buffer.from("corrupt"));
+    expect((await fetch(url(project.root, assetId))).status).toBe(404);
+
+    writeFileSync(file, original);
+    rmSync(file);
+    expect((await fetch(url(project.root, assetId))).status).toBe(404);
+    writeFileSync(file, original);
+  });
+
+  it("rejects a relative root and a non-read method", async () => {
+    const relative = await fetch(`${base}/api/media/speech/${assetId}?root=relative`);
+    expect(relative.status).toBe(400);
+
+    const post = await fetch(url(project.root, assetId), { method: "POST" });
+    expect(post.status).toBe(405);
   });
 });

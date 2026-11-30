@@ -9,7 +9,9 @@ export type JobKind =
   | "transcribe"
   | "capture"
   | "generate-video"
-  | "look";
+  | "look"
+  | "speech"
+  | "preview";
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 

@@ -481,6 +481,83 @@ export function getJob(id: string): Promise<JobRecord> {
   return request<JobRecord>(`/api/jobs/${id}`);
 }
 
+/** One distinct speech part in a quote. */
+export type SpeechQuotePartView = {
+  ordinal: number;
+  requestKey: string;
+  characters: number;
+  priceCents: number;
+  cached: boolean;
+  assetId: string | null;
+  durationSeconds: number | null;
+};
+
+/** The owner-approved price of one exact speech batch. */
+export type SpeechQuoteView = {
+  quoteId: string | null;
+  parts: SpeechQuotePartView[];
+  characters: number;
+  priceCents: number;
+  priceUsd: number;
+  currency: "USD";
+  pricingRevision: number;
+  voiceConsentAt: string | null;
+  expiresAt: string | null;
+  cached: boolean;
+  breakdown: unknown;
+};
+
+/** A confirmed speech job, or the all-ready path with no paid work. */
+export type SpeechConfirmView =
+  | { jobId: string; requestKeys: string[]; confirmedPriceCents: number }
+  | { ready: true; parts: SpeechQuotePartView[] };
+
+/** The body of POST /api/speech/quote. */
+export type SpeechQuoteRequest =
+  | {
+      root: string;
+      purpose: "preview";
+      language: "th" | "en";
+      scriptRevision: string;
+      beats: { beatId: string; text: string; settings?: Record<string, unknown> }[];
+      settings?: Record<string, unknown>;
+    }
+  | {
+      root: string;
+      purpose: "punch-in";
+      language: "th" | "en";
+      text: string;
+      sequenceId: string;
+      expectedRevision: number;
+      transcriptVersion: number;
+      targets: unknown[];
+      card?: unknown;
+      settings?: Record<string, unknown>;
+    };
+
+/** Quotes one exact speech batch. No provider call runs here. */
+export function quoteSpeech(input: SpeechQuoteRequest): Promise<SpeechQuoteView> {
+  return postJson<SpeechQuoteView>("/api/speech/quote", input);
+}
+
+/** Confirms one quote. This is the only client call that may start a paid job. */
+export function confirmSpeech(
+  root: string,
+  quoteId: string,
+  confirmationId: string,
+): Promise<SpeechConfirmView> {
+  return postJson<SpeechConfirmView>("/api/speech/confirm", {
+    root,
+    quoteId,
+    confirmationId,
+  });
+}
+
+/** The project-scoped URL of one stored speech asset. */
+export function speechAssetUrl(root: string, assetId: string): string {
+  return `/api/media/speech/${encodeURIComponent(assetId)}?root=${encodeURIComponent(root)}`;
+}
+
 /** Lists folders, and media files when `includeFiles` is set, for a browser or picker. */
 export function listFolder(
   target?: string,

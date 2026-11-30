@@ -65,7 +65,11 @@ export type SpeechStoreErrorCode =
   | "quote-expired"
   | "quote-stale"
   | "asset-conflict"
-  | "invalid-state";
+  | "invalid-state"
+  | "already-sent"
+  | "unknown-charge"
+  | "unexpected-usage"
+  | "prior-incomplete";
 
 export class SpeechStoreError extends Error {
   readonly code: SpeechStoreErrorCode;
@@ -151,11 +155,40 @@ export type SpeechPublishResult = {
   reason: "usage-missing" | "unexpected-usage" | null;
 };
 
+/** The persisted request one send claim returns; the job never reads browser fields. */
+export type SpeechSendClaim = {
+  requestKey: string;
+  jobId: string;
+  quoteId: string;
+  text: string;
+  voiceId: string;
+  language: SpeechLanguage;
+  model: string;
+  settingsJson: string;
+  partCents: number;
+  batchCents: number;
+  pricing: SpeechPricingRow;
+};
+
+export type SpeechJobAsset = {
+  requestKey: string;
+  assetId: string;
+  durationSeconds: number;
+  words: unknown[];
+};
+
+export type SpeechJobSummary = {
+  assets: SpeechJobAsset[];
+  charged: boolean;
+};
+
 export type SpeechStoreConfig = {
   root: string;
   provider: SpeechProvider;
   model?: string;
   env?: Record<string, string | undefined>;
+  /** False when the live provider has no usable configuration, such as an API key. */
+  configured?: boolean;
   now?: () => Date;
 };
 
@@ -1175,6 +1208,7 @@ export function createSpeechStore(config: SpeechStoreConfig) {
   const providerId = config.provider.id;
   const model = config.model ?? DEFAULT_SPEECH_MODEL;
   const env = config.env ?? process.env;
+  const configured = config.configured ?? true;
   const now = config.now ?? (() => new Date());
 
   return {
@@ -1229,6 +1263,10 @@ export function createSpeechStore(config: SpeechStoreConfig) {
             );
           } else if (missing.length === 0 && providerId === "minimax") {
             pricing = pricingFromDb(db, prepared.model) ?? pricing;
+          }
+
+          if (missing.length > 0 && providerId === "minimax" && !configured) {
+            throw new AiError("not-configured", "a speech API key is required");
           }
 
           for (const part of parts) {
@@ -1485,6 +1523,10 @@ export function createSpeechStore(config: SpeechStoreConfig) {
             missing.push(part);
           }
 
+          if (missing.length > 0 && providerId === "minimax" && !configured) {
+            throw new AiError("not-configured", "a speech API key is required");
+          }
+
           if (missing.length > 0 && providerId === "minimax") {
             try {
               ensureLive(
@@ -1548,7 +1590,11 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           }
 
           const startRequest = db.prepare(
-            "UPDATE speech_requests SET status = 'running', job_id = ?, updated_at = ? WHERE request_key = ? AND status IN ('reserved', 'failed')",
+            `UPDATE speech_requests SET status = 'running', job_id = ?, sent_at = NULL,
+               charge_state = 'none', asset_id = NULL, duration_seconds = NULL, words_json = NULL,
+               usage_characters = NULL, trace_id = NULL, cost_usd = NULL, error_code = NULL,
+               error_message = NULL, updated_at = ?
+             WHERE request_key = ? AND status IN ('reserved', 'failed')`,
           );
           for (const part of missing) {
             const result = startRequest.run(jobId, nowIso, part.requestKey);
@@ -1869,20 +1915,304 @@ export function createSpeechStore(config: SpeechStoreConfig) {
       }
     },
 
-    recoverStaleRunning(): number {
+    /**
+     * Claims the one send of one running part.
+     *
+     * The claim and the `sent_at` marker commit together. A second claim, a
+     * changed live gate, a changed context or a batch at its confirmed bound
+     * refuses, so the job never sends twice or sends after an approval change.
+     */
+    claimSend(input: {
+      requestKey: string;
+      jobId: string;
+      providerId?: "minimax" | "fake";
+    }): SpeechSendClaim {
       const db = openSpeechDatabase(root);
       try {
-        const cutoff = new Date(now().getTime() - STALE_RUNNING_MS).toISOString();
-        const result = db
-          .prepare(
-            "UPDATE speech_requests SET status = 'failed', charge_state = 'unknown', error_code = 'interrupted', error_message = ?, updated_at = ? WHERE status = 'running' AND updated_at < ?",
-          )
-          .run(
-            "The speech request was interrupted. Check the provider before retrying.",
-            now().toISOString(),
-            cutoff,
+        return inTransaction(db, () => {
+          const sender = input.providerId ?? providerId;
+          const request = readRequestRow(db, input.requestKey);
+          if (
+            request === null ||
+            request.status !== "running" ||
+            request.job_id !== input.jobId ||
+            request.provider !== providerId ||
+            request.provider !== sender
+          ) {
+            throw new SpeechStoreError("stale-job", "This is not the current running claim.", 409);
+          }
+          if (typeof request["sent_at"] === "string") {
+            throw new SpeechStoreError(
+              "already-sent",
+              "This speech request was already sent. It is never sent again.",
+              409,
+            );
+          }
+          const quote = db
+            .prepare("SELECT * FROM speech_quotes WHERE job_id = ? AND consumed_at IS NOT NULL")
+            .get(input.jobId) as QuoteRow | undefined;
+          if (quote === undefined) {
+            throw new SpeechStoreError("stale-job", "No confirmed batch owns this job.", 409);
+          }
+          const keys = confirmationKeys(quote);
+          if (keys === null || !keys.includes(input.requestKey)) {
+            throw new SpeechStoreError(
+              "stale-job",
+              "The part is not in this confirmed batch.",
+              409,
+            );
+          }
+          const part = db
+            .prepare(
+              "SELECT confirmed_price_cents FROM speech_quote_parts WHERE quote_id = ? AND request_key = ?",
+            )
+            .get(quote.id, input.requestKey) as Record<string, unknown> | undefined;
+          if (part === undefined || part["confirmed_price_cents"] === null) {
+            throw new SpeechStoreError(
+              "stale-job",
+              "The part is not in this confirmed batch.",
+              409,
+            );
+          }
+
+          const partRows = readQuotePartRows(db, quote.id);
+          const bounds = new Map(
+            partRows.map((row) => [row.request_key, Number(row.confirmed_price_cents ?? 0)]),
           );
-        return Number(result.changes);
+          const position = keys.indexOf(input.requestKey);
+          for (let index = 0; index < position; index += 1) {
+            const priorKey = keys[index]!;
+            const prior = readRequestRow(db, priorKey);
+            if (prior === null) {
+              throw new SpeechStoreError(
+                "prior-incomplete",
+                "A previous part of this batch is not ready. Finish it before the next send.",
+                409,
+              );
+            }
+            if (prior.charge_state === "unknown") {
+              throw new SpeechStoreError(
+                "unknown-charge",
+                "A previous part has an unknown charge. Check the provider before the next call.",
+                409,
+              );
+            }
+            if (prior.status !== "ready") {
+              throw new SpeechStoreError(
+                "prior-incomplete",
+                "A previous part of this batch is not ready. Finish it before the next send.",
+                409,
+              );
+            }
+            if (prior.error_code === "unexpected-usage" || prior.error_code === "usage-missing") {
+              throw new SpeechStoreError(
+                "unexpected-usage",
+                "A previous part exceeded its confirmed cost. Check the provider before the next call.",
+                409,
+              );
+            }
+            const priorCost =
+              typeof prior.cost_usd === "number" ? Math.round(prior.cost_usd * 100) : 0;
+            if (priorCost > (bounds.get(priorKey) ?? 0)) {
+              throw new SpeechStoreError(
+                "unexpected-usage",
+                "A previous part exceeded its confirmed cost. Check the provider before the next call.",
+                409,
+              );
+            }
+          }
+
+          const project = readProjectSpeechContext(db);
+          if (
+            quote.project_id !== project.id ||
+            project.voiceId === null ||
+            project.voiceId !== quote.voice_id
+          ) {
+            throw new SpeechStoreError(
+              "quote-stale",
+              "The project voice changed. Make a new quote.",
+              409,
+            );
+          }
+          assertQuoteContextStillValid(db, project, quote);
+
+          if (providerId === "minimax") {
+            ensureLive(
+              db,
+              providerId,
+              project,
+              quote.model,
+              quote.language,
+              [String(request.text)],
+              env,
+              { revision: quote.pricing_revision, consentAt: quote.voice_consent_at },
+            );
+          }
+
+          const unknown = db
+            .prepare(
+              `SELECT 1 AS found FROM speech_quote_parts p
+               JOIN speech_requests r ON r.request_key = p.request_key
+               WHERE p.quote_id = ? AND r.charge_state = 'unknown' LIMIT 1`,
+            )
+            .get(quote.id) as Record<string, unknown> | undefined;
+          if (unknown !== undefined) {
+            throw new SpeechStoreError(
+              "unknown-charge",
+              "A part of this batch has an unknown charge. Check the provider before the next call.",
+              409,
+            );
+          }
+
+          const partCents = Number(part["confirmed_price_cents"]);
+          const batchCents = quote.confirmed_price_cents ?? 0;
+          const spentCents = storedBatchCents(db, quote.id);
+          if (spentCents > batchCents || spentCents + partCents > batchCents) {
+            throw new SpeechStoreError(
+              "unexpected-usage",
+              "The batch reached its confirmed cost. Check the provider before the next call.",
+              409,
+            );
+          }
+
+          const nowIso = now().toISOString();
+          const marker = db
+            .prepare(
+              `UPDATE speech_requests SET sent_at = ?, updated_at = ?
+               WHERE request_key = ? AND status = 'running' AND job_id = ? AND sent_at IS NULL`,
+            )
+            .run(nowIso, nowIso, input.requestKey, input.jobId);
+          if (Number(marker.changes) !== 1) {
+            throw new SpeechStoreError(
+              "already-sent",
+              "This speech request was already sent. It is never sent again.",
+              409,
+            );
+          }
+
+          return {
+            requestKey: input.requestKey,
+            jobId: input.jobId,
+            quoteId: quote.id,
+            text: String(request.text),
+            voiceId: String(request.voice_id),
+            language: quote.language,
+            model: String(request.model),
+            settingsJson: String(request.settings_json),
+            partCents,
+            batchCents,
+            pricing: pricingFromQuote(quote.breakdown_json, providerId, quote.model),
+          };
+        });
+      } finally {
+        db.close();
+      }
+    },
+
+    /** Fails every still-running part of this job that was never sent. */
+    releaseUnsent(input: { requestKeys: readonly string[]; jobId: string }): number {
+      if (input.requestKeys.length === 0) return 0;
+      const db = openSpeechDatabase(root);
+      try {
+        let count = 0;
+        for (const requestKey of input.requestKeys) {
+          const result = db
+            .prepare(
+              `UPDATE speech_requests SET status = 'failed', charge_state = 'none',
+                 error_code = 'not-sent', error_message = ?, updated_at = ?
+               WHERE request_key = ? AND status = 'running' AND job_id = ? AND sent_at IS NULL`,
+            )
+            .run(
+              "This part was not sent. Make a new quote before retrying.",
+              now().toISOString(),
+              requestKey,
+              input.jobId,
+            );
+          count += Number(result.changes);
+        }
+        return count;
+      } finally {
+        db.close();
+      }
+    },
+
+    /** The ready assets and usage summary of one finished job. */
+    jobResult(requestKeys: readonly string[]): SpeechJobSummary {
+      const db = openSpeechDatabase(root);
+      try {
+        const assets: SpeechJobAsset[] = [];
+        let charged = false;
+        for (const requestKey of requestKeys) {
+          const row = readRequestRow(db, requestKey);
+          if (
+            row === null ||
+            row.status !== "ready" ||
+            typeof row.asset_id !== "string" ||
+            typeof row.duration_seconds !== "number"
+          ) {
+            throw new SpeechStoreError("invalid-state", "A part of this job is not ready.", 409);
+          }
+          let words: unknown[];
+          try {
+            const parsed: unknown = JSON.parse(String(row["words_json"] ?? "[]"));
+            if (!Array.isArray(parsed)) throw new Error("not a list");
+            words = parsed;
+          } catch {
+            throw new SpeechStoreError("invalid-state", "A part has invalid words.", 409);
+          }
+          const cost = typeof row.cost_usd === "number" ? row.cost_usd : 0;
+          if (row.charge_state === "charged" || cost > 0) {
+            charged = true;
+          }
+          assets.push({
+            requestKey,
+            assetId: row.asset_id,
+            durationSeconds: row.duration_seconds,
+            words,
+          });
+        }
+        return { assets, charged };
+      } finally {
+        db.close();
+      }
+    },
+
+    recoverStaleRunning(
+      options: { activeJobIds?: readonly string[]; olderThanMs?: number } = {},
+    ): number {
+      const active = new Set(options.activeJobIds ?? []);
+      const olderThanMs = Math.max(0, options.olderThanMs ?? STALE_RUNNING_MS);
+      const nowDate = now();
+      const cutoff = new Date(nowDate.getTime() - olderThanMs).toISOString();
+      const nowIso = nowDate.toISOString();
+      const db = openSpeechDatabase(root);
+      try {
+        return inTransaction(db, () => {
+          const rows = db
+            .prepare(
+              "SELECT request_key, job_id FROM speech_requests WHERE status = 'running' AND updated_at <= ?",
+            )
+            .all(cutoff) as { request_key: string; job_id: string | null }[];
+          const update = db.prepare(
+            `UPDATE speech_requests SET status = 'failed',
+               charge_state = CASE WHEN sent_at IS NULL THEN 'none' ELSE 'unknown' END,
+               error_code = CASE WHEN sent_at IS NULL THEN 'not-sent' ELSE 'interrupted' END,
+               error_message = ?, updated_at = ?
+             WHERE request_key = ? AND status = 'running'`,
+          );
+          let count = 0;
+          for (const row of rows) {
+            if (typeof row.job_id === "string" && active.has(row.job_id)) continue;
+            count += Number(
+              update.run(
+                "The speech request was interrupted. Check the provider before retrying.",
+                nowIso,
+                row.request_key,
+              ).changes,
+            );
+          }
+          return count;
+        });
       } finally {
         db.close();
       }

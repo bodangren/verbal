@@ -1382,6 +1382,11 @@ describe("ProjectDb speech schema", () => {
           "preview_sources",
         ]),
       );
+      const requestColumns = db
+        .prepare("PRAGMA table_info(speech_requests)")
+        .all()
+        .map((row) => String(row["name"]));
+      expect(requestColumns).toContain("sent_at");
 
       db.prepare(
         "INSERT INTO speech_pricing (model, revision, currency, usd_per_character, first_use_fee_usd, approved_by, approved_at) VALUES (?, 1, 'USD', 0.0001, 0.01, 'owner', ?)",

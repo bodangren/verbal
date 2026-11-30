@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Readable } from "node:stream";
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import {
@@ -14,6 +15,7 @@ import {
   type ByteRange,
   type FileSystem,
 } from "@verbal/core";
+import { openSpeechDatabase, resolveSpeechAssetPath, speechAssetRelativePath } from "./speech-db";
 
 const MIME_TYPES: Record<string, string> = {
   ".mp4": "video/mp4",
@@ -109,7 +111,14 @@ export type MediaFileDeps = {
   fs: FileSystem;
   statSize: (filePath: string) => Promise<number>;
   openStream: (filePath: string, range: ByteRange | null) => Readable;
+  hashFile: (filePath: string) => Promise<string>;
 };
+
+const SPEECH_ASSET_ID = /^[0-9a-f]{64}$/;
+
+function isSpeechAssetId(value: string): boolean {
+  return SPEECH_ASSET_ID.test(value);
+}
 
 function isNotFound(error: unknown): boolean {
   return (
@@ -129,6 +138,10 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
       range === null
         ? createReadStream(filePath)
         : createReadStream(filePath, { start: range.start, end: range.end }),
+    hashFile: async (filePath) =>
+      createHash("sha256")
+        .update(await readFile(filePath))
+        .digest("hex"),
     ...overrides,
   };
 
@@ -149,6 +162,63 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
         if (isNotFound(error)) {
           throw new ProjectError("not-found", `no media file at ${filePath}`);
         }
+        throw error;
+      }
+
+      return { path: filePath, size };
+    },
+
+    /**
+     * Resolves one published speech asset of this project.
+     *
+     * The id must be a sha256, the cache row must name this project and the
+     * stored path must be the canonical speech path. The file bytes must still
+     * hash to the asset id. No other path is ever read.
+     */
+    async resolveSpeechAsset(root: string, assetId: string): Promise<MediaFile> {
+      const unknown = (): ProjectError => new ProjectError("not-found", "unknown speech asset");
+
+      if (!isSpeechAssetId(assetId)) {
+        throw unknown();
+      }
+
+      const project = await openProject(deps.fs, root);
+      const db = openSpeechDatabase(root);
+      let storedPath: string | null = null;
+      try {
+        const row = db
+          .prepare(
+            `SELECT a.path AS path, a.media_type AS media_type
+             FROM speech_assets a
+             JOIN speech_requests r ON r.asset_id = a.asset_id
+             WHERE a.asset_id = ? AND a.kind = 'provider' AND r.project_id = ?
+             LIMIT 1`,
+          )
+          .get(assetId, project.id) as Record<string, unknown> | undefined;
+        if (row !== undefined && row["media_type"] === "audio/wav") {
+          storedPath = String(row["path"]);
+        }
+      } finally {
+        db.close();
+      }
+
+      if (storedPath === null || storedPath !== speechAssetRelativePath(assetId)) {
+        throw unknown();
+      }
+      const filePath = resolveSpeechAssetPath(root, storedPath);
+      if (filePath === null) {
+        throw unknown();
+      }
+
+      let size: number;
+      try {
+        size = await deps.statSize(filePath);
+        if ((await deps.hashFile(filePath)) !== assetId) {
+          throw unknown();
+        }
+      } catch (error) {
+        if (error instanceof ProjectError) throw error;
+        if (isNotFound(error)) throw unknown();
         throw error;
       }
 

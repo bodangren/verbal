@@ -678,19 +678,37 @@ describe("speech publication", () => {
     });
   });
 
-  it("recovers a stale running request as failed unknown", () => {
+  it("recovers an unsent stale request with no charge and a sent one as unknown", () => {
     const { project, store } = setup(fake);
     const quote = store.quote(preview(project, ["Hello."]));
     const key = quote.parts[0]!.requestKey;
+    const stale = new Date(NOW.getTime() - 6 * 60 * 1000).toISOString();
     const db = raw(project);
     try {
       db.prepare(
         "UPDATE speech_requests SET status = 'running', updated_at = ? WHERE request_key = ?",
-      ).run(new Date(NOW.getTime() - 6 * 60 * 1000).toISOString(), key);
+      ).run(stale, key);
     } finally {
       db.close();
     }
 
+    expect(store.recoverStaleRunning()).toBe(1);
+    expect(requestRow(project, key)).toMatchObject({
+      status: "failed",
+      charge_state: "none",
+      error_code: "not-sent",
+    });
+
+    const again = raw(project);
+    try {
+      again
+        .prepare(
+          "UPDATE speech_requests SET status = 'running', sent_at = ?, updated_at = ? WHERE request_key = ?",
+        )
+        .run(NOW.toISOString(), stale, key);
+    } finally {
+      again.close();
+    }
     expect(store.recoverStaleRunning()).toBe(1);
     expect(requestRow(project, key)).toMatchObject({
       status: "failed",

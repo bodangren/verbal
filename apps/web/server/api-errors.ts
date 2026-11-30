@@ -5,12 +5,17 @@ import { CutListError, ExportError, MediaError, ProbeError } from "@verbal/media
 import { StoryboardError } from "@verbal/storyboard";
 import type { ApiResponse } from "./jobs-api";
 import { PayloadTooLargeError } from "./http";
+import { SpeechStoreError } from "./speech-store";
 
 export function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 export function statusFor(error: unknown): number {
+  if (error instanceof SpeechStoreError) {
+    return error.status;
+  }
+
   if (error instanceof ProjectError) {
     switch (error.code) {
       case "not-found":
@@ -61,6 +66,9 @@ export function statusFor(error: unknown): number {
 }
 
 export function failure(error: unknown): ApiResponse {
+  if (error instanceof SpeechStoreError) {
+    return { status: error.status, body: { code: error.code, error: error.message } };
+  }
   if (error instanceof ProjectError && error.code === "old-project") {
     return { status: 410, body: { code: error.code, error: error.message } };
   }

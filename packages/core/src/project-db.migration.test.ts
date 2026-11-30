@@ -386,6 +386,18 @@ function sourceColumns(root: string): string[] {
   }
 }
 
+function speechRequestColumns(root: string): string[] {
+  const db = openRaw(root);
+  try {
+    return db
+      .prepare("PRAGMA table_info(speech_requests)")
+      .all()
+      .map((row) => String(row["name"]));
+  } finally {
+    db.close();
+  }
+}
+
 /** Builds a populated version 4 database with the version 4 draft error column. */
 function buildVersion4(root: string): void {
   buildVersion3(root);
@@ -452,6 +464,7 @@ describe("project.db version 3 migration", () => {
       expect.arrayContaining(["language", "voice_id", "voice_consent_at"]),
     );
     expect(sourceColumns(root)).toEqual(expect.arrayContaining(["origin", "media_hash"]));
+    expect(speechRequestColumns(root)).toContain("sent_at");
     expect(tableNames(root)).toEqual(
       expect.arrayContaining([
         "takes",
@@ -660,6 +673,7 @@ describe("project.db version 3 migration", () => {
     }
 
     expect(userVersion(root)).toBe(5);
+    expect(speechRequestColumns(root)).toContain("sent_at");
     expect(snapshotRows(root)).toBe(before);
   });
 

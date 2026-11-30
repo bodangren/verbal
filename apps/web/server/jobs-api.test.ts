@@ -34,6 +34,19 @@ describe("job API", () => {
     expect(response.body).toMatchObject({ kind: "look", status: "queued" });
   });
 
+  it("creates speech and preview jobs", async () => {
+    const { api } = await makeApi();
+
+    expect(await api.create({ kind: "speech" })).toMatchObject({
+      status: 201,
+      body: { kind: "speech", status: "queued" },
+    });
+    expect(await api.create({ kind: "preview" })).toMatchObject({
+      status: 201,
+      body: { kind: "preview", status: "queued" },
+    });
+  });
+
   it("rejects an unknown kind", async () => {
     const { api } = await makeApi();
 
