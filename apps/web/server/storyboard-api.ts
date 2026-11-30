@@ -49,7 +49,6 @@ import {
   serializeProvenance,
   validateBrandKit,
   PREVIEW_CARD_LABEL,
-  PREVIEW_CARD_SECONDS,
   type BrandKit,
   type PreviewGeometry,
   type PreviewOutput,
@@ -177,6 +176,7 @@ export function planPreviewOutput(input: {
     scenes: input.scenes,
     brand: input.brand,
     includeBrand: input.includeBrand,
+    preview: input.preview,
   });
   const steps: PreviewOutputStep[] = [];
   let frame = 0;
@@ -200,11 +200,10 @@ export function planPreviewOutput(input: {
     seconds = endSeconds;
   };
 
-  if (input.preview) {
-    push({ kind: "preview-card", id: "preview", label: PREVIEW_CARD_LABEL }, PREVIEW_CARD_SECONDS);
-  }
   for (const step of assembly) {
-    if (step.kind === "brand") {
+    if (step.kind === "preview-card") {
+      push({ kind: "preview-card", id: "preview", label: PREVIEW_CARD_LABEL }, step.durationSeconds);
+    } else if (step.kind === "brand") {
       push({ kind: "brand", id: step.role, role: step.role }, step.durationSeconds);
     } else {
       push({ kind: "scene", id: step.sceneId }, step.durationSeconds);
@@ -327,6 +326,12 @@ function noPreview(root: string): ApiResponse {
     status: 404,
     body: { code: "no-preview", error: `no preview has been published at ${root}` },
   };
+}
+
+/** A preview writes `preview-<short id>` in the requested export folder. */
+function previewOutputPath(outputPath: string, sourceId: string): string {
+  const shortId = sourceId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "preview";
+  return path.join(path.dirname(outputPath), `preview-${shortId}${path.extname(outputPath)}`);
 }
 
 function missingPreviewSource(sourceId: string): ApiResponse {
@@ -1258,7 +1263,6 @@ export async function startStoryboardExport(
     if (body.includeBrand !== undefined && typeof body.includeBrand !== "boolean") {
       return { status: 400, body: { error: "includeBrand must be a boolean" } };
     }
-    const outputPath = withPresetExtension(requestedOutput, preset);
     let brand: BrandKit;
     try {
       brand = validateBrandKit(body.brand);
@@ -1276,15 +1280,12 @@ export async function startStoryboardExport(
         },
       };
     }
-    if (mediaContext?.kind === "preview") {
-      return {
-        status: 422,
-        body: {
-          code: "preview-export-unavailable",
-          error: "Preview export arrives with the animatic export; a preview cannot be exported yet.",
-        },
-      };
-    }
+    const preview = mediaContext?.kind === "preview";
+    // A preview must never write a name that a recording export could claim.
+    const outputPath = withPresetExtension(
+      preview ? previewOutputPath(requestedOutput, mediaContext!.sourceId) : requestedOutput,
+      preset,
+    );
     // Every storyboard export names the revision that the Edit view shows (spec D9a).
     const requestedSequence = requireString(body.sequenceId, "sequenceId");
     const requestedRevision = requireRevisionField(body.revision);
@@ -1311,7 +1312,7 @@ export async function startStoryboardExport(
     } else {
       media = readMediaContext(root, mediaContext, readProject);
     }
-    if (media.refused !== undefined && media.loaded.snapshot.ok) {
+    if (media.refused !== undefined && (preview || media.loaded.snapshot.ok)) {
       return media.refused;
     }
     const loaded = media.loaded;
@@ -1367,7 +1368,11 @@ export async function startStoryboardExport(
     }
 
     const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
-    const streams = await readSourceTiming(probe, root, loaded.source);
+    // A preview's source is synthetic audio with no camera picture, so frame
+    // boundaries come from the project geometry and no source probe is needed.
+    const streams: SourceTiming = preview
+      ? { hasAudio: true }
+      : await readSourceTiming(probe, root, loaded.source);
     const hasAudio = streams.hasAudio;
 
     const scenes = new Map<string, StepScene>();
@@ -1395,6 +1400,50 @@ export async function startStoryboardExport(
       }
       const sliceSeconds = sliceDurationSeconds(slice.items);
       const visual = effectiveVisual(scene);
+      const sliceMedia = {
+        input: mediaPath,
+        items: slice.items,
+        hasAudio,
+        ...(preview ? { hasVideo: false } : {}),
+      };
+
+      // In a preview there is no camera picture. Talk and disabled scenes show
+      // a camera card, and every scene fills the frame over the synthetic audio.
+      if (preview) {
+        if (visual === "talk") {
+          scenes.set(scene.id, {
+            template: "title",
+            props: { title: cameraText(scene, context) },
+            layout: "full-frame",
+            sliceMedia,
+          });
+        } else if (
+          (visual === "generated-image" || visual === "generated-video") &&
+          scene.assetId !== undefined
+        ) {
+          const assetPath = await resolveContainedFile(
+            root,
+            `assets/generated/${scene.assetId}`,
+            deps.realpath,
+          );
+          scenes.set(scene.id, {
+            assetPath,
+            assetKind: visual === "generated-video" ? "video" : "image",
+            layout: "full-frame",
+            sliceMedia,
+          });
+          otherInputs.push(assetPath);
+        } else {
+          scenes.set(scene.id, {
+            template: scene.template,
+            props: scene.props ?? {},
+            layout: "full-frame",
+            sliceMedia,
+          });
+        }
+        resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });
+        continue;
+      }
 
       // A talk scene is the source video itself: cut the slice's ranges and
       // let the assembly concatenate them with the rendered slides.
@@ -1484,9 +1533,10 @@ export async function startStoryboardExport(
       scenes: resolved,
       brand,
       includeBrand: body.includeBrand !== false,
+      preview,
     });
     const needsRenderer = plan.some((step) => {
-      if (step.kind === "brand") {
+      if (step.kind === "brand" || step.kind === "preview-card") {
         return true;
       }
       const scene = scenes.get(step.sceneId);

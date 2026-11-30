@@ -54,6 +54,23 @@ describe("buildSliceMediaArgs", () => {
     expect(filter).toContain("concat=n=2:v=1:a=1[vout][aout]");
   });
 
+  it("builds black picture with source sound when the source has no video", () => {
+    const args = buildSliceMediaArgs({
+      input: "/media/synthetic.wav",
+      outputPath: "/work/slice-media-002.mp4",
+      width: 160,
+      height: 120,
+      fps: 10,
+      hasVideo: false,
+      items: [{ kind: "video", startSeconds: 0, endSeconds: 2 }],
+    });
+
+    const filter = filterOf(args);
+    expect(filter).not.toContain("[0:v]");
+    expect(filter).toContain("color=c=black:s=160x120:r=10.000000:d=2.000000");
+    expect(filter).toContain("[0:a]atrim=start=0.000000:end=2.000000");
+  });
+
   it("refuses an empty slice", () => {
     expect(() =>
       buildSliceMediaArgs({

@@ -17,6 +17,13 @@ export type ProvenanceMusic = {
   hash: string;
 };
 
+export type ProvenancePreviewContext = {
+  sourceId: string;
+  scriptRevision: string;
+  pointerIdentity: string;
+  storyboardVersion?: string;
+};
+
 export type ProvenanceManifest = {
   schemaVersion: number;
   createdAt: string;
@@ -24,6 +31,10 @@ export type ProvenanceManifest = {
   brandKitHash: string;
   scenes: ProvenanceScene[];
   music?: ProvenanceMusic;
+  /** Present only for a synthetic-voice preview export. */
+  preview?: true;
+  previewLabel?: string;
+  previewContext?: ProvenancePreviewContext;
 };
 
 function sha256(value: unknown): string {
@@ -35,6 +46,7 @@ export type BuildProvenanceInput = {
   outputPath: string;
   brandKit: BrandKit;
   scenes: readonly ProvenanceScene[];
+  preview?: { label: string; context: ProvenancePreviewContext };
 };
 
 /**
@@ -62,6 +74,19 @@ export function buildProvenanceManifest(input: BuildProvenanceInput): Provenance
     manifest.music = {
       assetPath: input.brandKit.music.assetPath,
       hash: sha256(input.brandKit.music.assetPath),
+    };
+  }
+
+  if (input.preview !== undefined) {
+    manifest.preview = true;
+    manifest.previewLabel = input.preview.label;
+    manifest.previewContext = {
+      sourceId: input.preview.context.sourceId,
+      scriptRevision: input.preview.context.scriptRevision,
+      pointerIdentity: input.preview.context.pointerIdentity,
+      ...(input.preview.context.storyboardVersion === undefined
+        ? {}
+        : { storyboardVersion: input.preview.context.storyboardVersion }),
     };
   }
 

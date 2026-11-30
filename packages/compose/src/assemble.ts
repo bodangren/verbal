@@ -1,6 +1,8 @@
 import type { BrandKit } from "./brand";
+import { PREVIEW_CARD_LABEL, PREVIEW_CARD_SECONDS } from "./preview";
 
 export type AssemblyStep =
+  | { kind: "preview-card"; durationSeconds: number; text: string }
   | { kind: "scene"; sceneId: string; durationSeconds: number; startSeconds?: number }
   | {
       kind: "brand";
@@ -36,6 +38,8 @@ export type PlanAssemblyInput = {
   outroDurationSeconds?: number;
   /** Set false to preview scenes without the brand bookends. */
   includeBrand?: boolean;
+  /** Puts the synthetic-voice PREVIEW card first, outside the sequence timeline. */
+  preview?: boolean;
 };
 
 /** Joins the non-empty parts of a contact card. */
@@ -47,7 +51,7 @@ function formatContact(contact: BrandKit["contact"]): string | undefined {
 }
 
 /**
- * Orders the pieces of the final video: title, scenes, outro.
+ * Orders the pieces of the final video: optional PREVIEW card, title, scenes, outro.
  *
  * Brand text travels with the steps, so a renderer never has to look the
  * brand kit up again. The contact card rides on the outro. Empty cards are
@@ -56,6 +60,14 @@ function formatContact(contact: BrandKit["contact"]): string | undefined {
  */
 export function planAssembly(input: PlanAssemblyInput): AssemblyStep[] {
   const steps: AssemblyStep[] = [];
+
+  if (input.preview === true) {
+    steps.push({
+      kind: "preview-card",
+      durationSeconds: PREVIEW_CARD_SECONDS,
+      text: PREVIEW_CARD_LABEL,
+    });
+  }
 
   if (input.includeBrand !== false && input.brand.title.text.trim() !== "") {
     steps.push({

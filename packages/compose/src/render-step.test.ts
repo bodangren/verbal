@@ -71,6 +71,23 @@ describe("createStepRenderer", () => {
     expect(args.join(" ")).not.toContain("chromakey");
   });
 
+  it("renders the PREVIEW card as a silent full-frame title", async () => {
+    const { deps, renderer, run } = makeDeps();
+    const render = createStepRenderer(deps);
+
+    await render(
+      { kind: "preview-card", durationSeconds: 2, text: "PREVIEW — synthetic voice" },
+      0,
+    );
+
+    expect(renderer.render).toHaveBeenCalledWith(
+      expect.objectContaining({ template: "title", props: { title: "PREVIEW — synthetic voice" } }),
+      expect.anything(),
+    );
+    expect(argsOf(run).join(" ")).toContain("anullsrc");
+    expect(argsOf(run).join(" ")).not.toContain("chromakey");
+  });
+
   it("renders a scene with its template and keyed speaker", async () => {
     const { deps, renderer, run } = makeDeps();
     const render = createStepRenderer(deps);

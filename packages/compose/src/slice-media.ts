@@ -16,6 +16,8 @@ export type SliceMediaRequest = {
   fps: number;
   /** False when the source has no audio stream; the slice then carries silence. */
   hasAudio?: boolean;
+  /** False when the source has no picture; the slice then carries black frames. */
+  hasVideo?: boolean;
   videoCodec?: string;
   videoArgs?: string[];
   audioCodec?: string;
@@ -45,8 +47,9 @@ function positive(value: number): boolean {
  * A slide or generated scene shows its visual over this segment, so the slice
  * plays exactly once and the speaker-inset layout still gets a speaker video.
  * Each video piece is trimmed from the source picture and sound; a silence
- * piece, and a source without audio, become black picture and silence. Every
- * piece is scaled and rate-converted to the export geometry, then concatenated
+ * piece, a source without audio, and a source without picture, become black
+ * picture or silence as needed. Every piece is scaled and rate-converted to the
+ * export geometry, then concatenated
  * in sequence order: the segment is as long as the slice. Each source start is
  * floored to microseconds, so a tail piece keeps its frame (spec S6-13), and
  * the segment carries the slice's planned frame count with audio bounded to
@@ -71,6 +74,7 @@ export function buildSliceMediaArgs(request: SliceMediaRequest): string[] {
 
   const { width: W, height: H } = request;
   const hasAudio = request.hasAudio !== false;
+  const hasVideo = request.hasVideo !== false;
   const normalize = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${preciseSeconds(request.fps)}`;
   const totalSeconds = request.items.reduce(
     (sum, item) =>
@@ -96,7 +100,9 @@ export function buildSliceMediaArgs(request: SliceMediaRequest): string[] {
         throw new SliceMediaError(`slice item ${index} must be a finite, non-empty range`);
       }
       filters.push(
-        `[0:v]trim=start=${floorSeconds(item.startSeconds)}:end=${ceilSeconds(item.endSeconds)},setpts=PTS-STARTPTS,${normalize}[v${index}]`,
+        hasVideo
+          ? `[0:v]trim=start=${floorSeconds(item.startSeconds)}:end=${ceilSeconds(item.endSeconds)},setpts=PTS-STARTPTS,${normalize}[v${index}]`
+          : `color=c=black:s=${W}x${H}:r=${preciseSeconds(request.fps)}:d=${preciseSeconds(item.endSeconds - item.startSeconds)},setpts=PTS-STARTPTS,setsar=1[v${index}]`,
       );
       if (hasAudio) {
         filters.push(

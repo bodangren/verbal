@@ -112,6 +112,25 @@ describe("planAssembly", () => {
       { kind: "scene", sceneId: "s2", durationSeconds: 1, startSeconds: 2 },
     ]);
   });
+
+  it("puts the 2.0 s PREVIEW card first in a preview plan", () => {
+    const plan = planAssembly({ scenes, brand, preview: true });
+
+    expect(plan[0]).toEqual({
+      kind: "preview-card",
+      durationSeconds: 2,
+      text: "PREVIEW — synthetic voice",
+    });
+    expect(plan.filter((step) => step.kind === "preview-card")).toHaveLength(1);
+    expect(plan[1]).toMatchObject({ kind: "brand", role: "title" });
+    expect(plan.at(-1)).toMatchObject({ kind: "brand", role: "outro" });
+  });
+
+  it("keeps the PREVIEW card when brand cards are omitted", () => {
+    const plan = planAssembly({ scenes, brand, includeBrand: false, preview: true });
+
+    expect(plan.map((step) => step.kind)).toEqual(["preview-card", "scene", "scene"]);
+  });
 });
 
 describe("buildConcatListContent", () => {
@@ -193,6 +212,21 @@ describe("assembleStoryboard", () => {
     expect(rendered).toEqual(["/tmp/title.mp4", "/tmp/s1.mp4", "/tmp/s2.mp4", "/tmp/outro.mp4"]);
     expect(result.files).toHaveLength(4);
     expect(deps.concat).toHaveBeenCalledWith(result.files, "/out.mp4");
+  });
+
+  it("renders the PREVIEW card before the title", async () => {
+    const rendered: string[] = [];
+    const deps: AssemblyDeps = {
+      renderStep: async (step) => {
+        rendered.push(step.kind === "scene" ? step.sceneId : step.kind === "brand" ? step.role : "preview");
+        return "/tmp/x.mp4";
+      },
+      concat: vi.fn(async () => undefined),
+    };
+
+    await assembleStoryboard(deps, planAssembly({ scenes, brand, preview: true }), "/out.mp4");
+
+    expect(rendered).toEqual(["preview", "title", "s1", "s2", "outro"]);
   });
 
   it("rejects an empty plan", async () => {

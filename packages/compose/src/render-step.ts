@@ -30,7 +30,12 @@ export type StepScene = {
    * speech plays once and never twice, and the speaker-inset layout still
    * receives a speaker video.
    */
-  sliceMedia?: { input: string; items: readonly SliceMediaItem[]; hasAudio?: boolean };
+  sliceMedia?: {
+    input: string;
+    items: readonly SliceMediaItem[];
+    hasAudio?: boolean;
+    hasVideo?: boolean;
+  };
 };
 
 /** Runs one ffmpeg subprocess; the signal aborts the child when cancelled. */
@@ -83,6 +88,10 @@ function slideFor(
         ...(step.subtitle === undefined ? {} : { subtitle: step.subtitle }),
       },
     };
+  }
+
+  if (step.kind === "preview-card") {
+    return { sceneId: "preview-card", template: "title", props: { title: step.text } };
   }
 
   const scene = scenes.get(step.sceneId);
@@ -201,6 +210,9 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
           ...(scene.sliceMedia.hasAudio === undefined
             ? {}
             : { hasAudio: scene.sliceMedia.hasAudio }),
+          ...(scene.sliceMedia.hasVideo === undefined
+            ? {}
+            : { hasVideo: scene.sliceMedia.hasVideo }),
           ...(deps.codecs?.videoCodec === undefined
             ? {}
             : { videoCodec: deps.codecs.videoCodec }),
@@ -268,9 +280,11 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
       height: deps.geometry.height,
       fps: deps.geometry.fps,
       durationSeconds: step.durationSeconds,
-      mute: step.kind === "brand",
+      mute: step.kind === "brand" || step.kind === "preview-card",
       layout:
-        step.kind === "brand" ? "full-frame" : (scene?.layout ?? deps.sceneLayout ?? "speaker-inset"),
+        step.kind === "brand" || step.kind === "preview-card"
+          ? "full-frame"
+          : (scene?.layout ?? deps.sceneLayout ?? "speaker-inset"),
       slide: {
         input: path.join(outcome.directory, outcome.manifest.pattern),
         frameRate: outcome.manifest.fps,
