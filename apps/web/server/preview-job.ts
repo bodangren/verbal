@@ -1,0 +1,686 @@
+import { createHash, randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import type { JobRegistry } from "@verbal/core";
+import { ProjectDb } from "@verbal/core/project-db";
+import {
+  readWavFormat,
+  type SpeechSettings,
+  type SpeechWord,
+} from "@verbal/ai";
+import { runCommand, type CommandRunner } from "@verbal/media";
+import { canonicalJson } from "@verbal/storyboard/hash";
+import type { SourceWord } from "@verbal/sequence";
+import {
+  openSpeechDatabase,
+  readProjectSpeechContext,
+  requireSpeechRoot,
+} from "./speech-db";
+import type { PreviewPlanBeatRow } from "./preview-plan";
+import {
+  SpeechStoreError,
+  type SpeechQuotePart,
+  type SpeechStore,
+} from "./speech-store";
+
+export const PREVIEW_GAP_SECONDS = 0.7;
+export const PREVIEW_SAMPLE_RATE = 44100;
+export const PREVIEW_TARGET_LUFS = -16;
+export const PREVIEW_DURATION_TOLERANCE_SECONDS = 0.001;
+export const PREVIEW_ASSET_DIR = "assets/preview";
+
+export type PreviewJobErrorCode =
+  | "empty-script"
+  | "speech-not-ready"
+  | "stale-preview-script"
+  | "invalid-state"
+  | "duration-changed"
+  | "missing-beat"
+  | "preview-failed";
+
+export class PreviewJobError extends Error {
+  readonly code: PreviewJobErrorCode;
+  readonly status: number;
+
+  constructor(code: PreviewJobErrorCode, message: string, status: number) {
+    super(message);
+    this.name = "PreviewJobError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export type PreviewBuildRequest = {
+  root: string;
+  quoteId: string | null;
+  language: "th" | "en";
+  scriptRevision: string;
+  settings?: Partial<SpeechSettings>;
+  beats: { beatId: string; text: string; settings?: Partial<SpeechSettings> }[];
+  requestKeys: string[];
+  parts: SpeechQuotePart[];
+  beatRows: PreviewPlanBeatRow[];
+};
+
+export type PreviewBuildStarter = (input: PreviewBuildRequest) => Promise<{
+  jobId: string;
+  run: Promise<void>;
+}>;
+
+export type PreviewJobResult = {
+  sourceId: string;
+  sequenceId: string;
+  transcriptVersion: number;
+};
+
+export type PreviewCommandRunner = CommandRunner;
+
+export type PreviewJobDeps = {
+  registry: JobRegistry;
+  root: string;
+  store: SpeechStore;
+  providerId: "minimax" | "fake";
+  runner?: PreviewCommandRunner;
+  clock?: () => Date;
+};
+
+export type PreviewJoinPart = {
+  data: Uint8Array;
+  durationSeconds: number;
+  words: readonly SpeechWord[];
+};
+
+export type PreviewJoin = {
+  data: Uint8Array;
+  offsetsSamples: number[];
+  totalSamples: number;
+};
+
+function sha256(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function isHexHash(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
+}
+
+/** The PCM payload of one 44.1 kHz mono 16-bit WAV. */
+function readPcm16Mono(data: Uint8Array): Int16Array {
+  const format = readWavFormat(data);
+  if (
+    format === null ||
+    format.audioFormat !== 1 ||
+    format.channels !== 1 ||
+    format.sampleRate !== PREVIEW_SAMPLE_RATE ||
+    format.bitsPerSample !== 16
+  ) {
+    throw new PreviewJobError(
+      "invalid-state",
+      "Speech audio must be 44,100 Hz mono 16-bit WAV.",
+      409,
+    );
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let offset = 12;
+  while (offset + 8 <= data.length) {
+    const id = String.fromCharCode(...data.subarray(offset, offset + 4));
+    if (id === "data") {
+      const start = offset + 8;
+      if ((data.length - start) % 2 !== 0) {
+        throw new PreviewJobError("invalid-state", "Speech audio has an odd sample count.", 409);
+      }
+      const count = (data.length - start) / 2;
+      const samples = new Int16Array(count);
+      for (let index = 0; index < count; index += 1) {
+        samples[index] = view.getInt16(start + index * 2, true);
+      }
+      return samples;
+    }
+    offset += 8 + view.getUint32(offset + 4, true) + (view.getUint32(offset + 4, true) % 2);
+  }
+  throw new PreviewJobError("invalid-state", "Speech audio has no data chunk.", 409);
+}
+
+function wavFromSamples(samples: Int16Array): Uint8Array {
+  const dataSize = samples.length * 2;
+  const bytes = new Uint8Array(44 + dataSize);
+  const view = new DataView(bytes.buffer);
+  for (const [offset, text] of [
+    [0, "RIFF"],
+    [8, "WAVE"],
+    [12, "fmt "],
+    [36, "data"],
+  ] as const) {
+    for (let index = 0; index < text.length; index += 1) {
+      bytes[offset + index] = text.charCodeAt(index);
+    }
+  }
+  view.setUint32(4, 36 + dataSize, true);
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, PREVIEW_SAMPLE_RATE, true);
+  view.setUint32(28, PREVIEW_SAMPLE_RATE * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  view.setUint32(40, dataSize, true);
+  samples.forEach((sample, index) => view.setInt16(44 + index * 2, sample, true));
+  return bytes;
+}
+
+/** Joins beats in order with a sample-exact 0.7 s silence between them. */
+export function joinPreviewAudio(parts: readonly PreviewJoinPart[]): PreviewJoin {
+  if (parts.length === 0) {
+    throw new PreviewJobError("empty-script", "The preview has no beats to join.", 422);
+  }
+  const gapSamples = Math.round(PREVIEW_GAP_SECONDS * PREVIEW_SAMPLE_RATE);
+  const decoded = parts.map((part) => {
+    const samples = readPcm16Mono(part.data);
+    const fromDuration = Math.round(part.durationSeconds * PREVIEW_SAMPLE_RATE);
+    if (Math.abs(samples.length - fromDuration) > 1) {
+      throw new PreviewJobError(
+        "invalid-state",
+        "A speech asset's duration does not match its decoded samples.",
+        409,
+      );
+    }
+    return samples;
+  });
+  const offsetsSamples: number[] = [];
+  let total = 0;
+  for (const samples of decoded) {
+    offsetsSamples.push(total);
+    total += samples.length + gapSamples;
+  }
+  total -= gapSamples;
+  const joined = new Int16Array(total);
+  let cursor = 0;
+  decoded.forEach((samples, index) => {
+    if (index > 0) {
+      cursor += gapSamples;
+    }
+    joined.set(samples, cursor);
+    cursor += samples.length;
+  });
+  return { data: wavFromSamples(joined), offsetsSamples, totalSamples: total };
+}
+
+/** Shifts provider word times onto the sample-exact beat offsets. */
+export function shiftedPreviewWords(
+  parts: readonly { words: readonly SpeechWord[]; startSeconds: number }[],
+): SourceWord[] {
+  const words: SourceWord[] = [];
+  parts.forEach((part) => {
+    part.words.forEach((word) => {
+      words.push({
+        id: `preview:w${words.length}`,
+        text: word.text,
+        start: Number((word.startSeconds + part.startSeconds).toFixed(6)),
+        end: Number((word.endSeconds + part.startSeconds).toFixed(6)),
+      });
+    });
+  });
+  return words;
+}
+
+/** The argv that measures integrated loudness with ffmpeg's ebur128 filter. */
+export function buildMeasureLoudnessArgs(inputPath: string): string[] {
+  return ["-hide_banner", "-nostats", "-i", inputPath, "-af", "ebur128", "-f", "null", "-"];
+}
+
+/** The argv that applies one gain, with no limiter or compressor. */
+export function buildGainArgs(inputPath: string, outputPath: string, gainDb: number): string[] {
+  if (!Number.isFinite(gainDb)) {
+    throw new PreviewJobError("invalid-state", "The loudness gain is not finite.", 409);
+  }
+  return [
+    "-v",
+    "error",
+    "-y",
+    "-i",
+    inputPath,
+    "-af",
+    `volume=${gainDb}dB`,
+    "-ar",
+    String(PREVIEW_SAMPLE_RATE),
+    "-ac",
+    "1",
+    "-c:a",
+    "pcm_s16le",
+    outputPath,
+  ];
+}
+
+/** Parses the integrated LUFS value from ebur128's summary. */
+export function parseIntegratedLoudness(stderr: string): number | null {
+  const match = /Integrated loudness:[\s\S]*?I:\s*(-?\d+(?:\.\d+)?|-inf)\s*LUFS/i.exec(stderr);
+  if (match === null) return null;
+  const value = match[1] === "-inf" ? Number.NEGATIVE_INFINITY : Number(match[1]);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** Gain-only correction to the target; silence and failed measurements use 0 dB. */
+export function gainDbForTarget(measured: number | null, target = PREVIEW_TARGET_LUFS): number {
+  if (measured === null || !Number.isFinite(measured)) return 0;
+  return target - measured;
+}
+
+/** Refuses a normalized file whose duration moved beyond the word-timing budget. */
+export function checkNormalizedDuration(
+  beforeSeconds: number,
+  afterSeconds: number,
+): void {
+  if (!Number.isFinite(beforeSeconds) || !Number.isFinite(afterSeconds)) {
+    throw new PreviewJobError(
+      "duration-changed",
+      "The normalized preview has no measurable duration.",
+      409,
+    );
+  }
+  if (Math.abs(afterSeconds - beforeSeconds) > PREVIEW_DURATION_TOLERANCE_SECONDS) {
+    throw new PreviewJobError(
+      "duration-changed",
+      "Normalization changed the preview duration by more than one millisecond.",
+      409,
+    );
+  }
+}
+
+export type PreviewIdentityInput = {
+  scriptRevision: string;
+  settingsHash: string;
+  orderedKeysHash: string;
+  beatKeysHash: string;
+  bytesHash: string;
+  timingHash: string;
+};
+
+export function previewIdentity(input: PreviewIdentityInput): string {
+  return sha256(
+    `preview-v2\n${input.scriptRevision}${input.settingsHash}${input.orderedKeysHash}${input.beatKeysHash}${input.bytesHash}${input.timingHash}`,
+  );
+}
+
+export function previewTimingHash(words: readonly SourceWord[]): string {
+  return sha256(canonicalJson(words));
+}
+
+function orderedKeysHash(keys: readonly string[]): string {
+  return sha256(canonicalJson([...keys]));
+}
+
+function beatKeysHash(rows: readonly PreviewPlanBeatRow[]): string {
+  return sha256(canonicalJson(rows.map((row) => [row.beatId, row.requestKey])));
+}
+
+async function writePreviewAsset(root: string, data: Uint8Array, bytesHash: string): Promise<string> {
+  if (!isHexHash(bytesHash)) {
+    throw new PreviewJobError("invalid-state", "The preview bytes hash is invalid.", 409);
+  }
+  const relative = path.posix.join(PREVIEW_ASSET_DIR, `${bytesHash}.wav`);
+  const directory = path.resolve(root, PREVIEW_ASSET_DIR);
+  const target = path.resolve(root, relative);
+  if (!target.startsWith(`${directory}${path.sep}`)) {
+    throw new PreviewJobError("invalid-state", "The preview asset path leaves the project.", 409);
+  }
+  await fs.mkdir(directory, { recursive: true });
+  const partial = path.join(directory, `.${bytesHash}.${randomUUID()}.part`);
+  try {
+    const handle = await fs.open(partial, "w");
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(partial, target);
+  } catch (error) {
+    await fs.unlink(partial).catch(() => undefined);
+    throw error;
+  }
+  return relative;
+}
+
+type PublicationCheck = {
+  projectId: string;
+  voiceId: string;
+  scriptRevision: string;
+  settingsHash: string;
+  snapshotJson: string;
+  quoteId: string | null;
+  providerId: "minimax" | "fake";
+  model: string;
+  orderedKeysHash: string;
+  beatRows: readonly PreviewPlanBeatRow[];
+  jobCreatedAt: string;
+};
+
+function stale(message: string): PreviewJobError {
+  return new PreviewJobError("stale-preview-script", message, 409);
+}
+
+function publicationValidator(check: PublicationCheck): (db: DatabaseSync) => void {
+  return (db) => {
+    const project = db.prepare("SELECT voice_id FROM project").get() as
+      | { voice_id: string | null }
+      | undefined;
+    if (project === undefined || project.voice_id !== check.voiceId) {
+      throw stale("The project voice changed. Make a new preview.");
+    }
+    const editor = db
+      .prepare("SELECT script_revision, settings_hash, snapshot_json FROM editor_scripts WHERE project_id = ?")
+      .get(check.projectId) as
+      | { script_revision: string; settings_hash: string; snapshot_json: string }
+      | undefined;
+    if (
+      editor === undefined ||
+      editor.script_revision !== check.scriptRevision ||
+      editor.settings_hash !== check.settingsHash ||
+      editor.snapshot_json !== check.snapshotJson
+    ) {
+      throw stale("The script changed while the preview was building.");
+    }
+    if (check.quoteId !== null) {
+      const quote = db
+        .prepare(
+          "SELECT voice_id, script_revision, settings_hash, ordered_keys_hash, pricing_revision, model FROM speech_quotes WHERE id = ?",
+        )
+        .get(check.quoteId) as
+        | {
+            voice_id: string;
+            script_revision: string | null;
+            settings_hash: string | null;
+            ordered_keys_hash: string;
+            pricing_revision: number;
+            model: string;
+          }
+        | undefined;
+      if (
+        quote === undefined ||
+        quote.voice_id !== check.voiceId ||
+        quote.script_revision !== check.scriptRevision ||
+        quote.settings_hash !== check.settingsHash ||
+        quote.ordered_keys_hash !== check.orderedKeysHash
+      ) {
+        throw stale("The preview quote changed. Make a new quote.");
+      }
+      const keys = db
+        .prepare("SELECT request_key FROM speech_quote_beats WHERE quote_id = ? ORDER BY ordinal")
+        .all(check.quoteId) as { request_key: string }[];
+      if (
+        keys.length !== check.beatRows.length ||
+        keys.some((row, index) => row.request_key !== check.beatRows[index]?.requestKey)
+      ) {
+        throw stale("The preview beats changed. Make a new quote.");
+      }
+    }
+    if (check.providerId === "minimax") {
+      const pricing = db
+        .prepare("SELECT revision FROM speech_pricing WHERE model = ?")
+        .get(check.model) as { revision: number } | undefined;
+      if (pricing === undefined) {
+        throw stale("The owner pricing changed. Make a new preview.");
+      }
+    }
+    const pointer = db
+      .prepare("SELECT created_at FROM preview_sources WHERE project_id = ?")
+      .get(check.projectId) as { created_at: string } | undefined;
+    if (pointer !== undefined && pointer.created_at > check.jobCreatedAt) {
+      throw stale("A newer preview was published while this job was running.");
+    }
+  };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Runs one local preview build. No provider call is made on this path. */
+export async function runPreviewJob(
+  deps: PreviewJobDeps,
+  input: { jobId: string; request: PreviewBuildRequest },
+): Promise<void> {
+  const { registry, root, store, providerId } = deps;
+  const runner = deps.runner ?? runCommand;
+  const clock = deps.clock ?? (() => new Date());
+  const { jobId, request } = input;
+  const signal = registry.signalOf(jobId);
+  const stop = async (): Promise<void> => {
+    await registry.cancel(jobId).catch(() => undefined);
+  };
+
+  try {
+    if (signal === undefined) throw new Error(`job ${jobId} has no abort signal`);
+    await registry.start(jobId);
+    const safeRoot = requireSpeechRoot(root);
+    const storeContext = store.previewBuildContext({
+      language: request.language,
+      scriptRevision: request.scriptRevision,
+      beats: request.beats,
+      quoteId: request.quoteId,
+      ...(request.settings === undefined ? {} : { settings: request.settings }),
+    });
+    if (
+      storeContext.requestKeys.length !== request.requestKeys.length ||
+      storeContext.requestKeys.some((key, index) => key !== request.requestKeys[index])
+    ) {
+      throw stale("The preview request keys changed. Make a new quote.");
+    }
+
+    const db = openSpeechDatabase(safeRoot);
+    let projectId: string;
+    let voiceId: string;
+    let settingsHash: string;
+    let snapshotJson: string;
+    try {
+      const project = readProjectSpeechContext(db);
+      projectId = project.id;
+      if (project.voiceId === null) throw stale("Set the project voice first.");
+      voiceId = project.voiceId;
+      const editor = db
+        .prepare("SELECT settings_hash, snapshot_json FROM editor_scripts WHERE project_id = ?")
+        .get(project.id) as { settings_hash: string; snapshot_json: string } | undefined;
+      if (editor === undefined) throw stale("The script changed while the preview was building.");
+      settingsHash = editor.settings_hash;
+      snapshotJson = editor.snapshot_json;
+    } finally {
+      db.close();
+    }
+
+    const ready = store.readyPartsForBuild(storeContext.requestKeys);
+    const byKey = new Map(ready.map((part) => [part.requestKey, part]));
+    const beatParts = storeContext.beatRows.map((row) => {
+      const part = byKey.get(row.requestKey);
+      if (part === undefined) {
+        throw new SpeechStoreError(
+          "speech-not-ready",
+          `The speech request ${row.requestKey} is not ready. Make a new quote.`,
+          409,
+        );
+      }
+      return { data: part.data, durationSeconds: part.durationSeconds, words: part.words };
+    });
+    if (beatParts.length === 0) {
+      throw new SpeechStoreError("empty-script", "The script has no beats to speak.", 422);
+    }
+
+    await registry.progress(jobId, 0.1, "joining beats");
+    if (signal.aborted) {
+      await stop();
+      return;
+    }
+    const joined = joinPreviewAudio(beatParts);
+    const words = shiftedPreviewWords(
+      beatParts.map((part, index) => ({
+        words: part.words,
+        startSeconds: (joined.offsetsSamples[index] ?? 0) / PREVIEW_SAMPLE_RATE,
+      })),
+    );
+    const bytesHash = sha256(joined.data);
+    const relativeJoined = path.posix.join(
+      PREVIEW_ASSET_DIR,
+      `.${bytesHash}.${randomUUID()}.joined.wav`,
+    );
+    const joinedPath = path.resolve(safeRoot, relativeJoined);
+    const directory = path.resolve(safeRoot, PREVIEW_ASSET_DIR);
+    if (!joinedPath.startsWith(`${directory}${path.sep}`)) {
+      throw new PreviewJobError("invalid-state", "The preview path leaves the project.", 409);
+    }
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(joinedPath, joined.data);
+
+    await registry.progress(jobId, 0.4, "measuring loudness");
+    if (signal.aborted) {
+      await fs.unlink(joinedPath).catch(() => undefined);
+      await stop();
+      return;
+    }
+    const measured = parseIntegratedLoudness(
+      (await runner("ffmpeg", buildMeasureLoudnessArgs(joinedPath))).stderr,
+    );
+    const gainDb = gainDbForTarget(measured);
+
+    await registry.progress(jobId, 0.6, "applying gain");
+    if (signal.aborted) {
+      await fs.unlink(joinedPath).catch(() => undefined);
+      await stop();
+      return;
+    }
+    const relativeNormalized = path.posix.join(
+      PREVIEW_ASSET_DIR,
+      `.${bytesHash}.${randomUUID()}.normalized.wav`,
+    );
+    const normalizedPath = path.resolve(safeRoot, relativeNormalized);
+    if (!normalizedPath.startsWith(`${directory}${path.sep}`)) {
+      throw new PreviewJobError("invalid-state", "The preview path leaves the project.", 409);
+    }
+    await runner("ffmpeg", buildGainArgs(joinedPath, normalizedPath, gainDb));
+    const normalized = readPcm16Mono(new Uint8Array(await fs.readFile(normalizedPath)));
+    checkNormalizedDuration(
+      joined.totalSamples / PREVIEW_SAMPLE_RATE,
+      normalized.length / PREVIEW_SAMPLE_RATE,
+    );
+
+    await registry.progress(jobId, 0.8, "saving preview");
+    if (signal.aborted) {
+      await Promise.all([
+        fs.unlink(joinedPath).catch(() => undefined),
+        fs.unlink(normalizedPath).catch(() => undefined),
+      ]);
+      await stop();
+      return;
+    }
+    const normalizedBytes = new Uint8Array(await fs.readFile(normalizedPath));
+    const finalBytesHash = sha256(normalizedBytes);
+    const finalWordsHash = previewTimingHash(words);
+    const identity = previewIdentity({
+      scriptRevision: request.scriptRevision,
+      settingsHash,
+      orderedKeysHash: orderedKeysHash(storeContext.requestKeys),
+      beatKeysHash: beatKeysHash(storeContext.beatRows),
+      bytesHash: finalBytesHash,
+      timingHash: finalWordsHash,
+    });
+    const relativeAsset = await writePreviewAsset(safeRoot, normalizedBytes, finalBytesHash);
+    const info = await fs.stat(path.resolve(safeRoot, relativeAsset));
+    await Promise.all([
+      fs.unlink(joinedPath).catch(() => undefined),
+      fs.unlink(normalizedPath).catch(() => undefined),
+    ]);
+
+    await registry.progress(jobId, 0.9, "publishing preview");
+    if (signal.aborted) {
+      await stop();
+      return;
+    }
+    if (!registry.beginPublish(jobId)) {
+      return;
+    }
+    const dbWrite = ProjectDb.open(safeRoot);
+    let published;
+    try {
+      published = dbWrite.publishPreview(
+        {
+          pointer: {
+            sourceId: "",
+            sequenceId: "",
+            transcriptVersion: 1,
+            scriptRevision: request.scriptRevision,
+            settingsHash,
+            orderedKeysHash: orderedKeysHash(storeContext.requestKeys),
+            beatKeysHash: beatKeysHash(storeContext.beatRows),
+            bytesHash: finalBytesHash,
+            timingHash: finalWordsHash,
+            previewIdentity: identity,
+            snapshotJson,
+          },
+          mediaHash: finalBytesHash,
+          path: relativeAsset,
+          sizeBytes: info.size,
+          mtimeMs: Math.round(info.mtimeMs),
+          durationSeconds: normalized.length / PREVIEW_SAMPLE_RATE,
+          engine: providerId === "minimax" ? "minimax-t2a-v2" : "fake-t2a",
+          language: request.language,
+          words,
+          validate: publicationValidator({
+            projectId,
+            voiceId,
+            scriptRevision: request.scriptRevision,
+            settingsHash,
+            snapshotJson,
+            quoteId: request.quoteId,
+            providerId,
+            model: providerModel(safeRoot),
+            orderedKeysHash: orderedKeysHash(storeContext.requestKeys),
+            beatRows: storeContext.beatRows,
+            jobCreatedAt: registry.get(jobId)?.createdAt ?? clock().toISOString(),
+          }),
+        },
+        clock,
+      );
+    } finally {
+      dbWrite.close();
+      registry.endPublish(jobId);
+    }
+
+    await registry.complete(jobId, {
+      sourceId: published.source.id,
+      sequenceId: published.sequenceId,
+      transcriptVersion: published.transcriptVersion,
+    } satisfies PreviewJobResult);
+  } catch (error) {
+    if (error instanceof SpeechStoreError || error instanceof PreviewJobError) {
+      await registry.fail(jobId, `${error.code}: ${messageOf(error)}`).catch(() => undefined);
+      return;
+    }
+    await registry.fail(jobId, messageOf(error)).catch(() => undefined);
+  }
+}
+
+function providerModel(root: string): string {
+  const db = openSpeechDatabase(root);
+  try {
+    const row = db.prepare("SELECT model FROM speech_quotes ORDER BY created_at DESC LIMIT 1").get() as
+      | { model: string }
+      | undefined;
+    return row?.model ?? "";
+  } finally {
+    db.close();
+  }
+}
+
+/** Creates one preview job in the registry and returns its awaited run. */
+export async function startPreviewBuild(
+  input: PreviewJobDeps & { request: PreviewBuildRequest },
+): Promise<{ jobId: string; run: Promise<void> }> {
+  const { registry, root, store, providerId, runner, clock } = input;
+  const job = await registry.create("preview");
+  return {
+    jobId: job.id,
+    run: runPreviewJob(
+      { registry, root, store, providerId, ...(runner === undefined ? {} : { runner }), ...(clock === undefined ? {} : { clock }) },
+      { jobId: job.id, request: input.request },
+    ),
+  };
+}

@@ -2,35 +2,34 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SpeechSettings } from "@verbal/ai";
 import { failure } from "../../../server/api-errors";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
-import { createSpeechRuntime } from "../../../server/speech-provider";
 import {
-  SpeechStoreError,
-  type SpeechQuotePart,
-} from "../../../server/speech-store";
-import type { PreviewPlanBeatRow } from "../../../server/preview-plan";
+  startPreviewBuild,
+  type PreviewBuildStarter,
+} from "../../../server/preview-job";
+import { getJobRegistry } from "../../../server/registry";
+import { createSpeechRuntime } from "../../../server/speech-provider";
+import { SpeechStoreError } from "../../../server/speech-store";
 import { asRecord, requireAbsolutePath, requireString } from "../../../server/validation";
 
-export type PreviewBuildRequest = {
-  root: string;
-  quoteId: string | null;
-  language: "th" | "en";
-  scriptRevision: string;
-  settings?: Partial<SpeechSettings>;
-  beats: { beatId: string; text: string; settings?: Partial<SpeechSettings> }[];
-  requestKeys: string[];
-  parts: SpeechQuotePart[];
-  beatRows: PreviewPlanBeatRow[];
+export type { PreviewBuildRequest } from "../../../server/preview-job";
+
+const realStarter: PreviewBuildStarter = async (input) => {
+  const registry = await getJobRegistry();
+  const runtime = createSpeechRuntime(input.root);
+  return startPreviewBuild({
+    registry,
+    root: input.root,
+    store: runtime.store,
+    providerId: runtime.provider.id,
+    request: input,
+  });
 };
 
-export type PreviewBuildOutcome = { status: "accepted-not-started" };
+let previewBuildStarter: PreviewBuildStarter | null = realStarter;
 
-export type PreviewBuildRunner = (input: PreviewBuildRequest) => PreviewBuildOutcome;
-
-let previewBuildRunner: PreviewBuildRunner | null = null;
-
-/** Test seam. The preview job installs the runner in V3-2. */
-export function setPreviewBuildRunnerForTests(runner: PreviewBuildRunner | null): void {
-  previewBuildRunner = runner;
+/** Test seam: replace the starter, or pass null to model an unavailable runtime. */
+export function setPreviewBuildStarterForTests(starter: PreviewBuildStarter | null): void {
+  previewBuildStarter = starter;
 }
 
 function invalid(message: string): SpeechStoreError {
@@ -100,15 +99,15 @@ export default async function handler(
       ...(settings === undefined ? {} : { settings }),
     });
 
-    if (previewBuildRunner === null) {
+    if (previewBuildStarter === null) {
       throw new SpeechStoreError(
         "preview-build-unavailable",
-        "Preview building is not available until the preview job is installed.",
+        "Preview building is not available in this runtime.",
         503,
       );
     }
 
-    const outcome = previewBuildRunner({
+    const { jobId, run } = await previewBuildStarter({
       root,
       quoteId: prepared.quoteId,
       language,
@@ -119,7 +118,8 @@ export default async function handler(
       parts: prepared.parts,
       beatRows: prepared.beatRows,
     });
-    sendJson(response, { status: 202, body: outcome });
+    void run.catch(() => undefined);
+    sendJson(response, { status: 202, body: { jobId } });
   } catch (error) {
     sendJson(response, failure(error));
   }

@@ -15,7 +15,7 @@ import {
 import { createSpeechStore, type SpeechStore } from "./speech-store";
 import { runSpeechJob } from "./speech-job";
 import {
-  setPreviewBuildRunnerForTests,
+  setPreviewBuildStarterForTests,
   type PreviewBuildRequest,
 } from "../pages/api/preview/build";
 import quoteHandler from "../pages/api/preview/quote";
@@ -32,7 +32,7 @@ afterEach(() => {
     projects.pop()?.cleanup();
   }
   setSpeechProviderForTests(null);
-  setPreviewBuildRunnerForTests(null);
+  setPreviewBuildStarterForTests(null);
   vi.unstubAllEnvs();
 });
 
@@ -555,16 +555,16 @@ describe("preview build route", () => {
     expect(body.error.split(". ").filter(Boolean)).toHaveLength(1);
   });
 
-  it("returns accepted-not-started behind an injected runner", async () => {
+  it("starts a job through an injected starter and answers with the job id", async () => {
     const project = projectWithVoice();
     const saved = saveEditor(project, ["Hello.", "World."]);
     const store = makeStore(project);
     await publishAllExcept(store, project, ["Hello.", "World."], -1);
     setSpeechProviderForTests(createFakeSpeechProvider({ durationSeconds: 0.25 }));
     let seen: PreviewBuildRequest | null = null;
-    setPreviewBuildRunnerForTests((input) => {
+    setPreviewBuildStarterForTests(async (input) => {
       seen = input;
-      return { status: "accepted-not-started" };
+      return { jobId: "job-1", run: Promise.resolve() };
     });
 
     const response = fakeResponse();
@@ -579,7 +579,7 @@ describe("preview build route", () => {
     );
 
     expect(response.status).toBe(202);
-    expect(response.body).toEqual({ status: "accepted-not-started" });
+    expect(response.body).toEqual({ jobId: "job-1" });
     expect(seen).not.toBeNull();
     expect((seen as unknown as PreviewBuildRequest).requestKeys).toHaveLength(2);
   });
@@ -591,9 +591,9 @@ describe("preview build route", () => {
     await publishAllExcept(store, project, ["Hello."], -1);
     setSpeechProviderForTests(createFakeSpeechProvider({ durationSeconds: 0.25 }));
     let called = 0;
-    setPreviewBuildRunnerForTests(() => {
+    setPreviewBuildStarterForTests(async () => {
       called += 1;
-      return { status: "accepted-not-started" };
+      return { jobId: "job-2", run: Promise.resolve() };
     });
 
     const response = fakeResponse();
@@ -623,9 +623,9 @@ describe("preview build route", () => {
     });
     setSpeechProviderForTests(createFakeSpeechProvider({ durationSeconds: 0.25 }));
     let called = 0;
-    setPreviewBuildRunnerForTests(() => {
+    setPreviewBuildStarterForTests(async () => {
       called += 1;
-      return { status: "accepted-not-started" };
+      return { jobId: "job-2", run: Promise.resolve() };
     });
 
     const response = fakeResponse();
@@ -658,7 +658,7 @@ describe("preview build route", () => {
     });
     saveEditor(project, ["Goodbye."]);
     setSpeechProviderForTests(createFakeSpeechProvider({ durationSeconds: 0.25 }));
-    setPreviewBuildRunnerForTests(() => ({ status: "accepted-not-started" }));
+    setPreviewBuildStarterForTests(async () => ({ jobId: "job-3", run: Promise.resolve() }));
 
     const response = fakeResponse();
     await buildHandler(
@@ -689,7 +689,7 @@ describe("preview build route", () => {
     const second = projectWithVoice();
     const secondSaved = saveEditor(second, ["Hello."]);
     setSpeechProviderForTests(createFakeSpeechProvider({ durationSeconds: 0.25 }));
-    setPreviewBuildRunnerForTests(() => ({ status: "accepted-not-started" }));
+    setPreviewBuildStarterForTests(async () => ({ jobId: "job-3", run: Promise.resolve() }));
 
     const response = fakeResponse();
     await buildHandler(
@@ -744,7 +744,7 @@ describe("preview build route", () => {
       approvedBy: "owner",
     });
     setSpeechProviderForTests(spy.provider);
-    setPreviewBuildRunnerForTests(() => ({ status: "accepted-not-started" }));
+    setPreviewBuildStarterForTests(async () => ({ jobId: "job-3", run: Promise.resolve() }));
 
     const response = fakeResponse();
     await buildHandler(

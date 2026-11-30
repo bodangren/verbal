@@ -134,6 +134,20 @@ export type PreviewPointerRow = {
 /** The caller-supplied fields of a preview pointer. */
 export type NewPreviewPointer = Omit<PreviewPointerRow, "projectId" | "createdAt">;
 
+/** The one publication of a preview: source, transcript and pointer in one transaction. */
+export type NewPreviewPublication = {
+  pointer: NewPreviewPointer;
+  mediaHash: string;
+  path: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  durationSeconds: number;
+  engine: string;
+  language: string;
+  words: SourceWord[];
+  validate?: (db: DatabaseSync) => void;
+};
+
 /** One stored transcript version. The words never change after the insert. */
 export type TranscriptVersionRow = {
   id: string;
@@ -1638,6 +1652,139 @@ export class ProjectDb {
       throw error;
     }
     return { projectId, ...fields, createdAt };
+  }
+
+  /**
+   * Publishes one preview source, its first transcript and the pointer together.
+   * The validation hook runs inside the transaction before any row is written.
+   */
+  publishPreview(
+    input: NewPreviewPublication,
+    now: () => Date = () => new Date(),
+  ): { source: SourceRow; sequenceId: string; transcriptVersion: number; reused: boolean } {
+    const identity = requireHash(input.pointer.previewIdentity, "previewIdentity");
+    const mediaHash = requireHash(input.mediaHash, "mediaHash");
+    const sourcePath = requireText(input.path, "path");
+    const sizeBytes = requireNumber(input.sizeBytes, "sizeBytes");
+    const mtimeMs = requireNumber(input.mtimeMs, "mtimeMs");
+    const durationSeconds = requireNumber(input.durationSeconds, "durationSeconds");
+    if (sizeBytes < 0 || mtimeMs < 0 || durationSeconds <= 0) {
+      throw new ProjectError("invalid-document", "invalid preview publication");
+    }
+    const engine = requireText(input.engine, "engine");
+    const language = requireText(input.language, "language");
+    const projectId = this.project().id;
+    const createdAt = now().toISOString();
+    const contentHash = `preview:${identity}`;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      input.validate?.(this.db);
+
+      let source: SourceRow;
+      let sequenceId: string;
+      let reused = false;
+      const existing = this.statement("SELECT * FROM sources WHERE content_hash = ?").get(
+        contentHash,
+      );
+      if (existing) {
+        source = mapSourceRow(existing);
+        if (source.origin !== "preview") {
+          throw new ProjectError("invalid-document", "the content hash belongs to a recording");
+        }
+        const sequence = this.sequenceForSource(source.id);
+        if (!sequence) throw new Error(`source ${source.id} has no sequence`);
+        sequenceId = sequence.id;
+        reused = true;
+      } else {
+        const suffix = identity.slice(0, 12);
+        source = {
+          id: `src_${suffix}`,
+          contentHash,
+          path: sourcePath,
+          mode: "copy",
+          sizeBytes,
+          mtimeMs,
+          durationSeconds,
+          hasVideo: false,
+          hasAudio: true,
+          origin: "preview",
+          mediaHash,
+          createdAt,
+        };
+        sequenceId = `seq_${suffix}`;
+        this.insertSourceRow({
+          id: source.id,
+          contentHash,
+          path: sourcePath,
+          mode: "copy",
+          sizeBytes,
+          mtimeMs,
+          durationSeconds,
+          hasVideo: false,
+          hasAudio: true,
+          origin: "preview",
+          mediaHash,
+          createdAt,
+        });
+        this.insertSequenceRow(sequenceId, source.id, durationSeconds, createdAt);
+      }
+
+      const words = normalizeWords(input.words);
+      const wordsJson = JSON.stringify(words);
+      const transcript = this.statement(
+        `SELECT version FROM transcripts
+         WHERE source_id = ? AND engine = ? AND language = ? AND words_json = ?
+         ORDER BY version LIMIT 1`,
+      ).get(source.id, engine, language, wordsJson) as { version: number } | undefined;
+      let transcriptVersion = transcript === undefined ? 0 : Number(transcript.version);
+      if (transcript === undefined) {
+        const latest = this.statement(
+          "SELECT MAX(version) AS version FROM transcripts WHERE source_id = ?",
+        ).get(source.id);
+        transcriptVersion = Number(latest?.["version"] ?? 0) + 1;
+        this.statement(
+          `INSERT INTO transcripts (id, source_id, version, engine, language, words_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          `${source.id}:t${transcriptVersion}`,
+          source.id,
+          transcriptVersion,
+          engine,
+          language,
+          wordsJson,
+          createdAt,
+        );
+      }
+
+      this.statement("DELETE FROM preview_sources WHERE project_id = ?").run(projectId);
+      this.statement(
+        `INSERT INTO preview_sources
+          (project_id, source_id, sequence_id, transcript_version, script_revision,
+           settings_hash, ordered_keys_hash, beat_keys_hash, bytes_hash, timing_hash,
+           preview_identity, snapshot_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        projectId,
+        source.id,
+        sequenceId,
+        transcriptVersion,
+        requireText(input.pointer.scriptRevision, "scriptRevision"),
+        requireText(input.pointer.settingsHash, "settingsHash"),
+        requireText(input.pointer.orderedKeysHash, "orderedKeysHash"),
+        requireText(input.pointer.beatKeysHash, "beatKeysHash"),
+        requireText(input.pointer.bytesHash, "bytesHash"),
+        requireText(input.pointer.timingHash, "timingHash"),
+        identity,
+        requireText(input.pointer.snapshotJson, "snapshotJson"),
+        createdAt,
+      );
+      this.db.exec("COMMIT");
+      return { source, sequenceId, transcriptVersion, reused };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** Reads one source, or null. */

@@ -13,6 +13,7 @@ import {
   type SpeechRequest,
   type SpeechResult,
   type SpeechSettings,
+  type SpeechWord,
 } from "@verbal/ai";
 import { canonicalJson } from "@verbal/storyboard/hash";
 import { countWords, splitBeats } from "@verbal/takes";
@@ -193,6 +194,15 @@ export type SpeechJobAsset = {
 export type SpeechJobSummary = {
   assets: SpeechJobAsset[];
   charged: boolean;
+};
+
+/** One ready part with its validated bytes, for a local build job. */
+export type SpeechReadyPart = {
+  requestKey: string;
+  assetId: string;
+  durationSeconds: number;
+  words: SpeechWord[];
+  data: Uint8Array;
 };
 
 export type SpeechStoreConfig = {
@@ -2511,6 +2521,76 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           });
         }
         return { assets, charged };
+      } finally {
+        db.close();
+      }
+    },
+
+    /**
+     * Reads ready parts for a local build. No quote, provider or job is created.
+     * A missing or corrupt part refuses with `speech-not-ready`.
+     */
+    readyPartsForBuild(requestKeys: readonly string[]): SpeechReadyPart[] {
+      const db = openSpeechDatabase(root);
+      try {
+        const nowIso = now().toISOString();
+        const parts: SpeechReadyPart[] = [];
+        for (const requestKey of requestKeys) {
+          const cache = evaluateCache(db, root, providerId, requestKey, nowIso);
+          if (!cache.cached || cache.assetId === null || cache.durationSeconds === null) {
+            throw new SpeechStoreError(
+              "speech-not-ready",
+              `The speech request ${requestKey} is not ready. Make a new quote.`,
+              409,
+            );
+          }
+          const row = readRequestRow(db, requestKey);
+          let words: SpeechWord[];
+          try {
+            const parsed: unknown = JSON.parse(String(row?.["words_json"] ?? "[]"));
+            if (
+              !Array.isArray(parsed) ||
+              !parsed.every(
+                (word) =>
+                  isRecord(word) &&
+                  typeof word["text"] === "string" &&
+                  typeof word["startSeconds"] === "number" &&
+                  typeof word["endSeconds"] === "number",
+              )
+            ) {
+              throw new Error("invalid words");
+            }
+            words = parsed as SpeechWord[];
+          } catch {
+            throw new SpeechStoreError(
+              "speech-not-ready",
+              `The speech request ${requestKey} has invalid word timings.`,
+              409,
+            );
+          }
+          const asset = db
+            .prepare("SELECT * FROM speech_assets WHERE asset_id = ?")
+            .get(cache.assetId) as Record<string, unknown> | undefined;
+          const file =
+            asset === undefined || typeof asset["path"] !== "string"
+              ? null
+              : resolveSpeechAssetPath(root, String(asset["path"]));
+          if (file === null) {
+            throw new SpeechStoreError(
+              "speech-not-ready",
+              `The speech request ${requestKey} has no stored asset.`,
+              409,
+            );
+          }
+          parts.push({
+            requestKey,
+            assetId: cache.assetId,
+            durationSeconds: cache.durationSeconds,
+            words,
+            data: new Uint8Array(readFileSync(file)),
+          });
+        }
+        return parts;
       } finally {
         db.close();
       }
