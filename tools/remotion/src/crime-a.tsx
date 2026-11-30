@@ -210,19 +210,25 @@ export const StatCounter: React.FC<
   SceneProps & { value?: number; prefix?: string; suffix?: string; label?: string; sublabel?: string }
 > = (props) => {
   useCrimeFonts();
-  const { value, prefix, suffix, label, sublabel, countCueSeconds } = normalizeStatCounterProps(props);
+  const { value, prefix, suffix, label, sublabel, countCueSeconds, countCueSuppressed } =
+    normalizeStatCounterProps(props);
   const { frame, fps, width, total, u } = useScene(props);
   const safe = safeInset(width);
   const usable = width - 2 * safe;
   const finalText = `${prefix}${formatThousands(value)}${suffix}`;
-  const { count: countWindow, label: labelWindow, sub: subWindow } = statWindows(
-    total,
-    fps,
-    cueFrame(countCueSeconds, fps, total),
-  );
-  const shown = `${prefix}${formatThousands(countUpValue(frame, countWindow, value))}${suffix}`;
-  const fill = easeOutCubic(windowProgress(frame, countWindow));
-  const glow = glowPulse(frame, countWindow.end, fps);
+  const suppressed = countCueSuppressed === true;
+  const { count: countWindow, label: labelWindow, sub: subWindow } = suppressed
+    ? {
+        count: { start: -1, end: 0 },
+        label: { start: -1, end: 0 },
+        sub: { start: -1, end: 0 },
+      }
+    : statWindows(total, fps, cueFrame(countCueSeconds, fps, total));
+  const shown = suppressed
+    ? finalText
+    : `${prefix}${formatThousands(countUpValue(frame, countWindow, value))}${suffix}`;
+  const fill = suppressed ? 1 : easeOutCubic(windowProgress(frame, countWindow));
+  const glow = suppressed ? 0 : glowPulse(frame, countWindow.end, fps);
   const numberSize = condensedFontSize(finalText, usable, 340 * u, 1);
   const labelSize = 44 * u;
 

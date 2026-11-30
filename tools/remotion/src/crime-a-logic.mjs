@@ -457,6 +457,7 @@ export function normalizeStatCounterProps(props) {
     label: textOr(source.label, ""),
     sublabel: optionalText(source.sublabel),
     countCueSeconds: cueProp(source.countCue),
+    ...(source.countCueSuppressed === true ? { countCueSuppressed: true } : {}),
   };
 }
 

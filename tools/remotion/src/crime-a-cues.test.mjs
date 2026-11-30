@@ -74,6 +74,14 @@ describe("suppressed stamp cue (B02)", () => {
     expect(cueRevealFrame(1, true, FPS, LONG, 71)).toBeNull();
   });
 
+  it("carries countCueSuppressed in the stat counter normalizer (A07 round 3)", () => {
+    expect(normalizeStatCounterProps({ value: 1000, countCueSuppressed: true })).toMatchObject({
+      value: 1000,
+      countCueSuppressed: true,
+    });
+    expect(normalizeStatCounterProps({ value: 1000 }).countCueSuppressed).toBeUndefined();
+  });
+
   it("accepts the marker in both stamp templates", () => {
     expect(normalizeCrimeTitleProps({ stampCueSuppressed: true }).stampCueSuppressed).toBe(true);
     expect(normalizeCaseFileProps({ stampCueSuppressed: true }).stampCueSuppressed).toBe(true);

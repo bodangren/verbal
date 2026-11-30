@@ -68,6 +68,16 @@ describe("resolvePropCues", () => {
     expect(result.dropped).toEqual([{ path: "card", reason: "unknown-cue-word" }]);
   });
 
+  it("emits countCueSuppressed when the count cue is unresolved (A07 round 3)", () => {
+    const result = resolvePropCuesWithReport(
+      { countCue: { cueWordId: "missing" } },
+      words,
+      items,
+    );
+    expect(result.props).toEqual({ countCueSuppressed: true });
+    expect(result.dropped).toEqual([{ path: "countCue", reason: "unknown-cue-word" }]);
+  });
+
   it("emits a stable suppression marker for template cues (B02)", () => {
     const stamp = resolvePropCuesWithReport({ stampCue: { cueWordId: "missing" } }, words, items);
     expect(stamp.props).toEqual({ stampCueSuppressed: true });

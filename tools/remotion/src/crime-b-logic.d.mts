@@ -19,6 +19,14 @@ export function toCue(value: unknown): number | null;
 /** Clamp a cue into the range from zero to 0.92 of the scene duration. */
 export function toCueSeconds(value: unknown, durationSeconds: number, ratio?: number): number | null;
 
+/** Frame a map pin drops on, or null when its cue was suppressed. */
+export function pinDropFrame(
+  cueSeconds: unknown,
+  suppressed: boolean | undefined,
+  frames: number,
+  fps: number,
+): number | null;
+
 /** One normalised prop item with an optional cue. */
 export type CuedText = { text: string; cueSeconds: number | null };
 
@@ -50,6 +58,7 @@ export function normalizeMapPinProps(props: unknown): {
   sublabel: string;
   coords: string;
   pinCueSeconds: number | null;
+  pinCueSuppressed?: boolean;
 };
 
 /** Normalise every prop of a typewriter letter before it reaches the component. */

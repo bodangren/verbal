@@ -16,6 +16,9 @@ export type CaseFieldSizes = { valueSize: number; labelSize: number; gap: number
 /** Every reveal ends by this share of the scene length. */
 export const REVEAL_END_SHARE: number;
 
+/** A cued reveal never starts after this share of the scene length. */
+export const CUE_END_SHARE: number;
+
 /** Horizontal inset of the safe area, in pixels. */
 export function safeInset(width: number): number;
 
@@ -97,6 +100,15 @@ export function objectItems(value: unknown): Record<string, unknown>[];
 /** Frame that a cue lands on, clamped into the scene. Undefined for a cue that is not a number. */
 export function cueFrame(seconds: unknown, fps: number, durationFrames: number): number | undefined;
 
+/** The frame an ancillary visual reveals on, or null when its cue was suppressed. */
+export function cueRevealFrame(
+  seconds: unknown,
+  suppressed: boolean | undefined,
+  fps: number,
+  durationFrames: number,
+  fallback: number,
+): number | null;
+
 /** Reveal window of each item, placed by its cue. */
 export function cuedWindows(cues: unknown[], durationFrames: number, fps: number, fallback: FrameWindow[]): FrameWindow[];
 
@@ -121,6 +133,7 @@ export function normalizeCrimeTitleProps(props: unknown): {
   kicker?: string;
   stamp?: string;
   stampCueSeconds?: number;
+  stampCueSuppressed?: boolean;
 };
 
 export function normalizeStatCounterProps(props: unknown): {
@@ -130,6 +143,7 @@ export function normalizeStatCounterProps(props: unknown): {
   label: string;
   sublabel?: string;
   countCueSeconds?: number;
+  countCueSuppressed?: boolean;
 };
 
 export function normalizeCaseFileProps(props: unknown): {
@@ -138,6 +152,7 @@ export function normalizeCaseFileProps(props: unknown): {
   stamp?: string;
   photoLabel?: string;
   stampCueSeconds?: number;
+  stampCueSuppressed?: boolean;
 };
 
 export function normalizeTimelineProps(props: unknown): { title?: string; events: TimelineEvent[] };
