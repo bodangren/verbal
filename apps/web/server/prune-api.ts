@@ -9,6 +9,7 @@ import {
 import { parseStoryboard } from "@verbal/storyboard";
 import { planAssetPrune, type AssetRecord, type PrunePlan } from "@verbal/compose";
 import { assertCurrentProject } from "./project-guard";
+import { collectSpeechAssetIds } from "./speech-store";
 
 export type PruneResult = {
   plan: PrunePlan;
@@ -134,7 +135,12 @@ export function createPruneApi(overrides: Partial<PruneApiDeps> = {}) {
         );
       });
 
-      const plan = planAssetPrune({ storyboard, assets, now: deps.now() });
+      const plan = planAssetPrune({
+        storyboard,
+        assets,
+        keepIds: collectSpeechAssetIds(root),
+        now: deps.now(),
+      });
 
       if (!apply) {
         return { plan, deleted: [] };

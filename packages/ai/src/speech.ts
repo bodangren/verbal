@@ -204,7 +204,7 @@ function resolvePitch(value: unknown): number {
   return pitch;
 }
 
-function resolveSpeechSettings(request: SpeechRequest, defaultModel: string): SpeechSettings {
+export function resolveSpeechSettings(request: SpeechRequest, defaultModel: string): SpeechSettings {
   const rawModel = request.settings?.model ?? defaultModel;
   const model = typeof rawModel === "string" ? rawModel.trim() : "";
   if (model === "") {
@@ -235,7 +235,7 @@ function resolveSpeechSettings(request: SpeechRequest, defaultModel: string): Sp
   return settings;
 }
 
-function resolveSpeechRequest(
+export function resolveSpeechRequest(
   request: SpeechRequest,
   defaultModel: string = DEFAULT_SPEECH_MODEL,
 ): {

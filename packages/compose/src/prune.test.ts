@@ -98,6 +98,20 @@ describe("planAssetPrune", () => {
     expect(plan.keep).toEqual(["user-1", "ref-1"]);
   });
 
+  it("keeps speech asset ids supplied by the caller", () => {
+    const assets = [asset({ id: "speech-1" }), asset({ id: "old" })];
+
+    const plan = planAssetPrune({
+      storyboard: storyboard([]),
+      assets,
+      keepIds: ["speech-1"],
+      now: NOW,
+    });
+
+    expect(plan.keep).toEqual(["speech-1"]);
+    expect(plan.prune).toEqual(["old"]);
+  });
+
   it("reports nothing for a project with no assets", () => {
     expect(
       planAssetPrune({ storyboard: storyboard([]), assets: [], now: NOW }),

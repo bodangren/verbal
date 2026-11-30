@@ -16,6 +16,8 @@ export type PrunePlan = {
 export type PlanAssetPruneInput = {
   storyboard: StoryboardDocument;
   assets: readonly AssetRecord[];
+  /** Extra asset ids to keep, such as speech request assets. */
+  keepIds?: readonly string[];
   now: Date;
   minAgeSeconds?: number;
 };
@@ -44,10 +46,14 @@ function referencedIds(storyboard: StoryboardDocument): Set<string> {
 export function planAssetPrune({
   storyboard,
   assets,
+  keepIds = [],
   now,
   minAgeSeconds = DEFAULT_MIN_AGE_SECONDS,
 }: PlanAssetPruneInput): PrunePlan {
   const referenced = referencedIds(storyboard);
+  for (const id of keepIds) {
+    referenced.add(id);
+  }
   const plan: PrunePlan = { keep: [], retained: [], prune: [] };
 
   for (const asset of assets) {
