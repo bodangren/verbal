@@ -27,6 +27,7 @@ export default async function handler(
       brand: param("brand"),
       fps: param("fps"),
       includeBrand: param("includeBrand"),
+      context: param("context"),
     }),
   );
 }

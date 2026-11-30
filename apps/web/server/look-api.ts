@@ -10,17 +10,13 @@ import {
 } from "@verbal/compose";
 import { effectiveVisual, type BeatCue } from "@verbal/storyboard";
 import { project } from "@verbal/sequence";
-import {
-  buildRecordingContext,
-  cueContextOf,
-  cueWordOf,
-  resolveStoryboard,
-  type AnchorContext,
-} from "./anchor-resolve";
+import { cueContextOf, cueWordOf, resolveStoryboard, type AnchorContext } from "./anchor-resolve";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { cueSecondsInSlice, resolvePropCues } from "./prop-cues";
 import {
+  parseMediaContext,
+  readMediaContext,
   readProjectSequence,
   readStoryboard,
   type ProjectSequence,
@@ -259,11 +255,18 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
       };
     }
 
-    const loaded = (deps.readProject ?? readProjectSequence)(root);
-    if (!loaded.snapshot.ok) {
-      return loaded.snapshot.response;
+    const media = readMediaContext(
+      root,
+      parseMediaContext(body.context),
+      deps.readProject ?? readProjectSequence,
+    );
+    if (media.refused !== undefined) {
+      return media.refused;
     }
-    const { state, words } = loaded.snapshot.snapshot;
+    if (!media.loaded.snapshot.ok) {
+      return media.loaded.snapshot.response;
+    }
+    const { state, words } = media.loaded.snapshot.snapshot;
     const storyboard = await readStoryboard(deps.fs, root);
     const scene = storyboard.scenes.find((candidate) => candidate.id === sceneId);
 
@@ -284,10 +287,7 @@ export async function startLook(deps: LookDeps, input: unknown): Promise<ApiResp
       };
     }
 
-    const context: AnchorContext | null =
-      loaded.source === undefined || loaded.source === null
-        ? null
-        : buildRecordingContext(root, loaded.source.id);
+    const context: AnchorContext | null = media.anchor;
     const resolved = resolveStoryboard(storyboard, context);
     const reason = resolved.reasons.get(sceneId);
     if (reason !== undefined) {

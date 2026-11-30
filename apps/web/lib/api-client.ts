@@ -252,13 +252,33 @@ export async function saveStoryboard(
   return storyboardSnapshot(data);
 }
 
-export function previewStoryboard(body: {
-  root: string;
-  tier: PreviewTier;
-  version: number;
-  geometry: PreviewGeometry;
-}): Promise<PreviewPlan> {
-  return postJson<PreviewPlan>("/api/storyboard/preview", body);
+/**
+ * The media snapshot one storyboard or job reads (spec D8). An older client
+ * omits it and keeps reading the active recording.
+ */
+export type MediaContext = {
+  kind: "recording" | "preview";
+  sourceId: string;
+  sequenceId: string;
+  revision: number;
+  transcriptVersion: number;
+  scriptRevision: string;
+  storyboardVersion?: string;
+};
+
+export function previewStoryboard(
+  body: {
+    root: string;
+    tier: PreviewTier;
+    version: number;
+    geometry: PreviewGeometry;
+  },
+  context?: MediaContext,
+): Promise<PreviewPlan> {
+  return postJson<PreviewPlan>("/api/storyboard/preview", {
+    ...body,
+    ...(context === undefined ? {} : { context }),
+  });
 }
 
 export function checkPrunableAssets(root: string): Promise<{ plan: { prune: string[] } }> {
@@ -269,24 +289,30 @@ export function deletePrunableAssets(root: string): Promise<{ deleted: string[] 
   return postJson<{ deleted: string[] }>("/api/storyboard/prune", { root, apply: true });
 }
 
-export function exportStoryboard(body: {
-  root: string;
-  /** The sequence and the revision that the Edit view shows (spec D9a). */
-  sequenceId: string;
-  revision: number;
-  outputPath: string;
-  preset: ExportPresetId;
-  includeBrand: boolean;
-  brand: {
-    title: { text: string };
-    outro: { text: string };
-    contact: { name: string };
-    lowerThird: { name: string };
-    loudnessLufs: number;
-  };
-  geometry: PreviewGeometry;
-}): Promise<JobRecord> {
-  return postJson<JobRecord>("/api/storyboard/export", body);
+export function exportStoryboard(
+  body: {
+    root: string;
+    /** The sequence and the revision that the Edit view shows (spec D9a). */
+    sequenceId: string;
+    revision: number;
+    outputPath: string;
+    preset: ExportPresetId;
+    includeBrand: boolean;
+    brand: {
+      title: { text: string };
+      outro: { text: string };
+      contact: { name: string };
+      lowerThird: { name: string };
+      loudnessLufs: number;
+    };
+    geometry: PreviewGeometry;
+  },
+  context?: MediaContext,
+): Promise<JobRecord> {
+  return postJson<JobRecord>("/api/storyboard/export", {
+    ...body,
+    ...(context === undefined ? {} : { context }),
+  });
 }
 
 export function estimateImage(

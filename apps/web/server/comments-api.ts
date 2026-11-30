@@ -10,6 +10,7 @@ import {
 } from "@verbal/storyboard";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
+import { parseMediaContext } from "./storyboard-api";
 import {
   createResolveApi,
   validateResolveOverrides,
@@ -37,6 +38,8 @@ export type CommentsQuery = {
   brand?: unknown;
   fps?: unknown;
   includeBrand?: unknown;
+  /** Optional JSON-encoded media context (spec D8). */
+  context?: unknown;
 };
 
 export type CommentsApiDeps = {
@@ -118,6 +121,16 @@ export function createCommentsApi(overrides: Partial<CommentsApiDeps> = {}) {
     async get(query: CommentsQuery): Promise<ApiResponse> {
       try {
         const root = requireAbsolutePath(query.root, "root");
+        const mediaContext = parseMediaContext(query.context);
+        if (mediaContext?.kind === "preview") {
+          return {
+            status: 422,
+            body: {
+              code: "preview-read-only",
+              error: "Comments are not available on a transient preview timeline.",
+            },
+          };
+        }
         const resolveSettings = validateResolveOverrides(query);
         const document = await readComments(fs, root);
 
@@ -125,6 +138,7 @@ export function createCommentsApi(overrides: Partial<CommentsApiDeps> = {}) {
           fps: resolveSettings.fps,
           includeBrand: resolveSettings.includeBrand,
           ...(resolveSettings.brand === undefined ? {} : { brand: resolveSettings.brand }),
+          ...(query.context === undefined ? {} : { context: query.context }),
         };
 
         const entries = document.comments.map((comment) => {

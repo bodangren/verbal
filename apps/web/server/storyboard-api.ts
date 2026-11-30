@@ -14,7 +14,12 @@ import {
   type RealpathFn,
   type TranscriptDocument,
 } from "@verbal/core";
-import { ProjectDb, checkLinkedSource, type SourceRow } from "@verbal/core/project-db";
+import {
+  ProjectDb,
+  checkLinkedSource,
+  type PreviewPointerRow,
+  type SourceRow,
+} from "@verbal/core/project-db";
 import {
   RESERVED_SCENE_ID_PREFIX,
   STORYBOARD_SCHEMA_VERSION,
@@ -66,6 +71,7 @@ import {
   type SourceWord,
 } from "@verbal/sequence";
 import {
+  buildPreviewContext,
   buildRecordingContext,
   cueContextOf,
   resolveStoryboard,
@@ -139,19 +145,126 @@ export type SequenceSnapshot = {
   revision: number;
   words: SourceWord[];
   transcript: TranscriptDocument;
+  language: string;
+  transcriptVersion: number;
 };
 
-/** The revision a request names. */
-export type SequenceAt = { sequenceId?: string; revision?: number };
+/**
+ * One media snapshot shared by storyboard preview, export, resolve, look and
+ * comments. An absent context keeps the active-recording behaviour of old
+ * clients (spec D8).
+ */
+export type MediaContext = {
+  kind: "recording" | "preview";
+  sourceId: string;
+  sequenceId: string;
+  revision: number;
+  transcriptVersion: number;
+  scriptRevision: string;
+  /** Required for preview and export; a read may omit it. */
+  storyboardVersion?: string;
+};
+
+/** The sequence and transcript a request names. */
+export type SequenceAt = {
+  source?: "active" | "preview";
+  sequenceId?: string;
+  revision?: number;
+  transcriptVersion?: number;
+};
 
 export type SequenceSnapshotResult =
   { ok: true; snapshot: SequenceSnapshot } | { ok: false; response: ApiResponse };
 
-/** The active source and one sequence revision, read in one store session. */
+/** The source, pointer and one sequence revision, read in one store session. */
 export type ProjectSequence = {
   source: SourceRow | null;
+  pointer?: PreviewPointerRow | null;
   snapshot: SequenceSnapshotResult;
 };
+
+function requireWholeNumber(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ProjectError("invalid-document", `${field} must be a non-negative integer`);
+  }
+  return value;
+}
+
+/**
+ * Parses one optional media context. A client may send the object itself in a
+ * JSON body or a JSON-encoded string in a GET query. Absent means active
+ * recording; a malformed context is refused as an invalid document.
+ */
+export function parseMediaContext(value: unknown): MediaContext | undefined {
+  if (value === undefined || value === null || value === "") {
+    return undefined;
+  }
+  let parsed: unknown = value;
+  if (typeof value === "string") {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      throw new ProjectError("invalid-document", "context must be valid JSON");
+    }
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new ProjectError("invalid-document", "context must be an object");
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.kind !== "recording" && record.kind !== "preview") {
+    throw new ProjectError("invalid-document", "context.kind must be recording or preview");
+  }
+  const context: MediaContext = {
+    kind: record.kind,
+    sourceId: requireString(record.sourceId, "context.sourceId"),
+    sequenceId: requireString(record.sequenceId, "context.sequenceId"),
+    revision: requireWholeNumber(record.revision, "context.revision"),
+    transcriptVersion: requireWholeNumber(record.transcriptVersion, "context.transcriptVersion"),
+    scriptRevision: requireString(record.scriptRevision, "context.scriptRevision"),
+  };
+  if (record.storyboardVersion !== undefined) {
+    context.storyboardVersion = requireString(record.storyboardVersion, "context.storyboardVersion");
+  }
+  return context;
+}
+
+function transcriptNotFound(
+  code: string,
+  sourceId: string,
+  version: number | undefined,
+): ApiResponse {
+  return {
+    status: 404,
+    body: {
+      code,
+      error:
+        version === undefined
+          ? `no transcript for source ${sourceId}`
+          : `no transcript version ${version} for source ${sourceId}`,
+    },
+  };
+}
+
+function noPreview(root: string): ApiResponse {
+  return {
+    status: 404,
+    body: { code: "no-preview", error: `no preview has been published at ${root}` },
+  };
+}
+
+function missingPreviewSource(sourceId: string): ApiResponse {
+  return {
+    status: 409,
+    body: {
+      code: "preview-source-missing",
+      error: `the preview source ${sourceId} is missing; rebuild the preview`,
+    },
+  };
+}
+
+function staleContext(message: string): ApiResponse {
+  return { status: 409, body: { code: "stale-context", error: message } };
+}
 
 function notFound(root: string): SequenceSnapshotResult {
   return { ok: false, response: { status: 404, body: { error: `no transcript at ${root}` } } };
@@ -171,18 +284,22 @@ function unknownRevision(revision: number): ApiResponse {
  * them (spec S6-10). Without an explicit revision the active sequence and its
  * current revision are used. A project without media or transcript gives 404.
  * An unknown sequence or revision, or a sequence of another source, gives 422
- * `unknown-revision` (spec D9a).
+ * `unknown-revision` (spec D9a). `source: "preview"` reads the preview pointer
+ * instead and never falls back to the active recording (spec D6).
  */
 export function readProjectSequence(root: string, at: SequenceAt = {}): ProjectSequence {
+  if (at.source === "preview") {
+    return readPreviewSequence(root, at);
+  }
   const db = ProjectDb.open(root);
   try {
     const view = db.view();
     if (view.sourceId === null || view.sequenceId === null) {
-      return { source: null, snapshot: notFound(root) };
+      return { source: null, pointer: null, snapshot: notFound(root) };
     }
     const source = db.source(view.sourceId);
     if (source === null) {
-      return { source: null, snapshot: notFound(root) };
+      return { source: null, pointer: null, snapshot: notFound(root) };
     }
     // The revision check runs before the transcript check, so an unknown
     // revision answers 422 even on a source without a transcript (S6-15).
@@ -190,15 +307,30 @@ export function readProjectSequence(root: string, at: SequenceAt = {}): ProjectS
     const revision = at.revision ?? view.revision;
     const state = db.stateAt(sequenceId, revision);
     if (state === null || state.sourceId !== source.id) {
-      return { source, snapshot: { ok: false, response: unknownRevision(revision) } };
+      return { source, pointer: null, snapshot: { ok: false, response: unknownRevision(revision) } };
     }
-    const transcript = db.latestTranscript(source.id);
+    const transcript =
+      at.transcriptVersion === undefined
+        ? db.latestTranscript(source.id)
+        : db.transcriptVersion(source.id, at.transcriptVersion);
     if (transcript === null) {
-      return { source, snapshot: notFound(root) };
+      return {
+        source,
+        pointer: null,
+        snapshot: {
+          ok: false,
+          response: transcriptNotFound(
+            "no-transcript",
+            source.id,
+            at.transcriptVersion,
+          ),
+        },
+      };
     }
     const projection = projectWords(state, transcript.words);
     return {
       source,
+      pointer: null,
       snapshot: {
         ok: true,
         snapshot: {
@@ -206,12 +338,216 @@ export function readProjectSequence(root: string, at: SequenceAt = {}): ProjectS
           revision,
           words: transcript.words,
           transcript: toTranscriptDocument(state, projection).document,
+          language: transcript.language,
+          transcriptVersion: transcript.version,
         },
       },
     };
   } finally {
     db.close();
   }
+}
+
+/** Reads the pointer's source, sequence and immutable transcript version. */
+function readPreviewSequence(root: string, at: SequenceAt): ProjectSequence {
+  const db = ProjectDb.open(root);
+  try {
+    const pointer = db.previewPointer();
+    if (pointer === null) {
+      return { source: null, pointer: null, snapshot: { ok: false, response: noPreview(root) } };
+    }
+    const source = db.source(pointer.sourceId);
+    if (source === null || source.origin !== "preview") {
+      return { source: null, pointer, snapshot: { ok: false, response: missingPreviewSource(pointer.sourceId) } };
+    }
+    const history = db.sequenceHistory(source.id);
+    if (history === null) {
+      return {
+        source,
+        pointer,
+        snapshot: {
+          ok: false,
+          response: {
+            status: 409,
+            body: {
+              code: "preview-sequence-missing",
+              error: `the preview sequence for ${source.id} is missing; rebuild the preview`,
+            },
+          },
+        },
+      };
+    }
+    const sequenceId = at.sequenceId ?? pointer.sequenceId;
+    const revision = at.revision ?? history.revision;
+    const state = db.stateAt(sequenceId, revision);
+    if (
+      state === null ||
+      state.sourceId !== source.id ||
+      sequenceId !== pointer.sequenceId
+    ) {
+      return { source, pointer, snapshot: { ok: false, response: unknownRevision(revision) } };
+    }
+    const version = at.transcriptVersion ?? pointer.transcriptVersion;
+    const transcript = db.transcriptVersion(source.id, version);
+    if (transcript === null) {
+      return {
+        source,
+        pointer,
+        snapshot: {
+          ok: false,
+          response: transcriptNotFound("no-preview-transcript", source.id, version),
+        },
+      };
+    }
+    const projection = projectWords(state, transcript.words);
+    return {
+      source,
+      pointer,
+      snapshot: {
+        ok: true,
+        snapshot: {
+          state,
+          revision,
+          words: transcript.words,
+          transcript: toTranscriptDocument(state, projection).document,
+          language: transcript.language,
+          transcriptVersion: transcript.version,
+        },
+      },
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/** The source view and anchor context one media reader must use. */
+export type MediaContextRead = {
+  loaded: ProjectSequence;
+  context: MediaContext | null;
+  anchor: AnchorContext | null;
+  /** Set when the request must be refused before any storyboard work. */
+  refused?: ApiResponse;
+};
+
+/** Resolves one optional context into a source read and its anchor context. */
+export function readMediaContext(
+  root: string,
+  context: MediaContext | undefined,
+  readProject: (root: string, at?: SequenceAt) => ProjectSequence = readProjectSequence,
+): MediaContextRead {
+  if (context === undefined) {
+    const loaded = readProject(root);
+    if (!loaded.snapshot.ok) {
+      return { loaded, context: null, anchor: null, refused: loaded.snapshot.response };
+    }
+    return { loaded, context: null, anchor: contextFor(root, loaded.source?.id) };
+  }
+
+  if (context.kind === "preview") {
+    const loaded = readProject(root, {
+      source: "preview",
+      sequenceId: context.sequenceId,
+      revision: context.revision,
+      transcriptVersion: context.transcriptVersion,
+    });
+    if (!loaded.snapshot.ok) {
+      return { loaded, context, anchor: null, refused: loaded.snapshot.response };
+    }
+    const pointer = loaded.pointer;
+    if (pointer === null || pointer === undefined || loaded.source === null) {
+      return { loaded, context, anchor: null, refused: noPreview(root) };
+    }
+    if (context.sourceId !== pointer.sourceId) {
+      return {
+        loaded,
+        context,
+        anchor: null,
+        refused: { status: 422, body: { code: "unknown-revision", error: `the source ${context.sourceId} is not the preview source` } },
+      };
+    }
+    if (
+      context.scriptRevision !== pointer.scriptRevision ||
+      context.transcriptVersion !== pointer.transcriptVersion
+    ) {
+      return {
+        loaded,
+        context,
+        anchor: null,
+        refused: staleContext("the context does not name the current preview"),
+      };
+    }
+    const snapshot = loaded.snapshot.snapshot;
+    const anchor = buildPreviewContext(
+      pointer,
+      loaded.source.id,
+      snapshot.state,
+      snapshot.words,
+      snapshot.language,
+    );
+    return { loaded, context, anchor };
+  }
+
+  const loaded = readProject(root, {
+    sequenceId: context.sequenceId,
+    revision: context.revision,
+    transcriptVersion: context.transcriptVersion,
+  });
+  if (!loaded.snapshot.ok) {
+    return { loaded, context, anchor: null, refused: loaded.snapshot.response };
+  }
+  if (loaded.source === null) {
+    return {
+      loaded,
+      context,
+      anchor: null,
+      refused: { status: 400, body: { error: "project has no media" } },
+    };
+  }
+  if (context.sourceId !== loaded.source.id) {
+    return {
+      loaded,
+      context,
+      anchor: null,
+      refused: staleContext("the context names a different source than the active recording"),
+    };
+  }
+  const anchor = contextFor(root, loaded.source.id);
+  if (anchor !== null && anchor.transcriptVersion !== context.transcriptVersion) {
+    return {
+      loaded,
+      context,
+      anchor: null,
+      refused: staleContext("the context names a different transcript version"),
+    };
+  }
+  return { loaded, context, anchor };
+}
+
+/** The 409 a preview or export answers when its storyboard version is stale. */
+export function staleStoryboardVersion(current: StoryboardSnapshot): ApiResponse {
+  return {
+    status: 409,
+    body: {
+      code: "stale-version",
+      error: "storyboard changed since it was read",
+      document: current.document,
+      version: current.version,
+    },
+  };
+}
+
+/** A context that carries a version must match the document read for it. */
+export function staleStoryboardVersionIfChanged(
+  context: MediaContext | null | undefined,
+  current: StoryboardSnapshot,
+): ApiResponse | undefined {
+  if (
+    context?.storyboardVersion === undefined ||
+    context.storyboardVersion === current.version
+  ) {
+    return undefined;
+  }
+  return staleStoryboardVersion(current);
 }
 
 /** Reads a required revision field; it must be a whole revision. */
@@ -381,15 +717,21 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
         const version =
           typeof body.version === "number" && Number.isInteger(body.version) ? body.version : 1;
         const geometry = parseGeometry(body.geometry);
-
-        const loaded = readProject(root);
-        if (!loaded.snapshot.ok) {
-          return loaded.snapshot.response;
+        const media = readMediaContext(root, parseMediaContext(body.context), readProject);
+        if (media.refused !== undefined) {
+          return media.refused;
         }
-        const { state, words, transcript } = loaded.snapshot.snapshot;
-        const storyboard = await readStoryboard(fs, root);
-        const context = contextFor(root, loaded.source?.id);
-        const resolved = resolveStoryboard(storyboard, context);
+        if (!media.loaded.snapshot.ok) {
+          return media.loaded.snapshot.response;
+        }
+        const { state, words, transcript } = media.loaded.snapshot.snapshot;
+        const storyboard = await readStoryboardSnapshot(fs, root);
+        const stale = staleStoryboardVersionIfChanged(media.context, storyboard);
+        if (stale !== undefined) {
+          return stale;
+        }
+        const context = media.anchor;
+        const resolved = resolveStoryboard(storyboard.document, context);
         const unresolved = unresolvedAnchorResponse(resolved.reasons);
         if (unresolved !== undefined) {
           return unresolved;
@@ -407,7 +749,7 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
         });
         const cued = cueProps(resolved, state, words, slices, context);
         const playSeconds = new Map(
-          storyboard.scenes.map((scene) => {
+          storyboard.document.scenes.map((scene) => {
             const slice = slices.find((candidate) => candidate.id === scene.id);
             return [scene.id, slice === undefined ? 0 : sliceDurationSeconds(slice.items)] as const;
           }),
@@ -570,16 +912,49 @@ export async function startStoryboardExport(
       return { status: 400, body: { error: messageOf(error) } };
     }
     const geometry = parseGeometry(body.geometry);
+    const mediaContext = parseMediaContext(body.context);
+    if (mediaContext?.kind === "preview") {
+      return {
+        status: 422,
+        body: {
+          code: "preview-export-unavailable",
+          error: "Preview export arrives with the animatic export; a preview cannot be exported yet.",
+        },
+      };
+    }
     // Every storyboard export names the revision that the Edit view shows (spec D9a).
     const requestedSequence = requireString(body.sequenceId, "sequenceId");
     const requestedRevision = requireRevisionField(body.revision);
+    if (
+      mediaContext !== undefined &&
+      (mediaContext.sequenceId !== requestedSequence ||
+        mediaContext.revision !== requestedRevision)
+    ) {
+      return staleContext("the context names a different sequence or revision than the export");
+    }
+
+    const readProject = deps.readProject ?? readProjectSequence;
+    let media: MediaContextRead;
+    if (mediaContext === undefined) {
+      const loaded = readProject(root, {
+        sequenceId: requestedSequence,
+        revision: requestedRevision,
+      });
+      media = {
+        loaded,
+        context: null,
+        anchor: contextFor(root, loaded.source?.id),
+      };
+    } else {
+      media = readMediaContext(root, mediaContext, readProject);
+    }
+    if (media.refused !== undefined && media.loaded.snapshot.ok) {
+      return media.refused;
+    }
+    const loaded = media.loaded;
 
     // The D3 check still runs first: a changed linked source answers 409
     // before an unknown revision answers 422.
-    const loaded = (deps.readProject ?? readProjectSequence)(root, {
-      sequenceId: requestedSequence,
-      revision: requestedRevision,
-    });
     if (loaded.source === null) {
       return { status: 400, body: { error: "project has no media" } };
     }
@@ -601,8 +976,13 @@ export async function startStoryboardExport(
     }
     const { state, words } = snapshot.snapshot;
 
-    const storyboard = await readStoryboard(deps.fs, root);
-    const context = contextFor(root, loaded.source?.id ?? undefined);
+    const storyboardSnapshot = await readStoryboardSnapshot(deps.fs, root);
+    const stale = staleStoryboardVersionIfChanged(media.context, storyboardSnapshot);
+    if (stale !== undefined) {
+      return stale;
+    }
+    const storyboard = storyboardSnapshot.document;
+    const context = media.anchor;
     const anchored = resolveStoryboard(storyboard, context);
     const unresolved = unresolvedAnchorResponse(anchored.reasons);
     if (unresolved !== undefined) {

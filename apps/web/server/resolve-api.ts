@@ -20,10 +20,12 @@ import {
 } from "@verbal/sequence";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
-import { buildRecordingContext, cueContextOf, resolveStoryboard } from "./anchor-resolve";
+import { cueContextOf, resolveStoryboard } from "./anchor-resolve";
 import { cueSecondsInSlice, cueWordIdsOf, type PropCueContext } from "./prop-cues";
 import {
   assertExportable,
+  parseMediaContext,
+  readMediaContext,
   readProjectSequence,
   readStoryboard,
   type ProjectSequence,
@@ -67,6 +69,8 @@ export type ResolveQuery = {
   brand?: unknown;
   includeBrand?: unknown;
   fps?: unknown;
+  /** Optional JSON-encoded media context (spec D8). */
+  context?: unknown;
 };
 
 export type ResolveApiDeps = {
@@ -548,14 +552,16 @@ export function createResolveApi(overrides: Partial<ResolveApiDeps> = {}) {
         const settings = validateResolveOverrides(query);
         const { fps, includeBrand } = settings;
 
-        const loaded = readProject(root);
-        if (!loaded.snapshot.ok) {
-          return loaded.snapshot.response;
+        const media = readMediaContext(root, parseMediaContext(query.context), readProject);
+        if (media.refused !== undefined) {
+          return media.refused;
         }
-        const { state, words } = loaded.snapshot.snapshot;
+        if (!media.loaded.snapshot.ok) {
+          return media.loaded.snapshot.response;
+        }
+        const { state, words } = media.loaded.snapshot.snapshot;
         const storyboard = await readStoryboard(fs, root);
-        const context =
-          loaded.source === null ? null : buildRecordingContext(root, loaded.source.id);
+        const context = media.anchor;
         const resolved = resolveStoryboard(storyboard, context);
         for (const scene of storyboard.scenes) {
           assertExportable(scene);

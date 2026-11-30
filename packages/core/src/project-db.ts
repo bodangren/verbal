@@ -114,6 +114,26 @@ export type NewPreviewSource = {
   durationSeconds: number;
 };
 
+/** One project's pointer to the immutable synthetic preview it last published. */
+export type PreviewPointerRow = {
+  projectId: string;
+  sourceId: string;
+  sequenceId: string;
+  transcriptVersion: number;
+  scriptRevision: string;
+  settingsHash: string;
+  orderedKeysHash: string;
+  beatKeysHash: string;
+  bytesHash: string;
+  timingHash: string;
+  previewIdentity: string;
+  snapshotJson: string;
+  createdAt: string;
+};
+
+/** The caller-supplied fields of a preview pointer. */
+export type NewPreviewPointer = Omit<PreviewPointerRow, "projectId" | "createdAt">;
+
 /** One stored transcript version. The words never change after the insert. */
 export type TranscriptVersionRow = {
   id: string;
@@ -911,6 +931,24 @@ function mapTranscriptRow(row: Row): TranscriptVersionRow {
   };
 }
 
+function mapPreviewPointerRow(row: Row): PreviewPointerRow {
+  return {
+    projectId: readText(row, "project_id"),
+    sourceId: readText(row, "source_id"),
+    sequenceId: readText(row, "sequence_id"),
+    transcriptVersion: readNumber(row, "transcript_version"),
+    scriptRevision: readText(row, "script_revision"),
+    settingsHash: readText(row, "settings_hash"),
+    orderedKeysHash: readText(row, "ordered_keys_hash"),
+    beatKeysHash: readText(row, "beat_keys_hash"),
+    bytesHash: readText(row, "bytes_hash"),
+    timingHash: readText(row, "timing_hash"),
+    previewIdentity: readText(row, "preview_identity"),
+    snapshotJson: readText(row, "snapshot_json"),
+    createdAt: readText(row, "created_at"),
+  };
+}
+
 function mapTakeRow(row: Row): TakeRow {
   const language = readNullableText(row, "language");
   if (language === null || !isProjectLanguage(language)) {
@@ -1528,6 +1566,78 @@ export class ProjectDb {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /** Reads the project's preview pointer, or null when no preview was published. */
+  previewPointer(): PreviewPointerRow | null {
+    const row = this.statement("SELECT * FROM preview_sources WHERE project_id = ?").get(
+      this.project().id,
+    );
+    return row ? mapPreviewPointerRow(row) : null;
+  }
+
+  /**
+   * Replaces the project's one preview pointer.
+   *
+   * V3-2 owns the real publication; this writer lets readers be tested with a
+   * published pointer. It never activates the preview source.
+   */
+  setPreviewPointer(
+    input: NewPreviewPointer,
+    now: () => Date = () => new Date(),
+  ): PreviewPointerRow {
+    const sourceId = requireText(input.sourceId, "sourceId");
+    const sequenceId = requireText(input.sequenceId, "sequenceId");
+    const transcriptVersion = requireInteger(input.transcriptVersion, "transcriptVersion");
+    if (transcriptVersion < 1) {
+      throw new ProjectError("invalid-document", "transcriptVersion must be at least 1");
+    }
+    const fields = {
+      sourceId,
+      sequenceId,
+      transcriptVersion,
+      scriptRevision: requireText(input.scriptRevision, "scriptRevision"),
+      settingsHash: requireText(input.settingsHash, "settingsHash"),
+      orderedKeysHash: requireText(input.orderedKeysHash, "orderedKeysHash"),
+      beatKeysHash: requireText(input.beatKeysHash, "beatKeysHash"),
+      bytesHash: requireText(input.bytesHash, "bytesHash"),
+      timingHash: requireText(input.timingHash, "timingHash"),
+      previewIdentity: requireText(input.previewIdentity, "previewIdentity"),
+      snapshotJson: requireText(input.snapshotJson, "snapshotJson"),
+    };
+    JSON.parse(fields.snapshotJson);
+    const projectId = this.project().id;
+    const createdAt = now().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.statement("DELETE FROM preview_sources WHERE project_id = ?").run(projectId);
+      this.statement(
+        `INSERT INTO preview_sources
+          (project_id, source_id, sequence_id, transcript_version, script_revision,
+           settings_hash, ordered_keys_hash, beat_keys_hash, bytes_hash, timing_hash,
+           preview_identity, snapshot_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        projectId,
+        fields.sourceId,
+        fields.sequenceId,
+        fields.transcriptVersion,
+        fields.scriptRevision,
+        fields.settingsHash,
+        fields.orderedKeysHash,
+        fields.beatKeysHash,
+        fields.bytesHash,
+        fields.timingHash,
+        fields.previewIdentity,
+        fields.snapshotJson,
+        createdAt,
+      );
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return { projectId, ...fields, createdAt };
   }
 
   /** Reads one source, or null. */

@@ -1,8 +1,10 @@
-import { ProjectDb } from "@verbal/core/project-db";
+import { ProjectError } from "@verbal/core";
+import { ProjectDb, type PreviewPointerRow } from "@verbal/core/project-db";
 import {
   project,
   type ProjectedWord,
   type SequenceState,
+  type SourceWord,
 } from "@verbal/sequence";
 import type { BeatAnchor, BeatCue, SceneAnchor, StoryboardDocument, WordAnchor } from "@verbal/storyboard";
 import {
@@ -386,6 +388,60 @@ export function buildRecordingContext(root: string, sourceId: string): AnchorCon
   } finally {
     db.close();
   }
+}
+
+/**
+ * Builds the anchor context of a published preview.
+ *
+ * The preview has no take and no attempts: its transcript is the synthetic
+ * speech itself. Beats come from the pointer's immutable snapshot, so a later
+ * editor save cannot move an anchor. One alignment pass over the whole script
+ * maps beat tokens to transcript word ids (spec D6, D8).
+ */
+export function buildPreviewContext(
+  pointer: PreviewPointerRow,
+  sourceId: string,
+  state: SequenceState,
+  words: readonly SourceWord[],
+  language: string,
+): AnchorContext {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(pointer.snapshotJson);
+  } catch {
+    throw new ProjectError("invalid-document", "the preview snapshot is not valid JSON");
+  }
+  if (!Array.isArray(parsed)) {
+    throw new ProjectError("invalid-document", "the preview snapshot must be a beat list");
+  }
+  const beats = parsed.map((entry) => {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      typeof (entry as { beatId?: unknown }).beatId !== "string" ||
+      typeof (entry as { text?: unknown }).text !== "string"
+    ) {
+      throw new ProjectError("invalid-document", "the preview snapshot has an invalid beat");
+    }
+    const beat = entry as { beatId: string; text: string };
+    return { id: beat.beatId, text: beat.text };
+  });
+  const maps = alignScriptTokens(beats, words, { language });
+  const playback = new Map<string, BeatPlayback>();
+  beats.forEach((beat, index) => {
+    playback.set(beat.id, { attempt: 1, tokenMap: maps[index] ?? [] });
+  });
+  return {
+    kind: "preview",
+    sourceId,
+    scriptRevision: pointer.scriptRevision,
+    language,
+    transcriptVersion: pointer.transcriptVersion,
+    beats,
+    state,
+    projection: project(state, words),
+    playback,
+  };
 }
 
 /** The token maps and word starts a beat cue needs, from the one context. */

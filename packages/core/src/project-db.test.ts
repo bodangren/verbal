@@ -1222,6 +1222,51 @@ describe("ProjectDb source origin", () => {
       db.close();
     }
   });
+
+  it("reads and replaces the preview pointer without activating the preview", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const recording = db.addSource(sourceOf(), NOW);
+      const preview = db.addPreviewSource(
+        {
+          previewIdentity: HASH_B,
+          mediaHash: HASH_A,
+          path: "cache/preview.wav",
+          sizeBytes: 512,
+          mtimeMs: 1_700_000_100_000,
+          durationSeconds: 4,
+        },
+        NOW,
+      );
+      expect(db.previewPointer()).toBeNull();
+
+      const pointer = {
+        sourceId: preview.source.id,
+        sequenceId: preview.sequenceId,
+        transcriptVersion: 1,
+        scriptRevision: HASH_A,
+        settingsHash: HASH_B,
+        orderedKeysHash: HASH_A,
+        beatKeysHash: HASH_B,
+        bytesHash: HASH_A,
+        timingHash: HASH_B,
+        previewIdentity: HASH_B,
+        snapshotJson: "[]",
+      };
+      db.setPreviewPointer(pointer, NOW);
+
+      expect(db.previewPointer()).toMatchObject(pointer);
+      expect(db.project().activeSourceId).toBe(recording.source.id);
+
+      const replaced = { ...pointer, scriptRevision: HASH_B, transcriptVersion: 2 };
+      db.setPreviewPointer(replaced, NOW);
+      expect(db.previewPointer()).toMatchObject(replaced);
+      expect(Number(scalar(root, "SELECT COUNT(*) AS total FROM preview_sources"))).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("ProjectDb editor script", () => {
