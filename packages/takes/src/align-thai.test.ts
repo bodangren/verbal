@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alignTake } from "./align";
+import { alignScriptTokens, alignTake } from "./align";
 import { splitBeats } from "./beats";
 import fixture from "./fixtures/thai-s1.json";
 
@@ -64,5 +64,40 @@ describe("alignTake with Thai", () => {
         expect(beat.reasons, `take ${take} beat ${index}`).toBeUndefined();
       });
     }
+  });
+});
+
+describe("alignScriptTokens with Thai", () => {
+  const take = fixture.takes.b;
+  const mapped = alignScriptTokens(beats, take, { language: "th" });
+
+  it("counts token indexes from zero on a real S1 beat", () => {
+    expect(mapped[0]?.map((step) => step.tokenIndex)).toEqual([
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ]);
+  });
+
+  it("gives each occurrence of the repeat mark in a real S1 beat its own step", () => {
+    const wordIndexes = take.flatMap((word, index) => (word.text === "เล็ก" ? [index] : []));
+    expect(wordIndexes).toHaveLength(2);
+
+    const repeated = mapped[3]?.filter((step) => step.tokenIndex === 10 || step.tokenIndex === 11);
+    expect(repeated?.map((step) => step.takeWordIds)).toEqual([
+      [String(wordIndexes[0])],
+      [String(wordIndexes[1])],
+    ]);
+    expect(repeated?.every((step) => step.matched)).toBe(true);
+  });
+
+  it("maps a stand-alone Thai repeat mark take word", () => {
+    const map = alignScriptTokens([{ id: "b0", text: "ดีๆ" }], [
+      { id: "d1", text: "ดี", start: 0, end: 0.5 },
+      { id: "d2", text: "ๆ", start: 0.5, end: 1 },
+    ], { language: "th" });
+
+    expect(map[0]?.map((step) => [step.tokenIndex, step.takeWordIds[0], step.matched])).toEqual([
+      [0, "d1", true],
+      [1, "d2", true],
+    ]);
   });
 });

@@ -3,6 +3,8 @@ import { extractNames, type NumberSpan, numberSpans } from "./numbers";
 import { REPEAT_MARK, type Token, tokenize } from "./tokens";
 
 export type TakeWord = {
+  /** Stable transcript word id. When absent, the index in `words` is used. */
+  id?: string;
   text: string;
   start: number;
   end: number;
@@ -41,6 +43,25 @@ export type AlignOptions = {
   /** Defaults to true. False skips the number and name check of D6. */
   checkNumbersAndNames?: boolean;
 };
+
+/**
+ * One script token's place in the take.
+ *
+ * `tokenIndex` counts `tokenize(beat.text, language)` from zero. `takeWordIds`
+ * names the take words of the step; a mismatch keeps its word ids although
+ * `matched` is false, while an unspoken token has none. Times come from the
+ * first and the last of those words, or null when there is none.
+ */
+export type ScriptTokenStep = {
+  tokenIndex: number;
+  takeWordIds: string[];
+  startSeconds: number | null;
+  endSeconds: number | null;
+  matched: boolean;
+};
+
+/** One beat's steps in token order. */
+export type ScriptTokenMap = ScriptTokenStep[];
 
 /** Score cells that one alignment pass accepts (NFR5). */
 const MAX_SCORE_CELLS = 25_000_000;
@@ -563,4 +584,85 @@ export function alignTake(
 
 function isMatched(step: Step): boolean {
   return step.kind === "exact" || step.kind === "join" || step.kind === "number";
+}
+
+/**
+ * Maps every script token to its take words for each beat.
+ *
+ * `beats` are the script snapshot beats (`id` and `text` are enough; `Beat`
+ * also fits). `words` are the take words in take order with `text`, `start`,
+ * `end` and an optional stable `id`; a word without an `id` uses its index in
+ * `words` as a string id. `options` is the `AlignOptions` of `alignTake`;
+ * `checkNumbersAndNames` has no effect on the mapping.
+ *
+ * The result has one token map per beat, in beat order. A join shares one
+ * take-word span across its script tokens, in token order. A gap token is
+ * unmatched with no ids; extra take words produce no step. An unmatched beat
+ * therefore returns all of its tokens as unmatched steps.
+ */
+export function alignScriptTokens(
+  beats: readonly Pick<Beat, "id" | "text">[],
+  words: readonly TakeWord[],
+  options: AlignOptions = {},
+): ScriptTokenMap[] {
+  const maps: ScriptTokenMap[] = beats.map(() => []);
+  if (beats.length === 0) {
+    return maps;
+  }
+
+  const scriptTokens: ScriptToken[] = [];
+  const offsets: number[] = [];
+  const scriptNumbers: NumberSpan[] = [];
+  beats.forEach((beat, beatIndex) => {
+    const tokens = tokenize(beat.text, options.language);
+    const offset = scriptTokens.length;
+    offsets.push(offset);
+    for (const span of numberSpans(tokens)) {
+      scriptNumbers.push({ start: offset + span.start, end: offset + span.end, value: span.value });
+    }
+    for (const token of tokens) {
+      scriptTokens.push({ norm: token.norm, beat: beatIndex });
+    }
+  });
+
+  const takeEntries = takeTokens(words, options.language);
+  const takeTokenList: TakeToken[] = takeEntries.map((entry) => ({ norm: entry.norm, word: entry.word }));
+  const takeNumbers = numberSpans(takeEntries.map((entry) => entry.token));
+  const steps = alignTokens(
+    scriptTokens,
+    takeTokenList,
+    spansByEnd(scriptNumbers),
+    spansByEnd(takeNumbers),
+  );
+  const wordId = (index: number): string => words[index]?.id ?? String(index);
+
+  for (const step of steps) {
+    if (step.scriptStart === step.scriptEnd) {
+      continue;
+    }
+
+    const wordIndexes: number[] = [];
+    for (let token = step.takeStart; token < step.takeEnd; token += 1) {
+      wordIndexes.push(takeTokenList[token]!.word);
+    }
+    const first = wordIndexes[0];
+    const last = wordIndexes[wordIndexes.length - 1];
+    const startSeconds = first === undefined ? null : (words[first]?.start ?? null);
+    const endSeconds = last === undefined ? null : (words[last]?.end ?? null);
+    const matched = isMatched(step);
+    const takeWordIds = step.kind === "gap" ? [] : [...new Set(wordIndexes.map(wordId))];
+
+    for (let token = step.scriptStart; token < step.scriptEnd; token += 1) {
+      const beat = scriptTokens[token]!.beat;
+      maps[beat]!.push({
+        tokenIndex: token - offsets[beat]!,
+        takeWordIds: [...takeWordIds],
+        startSeconds,
+        endSeconds,
+        matched,
+      });
+    }
+  }
+
+  return maps;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alignTake, normalizeToken } from "./align";
+import { alignScriptTokens, alignTake, normalizeToken, type TakeWord } from "./align";
 import { splitBeats } from "./beats";
 
 const beats = splitBeats("Hello world. This is a test. Goodbye now.");
@@ -407,5 +407,190 @@ describe("alignTake number and name checks", () => {
 
     expect(alignment.beats[0]?.status).toBe("good");
     expect(alignment.beats[0]?.reasons).toBeUndefined();
+  });
+});
+
+function timedWords(...texts: string[]): TakeWord[] {
+  return texts.map((text, index) => ({
+    id: `w${index}`,
+    text,
+    start: index,
+    end: index + 1,
+  }));
+}
+
+describe("alignScriptTokens", () => {
+  it("maps one token to one take word with zero-based indexes", () => {
+    const map = alignScriptTokens(splitBeats("Hello world."), timedWords("hello", "world"), {
+      language: "en",
+    });
+
+    expect(map).toHaveLength(1);
+    expect(map[0]).toEqual([
+      { tokenIndex: 0, takeWordIds: ["w0"], startSeconds: 0, endSeconds: 1, matched: true },
+      { tokenIndex: 1, takeWordIds: ["w1"], startSeconds: 1, endSeconds: 2, matched: true },
+    ]);
+  });
+
+  it("gives two script tokens that join one take word the same span", () => {
+    const map = alignScriptTokens(splitBeats("Blue sky now."), timedWords("bluesky", "now"), {
+      language: "en",
+    });
+
+    expect(map[0]?.map((step) => step.takeWordIds)).toEqual([["w0"], ["w0"], ["w1"]]);
+    expect(map[0]?.every((step) => step.matched)).toBe(true);
+  });
+
+  it("gives four script tokens that join one take word the same span", () => {
+    const map = alignScriptTokens(
+      splitBeats("Alpha beta gamma delta."),
+      timedWords("alphabetagammadelta"),
+      { language: "en" },
+    );
+
+    expect(map[0]?.map((step) => [step.tokenIndex, step.takeWordIds])).toEqual([
+      [0, ["w0"]],
+      [1, ["w0"]],
+      [2, ["w0"]],
+      [3, ["w0"]],
+    ]);
+  });
+
+  it("gives one script token that joins two take words both ids", () => {
+    const map = alignScriptTokens(splitBeats("Hello."), timedWords("he", "llo"), {
+      language: "en",
+    });
+
+    expect(map[0]).toEqual([
+      { tokenIndex: 0, takeWordIds: ["w0", "w1"], startSeconds: 0, endSeconds: 2, matched: true },
+    ]);
+  });
+
+  it("gives one script token that joins four take words all four ids", () => {
+    const map = alignScriptTokens(
+      splitBeats("Alphabetagammadelta."),
+      timedWords("alpha", "beta", "gamma", "delta"),
+      { language: "en" },
+    );
+
+    expect(map[0]).toEqual([
+      {
+        tokenIndex: 0,
+        takeWordIds: ["w0", "w1", "w2", "w3"],
+        startSeconds: 0,
+        endSeconds: 4,
+        matched: true,
+      },
+    ]);
+  });
+
+  it("maps both tokens of a number expression to the take word that spells it", () => {
+    const map = alignScriptTokens(splitBeats("Five thousand baht."), timedWords("5000", "baht"), {
+      language: "en",
+    });
+
+    expect(map[0]?.slice(0, 2).map((step) => step.takeWordIds)).toEqual([["w0"], ["w0"]]);
+    expect(map[0]?.[2]?.takeWordIds).toEqual(["w1"]);
+    expect(map[0]?.every((step) => step.matched)).toBe(true);
+  });
+
+  it("records the take word of a name mismatch without marking it matched", () => {
+    const map = alignScriptTokens(
+      splitBeats("We like Bangkok."),
+      timedWords("we", "like", "chiang"),
+      { language: "en" },
+    );
+
+    expect(map[0]?.[2]).toEqual({
+      tokenIndex: 2,
+      takeWordIds: ["w2"],
+      startSeconds: 2,
+      endSeconds: 3,
+      matched: false,
+    });
+  });
+
+  it("gives a repeated script token one step per occurrence in order", () => {
+    const map = alignScriptTokens(splitBeats("Go go now."), timedWords("go", "go", "now"), {
+      language: "en",
+    });
+
+    expect(map[0]?.map((step) => [step.tokenIndex, step.takeWordIds[0], step.matched])).toEqual([
+      [0, "w0", true],
+      [1, "w1", true],
+      [2, "w2", true],
+    ]);
+  });
+
+  it("leaves a missing token unmatched with no take word ids", () => {
+    const map = alignScriptTokens(splitBeats("Hello world."), timedWords("hello"), {
+      language: "en",
+    });
+
+    expect(map[0]?.[1]).toEqual({
+      tokenIndex: 1,
+      takeWordIds: [],
+      startSeconds: null,
+      endSeconds: null,
+      matched: false,
+    });
+  });
+
+  it("returns every token of a skipped beat unmatched with empty ids", () => {
+    const map = alignScriptTokens(splitBeats("Hello. World."), timedWords("hello"), {
+      language: "en",
+    });
+
+    expect(map[1]).toEqual([
+      { tokenIndex: 0, takeWordIds: [], startSeconds: null, endSeconds: null, matched: false },
+    ]);
+  });
+
+  it("does not make a step for an extra take word", () => {
+    const map = alignScriptTokens(splitBeats("Hello."), timedWords("hello", "extra"), {
+      language: "en",
+    });
+
+    expect(map[0]).toEqual([
+      { tokenIndex: 0, takeWordIds: ["w0"], startSeconds: 0, endSeconds: 1, matched: true },
+    ]);
+  });
+
+  it("does not join a token across a beat boundary", () => {
+    const map = alignScriptTokens(splitBeats("Ice. Cream."), timedWords("icecream"), {
+      language: "en",
+    });
+
+    expect(map[0]?.[0]?.matched).toBe(false);
+    expect(map[0]?.[0]?.takeWordIds).toEqual([]);
+    expect(map[1]?.[0]?.matched).toBe(false);
+    expect(map).toHaveLength(2);
+  });
+
+  it("keeps the own times of overlapping take words", () => {
+    const words: TakeWord[] = [
+      { id: "a", text: "hello", start: 0, end: 1 },
+      { id: "b", text: "world", start: 0.5, end: 0.75 },
+    ];
+    const map = alignScriptTokens(splitBeats("Hello world."), words, { language: "en" });
+
+    expect(map[0]?.map((step) => [step.startSeconds, step.endSeconds])).toEqual([
+      [0, 1],
+      [0.5, 0.75],
+    ]);
+  });
+
+  it("returns an empty map for an empty beat", () => {
+    expect(alignScriptTokens([{ id: "empty", text: "" }], timedWords("hello"))).toEqual([[]]);
+  });
+
+  it("uses the word index as the id when a take word has no id", () => {
+    const map = alignScriptTokens(
+      splitBeats("Hello."),
+      [{ text: "hello", start: 0, end: 1 }],
+      { language: "en" },
+    );
+
+    expect(map[0]?.[0]?.takeWordIds).toEqual(["0"]);
   });
 });
