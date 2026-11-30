@@ -1076,6 +1076,24 @@ function assertQuoteContextStillValid(
   project: ProjectSpeechContext,
   quote: QuoteRow,
 ): void {
+  if (quote.project_id !== project.id) {
+    throw new SpeechStoreError("quote-stale", "The project changed. Make a new quote.", 409);
+  }
+  if (project.voiceId === null || project.voiceId !== quote.voice_id) {
+    throw new SpeechStoreError(
+      "quote-stale",
+      "The project voice changed. Make a new quote.",
+      409,
+    );
+  }
+  if ((project.voiceConsentAt ?? "") !== quote.voice_consent_at) {
+    throw new SpeechStoreError(
+      "quote-stale",
+      "The voice consent changed. Make a new quote.",
+      409,
+    );
+  }
+
   let context: Record<string, unknown>;
   try {
     const parsed = JSON.parse(quote.context_json) as unknown;
@@ -1528,17 +1546,6 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           }
 
           const project = readProjectSpeechContext(db);
-          if (
-            quote.project_id !== project.id ||
-            project.voiceId === null ||
-            project.voiceId !== quote.voice_id
-          ) {
-            throw new SpeechStoreError(
-              "quote-stale",
-              "The project voice changed. Make a new quote.",
-              409,
-            );
-          }
           assertQuoteContextStillValid(db, project, quote);
           const nowIso = nowDate.toISOString();
           const missing: SpeechQuotePart[] = [];
@@ -2153,17 +2160,6 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           }
 
           const project = readProjectSpeechContext(db);
-          if (
-            quote.project_id !== project.id ||
-            project.voiceId === null ||
-            project.voiceId !== quote.voice_id
-          ) {
-            throw new SpeechStoreError(
-              "quote-stale",
-              "The project voice changed. Make a new quote.",
-              409,
-            );
-          }
           assertQuoteContextStillValid(db, project, quote);
 
           if (providerId === "minimax") {

@@ -647,6 +647,39 @@ describe("speech job", () => {
     expect(registry.get(job.id)?.status).toBe("cancelled");
   });
 
+  it("cancels before claim when a successful progress call is cancelled asynchronously", async () => {
+    const spy = spyProvider();
+    const { project, store, registry } = await setup({ provider: spy.provider });
+    const quote = quotePreview(store, project, ["Hello."]);
+    const job = await registry.create("speech");
+    const confirmed = store.confirm({
+      quoteId: quote.quoteId!,
+      confirmationId: "c1",
+      jobId: job.id,
+    });
+    if (confirmed.status !== "job") throw new Error("expected a job");
+
+    const gated = Object.assign(Object.create(registry) as JobRegistry, {
+      progress: async (id: string) => {
+        await registry.cancel(id);
+        return registry.get(id)!;
+      },
+    });
+
+    await runSpeechJob({ registry: gated, store, provider: spy.provider }, { jobId: job.id });
+
+    expect(spy.calls).toHaveLength(0);
+    for (const key of confirmed.requestKeys) {
+      expect(requestRow(project, key)).toMatchObject({
+        status: "failed",
+        charge_state: "none",
+        error_code: "not-sent",
+      });
+      expect(requestRow(project, key)?.sent_at).toBeNull();
+    }
+    expect(registry.get(job.id)?.status).toBe("cancelled");
+  });
+
   it("fails a stale publication, keeps the charge and bytes, and never retries", async () => {
     const projectRef: { current: TestProject | null } = { current: null };
     const spy = spyProvider({
@@ -655,6 +688,68 @@ describe("speech job", () => {
       onSynthesize: () => {
         if (projectRef.current === null) throw new Error("no project");
         saveEditor(projectRef.current, ["Changed."]);
+      },
+    });
+    const env = await setup({ provider: spy.provider, live: true });
+    projectRef.current = env.project;
+    const project = env.project;
+    const quote = quotePreview(env.store, project, ["Hello."]);
+    const outcome = await confirmAndRun({
+      registry: env.registry,
+      store: env.store,
+      provider: spy.provider,
+      quoteId: quote.quoteId!,
+      confirmationId: "c1",
+    });
+    const jobId = (outcome.body as { jobId: string }).jobId;
+    expect(env.registry.get(jobId)?.status).toBe("failed");
+    expect(env.registry.get(jobId)?.result).toBeNull();
+
+    const key = (outcome.body as { requestKeys: string[] }).requestKeys[0]!;
+    const row = requestRow(project, key)!;
+    expect(row).toMatchObject({
+      status: "failed",
+      charge_state: "charged",
+      error_code: "stale-context",
+      failure_revision: 1,
+    });
+    expect(row.cost_usd).toBeCloseTo(0.06);
+    expect(typeof row.asset_id).toBe("string");
+    expect(
+      existsSync(path.join(project.root, "assets", "speech", `${String(row.asset_id)}.wav`)),
+    ).toBe(true);
+    const db = raw(project);
+    try {
+      expect(
+        db
+          .prepare("SELECT provider, kind FROM speech_assets WHERE asset_id = ?")
+          .get(String(row.asset_id)),
+      ).toMatchObject({ provider: "minimax", kind: "provider" });
+    } finally {
+      db.close();
+    }
+    expect(spy.calls).toHaveLength(1);
+
+    const fresh = quotePreview(env.store, project, ["Hello."]);
+    expect(fresh.cached).toBe(false);
+    expect(fresh.parts[0]?.cached).toBe(false);
+    expect(fresh.priceCents).toBeGreaterThan(0);
+    expect(spy.calls).toHaveLength(1);
+  });
+
+  it("refuses an obsolete voice after synthesis and keeps the audit row", async () => {
+    const projectRef: { current: TestProject | null } = { current: null };
+    const spy = spyProvider({
+      id: "minimax",
+      usage: () => 6,
+      onSynthesize: () => {
+        if (projectRef.current === null) throw new Error("no project");
+        const db = raw(projectRef.current);
+        try {
+          db.prepare("UPDATE project SET voice_id = 'voice-2'").run();
+        } finally {
+          db.close();
+        }
       },
     });
     const env = await setup({ provider: spy.provider, live: true });

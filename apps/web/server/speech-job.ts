@@ -100,6 +100,12 @@ export async function runSpeechJob(deps: SpeechJobDeps, input: SpeechJobInput): 
         `speech ${index + 1} of ${keys.length}`,
       );
 
+      if (signal.aborted) {
+        finalize();
+        await stopCancelled(registry, jobId);
+        return;
+      }
+
       let claim: SpeechSendClaim;
       try {
         claim = store.claimSend({ requestKey, jobId, providerId: provider.id });
