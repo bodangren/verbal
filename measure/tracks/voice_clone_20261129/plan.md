@@ -255,7 +255,8 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - Orchestrator review fix: `checkCardFix` ran under the project lock but before `BEGIN IMMEDIATE`. Spec D14 says "Inside one transaction the server re-derives the single span". It now runs in the `applyOperation` card check; `CardOperationCheck` may return a 409 `card-changed` refusal.
     - Readings kept: Hear binding runs before card binding, so a retranscription answers `heard-mismatch` at the route (`checkCardFix` alone answers `card-changed`, unit-tested); a repeated name collapses to one ambiguity refusal; an over-limit span gets its own sentence because the spec names none; Thai skips name derivation, as the classifier does.
 
-- [ ] Task V4-5: Automatic cover and export rendering
+- [~] Task V4-5: Automatic cover and export rendering
+    - Green dispatched 2026-12-03 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota pick), same worker session as V4-1 to V4-4.
     - Files: `apps/web/server/cover.ts`, `apps/web/server/cover.test.ts`, `packages/compose/src/assemble.ts`, `packages/compose/src/render-step.ts`, `packages/compose/src/slice-media.ts`, `packages/compose/src/types.ts`, `apps/web/server/storyboard-export.ts`, `apps/web/server/storyboard-export.test.ts`.
     - Callers: `apps/web/pages/api/storyboard/export.ts`, `apps/web/server/talk-ranges.ts`.
     - Tests: the four precedence rules; keep-picture is one muted source-video policy with last-frame freeze and `coverSourceSeconds + visualOffsetSeconds`; no audio-bearing still; slide props with a clamped cue; generated image and video; video loop; disabled slide falls to text card; missing asset falls to text card with a warning; scene boundary does not change the cover and the split piece keeps the offset; cut pieces use coherent offsets; plain export and playback call the same cover; muted source audio.
