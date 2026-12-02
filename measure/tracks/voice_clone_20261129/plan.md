@@ -197,7 +197,9 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
       - UI part round 1 (uncommitted): A03 snapshot and stale mark, A04 Confirmed through all stages and Recorded unknown vs zero, A05 full reset and request generations, B04 player only on done, A07 capped loudness line; apps/web 1,541 tests pass; e2e PASS. Follow-up sent: stale plan disables preview Export and Play animatic; the same snapshot rule for the recording plan.
       - UI part committed `5304d46`: stale plan disables preview Export and Play animatic with a message; recording plan uses the same snapshot; fresh recording export body unchanged.
     - Evidence: gate on `5304d46` (2026-12-02): `npm run check` exit 0, 3,273 tests pass (7 skipped); `npm run e2e` PASS (voice path, animatic 6.7 s, preview export 48 kHz stereo with the label); `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en).
-    - [~] Sol V3 review round 3 (single reviewer), base `91722a4`.
+    - [x] Sol V3 review round 3 on `68f9f20`: REJECT. Audit `~/.cache/verbal-v3-review-r3.md`. Closed: B02, B03, B04. Open: A03 old animatic id survives a reload; A04 poll rejection and cancelled speech jobs lose costs or reach the build; A05 one shared generation counter; A07 final check needs a valid peak; B01 sidecar read and mkdir before containment. New: C01 off-plan animatic reaches `done`.
+    - Decision (orchestrator, 2026-12-02): Sol flags the two-round remediation limit. AGENTS.md says never wait for the PM and names a third review round as the orchestrator's call, so round 3 fixes and a round 4 review go ahead. Reported to the PM in the turn report.
+    - [~] Fix round 3 findings (server A07, B01, C01; UI A03, A04, A05 in two workers).
     - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V3'.
 
