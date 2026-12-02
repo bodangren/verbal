@@ -144,7 +144,7 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
 ---
 
-## Phase V3: Preview source, animatic and export
+## Phase V3: Preview source, animatic and export [checkpoint: PENDING]
 _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
 - [x] Task V3-1: Batch preview quote, per-beat cache and partial failure `5411c5c`
@@ -183,7 +183,7 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - Tests: save needs the exact sentence "Use only your own voice. This app does not clone voices." accepted; save records `voice_consent_at`; clearing the voice; empty or overlong voice id refused; no clone, upload or voice library; the panel's "no voice set" message points to the setting; the walkthrough sets the voice through the UI.
     - Evidence: `01dff95`. Route, control and walkthrough; consent sentence in one browser-safe constant `packages/core/src/voice-consent.ts`; a body without `voiceId` is refused (does not clear).
 
-- [~] Task V3-5: Phase V3 check and browser walkthrough
+- [x] Task V3-5: Phase V3 check and browser walkthrough `d54680d`
     - Walkthrough preview path (fake provider, `SPEECH_PROVIDER=fake`, no MiniMax key) dispatched 2026-12-02 to `opencode-go/muse-spark-1.3-contributor#high`. Walkthrough preview path PASS with the loudnorm fix `2ef1598` (digital silence gave NaN, AAC refused the step; Red proven). Then: `npm run check`, `npm run e2e`, `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` on a clean tree, then Sol V3 review round 1.
     - Gate on `01dff95` (2026-12-02): `npm run check` exit 0, 3,172 tests pass (7 skipped); `npm run e2e` PASS with the voice path; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en). Logs: `~/.cache/verbal-v3-check.log`, `~/.cache/verbal-v3-e2e.log`, `~/.cache/verbal-v3-draft.log`.
     - [x] Sol phase-acceptance agent on `a013a6b`: blocked (V3-A01: it wants separate Review A/B/C, adversarial and UX results, which the one-reviewer rule of 2026-11-29 does not run). No code findings. Evidence: agent result 2026-12-02.
@@ -204,11 +204,15 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - [x] Sol V3 review round 4 on `7269e20`: REJECT. Audit `~/.cache/verbal-v3-review-r4.md`. Closed: A03, A04, A07, B01, C01. Open: A05 the pointer subscription keeps its first generation, so a build finishing after Deliver reopens is dropped. New: D01 concurrent identical animatic jobs share one file; a failed verification can remove another job's valid output.
     - [x] Fix round 4 findings (orchestrator, Opus) `dcc81d4`. A05: per-read pointer generation; a done build always rereads the pointer for the open project. D01: identical requests join the running job; private render file, renamed over the cache file only after the plan check. Red: 3 tests failed before the fix (A05 1, D01 2).
     - Evidence: gate on `dcc81d4` (2026-12-02): `npm run check` exit 0, 3,287 tests pass (7 skipped); `npm run e2e` PASS (animatic 6.7 s, preview export 48 kHz stereo with the label, no console errors); `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en).
-    - [~] Sol V3 review round 5 (single reviewer), base `91722a4`.
+    - [x] Sol V3 review round 5 on `d54680d`: ACCEPT. A05 and D01 closed. Nonblocking Low: E01 simultaneous first requests can start duplicate renders before the job is registered; E02 the done animatic job and its provenance keep the private file path. Both go to Task V3-6 (fix by default), not to tech debt.
     - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V3'.
 
 ---
+
+- [~] Task V3-6: Sol round 5 Low findings E01 and E02 (after the V3 checkpoint)
+    - E01: reserve the animatic cache key before any await, so simultaneous first requests share one job.
+    - E02: the done animatic job result and the provenance name the published `<id>.mp4`, not the private render file.
 
 ## Phase V4: Punch-in, generated item, cover and sound match
 _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
