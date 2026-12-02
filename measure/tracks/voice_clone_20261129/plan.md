@@ -210,9 +210,11 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
 ---
 
-- [~] Task V3-6: Sol round 5 Low findings E01 and E02 (after the V3 checkpoint)
+- [x] Task V3-6: Sol round 5 Low findings E01 and E02 (after the V3 checkpoint) `bc86f79`
     - E01: reserve the animatic cache key before any await, so simultaneous first requests share one job.
     - E02: the done animatic job result and the provenance name the published `<id>.mp4`, not the private render file.
+    - Also fixed: a one-commit flash of "No Transcript Yet" next to the preview choice (the flaky `deliver-preview-source` test); the choice now switches in the same update as the pointer. Red: 3 tests failed before the fix (E01, E02, flash 3 of 3 runs).
+    - Evidence: `npm run check` exit 0 on `bc86f79`, 3,289 tests pass (7 skipped); `npm run e2e` PASS; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en). Two earlier runs failed only on wall-clock tests under load (`sequence-api.perf.test.ts` 306 ms vs 150 ms, `project-db.test.ts` undo/redo ratio); both pass alone; recorded in `measure/tech-debt.md`. Sol reviews V3-6 with Phase V4.
 
 ## Phase V4: Punch-in, generated item, cover and sound match
 _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
