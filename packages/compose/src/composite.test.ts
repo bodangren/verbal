@@ -87,6 +87,19 @@ describe("buildCompositeArgs", () => {
     expect(graph).toContain("loudnorm=I=-16");
   });
 
+  it("guards loudnorm against NaN samples on both audio chains", () => {
+    const guard =
+      "aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo," +
+      "aeval=if(isnan(val(ch))+isinf(val(ch))\\,0\\,val(ch)):c=same";
+    const plain = graphOf(buildCompositeArgs(request()));
+    expect(plain).toContain(`loudnorm=I=-16:TP=-1.5:LRA=11,${guard}[aout]`);
+
+    const music = graphOf(
+      buildCompositeArgs(request({ audio: { musicInput: "/media/music.mp3", loudnessLufs: -16 } })),
+    );
+    expect(music).toContain(`,loudnorm=I=-16:TP=-1.5:LRA=11,${guard}[aout]`);
+  });
+
   it("keeps hostile paths out of the filtergraph", () => {
     const hostile = '/media/"; rm -rf / #.mp4';
     const args = buildCompositeArgs(

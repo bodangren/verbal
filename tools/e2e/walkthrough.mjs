@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { copyFile, mkdir, mkdtemp } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -107,6 +109,13 @@ const projectRoot = path.join(home, "walkthrough");
 await mkdir(projectRoot, { recursive: true });
 const serverLog = [];
 
+// The voice preview runs on the fake speech provider. A leaked MiniMax key
+// would hide a real provider call, so the walkthrough refuses to start with one.
+assert(
+  process.env.MINIMAX_API_KEY === undefined || process.env.MINIMAX_API_KEY === "",
+  "the voice preview walkthrough must not see a MiniMax key",
+);
+
 const server = spawn(process.execPath, ["dist/standalone/server.js"], {
   cwd: path.resolve("apps/web"),
   env: {
@@ -119,9 +128,13 @@ const server = spawn(process.execPath, ["dist/standalone/server.js"], {
     OPENAI_API_KEY: "e2e-fake-key",
     OPENAI_BASE_URL: asrBaseUrl,
     VERBAL_ASR: "cloud",
+    SPEECH_PROVIDER: "fake",
+    SPEECH_LIVE: "1",
+    MINIMAX_API_KEY: "",
   },
   stdio: ["ignore", "pipe", "pipe"],
 });
+console.log("speech: fake provider, no MiniMax key");
 
 server.stdout.on("data", (chunk) => serverLog.push(String(chunk)));
 server.stderr.on("data", (chunk) => serverLog.push(String(chunk)));
@@ -234,6 +247,10 @@ try {
   // A project without a transcript answers 404 for the cleanup probe; the page
   // reads that as "nothing transcribed yet", so it is not a browser error.
   const EXPECTED_MISSING = ["/api/cleanup"];
+  // The voice project's beat anchors cannot resolve against a recording, so
+  // its mount restore refuses 422 while the project opens. That refusal is the
+  // expected empty state, not a regression; the flag scopes it to that window.
+  let allowPreviewRefusal = false;
 
   page.on("response", async (response) => {
     if (response.status() < 400 || response.url().includes("favicon")) {
@@ -250,6 +267,18 @@ try {
       body = (await response.text()).slice(0, 500);
     } catch {
       body = "<unreadable body>";
+    }
+    // A missing preview pointer is the choice UI's empty state, not an error.
+    if (response.status() === 404 && body.includes('"code":"no-preview"')) {
+      return;
+    }
+    if (
+      allowPreviewRefusal &&
+      response.status() === 422 &&
+      response.url().endsWith("/api/storyboard/preview") &&
+      body.includes('"code":"unresolved-anchor"')
+    ) {
+      return;
     }
     errors.push(`http ${response.status()}: ${response.url()} ${body}`);
   });
@@ -787,6 +816,172 @@ try {
   console.log("studio: draft failed without a local engine and offers a recovery action");
   await studio.getByRole("button", { name: "Close", exact: true }).click();
   console.log("studio: recorded a take with the fake camera");
+
+  // Voice preview with the fake speech provider: the quote shows before any
+  // confirm, the synthetic preview plays the script, and the export carries
+  // the preview label. No MiniMax key is ever read.
+  const voiceRoot = path.join(home, "voice");
+  await mkdir(voiceRoot, { recursive: true });
+  await api("POST", "/api/projects", { root: voiceRoot, name: "Voice Preview" });
+  // The panel asks for a language only when the project language is auto.
+  await api("PATCH", "/api/projects", { root: voiceRoot, language: "auto" });
+  // No voice route exists, so the walkthrough seeds the columns the store reads.
+  const voiceDb = new DatabaseSync(path.join(voiceRoot, "project.db"));
+  voiceDb.exec(
+    `UPDATE project SET voice_id = 'walkthrough-voice', voice_consent_at = '${new Date().toISOString()}'`,
+  );
+  voiceDb.close();
+  await api("POST", "/api/media/import", {
+    projectRoot: voiceRoot,
+    sourcePath: clipPath,
+    mode: "copy",
+  });
+  const voiceTranscribe = await api("POST", "/api/transcribe", { projectRoot: voiceRoot });
+  await waitForJob(voiceTranscribe.id);
+  const savedScript = await api("PUT", "/api/script", {
+    root: voiceRoot,
+    script: "Hello world. This is a preview.",
+  });
+  const voiceStoryboard = await api(
+    "GET",
+    `/api/storyboard?root=${encodeURIComponent(voiceRoot)}`,
+  );
+  await api("PUT", "/api/storyboard", {
+    root: voiceRoot,
+    expectedVersion: voiceStoryboard.version,
+    document: {
+      schemaVersion: 2,
+      scenes: [
+        {
+          id: "v1",
+          anchor: {
+            kind: "beats",
+            scriptRevision: savedScript.scriptRevision,
+            startBeatId: "b0",
+            endBeatId: "b0",
+          },
+          visual: "talk",
+          layer: "full-frame",
+        },
+        {
+          id: "v2",
+          anchor: {
+            kind: "beats",
+            scriptRevision: savedScript.scriptRevision,
+            startBeatId: "b1",
+            endBeatId: "b1",
+          },
+          visual: "talk",
+          layer: "full-frame",
+        },
+      ],
+    },
+  });
+  console.log("voice: script, voice, and storyboard ready");
+
+  let confirmRequests = 0;
+  page.on("request", (request) => {
+    if (request.url().includes("/api/speech/confirm")) {
+      confirmRequests += 1;
+    }
+  });
+
+  await page.getByRole("button", { name: "Home" }).click();
+  allowPreviewRefusal = true;
+  await openProject("Voice Preview");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+
+  await page.getByRole("button", { name: "Preview with my voice", exact: true }).click();
+  await page.getByRole("button", { name: "English", exact: true }).click();
+  const quoteRegion = page.getByRole("region", { name: "Preview quote" });
+  await quoteRegion.waitFor();
+  assert(confirmRequests === 0, "the quote must be shown before any confirm request");
+  console.log("voice: quote shown before any confirm");
+  await quoteRegion.getByRole("button", { name: /^Confirm \$/ }).click();
+  await page.getByText("Preview (synthetic voice) is ready.").waitFor({ timeout: 180000 });
+  assert(confirmRequests === 1, `expected one confirm request, got ${confirmRequests}`);
+  console.log("voice: confirmed once and built to ready");
+
+  await page.getByRole("button", { name: "Export", exact: true }).click();
+  await page.getByRole("group", { name: "Preview source" }).waitFor();
+  await page
+    .getByRole("group", { name: "Preview source" })
+    .getByRole("button", { name: "Preview (synthetic voice)", exact: true })
+    .click();
+  const previewRegion = page.getByRole("region", { name: "Storyboard preview" });
+  await previewRegion.getByText("Preview (synthetic voice)").first().waitFor();
+  const previewCards = previewRegion.getByRole("list", { name: "Preview cards" });
+  await previewCards.waitFor();
+  const firstCard = await previewCards.getByRole("listitem").first().textContent();
+  assert(
+    (firstCard ?? "").includes("PREVIEW"),
+    `the first preview step should be the PREVIEW card, got ${firstCard}`,
+  );
+  await previewRegion.getByText("Camera: Hello world.").waitFor();
+  allowPreviewRefusal = false;
+  console.log("voice: synthetic preview chosen, card first, talk scene shows the camera line");
+
+  await page.getByRole("button", { name: "Export Video" }).click();
+  // The job reports through the panel: finished names the file, a failure
+  // names its cause. Waiting on both keeps a failed export diagnosable.
+  let exportOutcome = "";
+  for (let attempt = 0; attempt < 150; attempt += 1) {
+    if ((await page.getByText("Export finished").count()) > 0) {
+      exportOutcome = "finished";
+      break;
+    }
+    if ((await page.locator(".export-error .pane-alert__message").count()) > 0) {
+      exportOutcome =
+        (await page.locator(".export-error .pane-alert__message").first().textContent()) ??
+        "unknown export failure";
+      const detail = await page
+        .locator(".export-error .export-error__detail")
+        .first()
+        .textContent()
+        .catch(() => null);
+      if (detail !== null && detail.trim() !== "") {
+        const text = detail.trim();
+        const head = text.slice(0, 600);
+        const tail = text.slice(-3000);
+        exportOutcome += ` | detail head: ${head} | detail tail: ${tail} | full length: ${text.length}`;
+        console.error("voice: export failure detail:");
+        console.error(text);
+      }
+      break;
+    }
+    await page.waitForTimeout(2000);
+  }
+  assert(exportOutcome === "finished", `the preview export should finish, got: ${exportOutcome}`);
+  const outputName = ((await page.locator(".export-done strong").textContent()) ?? "").trim();
+  assert(
+    outputName.startsWith("preview-"),
+    `the preview export should start with preview-, got ${outputName}`,
+  );
+  assert(outputName.endsWith(".mp4"), `the preview export should be an mp4, got ${outputName}`);
+  const outputPath = path.join(voiceRoot, "exports", outputName);
+  const provenance = JSON.parse(readFileSync(`${outputPath}.provenance.json`, "utf8"));
+  assert(provenance.preview === true, "the provenance should mark the preview");
+  assert(
+    provenance.previewLabel === "PREVIEW — synthetic voice",
+    `the provenance should carry the preview label, got ${provenance.previewLabel}`,
+  );
+  const probe = execFileSync(
+    "ffprobe",
+    [
+      "-v",
+      "error",
+      "-select_streams",
+      "a:0",
+      "-show_entries",
+      "stream=sample_rate,channels",
+      "-of",
+      "csv=p=0",
+      outputPath,
+    ],
+    { encoding: "utf8" },
+  ).trim();
+  assert(probe === "48000,2", `the preview export should be 48 kHz stereo, got ${probe}`);
+  console.log(`voice: exported ${outputName} at 48 kHz stereo, provenance carries the preview label`);
 
   assert(errors.length === 0, `browser errors:\n${errors.join("\n")}`);
   console.log("browser: no console or page errors");

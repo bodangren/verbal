@@ -115,6 +115,23 @@ function validate(request: CompositeRequest): void {
 }
 
 /**
+ * Normalises loudness, then replaces any NaN or infinite sample with silence.
+ *
+ * loudnorm turns digital silence (a silent mono stretch, such as a synthetic
+ * voice from the fake provider) into NaN samples, and the AAC encoder then
+ * refuses the whole step. The guard keeps such a step silent instead. The
+ * format is fixed before aeval: aeval with `c=same` crashes ffmpeg 8 when the
+ * channel layout is still open.
+ */
+export function loudnessFilter(lufs: number): string {
+  return (
+    `loudnorm=I=${lufs}:TP=-1.5:LRA=11,` +
+    "aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo," +
+    "aeval=if(isnan(val(ch))+isinf(val(ch))\\,0\\,val(ch)):c=same"
+  );
+}
+
+/**
  * Builds the ffmpeg argv for a composite.
  *
  * Inputs are ordered slide (0), speaker (1), music (2). Paths appear only in
@@ -177,8 +194,7 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
     }
   }
 
-  const loudness = request.audio.loudnessLufs ?? -16;
-  const loudnorm = `loudnorm=I=${loudness}:TP=-1.5:LRA=11`;
+  const loudnorm = loudnessFilter(request.audio.loudnessLufs ?? -16);
   const speakerHasAudio = request.speaker.hasAudio !== false;
 
   if (request.mute === true) {

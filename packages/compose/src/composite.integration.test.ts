@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { probeMedia, runCommand } from "@verbal/media";
-import { buildCompositeArgs, type CompositeRequest } from "./composite";
+import { buildCompositeArgs, loudnessFilter, type CompositeRequest } from "./composite";
 
 function hasBinary(name: string): boolean {
   try {
@@ -180,5 +180,42 @@ describe.skipIf(!ffmpegAvailable)("composite integration", () => {
     const audio = info.streams.find((stream) => stream.kind === "audio");
     expect(Math.abs((audio?.durationSeconds ?? 0) - 2.5)).toBeLessThan(1 / 30);
     expect(Math.abs((info.durationSeconds ?? 0) - 2.5)).toBeLessThan(1 / 30);
+  }, 60_000);
+
+  it("keeps a silent mono voice encodable through loudnorm", async () => {
+    // Digital silence, mono 44.1 kHz, as the fake speech provider writes it:
+    // loudnorm alone turns this into NaN and the AAC encoder refuses it.
+    const silent = path.join(directory, "silent.wav");
+    const normalized = path.join(directory, "silent-normalized.m4a");
+    await runCommand("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "anullsrc=r=44100:cl=mono",
+      "-t",
+      "1.2",
+      "-c:a",
+      "pcm_s16le",
+      silent,
+    ]);
+    await runCommand("ffmpeg", ["-y", "-i", silent, "-af", loudnessFilter(-16), "-c:a", "aac", normalized]);
+
+    const info = await probeMedia(runCommand, normalized);
+    const audio = info.streams.find((stream) => stream.kind === "audio");
+    expect(audio?.sampleRate).toBe(48_000);
+    expect(audio?.channels).toBe(2);
+    expect(Math.abs((info.durationSeconds ?? 0) - 1.2)).toBeLessThan(0.1);
+  }, 60_000);
+
+  it("keeps a mono tone at the target loudness through the guard", async () => {
+    const tone = path.join(directory, "tone.wav");
+    const normalized = path.join(directory, "tone-normalized.m4a");
+    await runCommand("ffmpeg", ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", tone]);
+    await runCommand("ffmpeg", ["-y", "-i", tone, "-af", loudnessFilter(-16), "-c:a", "aac", normalized]);
+    const { stderr } = await runCommand("ffmpeg", ["-hide_banner", "-i", normalized, "-af", "ebur128", "-f", "null", "-"]);
+    const match = /I:\s*(-?\d+(?:\.\d+)?)\s*LUFS(?![\s\S]*I:\s*-?\d)/.exec(stderr);
+    expect(match).not.toBeNull();
+    expect(Math.abs(Number(match?.[1]) + 16)).toBeLessThan(1);
   }, 60_000);
 });
