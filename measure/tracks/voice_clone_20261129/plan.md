@@ -255,13 +255,17 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - Orchestrator review fix: `checkCardFix` ran under the project lock but before `BEGIN IMMEDIATE`. Spec D14 says "Inside one transaction the server re-derives the single span". It now runs in the `applyOperation` card check; `CardOperationCheck` may return a 409 `card-changed` refusal.
     - Readings kept: Hear binding runs before card binding, so a retranscription answers `heard-mismatch` at the route (`checkCardFix` alone answers `card-changed`, unit-tested); a repeated name collapses to one ambiguity refusal; an over-limit span gets its own sentence because the spec names none; Thai skips name derivation, as the classifier does.
 
-- [~] Task V4-5: Automatic cover and export rendering
+- [x] Task V4-5: Automatic cover and export rendering `1a6ee65`
     - Green dispatched 2026-12-03 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota pick), same worker session as V4-1 to V4-4.
     - Worker PASS 2026-12-03 (Red 35, 3,270 tests). Orchestrator review sent back 7 items: removed-word anchor position with a generated item, plain-export output aliasing against the matched audio, a thin export route, the probed duration for the keep-picture clamp, one renderer-missing message, a warning for a missing scene picture, and a real-ffmpeg concat proof.
     - Files: `apps/web/server/cover.ts`, `apps/web/server/cover.test.ts`, `packages/compose/src/assemble.ts`, `packages/compose/src/render-step.ts`, `packages/compose/src/slice-media.ts`, `packages/compose/src/types.ts`, `apps/web/server/storyboard-export.ts`, `apps/web/server/storyboard-export.test.ts`.
     - Callers: `apps/web/pages/api/storyboard/export.ts`, `apps/web/server/talk-ranges.ts`.
     - Tests: the four precedence rules; keep-picture is one muted source-video policy with last-frame freeze and `coverSourceSeconds + visualOffsetSeconds`; no audio-bearing still; slide props with a clamped cue; generated image and video; video loop; disabled slide falls to text card; missing asset falls to text card with a warning; scene boundary does not change the cover and the split piece keeps the offset; cut pieces use coherent offsets; plain export and playback call the same cover; muted source audio.
     - Edge cases: keep-picture with no scene; a scene at the generated item's start that was deleted; a generated item at the sequence start; a 0.3 s clip; a cover source offset past the source end.
+    - Evidence: `npm run check` exit 0 on `1a6ee65` (2026-12-03), 3,471 tests pass (7 skipped); `npm run e2e` PASS; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en). Worker Red 35 + 5 in the fix round.
+    - Review round 1 fixes: removed range replaced by a punch-in anchors at its generated item (`itemOffsets`); plain export refuses an output path that aliases a matched clip; plain-export job moved to `apps/web/server/plain-generated-export.ts`; keep-picture clamps to the probed video length in both exports; one `RENDERER_MISSING_MESSAGE`; a missing scene picture plays as talk with a provenance warning; real-ffmpeg concat proof.
+    - Readings kept: a cue after the cover start shows from frame 0; plain export passes no loudness (legacy levels); deviations from the Files list (`storyboard-api.ts`, `pages/api/export.ts`) follow the spec rows for storyboard and plain export.
+    - Open: playback has no client cover view yet (the schedule builder threads covers); a text-card cover in the plain export needs the Remotion renderer (503 otherwise).
 
 - [ ] Task V4-6: Phase V4 check and punch-in e2e
     - Full `npm run check`; `npm run e2e` Thai and English punch-in path with the fake provider; UX gate.
