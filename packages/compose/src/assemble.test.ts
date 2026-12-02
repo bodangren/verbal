@@ -200,7 +200,7 @@ describe("assembleStoryboard", () => {
     const rendered: string[] = [];
     const deps: AssemblyDeps = {
       renderStep: async (step) => {
-        const file = `/tmp/${step.kind === "scene" ? step.sceneId : step.role}.mp4`;
+        const file = `/tmp/${step.kind === "scene" ? step.sceneId : step.kind === "brand" ? step.role : "preview"}.mp4`;
         rendered.push(file);
         return file;
       },
@@ -257,7 +257,7 @@ describe("assembleStoryboard", () => {
     const concat = vi.fn(async () => undefined);
     const deps: AssemblyDeps = {
       renderStep: async (step) =>
-        `/tmp/${step.kind === "scene" ? step.sceneId : step.role}.mp4`,
+        `/tmp/${step.kind === "scene" ? step.sceneId : step.kind === "brand" ? step.role : "preview"}.mp4`,
       concat,
     };
 

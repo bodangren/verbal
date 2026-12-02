@@ -34,7 +34,9 @@ import {
 } from "./preview-job";
 import quoteHandler from "../pages/api/preview/quote";
 
-const NOW = new Date("2026-11-30T10:00:00.000Z");
+// Far in the future: the project DB stamps preview sources with the real clock, so a fixed
+// past date would make a first publish look newer than its own job.
+const NOW = new Date("2030-01-01T10:00:00.000Z");
 const MODEL = "speech-2.8-hd";
 const projects: TestProject[] = [];
 
@@ -590,7 +592,7 @@ describe("preview job", () => {
               previewIdentity: pointer.previewIdentity,
               snapshotJson: pointer.snapshotJson,
             },
-            () => new Date("2027-01-01T00:00:00.000Z"),
+            () => new Date("2031-01-01T00:00:00.000Z"),
           );
         } finally {
           db.close();

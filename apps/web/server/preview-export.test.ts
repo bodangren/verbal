@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, nodeFileSystem } from "@verbal/core";
@@ -147,7 +147,14 @@ async function runExport(
   options: { includeBrand?: boolean; ctx?: Record<string, unknown> } = {},
 ) {
   const rendererRender = vi.fn(async () => MANIFEST);
-  const run = vi.fn(async () => undefined);
+  // The fake ffmpeg writes its last argument, so the atomic rename finds a file.
+  const run = vi.fn(async (_command: string, args: readonly string[]) => {
+    const target = args[args.length - 1];
+    if (target !== undefined && /\.(mp4|mov|webm|mkv)$/.test(target)) {
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, "x");
+    }
+  });
   const registry = await JobRegistry.open(createMemoryJobStore(), now);
   const outputPath = path.join(seed.root, "exports", "recording.mp4");
   const response = await startStoryboardExport(
@@ -179,7 +186,7 @@ function stepsFrom(run: ReturnType<typeof vi.fn>): string[][] {
 }
 
 async function done(registry: JobRegistry, jobId: string): Promise<void> {
-  await vi.waitFor(() => expect(registry.get(job.id)?.status).toBe("done"), {
+  await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
     timeout: 20_000,
     interval: 10,
   });
@@ -211,7 +218,7 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
     const jobId = (registry.list()[0] as { id: string }).id;
     await done(registry, jobId);
 
-    const titles = rendererRender.mock.calls.map((call) => (call[0] as { props: { title?: string } }).props?.title);
+    const titles = rendererRender.mock.calls.map((call) => ((call as unknown[])[0] as { props: { title?: string } }).props?.title);
     expect(titles[0]).toBe(CARD_LABEL);
     expect(titles).toContain("Title");
     expect(titles).toContain("Outro");
@@ -223,7 +230,7 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
     const { registry, rendererRender } = await runExport(seed, version, { includeBrand: false });
     await done(registry, (registry.list()[0] as { id: string }).id);
 
-    const titles = rendererRender.mock.calls.map((call) => (call[0] as { props: { title?: string } }).props?.title);
+    const titles = rendererRender.mock.calls.map((call) => ((call as unknown[])[0] as { props: { title?: string } }).props?.title);
     expect(titles[0]).toBe(CARD_LABEL);
     expect(titles).not.toContain("Title");
     expect(titles).not.toContain("Outro");
@@ -235,7 +242,7 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
     const { registry } = await runExport(seed, version);
     await done(registry, (registry.list()[0] as { id: string }).id);
 
-    const manifestPath = path.join(seed.root, "exports", `preview-${seed.sourceId.slice(0, 8)}.mp4.provenance.json`);
+    const manifestPath = path.join(seed.root, "exports", `preview-${seed.sourceId.slice(4, 12)}.mp4.provenance.json`);
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     expect(manifest.preview).toBe(true);
     expect(manifest.previewLabel).toBe(CARD_LABEL);
@@ -253,7 +260,7 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
     const { registry, rendererRender } = await runExport(seed, version);
     await done(registry, (registry.list()[0] as { id: string }).id);
 
-    const titles = rendererRender.mock.calls.map((call) => (call[0] as { props: { title?: string } }).props?.title);
+    const titles = rendererRender.mock.calls.map((call) => ((call as unknown[])[0] as { props: { title?: string } }).props?.title);
     expect(titles).toContain("Camera: Hello world");
   });
 
@@ -266,7 +273,7 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
     const { registry, rendererRender } = await runExport(seed, version);
     await done(registry, (registry.list()[0] as { id: string }).id);
 
-    const titles = rendererRender.mock.calls.map((call) => (call[0] as { props: { title?: string } }).props?.title);
+    const titles = rendererRender.mock.calls.map((call) => ((call as unknown[])[0] as { props: { title?: string } }).props?.title);
     expect(titles).toContain("Camera: Hello world");
   });
 
@@ -296,7 +303,8 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
   it("needs a storyboardVersion on a preview context", async () => {
     const seed = seedPreview();
     const version = await save(seed.root, document(seed));
-    const { context: _unused, ...without } = context(seed, version);
+    const without: Record<string, unknown> = { ...context(seed, version) };
+    delete without.storyboardVersion;
     const { response } = await runExport(seed, version, { ctx: without });
     expect(response.status).toBe(422);
     expect(response.body).toMatchObject({ code: "storyboard-version-required" });
@@ -375,7 +383,13 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
         fs: nodeFileSystem,
         registry,
         renderer: { render: vi.fn(async () => MANIFEST) },
-        run: vi.fn(async () => undefined),
+        run: vi.fn(async (_command: string, args: readonly string[]) => {
+          const target = args[args.length - 1];
+          if (target !== undefined && /\.mp4$/.test(target)) {
+            await mkdir(path.dirname(target), { recursive: true });
+            await writeFile(target, "x");
+          }
+        }),
         now,
         rendererReady: () => true,
         probe: async () => ({

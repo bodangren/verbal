@@ -443,44 +443,6 @@ describe("media context reading (Red: V2-4)", () => {
     expect(response.body).toMatchObject({ code: "preview-read-only" });
   });
 
-  it("refuses a preview export until V3-3", async () => {
-    const seed = seedPreview({ withRecording: true });
-    await saveStoryboard(seed.root, beatScene(seed.scriptRevision, seed.beatId));
-    const response = await startStoryboardExport(
-      {
-        fs: diskFs(),
-        registry: await JobRegistry.open(createMemoryJobStore(), now),
-        renderer: { render: vi.fn() },
-        run: vi.fn(),
-        now,
-        rendererReady: () => true,
-      },
-      {
-        root: seed.root,
-        outputPath: path.join(seed.root, "exports", "out.mp4"),
-        brand: {
-          title: { text: "Title" },
-          outro: { text: "" },
-          contact: { name: "" },
-          lowerThird: { name: "" },
-          loudnessLufs: -16,
-        },
-        context: {
-          storyboardVersion: await ctxVersion(seed.root),
-          kind: "preview",
-          sourceId: seed.sourceId,
-          sequenceId: seed.sequenceId,
-          revision: 0,
-          transcriptVersion: 1,
-          scriptRevision: seed.scriptRevision,
-        },
-      },
-    );
-    expect(response.status).toBe(422);
-    expect(response.body).toMatchObject({ code: "preview-export-unavailable" });
-    expect(String((response.body as { error: string }).error).length).toBeGreaterThan(10);
-  });
-
   it("uses the recording context sequence and revision for an export", async () => {
     const project = newProject({ media: { fileName: "take.mp4" }, words: sampleWords(["one", "two"]) });
     await saveStoryboard(project.root, wordScene());

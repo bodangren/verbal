@@ -330,7 +330,7 @@ function noPreview(root: string): ApiResponse {
 
 /** A preview writes `preview-<short id>` in the requested export folder. */
 function previewOutputPath(outputPath: string, sourceId: string): string {
-  const shortId = sourceId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "preview";
+  const shortId = sourceId.replace(/^src_/, "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "preview";
   return path.join(path.dirname(outputPath), `preview-${shortId}${path.extname(outputPath)}`);
 }
 
@@ -1413,7 +1413,13 @@ export async function startStoryboardExport(
         if (visual === "talk") {
           scenes.set(scene.id, {
             template: "title",
-            props: { title: cameraText(scene, context) },
+            // The cued scene carries a resolved word anchor; the beat text comes from the saved one.
+            props: {
+              title: cameraText(
+                storyboard.scenes.find((candidate) => candidate.id === scene.id) ?? scene,
+                context,
+              ),
+            },
             layout: "full-frame",
             sliceMedia,
           });
@@ -1653,6 +1659,17 @@ export async function startStoryboardExport(
               sceneId,
               template: scene.template,
             })),
+            ...(preview && loaded.pointer != null
+              ? {
+                  preview: {
+                    label: PREVIEW_CARD_LABEL,
+                    sourceId: loaded.pointer.sourceId,
+                    scriptRevision: loaded.pointer.scriptRevision,
+                    pointerIdentity: loaded.pointer.previewIdentity,
+                    storyboardVersion: mediaContext!.storyboardVersion,
+                  },
+                }
+              : {}),
           }),
           droppedCues: cued.dropped,
         };

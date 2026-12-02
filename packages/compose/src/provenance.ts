@@ -46,7 +46,7 @@ export type BuildProvenanceInput = {
   outputPath: string;
   brandKit: BrandKit;
   scenes: readonly ProvenanceScene[];
-  preview?: { label: string; context: ProvenancePreviewContext };
+  preview?: { label: string } & ProvenancePreviewContext;
 };
 
 /**
@@ -81,12 +81,12 @@ export function buildProvenanceManifest(input: BuildProvenanceInput): Provenance
     manifest.preview = true;
     manifest.previewLabel = input.preview.label;
     manifest.previewContext = {
-      sourceId: input.preview.context.sourceId,
-      scriptRevision: input.preview.context.scriptRevision,
-      pointerIdentity: input.preview.context.pointerIdentity,
-      ...(input.preview.context.storyboardVersion === undefined
+      sourceId: input.preview.sourceId,
+      scriptRevision: input.preview.scriptRevision,
+      pointerIdentity: input.preview.pointerIdentity,
+      ...(input.preview.storyboardVersion === undefined
         ? {}
-        : { storyboardVersion: input.preview.context.storyboardVersion }),
+        : { storyboardVersion: input.preview.storyboardVersion }),
     };
   }
 

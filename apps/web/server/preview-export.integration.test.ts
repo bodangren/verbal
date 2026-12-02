@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, nodeFileSystem } from "@verbal/core";
-import { hashScriptSnapshot, ProjectDb } from "@verbal/core/project-db";
+import { hashScriptSnapshot } from "@verbal/core/project-db";
 import { STORYBOARD_SCHEMA_VERSION, type StoryboardDocument } from "@verbal/storyboard";
 import { splitBeats } from "@verbal/takes";
 import type { SlideManifest, SlideRenderer } from "@verbal/compose";
@@ -30,8 +30,10 @@ const WIDTH = 160;
 const HEIGHT = 120;
 const CARD_SECONDS = 2;
 const BRAND_SECONDS = 3;
-const SCENE_SECONDS = 1;
+// The last scene runs to the end of the 2 s synthetic source, as in a recording export.
+const SCENE_SECONDS = 2;
 const HASH = "a".repeat(64);
+const PATTERN = "frame-%04d.png";
 const now = () => new Date("2026-11-20T00:00:00.000Z");
 
 /** Generates opaque PNG frames with ffmpeg, so no Remotion bundle is needed. */
@@ -47,7 +49,7 @@ const pngRenderer: SlideRenderer = {
       `color=c=0x222222:s=${request.width}x${request.height}:r=${request.fps}:d=${request.durationSeconds}`,
       "-frames:v",
       String(frames),
-      path.join(options.outputDirectory, request.pattern),
+      path.join(options.outputDirectory, PATTERN),
     ]);
     return {
       frames,
@@ -55,7 +57,7 @@ const pngRenderer: SlideRenderer = {
       width: request.width,
       height: request.height,
       hasAlpha: true,
-      pattern: request.pattern,
+      pattern: PATTERN,
     };
   },
 };
@@ -233,7 +235,7 @@ describe.skipIf(!ffmpegAvailable)("preview export through a real ffmpeg join (V3
         const job = registry.get(jobId);
         if (job?.status === "done") return job.result as { outputPath: string };
         if (job?.status === "failed") throw new Error(`export failed: ${job.error}`);
-        return false;
+        throw new Error("export not done yet");
       },
       { timeout: 240_000, interval: 100 },
     )) as { outputPath: string };
