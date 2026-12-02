@@ -170,6 +170,7 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - Edge cases: `includeBrand: false`; no title; zero renderable scenes; a card longer than the title; a scene at frame 0.
 
 - [~] Task V3-4: Preview panel and label in the UI
+    - Green dispatched 2026-12-02 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota pick; hy4 flash free and hungerg free answered "Model not available").
     - Files: `apps/web/components/StoryboardPreview.tsx`, `apps/web/components/StoryboardPreview.test.tsx`, `apps/web/components/PreviewVoicePanel.tsx`, `apps/web/components/PreviewVoicePanel.test.tsx`, `apps/web/components/EditWorkspace.tsx`, `apps/web/hooks/use-preview.ts`, `apps/web/hooks/use-preview.test.tsx`, `apps/web/lib/api-client.ts`.
     - Callers: `apps/web/pages/index.tsx`, `apps/web/components/TopBar.tsx`.
     - Tests: language choice shown for `auto`; no detection; quote shown before confirmation; cache note; "Preview (synthetic voice)" label; unresolved scene message; keyboard and focus; no paid call without confirmation; Thai and English labels.
