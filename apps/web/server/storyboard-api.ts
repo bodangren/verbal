@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile as readFileBytes, rm } from "node:fs/promises";
 import path from "node:path";
@@ -1756,6 +1756,28 @@ export function animaticFileFor(root: string, animaticId: string): string {
   return path.join(root, "cache", ANIMATIC_DIR, `${animaticId}.mp4`);
 }
 
+/**
+ * The private file one animatic job renders into. The media route serves only
+ * `<sha256>.mp4`, so a private file is never played; it becomes the cache file
+ * only after it matches the plan.
+ */
+function privateAnimaticFile(root: string, animaticId: string): string {
+  return path.join(root, "cache", ANIMATIC_DIR, `${animaticId}.${randomUUID()}.render.mp4`);
+}
+
+/** The running animatic job of each project and cache key. */
+const animaticJobs = new Map<string, string>();
+
+/** The job still rendering this cache key, if any. */
+function runningAnimaticJob(registry: JobRegistry, key: string): string | undefined {
+  const jobId = animaticJobs.get(key);
+  if (jobId === undefined) return undefined;
+  const status = registry.get(jobId)?.status;
+  if (status === "queued" || status === "running") return jobId;
+  animaticJobs.delete(key);
+  return undefined;
+}
+
 /** The sidecar next to a cached animatic: the inputs key and expected duration. */
 export function animaticSidecarFor(root: string, animaticId: string): string {
   return path.join(root, "cache", ANIMATIC_DIR, `${animaticId}.json`);
@@ -1910,6 +1932,7 @@ export async function startAnimaticRender(
       renderer: ANIMATIC_RENDERER_VERSION,
     });
     const outPath = animaticFileFor(root, animaticId);
+    const jobKey = `${path.resolve(root)}\0${animaticId}`;
     const realpathOpts = {
       ...(deps.realpath === undefined ? {} : { realpath: deps.realpath }),
     };
@@ -1944,12 +1967,22 @@ export async function startAnimaticRender(
       }
       return failure(error);
     }
+    // Identical inputs share one job: a second request joins the running
+    // render instead of writing the same cache file at the same time.
+    const running = runningAnimaticJob(deps.registry, jobKey);
+    if (running !== undefined) {
+      return { status: 202, body: { jobId: running, animaticId } };
+    }
+    // Each job renders into its own private file; only a render that matches
+    // the plan is renamed over the cache file, so a failed job never removes
+    // or replaces another job's valid output.
+    const renderPath = privateAnimaticFile(root, animaticId);
     let plannedDurationSeconds = 0;
     const started = await startStoryboardExport(
       deps,
       {
         root,
-        outputPath: outPath,
+        outputPath: renderPath,
         // The animatic is a fixed web-h264 preview render, whatever the
         // export preset is; the frames are what the preview and export share.
         // keepOutputName is internal: the cached file keeps its hashed name.
@@ -1992,6 +2025,12 @@ export async function startAnimaticRender(
               `animatic-off-plan: the render is ${probed.durationSeconds} s, the plan is ${plannedDurationSeconds} s.`,
             );
           }
+          // Publish: the verified private render replaces the cache file,
+          // then the sidecar pins it.
+          await deps.fs.rename(outputPath, outPath);
+          await deps.fs
+            .rename(`${outputPath}.provenance.json`, `${outPath}.provenance.json`)
+            .catch(() => undefined);
           await writeAnimaticSidecar(root, animaticId, plannedDurationSeconds, {
             ...realpathOpts,
             fs: deps.fs,
@@ -2006,6 +2045,7 @@ export async function startAnimaticRender(
     if (typeof startedJob.id !== "string") {
       throw new Error("the animatic job did not start");
     }
+    animaticJobs.set(jobKey, startedJob.id);
     // Done now means the file matched the plan and the sidecar is pinned:
     // the verification ran inside the job, before it completed.
     return { status: 202, body: { jobId: startedJob.id, animaticId } };

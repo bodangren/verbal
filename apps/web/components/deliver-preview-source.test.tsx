@@ -114,11 +114,22 @@ function renderDeliver(
     revision?: number | null;
   } = {},
 ) {
+  return render(deliverElement(overrides), { wrapper });
+}
+
+function deliverElement(
+  overrides: {
+    transcript?: TranscriptDocument | null;
+    sequenceId?: string | null;
+    revision?: number | null;
+    active?: boolean;
+  } = {},
+) {
   const { transcript = { words: [], removedWordIds: [] } as unknown as TranscriptDocument } =
     overrides;
-  return render(
+  return (
     <DeliverWorkspace
-      active
+      active={overrides.active ?? true}
       root="/p"
       project={{ id: "p1", name: "Demo" } as ProjectDocument}
       transcript={transcript}
@@ -134,8 +145,7 @@ function renderDeliver(
       setError={vi.fn()}
       onGoToIngest={vi.fn()}
       onTranscribe={vi.fn()}
-    />,
-    { wrapper },
+    />
   );
 }
 
@@ -468,6 +478,32 @@ describe("Deliver preview source", () => {
     notifyPreviewBuild("/p", "preview-9");
 
     await waitFor(() => expect(api.getPreviewPointer).toHaveBeenCalledTimes(2));
+  });
+
+  it("still refetches the pointer when Deliver opened again during the build", async () => {
+    const { notifyPreviewBuild } = await import("../lib/preview-ready");
+    let finishBuild: (job: unknown) => void = () => undefined;
+    api.getJob.mockImplementation((jobId: string) =>
+      jobId === "preview-9"
+        ? new Promise((resolve) => {
+            finishBuild = resolve;
+          })
+        : Promise.resolve(doneExportJob()),
+    );
+    const view = renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+    expect(api.getPreviewPointer).toHaveBeenCalledTimes(1);
+
+    notifyPreviewBuild("/p", "preview-9");
+    await waitFor(() => expect(api.getJob).toHaveBeenCalledWith("preview-9"));
+    // The creator leaves Deliver and opens it again while the build runs.
+    view.rerender(deliverElement({ active: false }));
+    view.rerender(deliverElement({ active: true }));
+    await waitFor(() => expect(api.getPreviewPointer).toHaveBeenCalledTimes(2));
+
+    finishBuild({ ...doneExportJob(), id: "preview-9", kind: "preview" });
+
+    await waitFor(() => expect(api.getPreviewPointer).toHaveBeenCalledTimes(3));
   });
 
   it("reloads the storyboard when the project changes even with a stale plan", async () => {

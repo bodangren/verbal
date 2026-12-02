@@ -150,6 +150,7 @@ async function runAnimatic(
   version: string,
   body: Record<string, unknown> = {},
   probe?: (file: string) => Promise<MediaInfo>,
+  sharedRegistry?: JobRegistry,
 ): Promise<{
   response: Awaited<ReturnType<typeof startAnimaticRender>>;
   registry: JobRegistry;
@@ -164,7 +165,7 @@ async function runAnimatic(
       await writeFile(target, "x");
     }
   });
-  const registry = await JobRegistry.open(createMemoryJobStore(), now);
+  const registry = sharedRegistry ?? (await JobRegistry.open(createMemoryJobStore(), now));
   const effectiveProbe =
     probe ?? (async (): Promise<MediaInfo> => ({ ...STEREO_STEP, durationSeconds: await plannedDurationSeconds(seed, version) }));
   const response = await startAnimaticRender(
@@ -409,6 +410,67 @@ describe("storyboard animatic (V3-A02)", () => {
     // ...and never reused.
     const second = await runAnimatic(seed, version, {}, probe);
     expect(second.response.status).toBe(202);
+  });
+
+  it("joins a running render with identical inputs instead of starting a second job", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const planned = await plannedDurationSeconds(seed, version);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const probe = async (): Promise<MediaInfo> => {
+      await gate;
+      return { ...STEREO_STEP, durationSeconds: planned };
+    };
+    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+
+    const first = await runAnimatic(seed, version, {}, probe, registry);
+    const firstBody = first.response.body as AnimaticResponse;
+    if (!("jobId" in firstBody)) throw new Error("expected a job");
+    const second = await runAnimatic(seed, version, {}, probe, registry);
+
+    expect(second.response.status).toBe(202);
+    expect(second.response.body).toEqual({ jobId: firstBody.jobId, animaticId: firstBody.animaticId });
+    expect(registry.list()).toHaveLength(1);
+    release();
+    await done(registry, firstBody.jobId);
+  });
+
+  it("keeps a valid cached render when a later render of the same key fails", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const planned = await plannedDurationSeconds(seed, version);
+
+    const first = await runAnimatic(seed, version, {}, async () => ({
+      ...STEREO_STEP,
+      durationSeconds: planned,
+    }));
+    const firstBody = first.response.body as AnimaticResponse;
+    if (!("jobId" in firstBody)) throw new Error("expected a job");
+    await done(first.registry, firstBody.jobId);
+    await sidecarReady(seed.root, firstBody.animaticId);
+    // Without its sidecar the cache is not fresh, so the next request renders.
+    await rm(path.join(seed.root, "cache", "animatic", `${firstBody.animaticId}.json`));
+
+    const second = await runAnimatic(seed, version, {}, async () => ({
+      ...STEREO_STEP,
+      durationSeconds: 60,
+    }));
+    const secondBody = second.response.body as AnimaticResponse;
+    if (!("jobId" in secondBody)) throw new Error("expected a job");
+    await vi.waitFor(() => expect(second.registry.get(secondBody.jobId)?.status).toBe("failed"), {
+      timeout: 20_000,
+      interval: 10,
+    });
+
+    const kept = await createMediaFileApi().resolveAnimatic(seed.root, firstBody.animaticId);
+    expect((await readFile(kept.path)).toString()).toBe("x");
+    const leftovers = (await readdir(path.join(seed.root, "cache", "animatic"))).filter((name) =>
+      name.includes(".render.mp4"),
+    );
+    expect(leftovers).toEqual([]);
   });
 
   it("fails a render the probe cannot read and removes its file", async () => {

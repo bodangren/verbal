@@ -300,31 +300,15 @@ export function DeliverWorkspace({
     if (!active || root === "") {
       return;
     }
-    let cancelled = false;
-    // A newer pointer read supersedes this one; plan, animatic, and export
-    // requests never retire it.
-    const gen = beginFamily(pointerGen);
+    // Each read takes its own pointer generation, so only a newer read or a
+    // project change retires it; plan, animatic, and export requests never do.
     const refresh = () => {
-      void (async () => {
-        try {
-          const next = await getPreviewPointer(root);
-          if (!cancelled && !isStaleFamily(pointerGen, gen, root)) {
-            setPointer(next);
-          }
-        } catch {
-          if (!cancelled && !isStaleFamily(pointerGen, gen, root)) {
-            setPointer(null);
-          }
-        }
-      })();
+      void loadPointer(root);
     };
     refresh();
     const unsubscribe = subscribePreviewReady(root, refresh);
-    return () => {
-      cancelled = true;
-      unsubscribe();
-    };
-  }, [active, root]);
+    return unsubscribe;
+  }, [active, root, loadPointer]);
 
   // Watches preview builds across workspaces: the panel unmounts when the
   // creator leaves Edit, but Deliver stays mounted and refetches the pointer
@@ -337,11 +321,12 @@ export function DeliverWorkspace({
     }
     return subscribePreviewBuild(root, (jobId) => {
       const targetRoot = root;
-      const gen = pointerGen.current;
       void (async () => {
         try {
           const finished = await pollJobRef.current(jobId);
-          if (finished.status !== "done" || isStaleFamily(pointerGen, gen, targetRoot)) {
+          // Pointer reads made while the build ran do not retire it: a done
+          // build always starts a fresh read for the project still open.
+          if (finished.status !== "done" || isStaleRoot(targetRoot)) {
             return;
           }
           await loadPointer(targetRoot);
