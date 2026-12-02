@@ -25,6 +25,7 @@ function card(overrides: Partial<Card> = {}): Card {
       }],
       cut: { targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }] },
     },
+    fix: { kind: "off" },
     ...overrides,
   } as Card;
 }
@@ -38,6 +39,7 @@ function props(overrides: Partial<ReviewCardsProps> = {}): ReviewCardsProps {
     onKeep: vi.fn(),
     onSwap: vi.fn(),
     onCut: vi.fn(),
+    onFix: vi.fn(),
     onPlay: vi.fn(),
     ...overrides,
   };
@@ -249,5 +251,43 @@ describe("ReviewCards", () => {
   it("renders nothing when no take owns the source", () => {
     render(<ReviewCards {...props({ takeId: null, cards: [] })} />);
     expect(screen.queryByText("The draft needs no decisions.")).toBeNull();
+  });
+});
+
+describe("ReviewCards fix with my voice", () => {
+  it("offers the fix for a ready card and reports the card", () => {
+    const ready = card({
+      fix: {
+        kind: "ready",
+        targets: [{ itemId: "c0", inSeconds: 0.5, outSeconds: 0.9 }],
+        text: "1999",
+        span: { startSeconds: 0.5, endSeconds: 0.9, takeWordIds: ["w1"] },
+      },
+    });
+    const p = props({ cards: [ready] });
+    render(<ReviewCards {...p} />);
+    fireEvent.click(within(openItems()[0]!).getByRole("button", { name: "Fix with my voice" }));
+    expect(p.onFix).toHaveBeenCalledWith(ready);
+  });
+
+  it("disables the fix with its reason and keeps Keep, Swap and Cut", () => {
+    const disabled = card({
+      fix: { kind: "disabled", reason: "This beat plays more than one attempt. Keep one attempt before you fix a word." },
+    });
+    const p = props({ cards: [disabled] });
+    render(<ReviewCards {...p} />);
+    const item = openItems()[0]!;
+    const button = within(item).getByRole("button", { name: "Fix with my voice" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(within(item).getByText("This beat plays more than one attempt. Keep one attempt before you fix a word.")).toBeTruthy();
+    fireEvent.click(button);
+    expect(p.onFix).not.toHaveBeenCalled();
+    expect(within(item).getByRole("button", { name: "Keep" })).toBeTruthy();
+  });
+
+  it("shows no fix control when the action is absent", () => {
+    const p = props({ cards: [card({ fix: { kind: "off" } })] });
+    render(<ReviewCards {...p} />);
+    expect(within(openItems()[0]!).queryByRole("button", { name: "Fix with my voice" })).toBeNull();
   });
 });

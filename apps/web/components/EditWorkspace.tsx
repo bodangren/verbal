@@ -18,6 +18,7 @@ import { freezeMaster as freezeMasterApi, getCleanup } from "../lib/api-client";
 import { useJob } from "../hooks/use-job";
 import { useReviewCards } from "../hooks/use-review-cards";
 import { ReviewCards } from "./ReviewCards";
+import { PunchInPanel, type PunchInFix } from "./PunchInPanel";
 import { PreviewVoicePanel } from "./PreviewVoicePanel";
 import { PlaybackScreen } from "./PlaybackScreen";
 import { TranscriptEditor, type WordSelection } from "./TranscriptEditor";
@@ -223,6 +224,10 @@ export function EditWorkspace({
   const playerCollapsed = playerCollapsedOverride ?? defaultPlayerCollapsed;
   const [activeWordId, setActiveWordId] = useState<string | null>(null);
   const [dismissedWarning, setDismissedWarning] = useState<string | null>(null);
+  const [fixRequest, setFixRequest] = useState<{
+    card: { takeId: string; scriptRevision: string; beatId: string };
+    fix: PunchInFix;
+  } | null>(null);
   const stopAtRef = useRef<number | null>(null);
   const playTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reviewCards = useReviewCards({
@@ -848,8 +853,53 @@ export function EditWorkspace({
             onKeep={(card) => void guard(async () => { await reviewCards.keep(card); })}
             onSwap={(card, option) => void guard(async () => { await reviewCards.swap(card, option); })}
             onCut={(card, targets) => void guard(async () => { await reviewCards.cut(card, targets); })}
+            onFix={(card) => {
+              if (card.fix.kind !== "ready") return;
+              setFixRequest({
+                card: { ...card.id },
+                fix: { targets: card.fix.targets, text: card.fix.text },
+              });
+            }}
             onPlay={playRange}
           />
+          {fixRequest !== null &&
+            reviewCards.language !== null &&
+            reviewCards.transcriptVersion !== null &&
+            editing.sequenceId !== null &&
+            editing.revision !== null && (
+              <PunchInPanel
+                key={`${fixRequest.card.takeId}:${fixRequest.card.beatId}`}
+                root={root}
+                language={reviewCards.language}
+                card={fixRequest.card}
+                fix={fixRequest.fix}
+                sequenceId={editing.sequenceId}
+                expectedRevision={editing.revision}
+                transcriptVersion={reviewCards.transcriptVersion}
+                onInsert={(op) => {
+                  const card = reviewCards.cards.find(
+                    (entry) =>
+                      entry.id.takeId === fixRequest.card.takeId &&
+                      entry.id.scriptRevision === fixRequest.card.scriptRevision &&
+                      entry.id.beatId === fixRequest.card.beatId,
+                  );
+                  if (card === undefined) {
+                    return Promise.resolve({
+                      ok: false as const,
+                      status: 422 as const,
+                      code: "invalid-operation" as const,
+                      message: "The card changed. Check the card again.",
+                    });
+                  }
+                  return reviewCards.punchIn(card, op);
+                }}
+                onClose={() => setFixRequest(null)}
+                onInserted={() => {
+                  setFixRequest(null);
+                  editing.reload(root);
+                }}
+              />
+            )}
         </section>
         <section className="inspector__section" aria-label="Preview voice">
           <h3>Preview Voice</h3>

@@ -13,6 +13,7 @@ import type { Operation, PunchInOperation, SourceWord, StoredPunchInOperation, T
 import { canonicalJson } from "@verbal/storyboard/hash";
 import { validateRequest } from "@verbal/sequence";
 import { failure } from "./api-errors";
+import { checkCardFix } from "./card-fix";
 import { hearDurationSentence, HEAR_MAX_CLIP_SECONDS, textHashFor } from "./hear-job";
 import type { ApiResponse } from "./jobs-api";
 import { getJobRegistry } from "./registry";
@@ -434,6 +435,22 @@ export function createSequenceApi() {
               card === null
                 ? undefined
                 : (transaction) => {
+                    // A Fix re-derives its single span inside this transaction
+                    // and refuses 409 card-changed when anything moved (D14).
+                    if (op.kind === "punchIn") {
+                      const fix = checkCardFix(transaction, root, {
+                        card: {
+                          takeId: card.takeId,
+                          scriptRevision: card.scriptRevision,
+                          beatId: card.beatId,
+                        },
+                        sequenceId: checked.request.sequenceId,
+                        expectedRevision: checked.request.expectedRevision,
+                        transcriptVersion: op.transcriptVersion,
+                        heardId: op.heardId,
+                      });
+                      if (!fix.ok) return { code: fix.code, message: fix.message };
+                    }
                     const result = checkCardDecision(transaction, {
                       takeId: card.takeId,
                       scriptRevision: card.scriptRevision,

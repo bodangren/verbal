@@ -13,7 +13,9 @@ import { attemptCutStep, pauseCutStep, planDraft, type DraftPlan } from "./draft
 import { pauseRanges } from "./pauses";
 import {
   beatRanges,
+  decideFixOffer,
   deriveCards,
+  deriveFixTarget,
   rangesFingerprint,
   sameTargets,
   type CardPlan,
@@ -842,3 +844,242 @@ function attemptOf(input: {
     },
   };
 }
+
+describe("fix with my voice", () => {
+  const AMBIGUOUS_MESSAGE = "This beat plays more than one attempt. Keep one attempt before you fix a word.";
+  const SEPARATE_MESSAGE = "This beat has more than one separate error. Fix them manually or re-record the beat.";
+  const NUMBER_GAP_MESSAGE = "The wrong number has no spoken passage. Cut or re-record the beat.";
+  const NAME_GAP_MESSAGE = "The name is missing or ambiguous, so there is no unique passage to replace.";
+
+  function fixed(script: string, takes: TakeSpec[], beatIndex = 0) {
+    const { beats, attempts, plan, sourceSeconds } = layout(script, takes);
+    const state = drafted(plan, sourceSeconds);
+    const decision = plan.beats[beatIndex]!;
+    const attempt = decision.attempt;
+    if (attempt === null) throw new Error("the beat has no attempt");
+    return { beats, attempts, decision, attempt, state };
+  }
+
+  function extentsOf(attempts: readonly Attempt[]): { start: number; end: number }[] {
+    return attempts.flatMap((attempt) => {
+      const extent = keptExtent(attempt);
+      return extent === null ? [] : [extent];
+    });
+  }
+
+  it("offers one short number span even when no-good-attempt also applies", () => {
+    const { beats, attempts, decision, attempt, state } = fixed("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+    ]);
+    expect(decision.reasons).toContain("number");
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      words: attempt.words,
+      state,
+      usableExtents: extentsOf(attempts),
+    });
+    expect(fix.kind).toBe("ready");
+    if (fix.kind !== "ready") throw new Error("expected a ready fix");
+    expect(fix.text).toBe("1999");
+    expect(fix.targets).toHaveLength(1);
+    expect(fix.targets[0]).toMatchObject({ inSeconds: 0.5, outSeconds: 0.9 });
+    expect(fix.span.takeWordIds).toHaveLength(1);
+  });
+
+  it("covers a number that spans several take words with one span", () => {
+    const { beats, attempts, decision, attempt, state } = fixed("Pay twenty four now.", [
+      { beatId: "b0", words: ["Pay", "twenty", "five", "now"] },
+    ]);
+    expect(decision.reasons).toContain("number");
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      words: attempt.words,
+      state,
+      usableExtents: extentsOf(attempts),
+    });
+    expect(fix.kind).toBe("ready");
+    if (fix.kind !== "ready") throw new Error("expected a ready fix");
+    expect(fix.text).toBe("twenty four");
+    expect(fix.span.takeWordIds).toHaveLength(2);
+  });
+
+  it("offers a unique name substitution span", () => {
+    const { beats, attempts, decision, attempt, state } = fixed("Say hello John.", [
+      { beatId: "b0", words: ["Say", "hello", "Joan"] },
+    ]);
+    expect(decision.reasons).toContain("name");
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      words: attempt.words,
+      state,
+      usableExtents: extentsOf(attempts),
+    });
+    expect(fix.kind).toBe("ready");
+    if (fix.kind !== "ready") throw new Error("expected a ready fix");
+    expect(fix.text).toBe("John");
+  });
+
+  it("disables a missing name with the name sentence", () => {
+    const { beats, attempts, decision, attempt, state } = fixed("Say hello John.", [
+      { beatId: "b0", words: ["Say", "hello"] },
+    ]);
+    expect(decision.reasons).toContain("name");
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      words: attempt.words,
+      state,
+      usableExtents: extentsOf(attempts),
+    });
+    expect(fix).toEqual({ kind: "disabled", reason: NAME_GAP_MESSAGE });
+  });
+
+  it("disables a repeated name with the name sentence", () => {
+    const { beats, attempts, attempt, state } = fixed("John John.", [
+      { beatId: "b0", words: ["Joan"] },
+    ]);
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: ["no-good-attempt", "name"],
+      words: attempt.words,
+      state,
+      usableExtents: extentsOf(attempts),
+    });
+    expect(fix).toEqual({ kind: "disabled", reason: NAME_GAP_MESSAGE });
+  });
+
+  it("disables a gap number with the gap sentence", () => {
+    const { beats, attempts, decision, attempt, state } = fixed("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "now"] },
+    ]);
+    expect(decision.reasons).toContain("number");
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      words: attempt.words,
+      state,
+      usableExtents: extentsOf(attempts),
+    });
+    expect(fix).toEqual({ kind: "disabled", reason: NUMBER_GAP_MESSAGE });
+  });
+
+  it("disables two separate errors with the separate sentence", () => {
+    const { beats, attempts, decision, attempt, state } = fixed("Call 1999 John.", [
+      { beatId: "b0", words: ["Call", "2000", "Joan"] },
+    ]);
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      words: attempt.words,
+      state,
+      usableExtents: extentsOf(attempts),
+    });
+    expect(fix).toEqual({ kind: "disabled", reason: SEPARATE_MESSAGE });
+  });
+
+  it("disables two equal number expressions with the separate sentence", () => {
+    const { beats, attempts, decision, attempt, state } = fixed("1999 and 1999.", [
+      { beatId: "b0", words: ["2000", "and", "2000"] },
+    ]);
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      words: attempt.words,
+      state,
+      usableExtents: extentsOf(attempts),
+    });
+    expect(fix).toEqual({ kind: "disabled", reason: SEPARATE_MESSAGE });
+  });
+
+  it("disables a span over 25 words or 10 s", () => {
+    const longIds = Array.from({ length: 26 }, (_, index) => `w${index}`);
+    expect(
+      decideFixOffer({
+        spans: [
+          { kind: "name", takeWordIds: longIds, startSeconds: 0, endSeconds: 12.5, text: "John" },
+        ],
+        gaps: [],
+        attemptWordIds: [...longIds, "w26"],
+        playingAttempts: 1,
+      }),
+    ).toEqual({
+      kind: "disabled",
+      reason: expect.stringContaining("25 words"),
+    });
+    expect(
+      decideFixOffer({
+        spans: [{ kind: "number", takeWordIds: ["w0"], startSeconds: 0, endSeconds: 10.5, text: "1999" }],
+        gaps: [],
+        attemptWordIds: ["w0", "w1"],
+        playingAttempts: 1,
+      }),
+    ).toEqual({
+      kind: "disabled",
+      reason: expect.stringContaining("10 s"),
+    });
+  });
+
+  it("disables two playing attempts without guessing", () => {
+    const { beats, attempts, decision, attempt } = fixed("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+      { beatId: "b0", words: ["Call", "2001", "now"] },
+    ]);
+    const both = extentsOf(attempts);
+    expect(both).toHaveLength(2);
+    const state = createSequence("s", "src", 20);
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      words: attempt.words,
+      state,
+      usableExtents: both,
+    });
+    expect(fix).toEqual({ kind: "disabled", reason: AMBIGUOUS_MESSAGE });
+  });
+
+  it("leaves the action absent for skipped and no-good beats", () => {
+    const { beats, decision } = fixed("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+    ]);
+    const state = createSequence("s", "src", 20);
+    for (const reasons of [["skipped"], ["no-good-attempt"]] as const) {
+      const fix = deriveFixTarget({
+        beatText: beats[0]!.text,
+        language: "en",
+        reasons: [...reasons],
+        words: decision.attempt!.words,
+        state,
+        usableExtents: [],
+      });
+      expect(fix).toEqual({ kind: "off" });
+    }
+    void decision;
+  });
+
+  it("leaves the action absent when the span replaces the whole beat", () => {
+    const { beats, attempts, attempt, state } = fixed("John Smith.", [
+      { beatId: "b0", words: ["Joan"] },
+    ]);
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: ["no-good-attempt", "name"],
+      words: attempt.words,
+      state,
+      usableExtents: extentsOf(attempts),
+    });
+    expect(fix).toEqual({ kind: "off" });
+  });
+});

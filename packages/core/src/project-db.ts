@@ -309,7 +309,7 @@ export type ApplyOutcome =
   | { status: 409; code: "stale-revision"; revision: number }
   | {
       status: 409;
-      code: "heard-not-ready" | "heard-expired" | "heard-mismatch";
+      code: "heard-not-ready" | "heard-expired" | "heard-mismatch" | "card-changed";
       message: string;
     }
   | {
@@ -318,8 +318,14 @@ export type ApplyOutcome =
       message: string;
     };
 
-/** A card decision check that runs inside the operation's transaction. */
-export type CardOperationCheck = (db: ProjectDb) => string | null;
+/**
+ * A card decision check that runs inside the operation's transaction. A
+ * string refuses 422 `invalid-operation`; a `card-changed` refusal answers 409
+ * (spec D14: a Fix whose card, span or versions moved).
+ */
+export type CardOperationCheck = (
+  db: ProjectDb,
+) => string | { code: "card-changed"; message: string } | null;
 
 /** The result of a card Keep decision, checked and stored in one transaction. */
 export type CardKeepOutcome =
@@ -2607,10 +2613,14 @@ export class ProjectDb {
       }
 
       if (cardCheck !== undefined) {
-        const message = cardCheck(this);
-        if (message !== null) {
+        const refusal = cardCheck(this);
+        if (typeof refusal === "string") {
           this.db.exec("COMMIT");
-          return { status: 422, code: "invalid-operation", message };
+          return { status: 422, code: "invalid-operation", message: refusal };
+        }
+        if (refusal !== null) {
+          this.db.exec("COMMIT");
+          return { status: 409, code: refusal.code, message: refusal.message };
         }
       }
 

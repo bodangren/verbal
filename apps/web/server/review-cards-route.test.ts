@@ -84,6 +84,8 @@ describe("GET and POST /api/takes/cards", () => {
       sourceId: project.sourceId,
       sequenceId: project.sequenceId,
       revision: 0,
+      language: null,
+      transcriptVersion: null,
       cards: [],
     });
     const db = ProjectDb.open(project.root);

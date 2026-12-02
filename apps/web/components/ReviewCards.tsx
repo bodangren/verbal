@@ -1,5 +1,5 @@
 import { useRef, useState, type KeyboardEvent } from "react";
-import type { Card, ChoiceReason, SwapOption } from "@verbal/takes";
+import type { Card, ChoiceReason, FixOffer, SwapOption } from "@verbal/takes";
 import type { Target } from "@verbal/sequence";
 import { cardKey } from "../hooks/use-review-cards";
 
@@ -19,6 +19,7 @@ export type ReviewCardsProps = {
   onKeep: (card: Card) => void;
   onSwap: (card: Card, option: SwapOption) => void;
   onCut: (card: Card, targets: Target[]) => void;
+  onFix: (card: Card) => void;
   onPlay: (start: number, end: number) => void;
 };
 
@@ -35,12 +36,34 @@ function closedText(card: Card): string {
   const beat = beatNumber(card);
   if (card.closedBy === "keep") return `Beat ${beat} kept`;
   if (card.closedBy === "cut") return `Beat ${beat} cut`;
+  if (card.closedBy === "punchIn") return `Beat ${beat} fixed with voice`;
   if (card.closedBy === "swap") {
     return card.selectedAttempt === null
       ? `Beat ${beat} swapped`
       : `Beat ${beat} swapped to attempt ${card.selectedAttempt}`;
   }
   return `Beat ${beat} decided`;
+}
+
+/** The Fix action control of one open card (spec D14). */
+function FixControl({ card, onFix }: { card: Card; onFix: (card: Card) => void }) {
+  const fix: FixOffer = card.fix ?? { kind: "off" };
+  if (fix.kind === "off") return null;
+  if (fix.kind === "disabled") {
+    return (
+      <div className="review-card__fix">
+        <button type="button" className="button button--ghost" disabled title={fix.reason}>
+          Fix with my voice
+        </button>
+        <p className="muted">{fix.reason}</p>
+      </div>
+    );
+  }
+  return (
+    <button type="button" className="button button--ghost" onClick={() => onFix(card)}>
+      Fix with my voice
+    </button>
+  );
 }
 
 /** The draft's judgment calls, in beat order, in the Edit inspector. */
@@ -51,6 +74,7 @@ export function ReviewCards({
   onKeep,
   onSwap,
   onCut,
+  onFix,
   onPlay,
 }: ReviewCardsProps) {
   const [focusedId, setFocusedId] = useState<string | null>(null);
@@ -101,6 +125,9 @@ export function ReviewCards({
         const first = card.options.swap[0]!;
         radioRefs.current[attemptKey(card, first.attemptIndex)]?.focus();
       }
+    } else if (key === "f") {
+      event.preventDefault();
+      if (card.fix.kind === "ready") onFix(card);
     }
   }
 
@@ -191,6 +218,7 @@ export function ReviewCards({
                           Cut
                         </button>
                       )}
+                      <FixControl card={card} onFix={onFix} />
                     </div>
                   </li>
                 );

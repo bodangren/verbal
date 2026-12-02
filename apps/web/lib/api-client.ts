@@ -117,7 +117,7 @@ export type SequenceOperationResult =
   | {
       ok: false;
       status: 409;
-      code: "heard-not-ready" | "heard-expired" | "heard-mismatch";
+      code: "heard-not-ready" | "heard-expired" | "heard-mismatch" | "card-changed";
       message: string;
     }
   | { ok: false; status: 422; code: OperationRefusalCode; message: string }
@@ -156,7 +156,7 @@ export async function postSequenceOperation(
       return {
         ok: false,
         status: 409,
-        code: record.code as "heard-not-ready" | "heard-expired" | "heard-mismatch",
+        code: record.code as "heard-not-ready" | "heard-expired" | "heard-mismatch" | "card-changed",
         message: typeof record.message === "string" ? record.message : "The Hear is not usable.",
       };
     }
@@ -493,6 +493,8 @@ export type TakeCardsResult = {
   sourceId: string;
   sequenceId: string;
   revision: number;
+  language: "th" | "en" | null;
+  transcriptVersion: number | null;
   cards: Card[];
 };
 
@@ -677,6 +679,31 @@ export function confirmSpeech(
     quoteId,
     confirmationId,
   });
+}
+
+/** The body of POST /api/speech/hear. The Hear renders locally and never synthesizes. */
+export type HearSpeechRequest = {
+  root: string;
+  targets: unknown[];
+  expectedRevision: number;
+  sequenceId: string;
+  transcriptVersion: number;
+  card?: unknown;
+  language: "th" | "en";
+  text: string;
+  settings?: Record<string, unknown>;
+};
+
+/** The prepared Hear: its job, its id and its settings hash. */
+export type HearSpeechResult = {
+  jobId: string;
+  heardId: string;
+  heardSettingsHash: string;
+};
+
+/** Starts one local Hear render for the exact text. No provider call runs here. */
+export function hearSpeech(input: HearSpeechRequest): Promise<HearSpeechResult> {
+  return postJson<HearSpeechResult>("/api/speech/hear", input);
 }
 
 /** The body of POST /api/preview/build. The beats repeat the quoted snapshot. */

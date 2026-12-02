@@ -29,6 +29,10 @@ export type TakeCardsBody = {
   sourceId: string | null;
   sequenceId: string | null;
   revision: number;
+  /** The take language the cards were derived with; punch-in quotes need it. */
+  language: "th" | "en" | null;
+  /** The transcript version the cards were derived with. */
+  transcriptVersion: number | null;
   cards: Card[];
 };
 
@@ -40,6 +44,8 @@ type BuiltCards = {
   sequenceId: string | null;
   revision: number;
   state: SequenceState;
+  language: "th" | "en" | null;
+  transcriptVersion: number | null;
 };
 
 type BuildFailure = { response: ApiResponse };
@@ -160,10 +166,12 @@ function effectiveCardOps(log: readonly LogEntry[]): EffectiveCardOp[] {
     redo.length = 0;
   }
 
-  return effective.flatMap(({ op }) =>
+  return effective.flatMap(({ op }): EffectiveCardOp[] =>
     (op.kind === "cut" || op.kind === "swap") && op.card !== undefined
       ? [{ kind: op.kind, card: op.card }]
-      : [],
+      : op.kind === "punchIn" && op.card !== undefined
+        ? [{ kind: "punchIn" as const, card: op.card }]
+        : [],
   );
 }
 
@@ -245,12 +253,12 @@ export function buildTakePlan(db: ProjectDb, take: TakeRow, at: TakePlanAt = {})
 }
 
 /** Rebuilds the cards of one take from stored data only (spec D9). */
-function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
-  const planned = buildTakePlan(db, take);
+export function buildCards(db: ProjectDb, take: TakeRow, at: TakePlanAt = {}): BuiltCards | BuildFailure {
+  const planned = buildTakePlan(db, take, at);
   if (planned.kind === "response") return { response: planned.response };
   if (planned.kind === "empty") {
     const { sourceId, sequenceId, revision, state } = planned.base;
-    return { cards: [], fingerprintOf: new Map(), sourceId, sequenceId, revision, state };
+    return { cards: [], fingerprintOf: new Map(), sourceId, sequenceId, revision, state, language: null, transcriptVersion: null };
   }
 
   const { bundle } = planned;
@@ -260,6 +268,10 @@ function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
     state,
     effectiveCardOps: effectiveCardOps(bundle.log),
     keepRows: db.reviewDecisions(take.id),
+    fixContext: {
+      beatTexts: new Map(bundle.beats.map((beat) => [beat.id, beat.text])),
+      language: bundle.language,
+    },
   });
   const fingerprintOf = new Map(
     plan.beats.map((decision) => [
@@ -274,6 +286,8 @@ function buildCards(db: ProjectDb, take: TakeRow): BuiltCards | BuildFailure {
     sequenceId: bundle.sequenceId,
     revision: bundle.revision,
     state,
+    language: bundle.language,
+    transcriptVersion: bundle.transcriptVersion,
   };
 }
 
@@ -283,6 +297,8 @@ function bodyOf(takeId: string, built: BuiltCards): TakeCardsBody {
     sourceId: built.sourceId,
     sequenceId: built.sequenceId,
     revision: built.revision,
+    language: built.language,
+    transcriptVersion: built.transcriptVersion,
     cards: built.cards,
   };
 }

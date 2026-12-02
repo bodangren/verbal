@@ -15,10 +15,18 @@ import {
 } from "@verbal/core/project-db";
 import { canonicalJson } from "@verbal/storyboard/hash";
 import type { Operation, Removed } from "@verbal/sequence";
+import {
+  attemptCutStep,
+  mapMarkerTimes,
+  attemptIntervals,
+  pauseCutStep,
+  planDraft,
+} from "@verbal/takes";
 import opsHandler from "../pages/api/sequence/ops";
 import { SEQUENCE_BODY_LIMIT_BYTES, createSequenceApi, describeOperation } from "./sequence-api";
 import { setJobRegistry } from "./registry";
 import { openSpeechDatabase } from "./speech-db";
+import { createReviewCardsApi } from "./review-cards";
 import { makeTestProject, sampleWords, type TestProject } from "./test-project";
 
 const api = createSequenceApi();
@@ -1109,6 +1117,407 @@ describe("POST /api/sequence/ops with a punch-in", () => {
       });
       const noHeard = await api.post(punchBody(view, target, undefined, "any-asset"));
       expect(noHeard).toEqual({ status: 422, body: expect.objectContaining({ code: "invalid-operation" }) });
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+});
+
+
+describe("POST /api/sequence/ops with a card fix", () => {
+  const PUNCH_TEXT = "fixed words";
+  const SETTINGS_HASH = "settings-hash-for-tests";
+  const OP_ID = "11111111-2222-4333-8444-555555555555";
+
+  type SeededTake = {
+    project: TestProject;
+    takeId: string;
+    scriptRevision: string;
+  };
+
+  function seedTake(script: string, takes: { beatId: string; words: string[] }[]): SeededTake {
+    const beats = [{ id: "b0", index: 0, text: script, wordCount: script.split(" ").length }];
+    const words = takes.flatMap((take, index) =>
+      take.words.map((text, position) => ({
+        id: `w${index * 10 + position}`,
+        text,
+        start: index * 10 + position * 0.5,
+        end: index * 10 + position * 0.5 + 0.4,
+      })),
+    );
+    const project = makeTestProject({
+      media: { fileName: "clip.mp4", durationSeconds: takes.length * 10 },
+      words,
+      language: "en",
+    });
+    const takeId = "take-1";
+    const db = project.open();
+    try {
+      db.recordTakeUpload({
+        take: {
+          id: takeId,
+          uploadPath: "takes/take-1.webm",
+          scriptJson: JSON.stringify([{ beatId: "b0", text: script }]),
+          language: "en",
+          recordedSeconds: takes.length * 10,
+        },
+        markers: takes.map((take, index) => ({
+          seq: index,
+          kind: (index === 0 ? "start" : "retry") as "start" | "retry",
+          beatId: take.beatId,
+          attempt: index + 1,
+          recordedSeconds: index * 10,
+        })),
+      });
+      db.completeStep(takeId, { step: "normalized", normalizedPath: "takes/take-1.mp4" });
+      db.completeStep(takeId, { step: "registered", sourceId: project.sourceId! });
+      db.completeStep(takeId, { step: "transcribed", transcriptVersion: 1 });
+      const stored = db.markers(takeId);
+      const mapped = mapMarkerTimes(
+        stored.map((marker) => ({
+          kind: marker.kind,
+          beatId: marker.beatId,
+          attempt: marker.attempt,
+          recordedSeconds: marker.recordedSeconds,
+        })),
+        takes.length * 10,
+        takes.length * 10,
+      );
+      const checked = attemptIntervals(mapped, takes.length * 10);
+      if (!checked.ok) throw new Error(checked.reason);
+      const base = { beats, words, sourceSeconds: takes.length * 10, language: "en" as const };
+      const input = checked.unmarked
+        ? { ...base, unmarked: true as const }
+        : {
+            ...base,
+            intervals: checked.intervals.map((interval, index) => ({
+              beatId: mapped[index]!.beatId,
+              attempt: mapped[index]!.attempt,
+              start: interval.start,
+              end: interval.end,
+            })),
+          };
+      const plan = planDraft(input);
+      const applied = db.applyDraft({
+        takeId,
+        sequenceId: project.sequenceId!,
+        expectedRevision: 0,
+        transcriptVersion: 1,
+        steps: [attemptCutStep(takeId, plan.attemptRanges), pauseCutStep(takeId, plan.pauseRanges)],
+      });
+      if (applied.status !== 200) throw new Error("draft refused");
+      const take = db.take(takeId)!;
+      return { project, takeId, scriptRevision: take.scriptRevision };
+    } finally {
+      db.close();
+    }
+  }
+
+  function writeMatchedHear(
+    root: string,
+    input: {
+      targets: unknown;
+      revision?: number;
+      textHash?: string;
+      card?: { takeId: string; scriptRevision: string; beatId: string } | null;
+    },
+  ): { heardId: string; assetId: string; providerAssetId: string; settingsHash: string } {
+    const heardId = randomUUID();
+    const assetBytes = Buffer.from(`matched audio for ${heardId}`);
+    const assetId = createHash("sha256").update(assetBytes).digest("hex");
+    const relative = `assets/speech/${assetId}.wav`;
+    mkdirSync(path.join(root, "assets", "speech"), { recursive: true });
+    const db = ProjectDb.open(root);
+    let projectId = "";
+    let sourceId = "";
+    let sequenceId = "";
+    let revision = 0;
+    try {
+      projectId = db.project().id;
+      const view = db.view();
+      sourceId = view.sourceId!;
+      sequenceId = view.sequenceId!;
+      revision = view.revision;
+    } finally {
+      db.close();
+    }
+    writeFileSync(path.join(root, relative), assetBytes);
+    const raw = openSpeechDatabase(root);
+    try {
+      raw
+        .prepare(
+          `INSERT INTO speech_assets
+             (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+              channels, created_at)
+           VALUES (?, 'fake', 'matched', ?, 'audio/wav', 1.2, 48000, 2, ?)`,
+        )
+        .run(assetId, relative, new Date().toISOString());
+      raw
+        .prepare(
+          `INSERT INTO hear_records
+             (heard_id, project_id, source_id, sequence_id, transcript_version, revision,
+              targets_json, card_json, text_hash, settings_hash, asset_id, provider_asset_id,
+              duration_seconds, words_json, cover_source_seconds, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          heardId,
+          projectId,
+          sourceId,
+          sequenceId,
+          1,
+          input.revision ?? revision,
+          typeof input.targets === "string" ? input.targets : canonicalJson(input.targets),
+          input.card === undefined || input.card === null ? null : canonicalJson(input.card),
+          input.textHash ?? createHash("sha256").update(PUNCH_TEXT).digest("hex"),
+          SETTINGS_HASH,
+          assetId,
+          `provider-${assetId}`,
+          1.2,
+          JSON.stringify([{ id: "heard:w1", text: PUNCH_TEXT, start: 0, end: 0.5 }]),
+          0,
+          new Date().toISOString(),
+          new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        );
+    } finally {
+      raw.close();
+    }
+    return { heardId, assetId, providerAssetId: `provider-${assetId}`, settingsHash: SETTINGS_HASH };
+  }
+
+  function punchBody(
+    root: string,
+    view: SequenceView,
+    target: { itemId: string; inSeconds: number; outSeconds: number },
+    hear: { heardId: string; assetId: string },
+    card: { takeId: string; scriptRevision: string; beatId: string },
+  ): Record<string, unknown> {
+    return opBody({
+      root,
+      opId: OP_ID,
+      expectedRevision: view.revision,
+      sequenceId: view.sequenceId ?? undefined,
+      op: {
+        kind: "punchIn",
+        targets: [target],
+        assetId: hear.assetId,
+        heardId: hear.heardId,
+        transcriptVersion: 1,
+        heardSettingsHash: SETTINGS_HASH,
+        text: PUNCH_TEXT,
+        cover: "auto",
+        card,
+      } as unknown as Operation,
+    });
+  }
+
+  it("closes the card on Insert and deletes its Keep in the same transaction", async () => {
+    const { project, takeId, scriptRevision } = seedTake("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+    ]);
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const cardsApi = createReviewCardsApi();
+      const listed = await cardsApi.list({ root: project.root, takeId });
+      expect(listed.status).toBe(200);
+      const card = (listed.body as { cards: { id: { beatId: string } }[] }).cards.find(
+        (entry) => entry.id.beatId === "b0",
+      );
+      expect(card).not.toBeUndefined();
+      const db = project.open();
+      const view = db.view();
+      db.close();
+      const kept = await cardsApi.keep({
+        root: project.root,
+        takeId,
+        scriptRevision,
+        beatId: "b0",
+        sequenceId: view.sequenceId,
+        expectedRevision: view.revision,
+      });
+      expect(kept.status).toBe(200);
+      const cutter = project.open();
+      const cutterView = cutter.view();
+      const cutClip = cutterView.items.find(
+        (item) => item.kind === "clip" && item.inSeconds <= 0 && item.outSeconds >= 0.4,
+      );
+      if (cutClip === undefined || cutClip.kind !== "clip") throw new Error("no clip to cut");
+      const stale = cutter.applyOperation(
+        {
+          opId: randomUUID(),
+          sequenceId: cutterView.sequenceId!,
+          expectedRevision: cutterView.revision,
+          op: {
+            kind: "cut",
+            targets: [{ itemId: cutClip.id, inSeconds: 0, outSeconds: 0.4 }],
+          },
+        },
+        "cut",
+      );
+      expect(stale.status).toBe(200);
+      cutter.close();
+      const reopened = project.open();
+      const current = reopened.view();
+      const clip = current.items.find((item) => item.kind === "clip" && item.inSeconds <= 0.5)!;
+      if (clip.kind !== "clip") throw new Error("no clip");
+      const target = { itemId: clip.id, inSeconds: 0.5, outSeconds: 0.9 };
+      reopened.close();
+      const hear = writeMatchedHear(project.root, { targets: [target], card: { takeId, scriptRevision, beatId: "b0" } });
+      const response = await api.post(punchBody(project.root, current, target, hear, { takeId, scriptRevision, beatId: "b0" }));
+      expect(response.status).toBe(200);
+      const check = project.open();
+      try {
+        expect(check.reviewDecisions(takeId)).toEqual([]);
+        const after = await cardsApi.list({ root: project.root, takeId });
+        const closed = (after.body as { cards: { id: { beatId: string }; open: boolean; closedBy: string; fix: { kind: string } }[] }).cards.find(
+          (entry) => entry.id.beatId === "b0",
+        )!;
+        expect(closed.open).toBe(false);
+        expect(closed.closedBy).toBe("punchIn");
+        expect(closed.fix.kind).toBe("off");
+      } finally {
+        check.close();
+      }
+      project.cleanup();
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("reopens on Undo and closes again on Redo", async () => {
+    const { project, takeId, scriptRevision } = seedTake("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+    ]);
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const cardsApi = createReviewCardsApi();
+      const db = project.open();
+      const view = db.view();
+      const clip = view.items.find((item) => item.kind === "clip")!;
+      if (clip.kind !== "clip") throw new Error("no clip");
+      const target = { itemId: clip.id, inSeconds: 0.5, outSeconds: 0.9 };
+      db.close();
+      const hear = writeMatchedHear(project.root, { targets: [target], card: { takeId, scriptRevision, beatId: "b0" } });
+      const inserted = await api.post(punchBody(project.root, view, target, hear, { takeId, scriptRevision, beatId: "b0" }));
+      expect(inserted.status).toBe(200);
+      const locked = await cardsApi.list({ root: project.root, takeId });
+      const shut = (locked.body as { cards: { id: { beatId: string }; open: boolean; closedBy: string; fix: { kind: string } }[] }).cards.find(
+        (entry) => entry.id.beatId === "b0",
+      )!;
+      expect(shut.open).toBe(false);
+      expect(shut.closedBy).toBe("punchIn");
+      expect(shut.fix.kind).toBe("off");
+      const undone = await api.post(
+        opBody({ root: project.root, expectedRevision: view.revision + 1, sequenceId: view.sequenceId ?? undefined, op: { kind: "undo" } }),
+      );
+      expect(undone.status).toBe(200);
+      const reopened = await cardsApi.list({ root: project.root, takeId });
+      const open = (reopened.body as { cards: { id: { beatId: string }; open: boolean; fix: { kind: string } }[] }).cards.find(
+        (entry) => entry.id.beatId === "b0",
+      )!;
+      expect(open.open).toBe(true);
+      expect(open.fix.kind).toBe("ready");
+      const redone = await api.post(
+        opBody({ root: project.root, opId: randomUUID(), expectedRevision: view.revision + 2, sequenceId: view.sequenceId ?? undefined, op: { kind: "redo" } }),
+      );
+      expect(redone.status).toBe(200);
+      const reclosed = await cardsApi.list({ root: project.root, takeId });
+      const closed = (reclosed.body as { cards: { id: { beatId: string }; open: boolean }[] }).cards.find(
+        (entry) => entry.id.beatId === "b0",
+      )!;
+      expect(closed.open).toBe(false);
+      project.cleanup();
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("keeps the fix absent after an effective Swap", async () => {
+    const { project, takeId } = seedTake("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+      { beatId: "b0", words: ["Call", "2001", "now"] },
+    ]);
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const cardsApi = createReviewCardsApi();
+      const listed = await cardsApi.list({ root: project.root, takeId });
+      const card = (listed.body as { cards: { id: { beatId: string; scriptRevision: string; takeId: string }; options: { swap: { attemptIndex: number; restore: unknown[]; cut: unknown[] }[] } }[] }).cards.find(
+        (entry) => entry.id.beatId === "b0",
+      )!;
+      const option = card.options.swap[0]!;
+      const swapDb = project.open();
+      const swapView = swapDb.view();
+      const swapSequenceId = swapView.sequenceId ?? undefined;
+      const swapRevision = swapView.revision;
+      swapDb.close();
+      const swapped = await api.post(
+        opBody({
+          root: project.root,
+          sequenceId: swapSequenceId,
+          expectedRevision: swapRevision,
+          op: {
+            kind: "swap",
+            restore: option.restore,
+            cut: option.cut,
+            card: { ...card.id, attemptIndex: option.attemptIndex },
+          } as unknown as Operation,
+        }),
+      );
+      expect(swapped.status).toBe(200);
+      const after = await cardsApi.list({ root: project.root, takeId });
+      const closed = (after.body as { cards: { id: { beatId: string }; open: boolean; fix: { kind: string } }[] }).cards.find(
+        (entry) => entry.id.beatId === "b0",
+      )!;
+      expect(closed.open).toBe(false);
+      expect(closed.fix.kind).toBe("off");
+      const undoneSwap = await api.post(
+        opBody({ root: project.root, sequenceId: swapSequenceId, expectedRevision: swapRevision + 1, op: { kind: "undo" } }),
+      );
+      expect(undoneSwap.status).toBe(200);
+      const reopenedSwap = await cardsApi.list({ root: project.root, takeId });
+      const openAgain = (reopenedSwap.body as { cards: { id: { beatId: string }; open: boolean }[] }).cards.find(
+        (entry) => entry.id.beatId === "b0",
+      )!;
+      expect(openAgain.open).toBe(true);
+      project.cleanup();
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("refuses a heard mismatch and a changed span for a card punch-in", async () => {
+    const { project } = seedTake("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+    ]);
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const db = project.open();
+      const view = db.view();
+      const clip = view.items.find((item) => item.kind === "clip")!;
+      if (clip.kind !== "clip") throw new Error("no clip");
+      const target = { itemId: clip.id, inSeconds: 0.5, outSeconds: 0.9 };
+      const take = db.take("take-1")!;
+      db.close();
+      const missing = await api.post(
+        punchBody(project.root, view, target, { heardId: randomUUID(), assetId: "x" }, { takeId: "take-1", scriptRevision: take.scriptRevision, beatId: "b0" }),
+      );
+      expect(missing).toEqual({
+        status: 409,
+        body: { code: "heard-expired", message: expect.stringContaining("expired") },
+      });
+      const hear = writeMatchedHear(project.root, { targets: [{ itemId: clip.id, inSeconds: 0, outSeconds: 0.4 }], card: { takeId: "take-1", scriptRevision: take.scriptRevision, beatId: "b0" } });
+      const stale = await api.post(
+        punchBody(project.root, view, { itemId: clip.id, inSeconds: 0, outSeconds: 0.4 }, hear, { takeId: "take-1", scriptRevision: take.scriptRevision, beatId: "b0" }),
+      );
+      expect(stale).toEqual({
+        status: 409,
+        body: { code: "card-changed", message: expect.stringContaining("span") },
+      });
+      project.cleanup();
     } finally {
       setJobRegistry(undefined);
     }

@@ -4,12 +4,19 @@ import {
   type SequenceState,
   type Target,
 } from "@verbal/sequence";
+import {
+  alignScriptTokens,
+  type ScriptTokenMap,
+  type TakeWord,
+} from "./align";
 import type { BeatStatus } from "./align";
 import type { Attempt, SourceRange } from "./attempts";
 import type { BeatDecision, ChoiceReason } from "./choose";
 import { keptExtent } from "./choose";
 import { mergeRanges } from "./draft";
+import { extractNames, numberSpans } from "./numbers";
 import { pauseRanges } from "./pauses";
+import { tokenize } from "./tokens";
 
 const MICROS = 1_000_000;
 const toMicro = (seconds: number): number => Math.round(seconds * MICROS);
@@ -33,9 +40,9 @@ export type CardKeepRow = {
   rangesFingerprint: string;
 };
 
-/** One carded Swap or Cut that the effective history still holds (spec D9). */
+/** One carded Swap, Cut or punch-in that the effective history still holds (spec D9, D14). */
 export type EffectiveCardOp = {
-  kind: "cut" | "swap";
+  kind: "cut" | "swap" | "punchIn";
   card: CardIdentity;
 };
 
@@ -60,7 +67,7 @@ export type Card = {
   beatIndex: number;
   reasons: ChoiceReason[];
   open: boolean;
-  closedBy: "keep" | "swap" | "cut" | null;
+  closedBy: "keep" | "swap" | "cut" | "punchIn" | null;
   /** The attempt that a Swap chose, from the effective history; null otherwise. */
   selectedAttempt: number | null;
   options: {
@@ -68,6 +75,8 @@ export type Card = {
     swap: SwapOption[];
     cut: CutOption | null;
   };
+  /** The "Fix with my voice" action: absent, disabled, or ready with its passage. */
+  fix: FixOffer;
 };
 
 /**
@@ -198,6 +207,318 @@ function reasonsFor(
 }
 
 /**
+ * One replaceable error span of a beat, in take-word order.
+ */
+export type FixSpan = {
+  kind: "number" | "name";
+  takeWordIds: string[];
+  startSeconds: number;
+  endSeconds: number;
+  /** The script text of the span; the panel starts the correct-text field with it. */
+  text: string;
+};
+
+/** An error with no spoken words. */
+export type FixGap = { kind: "number" | "name" };
+
+/**
+ * The Fix action of one card: absent, disabled with a reason, or ready with
+ * the passage to replace and its script text.
+ */
+export type FixOffer =
+  | { kind: "off" }
+  | { kind: "disabled"; reason: string }
+  | {
+      kind: "ready";
+      targets: Target[];
+      text: string;
+      span: { startSeconds: number; endSeconds: number; takeWordIds: string[] };
+    };
+
+/** The sentence when more than one usable attempt keeps material in the state. */
+export const FIX_AMBIGUOUS_ATTEMPT_MESSAGE =
+  "This beat plays more than one attempt. Keep one attempt before you fix a word.";
+
+/** The sentence when two or more separate error spans remain. */
+export const FIX_SEPARATE_ERRORS_MESSAGE =
+  "This beat has more than one separate error. Fix them manually or re-record the beat.";
+
+/** The sentence when the wrong number has no spoken passage. */
+export const FIX_NUMBER_GAP_MESSAGE =
+  "The wrong number has no spoken passage. Cut or re-record the beat.";
+
+/** The sentence when a name is missing or ambiguous. */
+export const FIX_NAME_GAP_MESSAGE =
+  "The name is missing or ambiguous, so there is no unique passage to replace.";
+
+/** The sentence when one span runs longer than 25 words or 10 s of source. */
+export const FIX_SPAN_TOO_LONG_MESSAGE =
+  "This error spans more than 25 words or 10 s of source. Fix it manually or re-record the beat.";
+
+/** A beat span stays an offer at or under this word count and duration. */
+export const FIX_MAX_SPAN_WORDS = 25;
+export const FIX_MAX_SPAN_SECONDS = 10;
+
+const THAI_SCRIPT = /\p{Script=Thai}/u;
+
+/** Joins script tokens, keeping Thai script unspaced. */
+function joinScriptTokens(tokens: readonly { text: string; separator?: string }[]): string {
+  return tokens.reduce((joined, token, index) => {
+    if (index === 0) return token.text;
+    const previous = tokens[index - 1]!;
+    const separator =
+      token.separator ??
+      (THAI_SCRIPT.test(previous.text.slice(-1)) && THAI_SCRIPT.test(token.text.slice(0, 1))
+        ? ""
+        : " ");
+    return `${joined}${separator}${token.text}`;
+  }, "");
+}
+
+type TokenRun = {
+  tokenIndexes: number[];
+  matched: boolean;
+  takeWordIds: string[];
+};
+
+/** Groups consecutive token-map entries with the same match and take words. */
+function tokenRuns(map: ScriptTokenMap): TokenRun[] {
+  const runs: TokenRun[] = [];
+  let key: string | null = null;
+  for (const [tokenIndex, step] of map.entries()) {
+    const next = `${step.matched ? 1 : 0}|${step.takeWordIds.join(" ")}`;
+    const last = runs[runs.length - 1];
+    if (last !== undefined && key === next) {
+      last.tokenIndexes.push(tokenIndex);
+      continue;
+    }
+    key = next;
+    runs.push({
+      tokenIndexes: [tokenIndex],
+      matched: step.matched,
+      takeWordIds: [...step.takeWordIds],
+    });
+  }
+  return runs;
+}
+
+/**
+ * Collects every candidate error span of one beat (spec D14): each unmatched
+ * script number expression with its take span, and each unique name
+ * substitution. A number expression whose take words are missing is a number
+ * gap; a missing or repeated name is a name gap. Only the reasons the caller
+ * names are collected.
+ */
+export function fixSpansForBeat(input: {
+  beatText: string;
+  language?: string;
+  words: readonly TakeWord[];
+  reasons: readonly ChoiceReason[];
+}): { spans: FixSpan[]; gaps: FixGap[] } {
+  const { beatText, language, words, reasons } = input;
+  const spans: FixSpan[] = [];
+  const gaps: FixGap[] = [];
+  if (!reasons.includes("number") && !reasons.includes("name")) return { spans, gaps };
+  const tokens = tokenize(beatText, language);
+  if (tokens.length === 0 || words.length === 0) return { spans, gaps };
+  const map =
+    alignScriptTokens([{ id: "beat", text: beatText }], words, language === undefined ? {} : { language })[0] ?? [];
+  const runs = tokenRuns(map);
+  const indexOfWord = new Map<string, number>();
+  words.forEach((word, index) => {
+    const id = word.id ?? String(index);
+    if (!indexOfWord.has(id)) indexOfWord.set(id, index);
+  });
+  const orderedIds = (takeWordIds: readonly string[]): string[] => {
+    const ordered = takeWordIds
+      .map((id) => ({ id, index: indexOfWord.get(id) ?? -1 }))
+      .filter((entry) => entry.index >= 0)
+      .sort((a, b) => a.index - b.index);
+    return [...new Set(ordered.map((entry) => entry.id))];
+  };
+  const spanOf = (
+    kind: "number" | "name",
+    takeWordIds: readonly string[],
+    scriptTokens: { text: string; separator?: string }[],
+  ): void => {
+    const ordered = orderedIds(takeWordIds);
+    if (ordered.length === 0) {
+      gaps.push({ kind });
+      return;
+    }
+    const first = words[indexOfWord.get(ordered[0]!)!]!;
+    const last = words[indexOfWord.get(ordered[ordered.length - 1]!)!]!;
+    spans.push({
+      kind,
+      takeWordIds: ordered,
+      startSeconds: first.start,
+      endSeconds: last.end,
+      text: joinScriptTokens(scriptTokens),
+    });
+  };
+
+  const numberToken = new Set<number>();
+  if (reasons.includes("number")) {
+    for (const span of numberSpans(tokens)) {
+      for (let token = span.start; token < span.end; token += 1) numberToken.add(token);
+    }
+    for (const span of numberSpans(tokens)) {
+      const overlapping = runs.filter((run) =>
+        run.tokenIndexes.some((token) => token >= span.start && token < span.end),
+      );
+      if (overlapping.every((run) => run.matched)) continue;
+      const scriptTokens = tokens
+        .slice(span.start, span.end)
+        .map((token) => ({ text: token.text, separator: token.separator }));
+      spanOf("number", overlapping.flatMap((run) => run.takeWordIds), scriptTokens);
+    }
+  }
+
+  if (reasons.includes("name") && language !== "th") {
+    const nameNorms = new Set(extractNames(beatText, language));
+    const nameToken = new Set<number>();
+    tokens.forEach((token, index) => {
+      if (nameNorms.has(token.norm)) nameToken.add(index);
+    });
+    const scriptNormCounts = new Map<string, number>();
+    for (const token of tokens) {
+      scriptNormCounts.set(token.norm, (scriptNormCounts.get(token.norm) ?? 0) + 1);
+    }
+    const namePieceTokens: number[][] = [];
+    for (const run of runs) {
+      if (run.matched || run.tokenIndexes.every((token) => !nameToken.has(token))) continue;
+      const scriptTokens = run.tokenIndexes.map((token) => {
+        const entry = tokens[token]!;
+        return { text: entry.text, separator: entry.separator };
+      });
+      namePieceTokens.push([...run.tokenIndexes]);
+      if (run.takeWordIds.length === 0) {
+        gaps.push({ kind: "name" });
+        continue;
+      }
+      spanOf("name", run.takeWordIds, scriptTokens);
+    }
+    // A repeated name has no unique span: when every name error ties to a
+    // name that occurs more than once in the beat, the pieces collapse into
+    // one ambiguity instead of counting as separate errors.
+    const onlyNames =
+      spans.every((span) => span.kind === "name") && gaps.every((gap) => gap.kind === "name");
+    if (
+      onlyNames &&
+      namePieceTokens.length > 0 &&
+      namePieceTokens.every(
+        (piece) =>
+          piece.length > 0 &&
+          piece.every((token) => (scriptNormCounts.get(tokens[token]!.norm) ?? 0) > 1),
+      )
+    ) {
+      for (let index = spans.length - 1; index >= 0; index -= 1) {
+        if (spans[index]!.kind === "name") spans.splice(index, 1);
+      }
+      for (let index = gaps.length - 1; index >= 0; index -= 1) {
+        if (gaps[index]!.kind === "name") gaps.splice(index, 1);
+      }
+      gaps.push({ kind: "name" });
+    }
+  }
+
+  return { spans, gaps };
+}
+
+/**
+ * Decides the Fix action for one card with number or name reasons (spec D14).
+ * Exactly one unique short span offers the action; anything else disables it
+ * with a reason or leaves it absent.
+ */
+export function decideFixOffer(input: {
+  spans: readonly FixSpan[];
+  gaps: readonly FixGap[];
+  attemptWordIds: readonly string[];
+  playingAttempts: number;
+}): FixOffer {
+  const { spans, gaps, attemptWordIds, playingAttempts } = input;
+  if (spans.length === 0 && gaps.length === 0) return { kind: "off" };
+  if (playingAttempts > 1) {
+    return { kind: "disabled", reason: FIX_AMBIGUOUS_ATTEMPT_MESSAGE };
+  }
+  const errors = spans.length + gaps.length;
+  if (errors !== 1) {
+    return { kind: "disabled", reason: FIX_SEPARATE_ERRORS_MESSAGE };
+  }
+  if (gaps.length === 1) {
+    const gap = gaps[0]!;
+    return {
+      kind: "disabled",
+      reason: gap.kind === "number" ? FIX_NUMBER_GAP_MESSAGE : FIX_NAME_GAP_MESSAGE,
+    };
+  }
+  const span = spans[0]!;
+  if (
+    span.takeWordIds.length > FIX_MAX_SPAN_WORDS ||
+    toMicro(span.endSeconds) - toMicro(span.startSeconds) > FIX_MAX_SPAN_SECONDS * MICROS
+  ) {
+    return { kind: "disabled", reason: FIX_SPAN_TOO_LONG_MESSAGE };
+  }
+  if (
+    attemptWordIds.length > 0 &&
+    span.takeWordIds.length >= attemptWordIds.length &&
+    span.takeWordIds.every((id) => attemptWordIds.includes(id))
+  ) {
+    return { kind: "off" };
+  }
+  return {
+    kind: "ready",
+    targets: [],
+    text: span.text,
+    span: {
+      startSeconds: span.startSeconds,
+      endSeconds: span.endSeconds,
+      takeWordIds: [...span.takeWordIds],
+    },
+  };
+}
+
+/**
+ * Derives the Fix action of one beat from stored data only: the span rules of
+ * `fixSpansForBeat`, the ambiguity and size rules of `decideFixOffer`, and the
+ * current clips for targets. A span with no kept material leaves no targets
+ * and the action stays absent.
+ */
+export function deriveFixTarget(input: {
+  beatText: string;
+  language?: string;
+  reasons: readonly ChoiceReason[];
+  words: readonly TakeWord[];
+  state: SequenceState;
+  usableExtents: readonly SourceRange[];
+}): FixOffer {
+  const { beatText, language, reasons, words, state, usableExtents } = input;
+  const wordIds = words.map((word, index) => word.id ?? String(index));
+  const { spans, gaps } = fixSpansForBeat({ beatText, language, words, reasons });
+  const playing = usableExtents.filter((extent) =>
+    state.items.some(
+      (item) =>
+        item.kind === "clip" &&
+        toMicro(item.inSeconds) < toMicro(extent.end) &&
+        toMicro(extent.start) < toMicro(item.outSeconds),
+    ),
+  ).length;
+  const offer = decideFixOffer({ spans, gaps, attemptWordIds: wordIds, playingAttempts: playing });
+  if (offer.kind !== "ready") return offer;
+  const targets: Target[] = [];
+  for (const item of state.items) {
+    if (item.kind !== "clip") continue;
+    const start = Math.max(offer.span.startSeconds, item.inSeconds);
+    const end = Math.min(offer.span.endSeconds, item.outSeconds);
+    if (toMicro(end) > toMicro(start)) {
+      targets.push({ itemId: item.id, inSeconds: start, outSeconds: end });
+    }
+  }
+  if (targets.length === 0) return { kind: "off" };
+  return { ...offer, targets };
+}
+
+/**
  * The current removed ranges that cover the selected material, as restore
  * targets. The selected material is an alternative's kept extent without its
  * D7 pause ranges.
@@ -245,8 +566,10 @@ export function deriveCards(input: {
   state: SequenceState;
   effectiveCardOps: readonly EffectiveCardOp[];
   keepRows: readonly CardKeepRow[];
+  /** Beat texts and language for the Fix derivation; without it the action stays absent. */
+  fixContext?: { beatTexts: ReadonlyMap<string, string>; language: "th" | "en" };
 }): Card[] {
-  const { plan, state, effectiveCardOps, keepRows } = input;
+  const { plan, state, effectiveCardOps, keepRows, fixContext } = input;
   const cards: Card[] = [];
 
   for (const decision of plan.beats) {
@@ -323,8 +646,40 @@ export function deriveCards(input: {
         swap,
         cut: cutTargets.length === 0 ? null : { targets: cutTargets },
       },
+      fix: fixOfferFor(decision, reasons, plan, state, closedBy === null, fixContext),
     });
   }
 
   return cards;
+}
+
+/** The Fix action of one open card, from stored data only (spec D14). */
+function fixOfferFor(
+  decision: BeatDecision,
+  reasons: ChoiceReason[],
+  plan: CardPlan,
+  state: SequenceState,
+  open: boolean,
+  fixContext: { beatTexts: ReadonlyMap<string, string>; language: "th" | "en" } | undefined,
+): FixOffer {
+  if (!open || fixContext === undefined) return { kind: "off" };
+  if (!reasons.includes("number") && !reasons.includes("name")) return { kind: "off" };
+  const attempt = decision.attempt;
+  if (attempt === null) return { kind: "off" };
+  const beatText = fixContext.beatTexts.get(decision.beatId);
+  if (beatText === undefined) return { kind: "off" };
+  const usableExtents = plan.attempts
+    .filter((candidate) => candidate.beatId === decision.beatId && candidate.usable)
+    .flatMap((candidate) => {
+      const extent = keptExtent(candidate);
+      return extent === null ? [] : [extent];
+    });
+  return deriveFixTarget({
+    beatText,
+    language: fixContext.language,
+    reasons,
+    words: attempt.words,
+    state,
+    usableExtents,
+  });
 }

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Card, SwapOption } from "@verbal/takes";
-import type { Operation, Target } from "@verbal/sequence";
+import type { Operation, PunchInOperation, Target } from "@verbal/sequence";
 import {
   getSequence,
   getTakeCards,
   keepCard,
   listTakes,
+  postSequenceOperation,
+  type SequenceOperationResult,
   type TakeCardsResult,
 } from "../lib/api-client";
 import type { IntentOptions } from "./use-sequence";
@@ -24,9 +26,14 @@ export type ReviewCardsController = {
   cards: Card[];
   hasDraft: boolean;
   announcement: string;
+  /** The take language the cards were derived with; punch-in quotes need it. */
+  language: "th" | "en" | null;
+  /** The transcript version the cards were derived with. */
+  transcriptVersion: number | null;
   keep: (card: Card) => Promise<void>;
   swap: (card: Card, option: SwapOption) => Promise<void>;
   cut: (card: Card, targets: Target[]) => Promise<void>;
+  punchIn: (card: Card, op: PunchInOperation) => Promise<SequenceOperationResult>;
 };
 
 type Binding = { sourceId: string; sequenceId: string; revision: number };
@@ -56,6 +63,8 @@ export function useReviewCards(deps: ReviewCardsDeps): ReviewCardsController {
   const [cards, setCards] = useState<Card[]>([]);
   const [hasDraft, setHasDraft] = useState(false);
   const [announcement, setAnnouncement] = useState("");
+  const [language, setLanguage] = useState<"th" | "en" | null>(null);
+  const [transcriptVersion, setTranscriptVersion] = useState<number | null>(null);
   const [binding, setBinding] = useState<Binding | null>(null);
   const bindingRef = useRef<Binding | null>(null);
   const sourceRef = useRef<string | null>(null);
@@ -79,6 +88,8 @@ export function useReviewCards(deps: ReviewCardsDeps): ReviewCardsController {
       setCards([]);
       setHasDraft(false);
       setBinding(null);
+      setLanguage(null);
+      setTranscriptVersion(null);
     });
     if (root === "" || revision === null) return;
 
@@ -105,6 +116,8 @@ export function useReviewCards(deps: ReviewCardsDeps): ReviewCardsController {
         setTakeId(owner.id);
         setCards(result.cards);
         setHasDraft(true);
+        setLanguage(result.language);
+        setTranscriptVersion(result.transcriptVersion);
       } catch {
         // The next revision change retries the load.
       }
@@ -122,6 +135,8 @@ export function useReviewCards(deps: ReviewCardsDeps): ReviewCardsController {
       bindingRef.current = bindingOf(result);
       setBinding(bindingRef.current);
       setCards(result.cards);
+      setLanguage(result.language);
+      setTranscriptVersion(result.transcriptVersion);
     } catch {
       // Keep the last cards; the next revision change retries the load.
     }
@@ -151,6 +166,8 @@ export function useReviewCards(deps: ReviewCardsDeps): ReviewCardsController {
         bindingRef.current = bindingOf(result);
         setBinding(bindingRef.current);
         setCards(result.cards);
+        setLanguage(result.language);
+        setTranscriptVersion(result.transcriptVersion);
         setAnnouncement(`Beat ${beatNumber(card)} kept.`);
       } catch {
         if (bindingRef.current?.sourceId !== source) return;
@@ -208,5 +225,27 @@ export function useReviewCards(deps: ReviewCardsDeps): ReviewCardsController {
     [apply],
   );
 
-  return { takeId, cards, hasDraft, announcement, keep, swap, cut };
+  const punchIn = useCallback(
+    async (card: Card, op: PunchInOperation): Promise<SequenceOperationResult> => {
+      const current = bindingRef.current;
+      if (current === null) {
+        return {
+          ok: false,
+          status: 422,
+          code: "invalid-operation",
+          message: CHANGED_MESSAGE,
+        };
+      }
+      return postSequenceOperation({
+        root,
+        opId: crypto.randomUUID(),
+        sequenceId: current.sequenceId,
+        expectedRevision: current.revision,
+        op: { ...op, card: card.id },
+      });
+    },
+    [root],
+  );
+
+  return { takeId, cards, hasDraft, announcement, language, transcriptVersion, keep, swap, cut, punchIn };
 }

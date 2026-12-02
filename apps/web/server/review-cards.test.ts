@@ -166,6 +166,7 @@ type CardView = {
     swap: SwapView[];
     cut: { targets: Array<{ itemId: string; inSeconds?: number; outSeconds?: number }> } | null;
   };
+  fix?: { kind: string; reason?: string; targets?: unknown[]; text?: string };
 };
 
 type CardBody = {
@@ -838,5 +839,70 @@ describe("review cards from the take and the sequence", () => {
     await keepCard(project, takeId, body, body.cards[0]!);
     const closed = await keepCard(project, takeId, body, body.cards[0]!);
     expect(closed.status).toBe(422);
+  });
+});
+
+describe("fix with my voice on review cards", () => {
+  const NUMBER_SCRIPT = "Call 1999 now.";
+
+  function numberTake(): { project: TestProject; takeId: string } {
+    const { project, takeId } = seed(NUMBER_SCRIPT, [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+    ]);
+    return { project, takeId };
+  }
+
+  it("serves the fix target, text, language and transcript version with the cards", async () => {
+    const { project, takeId } = numberTake();
+    const body = await cardsOf(project.root, takeId);
+    const card = body.cards.find((entry) => entry.id.beatId === "b0")!;
+    expect(card.open).toBe(true);
+    expect(card.fix).toMatchObject({ kind: "ready", text: "1999" });
+    expect(card.fix!.targets).toEqual([{ itemId: expect.any(String), inSeconds: 0.5, outSeconds: 0.9 }]);
+    const raw = (await api.list({ root: project.root, takeId })) as { body: unknown };
+    expect(raw.body).toMatchObject({ language: "en", transcriptVersion: 1 });
+  });
+
+  it("closes the card with a punch-in and drops the fix", async () => {
+    const { project, takeId } = numberTake();
+    const first = await cardsOf(project.root, takeId);
+    const scriptRevision = first.cards.find((entry) => entry.id.beatId === "b0")!.id.scriptRevision;
+    const db = project.open();
+    try {
+      const view = db.view();
+      const clip = view.items.find((item) => item.kind === "clip")!;
+      if (clip.kind !== "clip") throw new Error("no clip");
+      const result = db.applyOperation(
+        {
+          opId: randomUUID(),
+          sequenceId: view.sequenceId!,
+          expectedRevision: view.revision,
+          op: {
+            kind: "punchIn",
+            targets: [{ itemId: clip.id, inSeconds: 0.5, outSeconds: 0.9 }],
+            assetId: "asset-1",
+            heardId: "heard-1",
+            transcriptVersion: 1,
+            heardSettingsHash: "hash",
+            text: "1999",
+            cover: "auto",
+            assetDurationSeconds: 1.2,
+            words: [{ id: "w", text: "1999", start: 0, end: 0.5 }],
+            coverSourceSeconds: 0.5,
+            providerAssetId: "provider-1",
+            card: { takeId, scriptRevision, beatId: "b0" },
+          },
+        },
+        'punch in "1999"',
+      );
+      expect(result.status).toBe(200);
+    } finally {
+      db.close();
+    }
+    const after = await cardsOf(project.root, takeId);
+    const closed = after.cards.find((entry) => entry.id.beatId === "b0")!;
+    expect(closed.open).toBe(false);
+    expect(closed.closedBy).toBe("punchIn");
+    expect(closed.fix).toMatchObject({ kind: "off" });
   });
 });

@@ -10,6 +10,7 @@ const api = vi.hoisted(() => ({
   listTakes: vi.fn(),
   getTakeCards: vi.fn(),
   keepCard: vi.fn(),
+  postSequenceOperation: vi.fn(),
 }));
 
 vi.mock("../lib/api-client", () => api);
@@ -34,12 +35,14 @@ const card: Card = {
   },
 } as Card;
 
-function cardsResult(overrides: Partial<{ takeId: string; sourceId: string; sequenceId: string; revision: number; cards: Card[] }> = {}) {
+function cardsResult(overrides: Partial<{ takeId: string; sourceId: string; sequenceId: string; revision: number; cards: Card[]; language: "th" | "en" | null; transcriptVersion: number | null }> = {}) {
   return {
     takeId: "take-1",
     sourceId: "src_1",
     sequenceId: "seq-1",
     revision: 4,
+    language: "en" as const,
+    transcriptVersion: 1,
     cards: [card],
     ...overrides,
   };
@@ -239,5 +242,79 @@ describe("useReviewCards", () => {
     expect(result.current.takeId).toBeNull();
     expect(result.current.cards).toEqual([]);
     expect(api.getTakeCards).not.toHaveBeenCalled();
+  });
+});
+
+describe("useReviewCards punch-in binding", () => {
+  it("exposes the take language and transcript version with the cards", async () => {
+    const { result } = renderHook(() => useReviewCards(makeDeps()));
+
+    await waitFor(() => expect(result.current.cards).toHaveLength(1));
+    expect(result.current.language).toBe("en");
+    expect(result.current.transcriptVersion).toBe(1);
+  });
+
+  it("posts a punch-in with the binding and the card identity", async () => {
+    api.postSequenceOperation.mockResolvedValue({ ok: true, view: {} });
+    const { result } = renderHook(() => useReviewCards(makeDeps()));
+
+    await waitFor(() => expect(result.current.cards).toHaveLength(1));
+    let outcome: unknown;
+    await act(async () => {
+      outcome = await result.current.punchIn(card, {
+        kind: "punchIn",
+        targets: [{ itemId: "c0", inSeconds: 0.5, outSeconds: 0.9 }],
+        assetId: "asset-1",
+        heardId: "hear-1",
+        transcriptVersion: 1,
+        heardSettingsHash: "hash-1",
+        text: "fixed words",
+        cover: "auto",
+      });
+    });
+
+    expect(api.postSequenceOperation).toHaveBeenCalledTimes(1);
+    expect(api.postSequenceOperation).toHaveBeenCalledWith({
+      root: "/p",
+      opId: expect.any(String),
+      sequenceId: "seq-1",
+      expectedRevision: 4,
+      op: {
+        kind: "punchIn",
+        targets: [{ itemId: "c0", inSeconds: 0.5, outSeconds: 0.9 }],
+        assetId: "asset-1",
+        heardId: "hear-1",
+        transcriptVersion: 1,
+        heardSettingsHash: "hash-1",
+        text: "fixed words",
+        cover: "auto",
+        card: card.id,
+      },
+    });
+    expect(outcome).toEqual({ ok: true, view: {} });
+  });
+
+  it("refuses a punch-in without a loaded take", async () => {
+    api.listTakes.mockResolvedValue({ takes: [] });
+    const { result } = renderHook(() => useReviewCards(makeDeps()));
+
+    await waitFor(() => expect(api.listTakes).toHaveBeenCalled());
+    const outcome = await result.current.punchIn(card, {
+      kind: "punchIn",
+      targets: [{ itemId: "c0", inSeconds: 0.5, outSeconds: 0.9 }],
+      assetId: "asset-1",
+      heardId: "hear-1",
+      transcriptVersion: 1,
+      heardSettingsHash: "hash-1",
+      text: "fixed words",
+      cover: "auto",
+    });
+    expect(outcome).toEqual({
+      ok: false,
+      status: 422,
+      code: "invalid-operation",
+      message: "The draft changed. Check the card again.",
+    });
+    expect(api.postSequenceOperation).not.toHaveBeenCalled();
   });
 });
