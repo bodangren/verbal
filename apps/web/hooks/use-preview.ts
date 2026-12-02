@@ -50,7 +50,7 @@ export function previewErrorCopy(cause: unknown): PreviewFlowError {
     return { message: "The owner has not set speech pricing.", detail };
   }
   if (text.includes("set the project voice")) {
-    return { message: "Set the project voice first.", detail };
+    return { message: "Set the project voice in Ingest settings first.", detail };
   }
   if (text.includes("own-voice")) {
     return {

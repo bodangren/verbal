@@ -683,6 +683,31 @@ export function getPreviewPointer(root: string): Promise<PreviewPointer> {
   return request<PreviewPointer>(`/api/preview/pointer?root=${encodeURIComponent(root)}`);
 }
 
+/** The creator's own voice and its consent time. */
+export type ProjectVoice = {
+  voiceId: string | null;
+  consentAt: string | null;
+};
+
+/** Reads the project's own voice. A project without one answers nulls. */
+export function getProjectVoice(root: string): Promise<ProjectVoice> {
+  return request<ProjectVoice>(`/api/projects/voice?root=${encodeURIComponent(root)}`);
+}
+
+/** Saves the voice. The consent box must be checked; the server refuses without it. */
+export function saveProjectVoice(
+  root: string,
+  voiceId: string,
+  consent: boolean,
+): Promise<ProjectVoice> {
+  return putJson<ProjectVoice>("/api/projects/voice", { root, voiceId, consent });
+}
+
+/** Clears the voice and its consent. No consent box is needed to clear. */
+export function clearProjectVoice(root: string): Promise<ProjectVoice> {
+  return putJson<ProjectVoice>("/api/projects/voice", { root, voiceId: null });
+}
+
 /** Lists folders, and media files when `includeFiles` is set, for a browser or picker. */
 export function listFolder(
   target?: string,

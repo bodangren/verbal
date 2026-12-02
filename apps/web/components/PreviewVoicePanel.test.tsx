@@ -210,7 +210,7 @@ describe("PreviewVoicePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Preview with my voice" }));
 
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("Set the project voice first.");
+    expect(alert.textContent).toContain("Set the project voice in Ingest settings first.");
     await waitFor(() => expect(alert.contains(document.activeElement)).toBe(true));
   });
 

@@ -12,6 +12,7 @@ import type { ErrorCopy } from "../lib/error-copy";
 import { getSystem, probeMedia } from "../lib/api-client";
 import { useJob } from "../hooks/use-job";
 import { SpokenLanguageControl } from "./SpokenLanguageControl";
+import { ProjectVoiceControl } from "./ProjectVoiceControl";
 import type { ProjectLanguage } from "@verbal/core/project-db";
 
 export type IngestWorkspaceProps = {
@@ -252,6 +253,7 @@ export function IngestWorkspace({
           {root !== "" && (
             <SpokenLanguageControl value={language} loadError={languageError} onSave={onLanguageSave} />
           )}
+          {root !== "" && <ProjectVoiceControl root={root} />}
           {project !== null && (
             <ScriptEditor
               script={script}

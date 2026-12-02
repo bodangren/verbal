@@ -174,6 +174,31 @@ describe("POST and PUT endpoints", () => {
     expect(result).toEqual({ language: "th" });
   });
 
+  it("reads, saves, and clears the project voice", async () => {
+    const saved = { voiceId: "walkthrough-voice", consentAt: "2026-12-02T10:00:00.000Z" };
+    fetchMock.mockResolvedValue(reply(saved));
+
+    expect(await api.getProjectVoice("/p/x")).toEqual(saved);
+    expect(lastCall()).toMatchObject({
+      url: "/api/projects/voice?root=%2Fp%2Fx",
+      method: "GET",
+    });
+
+    fetchMock.mockResolvedValue(reply(saved));
+    expect(await api.saveProjectVoice("/p/x", "walkthrough-voice", true)).toEqual(saved);
+    expect(lastCall()).toMatchObject({ url: "/api/projects/voice", method: "PUT" });
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      root: "/p/x",
+      voiceId: "walkthrough-voice",
+      consent: true,
+    });
+
+    const cleared = { voiceId: null, consentAt: null };
+    fetchMock.mockResolvedValue(reply(cleared));
+    expect(await api.clearProjectVoice("/p/x")).toEqual(cleared);
+    expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p/x", voiceId: null });
+  });
+
   it("imports and probes media", async () => {
     await api.importMedia("/p", "/src/a.mp4");
     expect(lastCall()).toMatchObject({ url: "/api/media/import", method: "POST" });

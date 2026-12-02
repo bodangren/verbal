@@ -6,6 +6,7 @@ export * from "./batch";
 export * from "./search";
 export * from "./sync";
 export * from "./transcript";
+export * from "./voice-consent";
 
 // Types only: these modules touch Node built-ins, but a type re-export is
 // erased at compile time, so the client gets the shapes without the imports.

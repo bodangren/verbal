@@ -88,8 +88,10 @@ export type ProjectVoice = {
   voiceConsentAt: string | null;
 };
 
+import { VOICE_CONSENT_SENTENCE } from "./voice-consent";
+
 /** The sentence a creator accepts before a voice is used. */
-export const VOICE_CONSENT_SENTENCE = "Use only your own voice. This app does not clone voices.";
+export { VOICE_CONSENT_SENTENCE };
 
 /** One saved editor script snapshot. */
 export type EditorScriptRow = {

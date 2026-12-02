@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { copyFile, mkdir, mkdtemp } from "node:fs/promises";
 import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -825,12 +824,17 @@ try {
   await api("POST", "/api/projects", { root: voiceRoot, name: "Voice Preview" });
   // The panel asks for a language only when the project language is auto.
   await api("PATCH", "/api/projects", { root: voiceRoot, language: "auto" });
-  // No voice route exists, so the walkthrough seeds the columns the store reads.
-  const voiceDb = new DatabaseSync(path.join(voiceRoot, "project.db"));
-  voiceDb.exec(
-    `UPDATE project SET voice_id = 'walkthrough-voice', voice_consent_at = '${new Date().toISOString()}'`,
-  );
-  voiceDb.close();
+
+  let confirmRequests = 0;
+  page.on("request", (request) => {
+    if (request.url().includes("/api/speech/confirm")) {
+      confirmRequests += 1;
+    }
+  });
+
+  // The voice is the creator's own: set it in Ingest settings with the
+  // consent sentence, the same control a creator uses. The fixtures land
+  // first through the API so the project opens with media and a transcript.
   await api("POST", "/api/media/import", {
     projectRoot: voiceRoot,
     sourcePath: clipPath,
@@ -877,18 +881,20 @@ try {
       ],
     },
   });
-  console.log("voice: script, voice, and storyboard ready");
-
-  let confirmRequests = 0;
-  page.on("request", (request) => {
-    if (request.url().includes("/api/speech/confirm")) {
-      confirmRequests += 1;
-    }
-  });
 
   await page.getByRole("button", { name: "Home" }).click();
   allowPreviewRefusal = true;
   await openProject("Voice Preview");
+  await page.getByRole("button", { name: "Ingest", exact: true }).click();
+  await page.getByLabel("Voice ID").fill("walkthrough-voice");
+  await page
+    .getByRole("checkbox", { name: "Use only your own voice. This app does not clone voices." })
+    .check();
+  await page.getByRole("button", { name: "Save voice" }).click();
+  await page.getByText(/Voice walkthrough-voice saved/).waitFor();
+  console.log("voice: voice set through the project settings");
+  console.log("voice: script, voice, and storyboard ready");
+
   await page.getByRole("button", { name: "Edit", exact: true }).click();
 
   await page.getByRole("button", { name: "Preview with my voice", exact: true }).click();
@@ -903,6 +909,15 @@ try {
   console.log("voice: confirmed once and built to ready");
 
   await page.getByRole("button", { name: "Export", exact: true }).click();
+  const pointerCheck = await api(
+    "GET",
+    `/api/preview/pointer?root=${encodeURIComponent(voiceRoot)}`,
+  );
+  assert(
+    pointerCheck.sourceId !== undefined && pointerCheck.sequenceId !== undefined,
+    `the preview pointer should be published, got ${JSON.stringify(pointerCheck)}`,
+  );
+  console.log(`voice: pointer published for ${pointerCheck.sourceId}`);
   await page.getByRole("group", { name: "Preview source" }).waitFor();
   await page
     .getByRole("group", { name: "Preview source" })

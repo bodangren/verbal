@@ -251,7 +251,7 @@ describe("usePreview", () => {
     await waitFor(() => expect(result.current.state.stage).toBe("error"));
     expect(result.current.state).toMatchObject({
       stage: "error",
-      message: "Set the project voice first.",
+      message: "Set the project voice in Ingest settings first.",
     });
   });
 
