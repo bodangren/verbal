@@ -21,6 +21,11 @@ export type StoryboardExportInput = {
   writeProvenance: (outputPath: string) => Promise<string>;
   rename?: (from: string, to: string) => Promise<void>;
   unlink?: (path: string) => Promise<void>;
+  /**
+   * Runs after the provenance write, before the job completes. A throw fails
+   * the job with its message. Normal exports pass none.
+   */
+  verifyRender?: (outputPath: string) => Promise<void>;
 };
 
 /**
@@ -50,6 +55,10 @@ export async function runStoryboardExport(input: StoryboardExportInput): Promise
         manifestPath = await input.writeProvenance(input.outputPath);
       },
     });
+
+    if (input.verifyRender !== undefined) {
+      await input.verifyRender(input.outputPath);
+    }
 
     return {
       outputPath: input.outputPath,

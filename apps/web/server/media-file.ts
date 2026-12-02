@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Stats } from "node:fs";
 import type { Readable } from "node:stream";
-import { lstat as nodeLstat, readFile, realpath as nodeRealpath, stat } from "node:fs/promises";
+import { lstat as nodeLstat, mkdir as nodeMkdir, readFile, realpath as nodeRealpath, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import {
@@ -13,6 +13,7 @@ import {
   openProject,
   parseByteRange,
   resolveMediaPath,
+  writeFileAtomic,
   type ByteRange,
   type FileSystem,
   type RealpathFn,
@@ -141,7 +142,58 @@ export type AnimaticFsOps = {
   realpath?: RealpathFn;
   /** Stats without following symlinks. Defaults to the real file system. */
   lstat?: (filePath: string) => Promise<Stats>;
+  /** Writes files durably. Defaults to the real file system. */
+  fs?: FileSystem;
 };
+
+type ResolvedOps = {
+  realpath: RealpathFn;
+  lstat: (filePath: string) => Promise<Stats>;
+  fs: FileSystem;
+};
+
+function animaticOps(ops: AnimaticFsOps): ResolvedOps {
+  return {
+    realpath: ops.realpath ?? nodeRealpath,
+    lstat: ops.lstat ?? nodeLstat,
+    fs: ops.fs ?? nodeFileSystem,
+  };
+}
+
+function unknownAnimatic(): ProjectError {
+  return new ProjectError("not-found", "unknown animatic");
+}
+
+function isEexist(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "EEXIST"
+  );
+}
+
+/**
+ * Refuses unless an existing path is a real directory inside itself.
+ *
+ * A missing path, a symlink, a non-directory, or a path whose canonical
+ * location differs refuses with an unknown animatic, so a linked directory
+ * can never stand in for the cache on read or before a render.
+ */
+async function assertRealDir(
+  directory: string,
+  ops: ResolvedOps,
+): Promise<void> {
+  let entry: Stats;
+  try {
+    entry = await ops.lstat(directory);
+  } catch (error) {
+    if (isNotFound(error)) throw unknownAnimatic();
+    throw error;
+  }
+  if (!entry.isDirectory() || entry.isSymbolicLink()) throw unknownAnimatic();
+  if ((await ops.realpath(directory)) !== directory) throw unknownAnimatic();
+}
 
 /**
  * The real animatic cache directory of a project.
@@ -149,30 +201,81 @@ export type AnimaticFsOps = {
  * Both `cache` and `cache/animatic` must be real directories (never
  * symlinks) inside the canonical project root. Anything else refuses with
  * an unknown animatic, so a linked directory can never stand in for the
- * cache on read or before a render.
+ * cache on read.
  */
 export async function resolveAnimaticCacheDir(
   root: string,
   ops: AnimaticFsOps = {},
 ): Promise<string> {
-  const realpath = ops.realpath ?? nodeRealpath;
-  const lstat = ops.lstat ?? nodeLstat;
-  const unknown = (): ProjectError => new ProjectError("not-found", "unknown animatic");
-  const realRoot = await realpath(path.resolve(root));
-  const cacheDir = path.join(realRoot, "cache");
-  const animaticDir = path.join(cacheDir, "animatic");
-  for (const directory of [cacheDir, animaticDir]) {
-    let entry: Stats;
-    try {
-      entry = await lstat(directory);
-    } catch (error) {
-      if (isNotFound(error)) throw unknown();
-      throw error;
-    }
-    if (!entry.isDirectory() || entry.isSymbolicLink()) throw unknown();
-    if ((await realpath(directory)) !== directory) throw unknown();
-  }
+  const resolved = animaticOps(ops);
+  const realRoot = await resolved.realpath(path.resolve(root));
+  await assertRealDir(path.join(realRoot, "cache"), resolved);
+  const animaticDir = path.join(realRoot, "cache", "animatic");
+  await assertRealDir(animaticDir, resolved);
   return animaticDir;
+}
+
+/**
+ * Ensures the real animatic cache directory, creating only what is missing.
+ *
+ * Every existing component of `cache` and `cache/animatic` is checked first;
+ * a symlink or a non-directory refuses before anything is created. Missing
+ * components are created one level at a time with a non-recursive mkdir and
+ * re-checked with lstat and realpath, so a symlinked `cache` can never pull
+ * directory creation outside the project.
+ */
+export async function ensureAnimaticCacheDir(
+  root: string,
+  ops: AnimaticFsOps = {},
+): Promise<string> {
+  const resolved = animaticOps(ops);
+  const realRoot = await resolved.realpath(path.resolve(root));
+  const directories = [path.join(realRoot, "cache"), path.join(realRoot, "cache", "animatic")];
+  for (const directory of directories) {
+    let missing = false;
+    try {
+      await resolved.lstat(directory);
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+      missing = true;
+    }
+    if (missing) {
+      // Single level: the parent is already a checked real directory.
+      // EEXIST wins a concurrent creation; anything else fails closed.
+      try {
+        await nodeMkdir(directory);
+      } catch (error) {
+        if (!isEexist(error)) throw error;
+      }
+    }
+    await assertRealDir(directory, resolved);
+  }
+  return directories[1]!;
+}
+
+/**
+ * Resolves one cache file by exact name with the same check as the mp4.
+ *
+ * The file must be a regular file, never a symlink, whose canonical path is
+ * the expected path inside the real animatic directory.
+ */
+async function resolveCacheFile(
+  root: string,
+  fileName: string,
+  ops: ResolvedOps,
+): Promise<{ path: string; size: number }> {
+  const directory = await resolveAnimaticCacheDir(root, ops);
+  const filePath = path.join(directory, fileName);
+  let entry: Stats;
+  try {
+    entry = await ops.lstat(filePath);
+  } catch (error) {
+    if (isNotFound(error)) throw unknownAnimatic();
+    throw error;
+  }
+  if (!entry.isFile() || entry.isSymbolicLink()) throw unknownAnimatic();
+  if ((await ops.realpath(filePath)) !== filePath) throw unknownAnimatic();
+  return { path: filePath, size: entry.size };
 }
 
 /**
@@ -188,28 +291,85 @@ export async function resolveAnimaticFile(
   animaticId: string,
   ops: AnimaticFsOps = {},
 ): Promise<MediaFile> {
-  const unknown = (): ProjectError => new ProjectError("not-found", "unknown animatic");
   if (!/^[0-9a-f]{64}$/.test(animaticId)) {
-    throw unknown();
+    throw unknownAnimatic();
   }
-  const realpath = ops.realpath ?? nodeRealpath;
-  const lstat = ops.lstat ?? nodeLstat;
-  const directory = await resolveAnimaticCacheDir(root, { realpath, lstat });
-  const filePath = path.join(directory, `${animaticId}.mp4`);
-  let entry: Stats;
+  const resolved = await resolveCacheFile(root, `${animaticId}.mp4`, animaticOps(ops));
+  if (resolved.size === 0) {
+    throw unknownAnimatic();
+  }
+  return resolved;
+}
+
+/** The validated content of one animatic sidecar. */
+export type AnimaticSidecar = {
+  animaticId: string;
+  durationSeconds: number;
+};
+
+/**
+ * Reads one animatic sidecar through the same canonical file check as the mp4.
+ *
+ * The sidecar must be a regular file, never a symlink, inside the real
+ * animatic directory, and it must name the requested id with a finite
+ * positive duration. Anything else refuses with an unknown animatic, so a
+ * linked sidecar is never read and a corrupt one never reuses.
+ */
+export async function readAnimaticSidecar(
+  root: string,
+  animaticId: string,
+  ops: AnimaticFsOps = {},
+): Promise<AnimaticSidecar> {
+  if (!/^[0-9a-f]{64}$/.test(animaticId)) {
+    throw unknownAnimatic();
+  }
+  const resolved = animaticOps(ops);
+  const file = await resolveCacheFile(root, `${animaticId}.json`, resolved);
+  const sidecar = JSON.parse(await resolved.fs.readFile(file.path)) as {
+    animaticId?: unknown;
+    durationSeconds?: unknown;
+  };
+  if (sidecar.animaticId !== animaticId) throw unknownAnimatic();
+  if (
+    typeof sidecar.durationSeconds !== "number" ||
+    !Number.isFinite(sidecar.durationSeconds) ||
+    sidecar.durationSeconds <= 0
+  ) {
+    throw unknownAnimatic();
+  }
+  return { animaticId, durationSeconds: sidecar.durationSeconds };
+}
+
+/**
+ * Writes one animatic sidecar atomically into the checked cache directory.
+ *
+ * The target must not exist as a symlink; the data lands in a temp file in
+ * the checked directory and is renamed over the target, so a reader sees
+ * either the previous sidecar or the new one, never a partial write.
+ */
+export async function writeAnimaticSidecar(
+  root: string,
+  animaticId: string,
+  durationSeconds: number,
+  ops: AnimaticFsOps = {},
+): Promise<void> {
+  if (!/^[0-9a-f]{64}$/.test(animaticId)) {
+    throw unknownAnimatic();
+  }
+  const resolved = animaticOps(ops);
+  const directory = await ensureAnimaticCacheDir(root, resolved);
+  const target = path.join(directory, `${animaticId}.json`);
   try {
-    entry = await lstat(filePath);
+    if ((await resolved.lstat(target)).isSymbolicLink()) throw unknownAnimatic();
   } catch (error) {
-    if (isNotFound(error)) throw unknown();
-    throw error;
+    if (error instanceof ProjectError) throw error;
+    if (!isNotFound(error)) throw error;
   }
-  if (!entry.isFile() || entry.isSymbolicLink() || entry.size === 0) {
-    throw unknown();
-  }
-  if ((await realpath(filePath)) !== filePath) {
-    throw unknown();
-  }
-  return { path: filePath, size: entry.size };
+  await writeFileAtomic(
+    resolved.fs,
+    target,
+    JSON.stringify({ animaticId, durationSeconds }),
+  );
 }
 
 /** Serves the media a project references, with byte-range support. */

@@ -223,6 +223,11 @@ type FakeRunnerOptions = {
   noSummary?: boolean;
   /** The measurement omits the true peak line, so silence cannot be proven. */
   noPeak?: boolean;
+  /**
+   * The true peak of the verification measurement (after the gain).
+   * "missing" omits the peak line there; the first measurement keeps its peak.
+   */
+  verifyPeak?: string | "missing";
   /** The gain step throws. */
   failOnGain?: boolean;
 };
@@ -242,10 +247,16 @@ function fakeRunner(options: FakeRunnerOptions = {}): PreviewCommandRunner {
           : (options.measuredAfterGain ??
             (first === "-inf" ? "-inf" : String(Number(first) + gainDb)));
       const peak = first === "-inf" ? "-inf" : (options.truePeak ?? "-12.0");
+      const verifyPeak =
+        measurements === 1 || options.verifyPeak === undefined
+          ? peak
+          : options.verifyPeak === "missing"
+            ? null
+            : options.verifyPeak;
       const summary =
-        options.noPeak === true
+        options.noPeak === true || verifyPeak === null
           ? `Integrated loudness:\n I: ${integrated} LUFS\n`
-          : `Integrated loudness:\n I: ${integrated} LUFS\n\nTrue peak:\n Peak: ${peak} dBFS\n`;
+          : `Integrated loudness:\n I: ${integrated} LUFS\n\nTrue peak:\n Peak: ${verifyPeak} dBFS\n`;
       return { stdout: "", stderr: summary };
     }
     if (args.some((arg) => arg.startsWith("volume="))) {
@@ -1159,6 +1170,40 @@ describe("preview job", () => {
     expect(result.loudnessKind).toBe("short");
     expect(result.loudnessCapped).toBe(true);
     expect(result.loudnessLufs).toBeNull();
+  });
+
+  it("fails a final measurement that carries no peak proof", async () => {
+    const { project, saved } = await readyProject(["Hello world."]);
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store: makeStore(project),
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: fakeRunner({ measured: "-20.0", truePeak: "-12.0", verifyPeak: "missing" }),
+    });
+    await outcome.run;
+    expect(registry.get(outcome.jobId)?.status).toBe("failed");
+    expect(registry.get(outcome.jobId)?.error).toMatch(/loudness-unmeasured/);
+    expect(previewState(project).pointer).toBeUndefined();
+  });
+
+  it("fails a final peak above the ceiling", async () => {
+    const { project, saved } = await readyProject(["Hello world."]);
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store: makeStore(project),
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: fakeRunner({ measured: "-20.0", truePeak: "-12.0", verifyPeak: "0.5" }),
+    });
+    await outcome.run;
+    expect(registry.get(outcome.jobId)?.status).toBe("failed");
+    expect(registry.get(outcome.jobId)?.error).toMatch(/peak-clip/);
+    expect(previewState(project).pointer).toBeUndefined();
   });
 
   it("fails a floor reading that carries no peak proof", async () => {

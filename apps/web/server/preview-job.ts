@@ -801,6 +801,18 @@ export async function runPreviewJob(
         409,
       );
     }
+    // Publication needs a proven peak: a finite loudness with no peak
+    // measurement cannot promise the ceiling. Proven silence stays allowed.
+    if (
+      final.kind !== "silent" &&
+      (final.truePeakDbtp === null || !Number.isFinite(final.truePeakDbtp))
+    ) {
+      throw new PreviewJobError(
+        "loudness-unmeasured",
+        "The normalized preview peak could not be measured.",
+        409,
+      );
+    }
     if (
       final.truePeakDbtp !== null &&
       Number.isFinite(final.truePeakDbtp) &&

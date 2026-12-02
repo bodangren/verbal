@@ -86,7 +86,7 @@ import {
 import { canonicalJson } from "@verbal/storyboard/hash";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
-import { resolveAnimaticCacheDir, resolveAnimaticFile } from "./media-file";
+import { ensureAnimaticCacheDir, readAnimaticSidecar, resolveAnimaticFile, writeAnimaticSidecar } from "./media-file";
 import { requireCurrentProject } from "./project-guard";
 import { withProjectLock } from "./project-lock";
 import { rendererDependenciesInstalled, resolveRendererPath } from "./remotion-renderer";
@@ -1266,6 +1266,13 @@ export type StartStoryboardExportOptions = {
    * animatic render pins its sidecar to the plan, never to the rendered file.
    */
   onPlanned?: (durationSeconds: number) => void;
+  /**
+   * Runs after the provenance write, before the job completes. A throw fails
+   * the job with its message. Internal only, never read from the HTTP body:
+   * the animatic render verifies the output against the plan and pins the
+   * sidecar inside the job, so `done` always means file valid and pinned.
+   */
+  verifyRender?: (outputPath: string) => Promise<void>;
 };
 
 /**
@@ -1724,6 +1731,7 @@ export async function startStoryboardExport(
         await writeFileAtomic(deps.fs, manifestPath, serializeProvenance(manifest));
         return manifestPath;
       },
+      ...(options.verifyRender === undefined ? {} : { verifyRender: options.verifyRender }),
     }).finally(async () => {
       await removeDirectory(workDirectory).catch(() => undefined);
     });
@@ -1785,69 +1793,12 @@ export function animaticIdFor(input: AnimaticInputs): string {
 }
 
 /**
- * Watches one animatic job and pins its sidecar after a successful render.
- *
- * The sidecar stores the planned duration, never the rendered file's: a
- * render that missed the plan pins nothing, so a later request renders
- * again. The subscription is registered before the current state is read,
- * with no await between the two, so a job that finished before the watcher
- * started still gets its sidecar.
- */
-export function watchAnimaticRender(input: {
-  registry: JobRegistry;
-  fs: FileSystem;
-  root: string;
-  animaticId: string;
-  jobId: string;
-  plannedDurationSeconds: number;
-  fps: number;
-  probe: (file: string) => Promise<MediaInfo>;
-  realpath?: RealpathFn;
-}): void {
-  const writeSidecar = async (): Promise<void> => {
-    try {
-      const resolved = await resolveAnimaticFile(input.root, input.animaticId, {
-        ...(input.realpath === undefined ? {} : { realpath: input.realpath }),
-      });
-      const probed = await input.probe(resolved.path);
-      if (probed.durationSeconds === null || !Number.isFinite(probed.durationSeconds)) return;
-      if (Math.abs(probed.durationSeconds - input.plannedDurationSeconds) > 1 / input.fps) {
-        return;
-      }
-      await writeFileAtomic(
-        input.fs,
-        path.join(path.dirname(resolved.path), `${input.animaticId}.json`),
-        JSON.stringify({
-          animaticId: input.animaticId,
-          durationSeconds: input.plannedDurationSeconds,
-        }),
-      );
-    } catch {
-      return;
-    }
-  };
-  const settle = (status: string): void => {
-    if (status === "done") void writeSidecar();
-  };
-  const unsubscribe = input.registry.subscribe((jobs) => {
-    const job = jobs.find((candidate) => candidate.id === input.jobId);
-    if (job === undefined || job.status === "queued" || job.status === "running") return;
-    unsubscribe();
-    settle(job.status);
-  });
-  const current = input.registry.get(input.jobId);
-  if (current !== undefined && current.status !== "queued" && current.status !== "running") {
-    unsubscribe();
-    settle(current.status);
-  }
-}
-
-/**
  * Answers whether the cached animatic is fresh enough to reuse.
  *
- * Reuse needs all three: the directories and file pass the canonical cache
- * check, the sidecar names this exact inputs key, and ffprobe reads the
- * planned duration within one frame. Anything else renders again.
+ * Reuse needs all three: the mp4 passes the canonical cache check, the
+ * sidecar passes the same check and names this exact inputs key with a
+ * valid duration, and ffprobe reads that duration within one frame. Anything
+ * else renders again.
  */
 async function isAnimaticFresh(input: {
   fs: FileSystem;
@@ -1861,19 +1812,10 @@ async function isAnimaticFresh(input: {
     const resolved = await resolveAnimaticFile(input.root, input.animaticId, {
       ...(input.realpath === undefined ? {} : { realpath: input.realpath }),
     });
-    const sidecar = JSON.parse(
-      await input.fs.readFile(
-        path.join(path.dirname(resolved.path), `${input.animaticId}.json`),
-      ),
-    ) as { animaticId?: unknown; durationSeconds?: unknown };
-    if (sidecar.animaticId !== input.animaticId) return false;
-    if (
-      typeof sidecar.durationSeconds !== "number" ||
-      !Number.isFinite(sidecar.durationSeconds) ||
-      sidecar.durationSeconds <= 0
-    ) {
-      return false;
-    }
+    const sidecar = await readAnimaticSidecar(input.root, input.animaticId, {
+      ...(input.realpath === undefined ? {} : { realpath: input.realpath }),
+      fs: input.fs,
+    });
     const probed = await input.probe(resolved.path);
     if (probed.durationSeconds === null || !Number.isFinite(probed.durationSeconds)) return false;
     return Math.abs(probed.durationSeconds - sidecar.durationSeconds) <= 1 / input.fps;
@@ -1985,11 +1927,11 @@ export async function startAnimaticRender(
       return { status: 200, body: { ready: true as const, animaticId } };
     }
     // The concat writes a partial sibling next to the destination, so the
-    // cache directory must exist before the job starts. The directories pass
-    // the same canonical check as a cache read before the job may write.
-    await deps.fs.mkdir(path.dirname(outPath));
+    // cache directory must exist before the job starts. Missing components
+    // are created one level at a time; a symlinked cache refuses before
+    // anything is created outside the project.
     try {
-      await resolveAnimaticCacheDir(root, realpathOpts);
+      await ensureAnimaticCacheDir(root, realpathOpts);
     } catch (error) {
       if (error instanceof ProjectError) {
         return {
@@ -2025,6 +1967,36 @@ export async function startAnimaticRender(
         onPlanned: (durationSeconds) => {
           plannedDurationSeconds = durationSeconds;
         },
+        verifyRender: async (outputPath) => {
+          // Inside the job, before it completes: the render must match the
+          // plan within one frame, or the job ends failed and the off-plan
+          // file is removed, never served or reused.
+          const removeOutput = async (): Promise<void> => {
+            await deps.fs.unlink(outputPath).catch(() => undefined);
+            await deps.fs.unlink(`${outputPath}.provenance.json`).catch(() => undefined);
+          };
+          let probed: MediaInfo;
+          try {
+            probed = await probe(outputPath);
+          } catch {
+            await removeOutput();
+            throw new Error("animatic-off-plan: the rendered animatic could not be probed.");
+          }
+          const reachable =
+            probed.durationSeconds !== null &&
+            Number.isFinite(probed.durationSeconds) &&
+            Math.abs(probed.durationSeconds - plannedDurationSeconds) <= 1 / geometry.fps;
+          if (!reachable) {
+            await removeOutput();
+            throw new Error(
+              `animatic-off-plan: the render is ${probed.durationSeconds} s, the plan is ${plannedDurationSeconds} s.`,
+            );
+          }
+          await writeAnimaticSidecar(root, animaticId, plannedDurationSeconds, {
+            ...realpathOpts,
+            fs: deps.fs,
+          });
+        },
       },
     );
     if (started.status !== 202) {
@@ -2034,22 +2006,9 @@ export async function startAnimaticRender(
     if (typeof startedJob.id !== "string") {
       throw new Error("the animatic job did not start");
     }
-    // After a successful render the sidecar pins the inputs key and the
-    // planned duration, so reuse proves the file against the plan instead of
-    // trusting the rendered file.
-    const jobId = startedJob.id;
-    watchAnimaticRender({
-      registry: deps.registry,
-      fs: deps.fs,
-      root,
-      animaticId,
-      jobId,
-      plannedDurationSeconds,
-      fps: geometry.fps,
-      probe,
-      ...realpathOpts,
-    });
-    return { status: 202, body: { jobId, animaticId } };
+    // Done now means the file matched the plan and the sidecar is pinned:
+    // the verification ran inside the job, before it completed.
+    return { status: 202, body: { jobId: startedJob.id, animaticId } };
   } catch (error) {
     return failure(error);
   }

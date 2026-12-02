@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { JobRecord } from "@verbal/core/browser";
 import type { ProjectLanguage } from "@verbal/core/project-db";
 import {
   buildPreview,
@@ -9,6 +10,32 @@ import {
 } from "../lib/api-client";
 import { notifyPreviewBuild } from "../lib/preview-ready";
 import { useJobActions } from "./use-job";
+
+/** The recorded cost of one speech job, or null when it is unknown. */
+async function readRecordedCost(root: string, jobId: string): Promise<number | null> {
+  const recorded = await getRecordedSpeechCost(root, jobId).catch(() => null);
+  return recorded === null ? null : recorded.recordedPriceCents;
+}
+
+/**
+ * Maps a finished speech job that is not done to one sentence with a next
+ * step. Only a done job continues to the build.
+ */
+function speechOutcomeCopy(finished: JobRecord): PreviewFlowError {
+  if (finished.status === "cancelled") {
+    return {
+      message: "Speech generation was cancelled.",
+      detail: finished.error ?? "Speech generation was cancelled.",
+    };
+  }
+  if (finished.status === "failed") {
+    return previewErrorCopy(new Error(finished.error ?? "Speech generation failed."));
+  }
+  return {
+    message: "Speech generation did not finish.",
+    detail: finished.error ?? "Speech generation did not finish.",
+  };
+}
 
 /** The spoken language of one preview quote. Auto never reaches the server. */
 export type PreviewSpeechLanguage = "th" | "en";
@@ -340,20 +367,34 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
       }
       const confirmedPriceCents = confirmed.confirmedPriceCents;
       setState({ stage: "generating", confirmedPriceCents });
-      const finished = await pollJob(confirmed.jobId);
-      if (isStaleRun(run, runRoot)) return;
-      if (finished.status === "failed") {
-        const recorded = await getRecordedSpeechCost(runRoot, confirmed.jobId).catch(() => null);
+      let finished: JobRecord;
+      try {
+        finished = await pollJob(confirmed.jobId);
+      } catch {
+        if (isStaleRun(run, runRoot)) return;
+        const recorded = await readRecordedCost(runRoot, confirmed.jobId);
         if (isStaleRun(run, runRoot)) return;
         setState({
           stage: "error",
-          ...previewErrorCopy(new Error(finished.error ?? "Speech generation failed.")),
+          ...previewErrorCopy(new Error("The speech generation poll failed. Try again.")),
           confirmedPriceCents,
-          recordedPriceCents: recorded === null ? null : recorded.recordedPriceCents,
+          recordedPriceCents: recorded,
         });
         return;
       }
-      const recorded = await getRecordedSpeechCost(runRoot, confirmed.jobId).catch(() => null);
+      if (isStaleRun(run, runRoot)) return;
+      if (finished.status !== "done") {
+        const recorded = await readRecordedCost(runRoot, confirmed.jobId);
+        if (isStaleRun(run, runRoot)) return;
+        setState({
+          stage: "error",
+          ...speechOutcomeCopy(finished),
+          confirmedPriceCents,
+          recordedPriceCents: recorded,
+        });
+        return;
+      }
+      const recorded = await readRecordedCost(runRoot, confirmed.jobId);
       if (isStaleRun(run, runRoot)) return;
       await startBuild({
         quoted: quoted.quote,
@@ -362,7 +403,7 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
         run,
         runRoot,
         confirmedPriceCents,
-        recordedPriceCents: recorded === null ? null : recorded.recordedPriceCents,
+        recordedPriceCents: recorded,
       });
     } catch (cause) {
       if (isStaleRun(run, runRoot)) return;

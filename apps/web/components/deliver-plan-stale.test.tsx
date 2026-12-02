@@ -362,6 +362,128 @@ describe("Deliver stale actions", () => {
   });
 });
 
+describe("Deliver animatic snapshot", () => {
+  it("shows no old player after a reload with new settings", async () => {
+    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "b".repeat(64) });
+    await loadSyntheticPlan();
+
+    fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
+    expect(await screen.findByLabelText("Animatic preview")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Second" } });
+    await screen.findAllByText("The brand settings changed. Reload the preview to use them.");
+
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Export" })).getByRole("button", {
+        name: "Preview",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("The brand settings changed. Reload the preview to use them."),
+      ).toBeNull(),
+    );
+    expect(screen.queryByLabelText("Animatic preview")).toBeNull();
+  });
+
+  it("plays again with the new brand after a reload", async () => {
+    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "b".repeat(64) });
+    await loadSyntheticPlan();
+
+    fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
+    expect(await screen.findByLabelText("Animatic preview")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Second" } });
+    await screen.findAllByText("The brand settings changed. Reload the preview to use them.");
+
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Export" })).getByRole("button", {
+        name: "Preview",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("The brand settings changed. Reload the preview to use them."),
+      ).toBeNull(),
+    );
+    expect(screen.queryByLabelText("Animatic preview")).toBeNull();
+
+    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "c".repeat(64) });
+    fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
+
+    await waitFor(() => expect(api.requestAnimatic).toHaveBeenCalledTimes(2));
+    const request = api.requestAnimatic.mock.calls[1]?.[0] as {
+      brand: { title: { text: string } };
+    };
+    expect(request.brand.title.text).toBe("Second");
+    const video = await screen.findByLabelText("Animatic preview");
+    expect(video.getAttribute("src")).toContain("c".repeat(64));
+  });
+});
+
+describe("Deliver request generations", () => {
+  it("a plan request while a pointer notification is pending still applies the pointer", async () => {
+    const resolvers: Array<(value: typeof POINTER) => void> = [];
+    api.getPreviewPointer.mockImplementation(
+      () =>
+        new Promise<typeof POINTER>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    const { notifyPreviewReady } = await import("../lib/preview-ready");
+    renderDeliver();
+    await waitFor(() => expect(screen.getByText("Plays 53.40s")).toBeTruthy());
+    expect(screen.queryByRole("group", { name: "Preview source" })).toBeNull();
+
+    notifyPreviewReady("/p");
+    fireEvent.click(screen.getByRole("button", { name: "Full" }));
+    await waitFor(() => expect(api.previewStoryboard).toHaveBeenCalled());
+    for (const resolve of resolvers.splice(0)) {
+      resolve(POINTER);
+    }
+
+    expect(await screen.findByRole("group", { name: "Preview source" })).toBeTruthy();
+  });
+
+  it("a reload during an animatic render clears busy and drops the old completion", async () => {
+    let resolveAnimatic!: (value: { jobId: string; animaticId: string }) => void;
+    api.requestAnimatic.mockReturnValue(
+      new Promise<{ jobId: string; animaticId: string }>((resolve) => {
+        resolveAnimatic = resolve;
+      }),
+    );
+    api.getJob.mockReturnValue(new Promise<never>(() => {}));
+    await loadSyntheticPlan();
+
+    fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
+    await waitFor(() => expect(api.requestAnimatic).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Rendering animatic…" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Full" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Rendering animatic…" })).toBeNull(),
+    );
+
+    resolveAnimatic({ jobId: "anim-1", animaticId: "a".repeat(64) });
+    api.getJob.mockResolvedValue({
+      ...exportJobRecord(),
+      id: "anim-1",
+      kind: "animatic",
+      status: "done",
+      progress: 1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(screen.queryByLabelText("Animatic preview")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Rendering animatic…" })).toBeNull();
+
+    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "d".repeat(64) });
+    fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
+    const video = await screen.findByLabelText("Animatic preview");
+    expect(video.getAttribute("src")).toContain("d".repeat(64));
+  });
+});
+
 describe("Deliver project reset", () => {
   it("drops an old animatic completion after a root change", async () => {
     let resolveJob!: (value: unknown) => void;

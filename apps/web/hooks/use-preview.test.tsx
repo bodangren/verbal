@@ -528,6 +528,147 @@ describe("usePreview", () => {
     });
   });
 
+  it("keeps the confirmed amount when the speech job poll rejects", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getJob.mockRejectedValue(new Error("network is down"));
+    api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: 5 });
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    await act(async () => {
+      await result.current.confirm();
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("error"));
+    expect(api.buildPreview).not.toHaveBeenCalled();
+    expect(result.current.state).toMatchObject({
+      stage: "error",
+      confirmedPriceCents: 60,
+      recordedPriceCents: 5,
+    });
+  });
+
+  it("reports an unknown recorded cost when the poll and the cost read both fail", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getJob.mockRejectedValue(new Error("network is down"));
+    api.getRecordedSpeechCost.mockRejectedValue(new Error("cost store is down"));
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    await act(async () => {
+      await result.current.confirm();
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("error"));
+    expect(result.current.state).toMatchObject({
+      stage: "error",
+      confirmedPriceCents: 60,
+      recordedPriceCents: null,
+    });
+  });
+
+  it("ends a cancelled speech job in an error without building", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getJob.mockResolvedValue(
+      jobRecord({ id: "speech-1", kind: "speech", status: "cancelled", error: "cancelled" }),
+    );
+    api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: 5 });
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    await act(async () => {
+      await result.current.confirm();
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("error"));
+    expect(api.buildPreview).not.toHaveBeenCalled();
+    expect(result.current.state).toMatchObject({
+      stage: "error",
+      message: "Speech generation was cancelled.",
+      confirmedPriceCents: 60,
+      recordedPriceCents: 5,
+    });
+  });
+
+  it("ends an unfinished speech job in an error without building", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getJob.mockResolvedValue(jobRecord({ id: "speech-1", kind: "speech", status: "queued" }));
+    api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: null });
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    vi.useFakeTimers();
+    try {
+      let confirmed!: Promise<void>;
+      act(() => {
+        confirmed = result.current.confirm();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_000);
+        await confirmed;
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(result.current.state.stage).toBe("error");
+    expect(api.buildPreview).not.toHaveBeenCalled();
+    expect(result.current.state).toMatchObject({
+      stage: "error",
+      message: "Speech generation did not finish.",
+      confirmedPriceCents: 60,
+      recordedPriceCents: null,
+    });
+  });
+
   it("keeps the confirmed and recorded amounts when the preview build fails", async () => {
     api.quotePreview.mockResolvedValue(quote());
     api.confirmSpeech.mockResolvedValue({

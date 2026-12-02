@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
 import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose";
 import {
@@ -242,18 +242,24 @@ export function DeliverWorkspace({
   const brandTitleProjectRef = useRef<string | null>(null);
   const outputPathRootRef = useRef<string | null>(null);
   const rootRef = useRef(root);
-  /** One id per async request; a completion from an older request is dropped. */
-  const requestGen = useRef(0);
+  /** One id per pointer read; a newer pointer read or project retires older ones. */
+  const pointerGen = useRef(0);
+  /** One id per plan request; a newer plan or project retires older ones. */
+  const planGen = useRef(0);
+  /** One id per animatic render; a newer render, plan, or project retires older ones. */
+  const animaticGen = useRef(0);
+  /** One id per export; a newer export or project retires older ones. */
+  const exportGen = useRef(0);
 
-  /** A reply for this request must be dropped once a newer request or project replaces it. */
-  function isStaleRequest(gen: number, targetRoot: string): boolean {
-    return requestGen.current !== gen || rootRef.current !== targetRoot;
+  /** A reply must be dropped once its own family moves on or the project changes. */
+  function isStaleFamily(counter: RefObject<number>, gen: number, targetRoot: string): boolean {
+    return counter.current !== gen || rootRef.current !== targetRoot;
   }
 
-  /** Starts one async request; its completion is dropped once replaced. */
-  function beginRequest(): number {
-    requestGen.current += 1;
-    return requestGen.current;
+  /** Starts one async request in a family; older completions of that family drop. */
+  function beginFamily(counter: RefObject<number>): number {
+    counter.current += 1;
+    return counter.current;
   }
 
   /** A reply for this root must be dropped once another project is open. */
@@ -265,20 +271,23 @@ export function DeliverWorkspace({
     rootRef.current = root;
     // A new project retires every in-flight reply: later completions carry
     // the older generation and are dropped where they land.
-    requestGen.current += 1;
+    pointerGen.current += 1;
+    planGen.current += 1;
+    animaticGen.current += 1;
+    exportGen.current += 1;
   }, [root]);
 
   /** Loads the published preview pointer, or clears it when there is none. */
   const loadPointer = useCallback(async (targetRoot: string): Promise<void> => {
-    const gen = requestGen.current;
+    const gen = beginFamily(pointerGen);
     try {
       const next = await getPreviewPointer(targetRoot);
-      if (isStaleRequest(gen, targetRoot)) {
+      if (isStaleFamily(pointerGen, gen, targetRoot)) {
         return;
       }
       setPointer(next);
     } catch {
-      if (isStaleRequest(gen, targetRoot)) {
+      if (isStaleFamily(pointerGen, gen, targetRoot)) {
         return;
       }
       setPointer(null);
@@ -292,18 +301,18 @@ export function DeliverWorkspace({
       return;
     }
     let cancelled = false;
-    // A passive refetch shares the current generation: it never retires a
-    // user request that is still in flight.
-    const gen = requestGen.current;
+    // A newer pointer read supersedes this one; plan, animatic, and export
+    // requests never retire it.
+    const gen = beginFamily(pointerGen);
     const refresh = () => {
       void (async () => {
         try {
           const next = await getPreviewPointer(root);
-          if (!cancelled && !isStaleRequest(gen, root)) {
+          if (!cancelled && !isStaleFamily(pointerGen, gen, root)) {
             setPointer(next);
           }
         } catch {
-          if (!cancelled && !isStaleRequest(gen, root)) {
+          if (!cancelled && !isStaleFamily(pointerGen, gen, root)) {
             setPointer(null);
           }
         }
@@ -328,11 +337,11 @@ export function DeliverWorkspace({
     }
     return subscribePreviewBuild(root, (jobId) => {
       const targetRoot = root;
-      const gen = requestGen.current;
+      const gen = pointerGen.current;
       void (async () => {
         try {
           const finished = await pollJobRef.current(jobId);
-          if (finished.status !== "done" || isStaleRequest(gen, targetRoot)) {
+          if (finished.status !== "done" || isStaleFamily(pointerGen, gen, targetRoot)) {
             return;
           }
           await loadPointer(targetRoot);
@@ -344,10 +353,12 @@ export function DeliverWorkspace({
   }, [root, loadPointer]);
 
   // A new preview pointer renders a new animatic; the old player is stale.
+  // A new plan snapshot retires the animatic rendered for the old one: after
+  // a reload nothing plays until a new Play finishes for the new snapshot.
   const pointerIdentity = pointer?.previewIdentity ?? "";
   useEffect(() => {
     queueMicrotask(() => setAnimaticId(null));
-  }, [pointerIdentity]);
+  }, [pointerIdentity, planSnapshot]);
 
   // Load the storyboard for the open project, and restore the fast preview so
   // Deliver is not empty after a reload. The fast tier never starts a render.
@@ -364,11 +375,15 @@ export function DeliverWorkspace({
       return;
     }
     // A new project starts empty: every project-bound value resets, and the
-    // root bump above already retired any completion for the old root. A
-    // same-root reload retires the other in-flight work instead.
+    // root bump above already retired every family for the old root. A
+    // same-root reload retires the in-flight plan and animatic instead.
     const isNewRoot = loadedRootRef.current !== root;
     loadedRootRef.current = root;
-    const gen = isNewRoot ? requestGen.current : beginRequest();
+    if (!isNewRoot) {
+      beginFamily(planGen);
+      beginFamily(animaticGen);
+    }
+    const gen = planGen.current;
     setPlan(null);
     setPlanChoice(null);
     setPlanSnapshot(null);
@@ -387,7 +402,7 @@ export function DeliverWorkspace({
       setConflict(null);
       try {
         const snapshot = await getStoryboard(root);
-        if (cancelled || isStaleRequest(gen, root)) {
+        if (cancelled || isStaleFamily(planGen, gen, root)) {
           return;
         }
         setStoryboardText(JSON.stringify(snapshot.document, null, 2));
@@ -403,7 +418,7 @@ export function DeliverWorkspace({
             version: 1,
             geometry: GEOMETRY,
           });
-          if (cancelled || isStaleRequest(gen, root)) {
+          if (cancelled || isStaleFamily(planGen, gen, root)) {
             return;
           }
           setPlan(next);
@@ -557,9 +572,15 @@ export function DeliverWorkspace({
   function preview(nextTier: PreviewTier, choice: PreviewSourceChoice = previewChoice) {
     return guard(async () => {
       const targetRoot = root;
-      const gen = beginRequest();
+      const gen = beginFamily(planGen);
+      // A new plan supersedes any animatic render of the old one.
+      beginFamily(animaticGen);
       setTier(nextTier);
       setPreviewChoiceError(null);
+      // The player and its busy state belong to the old plan.
+      setAnimaticId(null);
+      setAnimaticBusy(false);
+      setAnimaticJobId(null);
       if (choice === "preview") {
         if (pointer === null || storyboardVersion === null) {
           setPreviewChoiceError({
@@ -590,7 +611,7 @@ export function DeliverWorkspace({
             },
             context,
           );
-          if (isStaleRequest(gen, targetRoot)) {
+          if (isStaleFamily(planGen, gen, targetRoot)) {
             return;
           }
           setPlan(next);
@@ -598,7 +619,7 @@ export function DeliverWorkspace({
           setPlanSnapshot({ brand, includeBrand, geometry: GEOMETRY, context });
           setUnresolved(null);
         } catch (cause) {
-          if (isStaleRequest(gen, targetRoot)) {
+          if (isStaleFamily(planGen, gen, targetRoot)) {
             return;
           }
           if (cause instanceof PreviewUnresolvedError) {
@@ -627,7 +648,7 @@ export function DeliverWorkspace({
         version: (plan?.version ?? 0) + 1,
         geometry: GEOMETRY,
       });
-      if (isStaleRequest(gen, targetRoot)) {
+      if (isStaleFamily(planGen, gen, targetRoot)) {
         return;
       }
       setPlan(next);
@@ -648,7 +669,7 @@ export function DeliverWorkspace({
   function playAnimatic() {
     return guard(async () => {
       const targetRoot = root;
-      const gen = beginRequest();
+      const gen = beginFamily(animaticGen);
       setPreviewChoiceError(null);
       // The animatic renders the shown plan, so it reads the snapshot the
       // plan was read with, never the live settings.
@@ -674,7 +695,7 @@ export function DeliverWorkspace({
           includeBrand: include,
           geometry: GEOMETRY,
         });
-        if (isStaleRequest(gen, targetRoot)) {
+        if (isStaleFamily(animaticGen, gen, targetRoot)) {
           return;
         }
         // The player mounts only once the file is on disk: a <video> element
@@ -682,7 +703,7 @@ export function DeliverWorkspace({
         if ("jobId" in res) {
           setAnimaticJobId(res.jobId);
           const finished = await pollJob(res.jobId);
-          if (isStaleRequest(gen, targetRoot)) {
+          if (isStaleFamily(animaticGen, gen, targetRoot)) {
             return;
           }
           if (finished.status !== "done") {
@@ -695,7 +716,7 @@ export function DeliverWorkspace({
         }
         setAnimaticId(res.animaticId);
       } catch (cause) {
-        if (isStaleRequest(gen, targetRoot)) {
+        if (isStaleFamily(animaticGen, gen, targetRoot)) {
           return;
         }
         setAnimaticId(null);
@@ -704,7 +725,9 @@ export function DeliverWorkspace({
           detail: cause instanceof Error ? cause.message : String(cause),
         });
       } finally {
-        if (!isStaleRequest(gen, targetRoot)) {
+        // A superseded render never clears the busy state: the newer plan
+        // request or project already owns it.
+        if (!isStaleFamily(animaticGen, gen, targetRoot)) {
           setAnimaticBusy(false);
           setAnimaticJobId(null);
         }
@@ -828,7 +851,7 @@ export function DeliverWorkspace({
   function exportStoryboard() {
     return guard(async () => {
       const targetRoot = root;
-      const gen = beginRequest();
+      const gen = beginFamily(exportGen);
       setRequestError(null);
       setMessage(null);
       // The export renders the shown plan, so it reads the snapshot the plan
@@ -870,12 +893,12 @@ export function DeliverWorkspace({
         setMessage("Export failed");
         return null;
       });
-      if (record === null || isStaleRequest(gen, targetRoot)) {
+      if (record === null || isStaleFamily(exportGen, gen, targetRoot)) {
         return;
       }
       setJob(record);
       const finished = await pollJob(record.id);
-      if (isStaleRequest(gen, targetRoot)) {
+      if (isStaleFamily(exportGen, gen, targetRoot)) {
         return;
       }
       const result = finished.result as { outputPath?: string } | null;

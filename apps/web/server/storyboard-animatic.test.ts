@@ -1,5 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +7,8 @@ import { hashScriptSnapshot } from "@verbal/core/project-db";
 import { STORYBOARD_SCHEMA_VERSION, type StoryboardDocument } from "@verbal/storyboard";
 import type { MediaInfo } from "@verbal/media";
 import { splitBeats } from "@verbal/takes";
-import { animaticIdFor, animaticSidecarFor, createStoryboardApi, startAnimaticRender, watchAnimaticRender } from "./storyboard-api";
+import { animaticIdFor, animaticSidecarFor, createStoryboardApi, startAnimaticRender } from "./storyboard-api";
+import { createMediaFileApi } from "./media-file";
 import { makeTestProject, type TestProject } from "./test-project";
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -149,7 +149,7 @@ async function runAnimatic(
   seed: Seed,
   version: string,
   body: Record<string, unknown> = {},
-  probe: (file: string) => Promise<MediaInfo> = async () => STEREO_STEP,
+  probe?: (file: string) => Promise<MediaInfo>,
 ): Promise<{
   response: Awaited<ReturnType<typeof startAnimaticRender>>;
   registry: JobRegistry;
@@ -165,6 +165,8 @@ async function runAnimatic(
     }
   });
   const registry = await JobRegistry.open(createMemoryJobStore(), now);
+  const effectiveProbe =
+    probe ?? (async (): Promise<MediaInfo> => ({ ...STEREO_STEP, durationSeconds: await plannedDurationSeconds(seed, version) }));
   const response = await startAnimaticRender(
     {
       fs: nodeFileSystem,
@@ -174,7 +176,7 @@ async function runAnimatic(
       now,
       rendererReady: () => true,
       probeStep: async () => STEREO_STEP,
-      probe,
+      probe: effectiveProbe,
     },
     {
       root: seed.root,
@@ -384,81 +386,97 @@ describe("storyboard animatic (V3-A02)", () => {
     expect(missing.response.status).toBe(202);
   });
 
-  it("pins no sidecar when the render misses the plan, and renders again", async () => {
+  it("fails an off-plan render without serving or reusing its file", async () => {
     const seed = seedPreview();
     const version = await save(seed.root, document(seed));
-    let probes = 0;
+    const probe = async (): Promise<MediaInfo> => ({ ...STEREO_STEP, durationSeconds: 60 });
+
+    const first = await runAnimatic(seed, version, {}, probe);
+    expect(first.response.status).toBe(202);
+    const firstBody = first.response.body as AnimaticResponse;
+    if (!("jobId" in firstBody)) throw new Error("expected a job");
+    await vi.waitFor(() => expect(first.registry.get(firstBody.jobId)?.status).toBe("failed"), {
+      timeout: 20_000,
+      interval: 10,
+    });
+    expect(first.registry.get(firstBody.jobId)?.error).toMatch(/animatic-off-plan/);
+
+    // The off-plan file is removed, so it is never served...
+    await expect(
+      createMediaFileApi().resolveAnimatic(seed.root, firstBody.animaticId),
+    ).rejects.toThrow(/unknown animatic/i);
+
+    // ...and never reused.
+    const second = await runAnimatic(seed, version, {}, probe);
+    expect(second.response.status).toBe(202);
+  });
+
+  it("fails a render the probe cannot read and removes its file", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
     const probe = async (): Promise<MediaInfo> => {
-      probes += 1;
-      return { ...STEREO_STEP, durationSeconds: 60 };
+      throw new Error("ffprobe failed");
     };
+
+    const first = await runAnimatic(seed, version, {}, probe);
+    expect(first.response.status).toBe(202);
+    const firstBody = first.response.body as AnimaticResponse;
+    if (!("jobId" in firstBody)) throw new Error("expected a job");
+    await vi.waitFor(() => expect(first.registry.get(firstBody.jobId)?.status).toBe("failed"), {
+      timeout: 20_000,
+      interval: 10,
+    });
+    expect(first.registry.get(firstBody.jobId)?.error).toMatch(/animatic-off-plan/);
+    await expect(
+      createMediaFileApi().resolveAnimatic(seed.root, firstBody.animaticId),
+    ).rejects.toThrow(/unknown animatic/i);
+  });
+
+  it("does not read a symlinked sidecar that points outside the project", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const planned = await plannedDurationSeconds(seed, version);
+    const probe = async (): Promise<MediaInfo> => ({ ...STEREO_STEP, durationSeconds: planned });
+
     const first = await runAnimatic(seed, version, {}, probe);
     expect(first.response.status).toBe(202);
     const firstBody = first.response.body as AnimaticResponse;
     if (!("jobId" in firstBody)) throw new Error("expected a job");
     await done(first.registry, firstBody.jobId);
-    await vi.waitFor(() => expect(probes).toBeGreaterThan(0), {
-      timeout: 20_000,
-      interval: 10,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(existsSync(animaticSidecarFor(seed.root, firstBody.animaticId))).toBe(false);
+    await sidecarReady(seed.root, firstBody.animaticId);
 
-    const second = await runAnimatic(seed, version, {}, probe);
-    expect(second.response.status).toBe(202);
+    // Replace the sidecar with a link to an identical copy outside the project.
+    const outside = await mkdtemp(path.join(tmpdir(), "verbal-animatic-outside-"));
+    try {
+      const sidecarPath = animaticSidecarFor(seed.root, firstBody.animaticId);
+      const content = await readFile(sidecarPath, "utf8");
+      const target = path.join(outside, "sidecar.json");
+      await writeFile(target, content);
+      await rm(sidecarPath);
+      await symlink(target, sidecarPath);
+
+      const second = await runAnimatic(seed, version, {}, probe);
+      expect(second.response.status).toBe(202);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 
-  it("writes the sidecar for a job that finished before the watcher subscribed", async () => {
-    const project = makeTestProject();
-    projects.push(project);
-    const dir = path.join(project.root, "cache", "animatic");
-    await mkdir(dir, { recursive: true });
-    const animaticId = "e".repeat(64);
-    await writeFile(path.join(dir, `${animaticId}.mp4`), "x");
-    const registry = await JobRegistry.open(createMemoryJobStore(), now);
-    const job = await registry.create("animatic");
-    await registry.start(job.id);
-    await registry.complete(job.id, { outputPath: "whatever" });
+  it("refuses a symlinked cache before creating anything outside the project", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const outside = await mkdtemp(path.join(tmpdir(), "verbal-animatic-outside-"));
+    try {
+      await rm(path.join(seed.root, "cache"), { recursive: true, force: true });
+      await symlink(outside, path.join(seed.root, "cache"));
 
-    watchAnimaticRender({
-      registry,
-      fs: nodeFileSystem,
-      root: project.root,
-      animaticId,
-      jobId: job.id,
-      plannedDurationSeconds: 1,
-      fps: GEOMETRY.fps,
-      probe: async () => STEREO_STEP,
-    });
-    await sidecarReady(project.root, animaticId);
-    const sidecar = JSON.parse(await readFile(animaticSidecarFor(project.root, animaticId), "utf8"));
-    expect(sidecar).toMatchObject({ animaticId, durationSeconds: 1 });
-  });
-
-  it("writes no sidecar for a failed job", async () => {
-    const project = makeTestProject();
-    projects.push(project);
-    const dir = path.join(project.root, "cache", "animatic");
-    await mkdir(dir, { recursive: true });
-    const animaticId = "f".repeat(64);
-    await writeFile(path.join(dir, `${animaticId}.mp4`), "x");
-    const registry = await JobRegistry.open(createMemoryJobStore(), now);
-    const job = await registry.create("animatic");
-    await registry.start(job.id);
-    await registry.fail(job.id, "the render failed");
-
-    watchAnimaticRender({
-      registry,
-      fs: nodeFileSystem,
-      root: project.root,
-      animaticId,
-      jobId: job.id,
-      plannedDurationSeconds: 1,
-      fps: GEOMETRY.fps,
-      probe: async () => STEREO_STEP,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(existsSync(path.join(dir, `${animaticId}.json`))).toBe(false);
+      const { response } = await runAnimatic(seed, version);
+      expect(response.status).toBe(409);
+      expect(response.body).toMatchObject({ code: "animatic-cache-invalid" });
+      expect(await readdir(outside)).toEqual([]);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 
   it("refuses to render when the animatic cache is a symlink", async () => {
@@ -480,6 +498,7 @@ describe("storyboard animatic (V3-A02)", () => {
   it("creates the animatic cache directory before the job writes", async () => {
     const seed = seedPreview();
     const version = await save(seed.root, document(seed));
+    const planned = await plannedDurationSeconds(seed, version);
     const rendererRender = vi.fn(async () => MANIFEST);
     // No mkdir here: the handler must create the animatic directory itself.
     const run = vi.fn(async (_command: string, args: readonly string[]) => {
@@ -498,6 +517,7 @@ describe("storyboard animatic (V3-A02)", () => {
         now,
         rendererReady: () => true,
         probeStep: async () => STEREO_STEP,
+        probe: async () => ({ ...STEREO_STEP, durationSeconds: planned }),
       },
       {
         root: seed.root,
