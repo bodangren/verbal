@@ -16,9 +16,11 @@ import type { PaneId } from "../hooks/use-studio";
 import type { ErrorCopy } from "../lib/error-copy";
 import { freezeMaster as freezeMasterApi, getCleanup } from "../lib/api-client";
 import { useJob } from "../hooks/use-job";
+import { usePlayEdit } from "../hooks/use-play-edit";
 import { useReviewCards } from "../hooks/use-review-cards";
 import { ReviewCards } from "./ReviewCards";
 import { PunchInPanel, type PunchInFix } from "./PunchInPanel";
+import { PlayEditControl } from "./PlayEditControl";
 import { PreviewVoicePanel } from "./PreviewVoicePanel";
 import { PlaybackScreen } from "./PlaybackScreen";
 import { TranscriptEditor, type WordSelection } from "./TranscriptEditor";
@@ -239,6 +241,22 @@ export function EditWorkspace({
     onRevised: () => editing.reload(root),
   });
   /**
+   * Plays the edited revision in context: a render of the sequence through
+   * the plain-export path, then the rendered file in the player. A revision
+   * change marks the shown file stale and returns the player to the source.
+   */
+  const playEdit = usePlayEdit({
+    root,
+    sequenceId: editing.sequenceId,
+    revision: editing.revision,
+  });
+  const editUrl = playEdit.status.stage === "ready" ? playEdit.status.url : null;
+  const missingEditItemId = playEdit.status.stage === "error" ? playEdit.status.itemId : null;
+  /** A source-time seek requested while the edit plays; applied after the return to the source. */
+  const pendingSeekRef = useRef<number | null>(null);
+  /** A source attempt range requested while the edit plays; played after the return to the source. */
+  const pendingRangeRef = useRef<{ start: number; end: number } | null>(null);
+  /**
    * The keys of the selected words, taken from the view on screen when the
    * selection was made. Edits act on these keys, so a queued edit does not
    * shift them. The screen shows them as indices of the newest view.
@@ -263,6 +281,12 @@ export function EditWorkspace({
 
   /** Plays one attempt's source range in the Edit player and stops at its end. */
   function playRange(start: number, end: number): void {
+    // An attempt range is in source time, so it never plays inside the edit.
+    if (playEdit.playingEdit) {
+      pendingRangeRef.current = { start, end };
+      playEdit.backToSource();
+      return;
+    }
     const video = playerRef.current;
     if (video === null) return;
     const refs = { stopAt: stopAtRef, timer: playTimerRef };
@@ -627,15 +651,43 @@ export function EditWorkspace({
           ) : (
             <>
               <div className="card card--flush" role="region" aria-label="Playback">
+                <PlayEditControl
+                  status={playEdit.status}
+                  playingEdit={playEdit.playingEdit}
+                  canPlay={editing.sequenceId !== null && editing.revision !== null}
+                  onStart={() => {
+                    void playEdit.start();
+                  }}
+                  onBackToSource={playEdit.backToSource}
+                />
                 <PlaybackScreen
+                  key={playEdit.playingEdit ? "edit" : "source"}
                   transcript={transcript}
-                  mediaUrl={`/api/media/file?root=${encodeURIComponent(root)}`}
+                  mediaUrl={
+                    playEdit.playingEdit && editUrl !== null
+                      ? editUrl
+                      : `/api/media/file?root=${encodeURIComponent(root)}`
+                  }
+                  missingGeneratedItemId={missingEditItemId}
                   showTranscript={false}
                   onActiveWordChange={setActiveWordId}
                   onVideoReady={(video) => {
                     playerRef.current = video;
+                    if (video !== null && pendingSeekRef.current !== null) {
+                      video.currentTime = pendingSeekRef.current;
+                      pendingSeekRef.current = null;
+                    }
+                    const range = pendingRangeRef.current;
+                    if (video !== null && range !== null) {
+                      pendingRangeRef.current = null;
+                      playRange(range.start, range.end);
+                    }
                   }}
-                  waveformUrl={`/api/media/waveform?root=${encodeURIComponent(root)}`}
+                  waveformUrl={
+                    playEdit.playingEdit
+                      ? undefined
+                      : `/api/media/waveform?root=${encodeURIComponent(root)}`
+                  }
                   collapsed={playerCollapsed}
                   onToggleCollapsed={() => writePlayerCollapseOverride(!playerCollapsed)}
                 />
@@ -729,14 +781,25 @@ export function EditWorkspace({
                     transcript={transcript}
                     selectedRange={selection}
                     matchedRanges={matches}
-                    activeWordId={activeWordId}
+                    activeWordId={playEdit.playingEdit ? null : activeWordId}
                     onWordClick={(_wordId, index) => {
                       chooseSelection({ fromIndex: index, toIndex: index });
 
                       // The single transcript is also the transport: clicking a
                       // word seeks the player, exactly as the read-only copy did.
+                      // Source times never address the edit, so a click while
+                      // the edit plays returns to the source first and the
+                      // pending seek lands once the source remounts.
                       const word = transcript?.words[index];
-                      if (word !== undefined && playerRef.current !== null) {
+                      if (word === undefined) {
+                        return;
+                      }
+                      if (playEdit.playingEdit) {
+                        playEdit.backToSource();
+                        pendingSeekRef.current = word.start;
+                        return;
+                      }
+                      if (playerRef.current !== null) {
                         playerRef.current.currentTime = word.start;
                       }
                     }}

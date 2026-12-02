@@ -5,7 +5,9 @@ import {
   buildConcatListContent,
   createFileSlideCache,
   createStepRenderer,
+  plannedFrames,
   type AssemblyStep,
+  type FfmpegRun,
   type GeneratedStepMedia,
   type StepScene,
 } from "@verbal/compose";
@@ -35,6 +37,15 @@ export type PlainGeneratedExportInput = {
   sourceDurationSeconds: number;
   registry: JobRegistry;
   jobId: string;
+  /** Runs each segment; injected so tests never spawn ffmpeg. */
+  run?: FfmpegRun;
+  /** Receives the planned total duration before the first segment renders. */
+  onPlanned?: (durationSeconds: number) => void;
+  /**
+   * Runs after the atomic publish, inside the job: verify the render,
+   * publish the file, and answer the served path.
+   */
+  afterPublish?: (outputPath: string) => Promise<string>;
 };
 
 /** One plain-export segment plan: steps in order with their scenes. */
@@ -140,6 +151,9 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
       input.sourceDurationSeconds,
     );
 
+    const run: FfmpegRun = input.run ?? (async (file, args, options) => {
+      await spawnProcess(file, args, { signal: options.signal });
+    });
     const cache = createFileSlideCache(
       nodeFileSystem,
       path.join(input.projectRoot, "cache", "slides"),
@@ -147,9 +161,7 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
     const renderStep = createStepRenderer({
       renderer: createStoryboardRenderer(),
       cache,
-      run: async (file, args, options) => {
-        await spawnProcess(file, args, { signal: options.signal });
-      },
+      run,
       workDirectory: path.join(input.projectRoot, "cache", "assembly", input.jobId),
       geometry: input.geometry,
       speaker: { input: input.mediaPath, hasAudio: input.hasAudio },
@@ -158,6 +170,12 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
       codecs: input.codecs,
       signal,
     });
+
+    const plannedFramesTotal = steps.reduce(
+      (sum, step) => sum + plannedFrames(step.durationSeconds, input.geometry.fps),
+      0,
+    );
+    input.onPlanned?.(plannedFramesTotal / input.geometry.fps);
 
     const workDirectory = path.join(input.projectRoot, "cache", "assembly", input.jobId);
     await mkdir(workDirectory, { recursive: true });
@@ -177,7 +195,11 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
         outputPath: input.outputPath,
         jobId: input.jobId,
         write: async (partialPath) => {
-          await spawnProcess("ffmpeg", buildConcatArgs(listPath, partialPath), { signal });
+          await run(
+            "ffmpeg",
+            buildConcatArgs(listPath, partialPath),
+            { signal },
+          );
         },
         beforeRename: () => input.registry.beginPublish(input.jobId),
       });
@@ -186,8 +208,10 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
     }
 
     report(1, "Export complete");
+    const served =
+      input.afterPublish === undefined ? input.outputPath : await input.afterPublish(input.outputPath);
     return {
-      outputPath: input.outputPath,
+      outputPath: served,
       preset: input.presetId,
       sequenceId: input.sequenceId,
       revision: input.revision,

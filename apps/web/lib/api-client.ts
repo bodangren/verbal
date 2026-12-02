@@ -577,6 +577,72 @@ export function getJob(id: string): Promise<JobRecord> {
   return request<JobRecord>(`/api/jobs/${id}`);
 }
 
+/** Starts a play-edit render, or answers the cached file. */
+export type StartPlaybackRequest = {
+  root: string;
+  sequenceId: string;
+  revision: number;
+};
+
+/** The result of one play-edit request. A missing asset comes back as a value. */
+export type StartPlaybackResult =
+  | { ok: true; started: true; jobId: string; playbackId: string }
+  | { ok: true; started: false; playbackId: string }
+  | { ok: false; status: 409; code: "asset-missing"; message: string; itemId: string }
+  | { ok: false; status: 422; code: "unknown-revision"; message: string }
+  | { ok: false; status: number; message: string };
+
+/**
+ * Renders the edited revision for playback in context. A cached file answers
+ * without a job; a missing matched asset answers 409 with the one sentence.
+ */
+export async function startPlayback(request: StartPlaybackRequest): Promise<StartPlaybackResult> {
+  const response = await fetch("/api/media/playback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  const data: unknown = await response.json().catch(() => ({}));
+  const record: Record<string, unknown> =
+    typeof data === "object" && data !== null ? (data as Record<string, unknown>) : {};
+  if (response.ok) {
+    if (record.ready === true && typeof record.playbackId === "string") {
+      return { ok: true, started: false, playbackId: record.playbackId };
+    }
+    if (typeof record.jobId === "string" && typeof record.playbackId === "string") {
+      return { ok: true, started: true, jobId: record.jobId, playbackId: record.playbackId };
+    }
+    throw new Error("The play-edit answer was not understood.");
+  }
+  if (response.status === 409 && record.code === "asset-missing") {
+    return {
+      ok: false,
+      status: 409,
+      code: "asset-missing",
+      message: typeof record.error === "string" ? record.error : "The generated clip is missing.",
+      itemId: typeof record.itemId === "string" ? record.itemId : "",
+    };
+  }
+  if (response.status === 422 && record.code === "unknown-revision") {
+    return {
+      ok: false,
+      status: 422,
+      code: "unknown-revision",
+      message: typeof record.error === "string" ? record.error : "The revision does not exist.",
+    };
+  }
+  return {
+    ok: false,
+    status: response.status,
+    message: typeof record.error === "string" ? record.error : `HTTP ${response.status}`,
+  };
+}
+
+/** Streams one rendered play-edit. */
+export function playbackFileUrl(root: string, playbackId: string): string {
+  return `/api/media/playback?root=${encodeURIComponent(root)}&id=${playbackId}`;
+}
+
 /** One distinct speech part in a quote. */
 export type SpeechQuotePartView = {
   ordinal: number;

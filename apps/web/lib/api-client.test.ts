@@ -615,3 +615,53 @@ describe("sequence endpoints", () => {
     await expect(api.postSequenceOperation(operationBody)).rejects.toThrow("Failed to fetch");
   });
 });
+
+describe("play edit", () => {
+  const request = { root: "/p/x", sequenceId: "seq_1", revision: 3 };
+
+  it("starts a play-edit render and returns the job", async () => {
+    fetchMock.mockResolvedValue(
+      reply({ jobId: "job-1", playbackId: "a".repeat(64) }, 202),
+    );
+    const result = await api.startPlayback(request);
+
+    expect(lastCall()).toMatchObject({ url: "/api/media/playback", method: "POST" });
+    expect(JSON.parse(String(lastCall().body))).toEqual(request);
+    expect(result).toEqual({ ok: true, started: true, jobId: "job-1", playbackId: "a".repeat(64) });
+  });
+
+  it("returns a cached play-edit without a job", async () => {
+    fetchMock.mockResolvedValue(reply({ ready: true, playbackId: "a".repeat(64) }));
+    const result = await api.startPlayback(request);
+
+    expect(result).toEqual({ ok: true, started: false, playbackId: "a".repeat(64) });
+  });
+
+  it("returns a missing asset as a value with the sentence", async () => {
+    fetchMock.mockResolvedValue(
+      reply(
+        {
+          code: "asset-missing",
+          error: "The generated clip in op-1:2 is missing. Undo the punch-in.",
+          itemId: "op-1:2",
+        },
+        409,
+      ),
+    );
+    const result = await api.startPlayback(request);
+
+    expect(result).toEqual({
+      ok: false,
+      status: 409,
+      code: "asset-missing",
+      message: "The generated clip in op-1:2 is missing. Undo the punch-in.",
+      itemId: "op-1:2",
+    });
+  });
+
+  it("builds the playback file url", () => {
+    expect(api.playbackFileUrl("/p/x", "a".repeat(64))).toBe(
+      `/api/media/playback?root=%2Fp%2Fx&id=${"a".repeat(64)}`,
+    );
+  });
+});

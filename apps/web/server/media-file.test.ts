@@ -605,3 +605,66 @@ describe("animatic route", () => {
     expect(post.status).toBe(405);
   });
 });
+
+describe("playback cache containment", () => {
+  const playbackId = "e".repeat(64);
+
+  function newProject() {
+    return makeTestProject();
+  }
+
+  function seedPlayback(project: TestProject): string {
+    const dir = path.join(project.root, "cache", "playback");
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${playbackId}.mp4`);
+    writeFileSync(file, Buffer.from("playback bytes"));
+    return file;
+  }
+
+  it("resolves a regular cached play-edit", async () => {
+    const project = newProject();
+    try {
+      const file = seedPlayback(project);
+
+      const resolved = await createMediaFileApi().resolvePlayback(project.root, playbackId);
+
+      expect(resolved.path).toBe(file);
+      expect(resolved.size).toBeGreaterThan(0);
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("refuses a symlinked playback file that points outside the project", async () => {
+    const project = newProject();
+    const outside = await mkdtemp(path.join(tmpdir(), "verbal-playback-outside-"));
+    try {
+      const dir = path.join(project.root, "cache", "playback");
+      mkdirSync(dir, { recursive: true });
+      const target = path.join(outside, "secret.mp4");
+      writeFileSync(target, Buffer.from("outside bytes"));
+      await symlink(target, path.join(dir, `${playbackId}.mp4`));
+
+      await expect(
+        createMediaFileApi().resolvePlayback(project.root, playbackId),
+      ).rejects.toThrow(/unknown playback/i);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+      project.cleanup();
+    }
+  });
+
+  it("refuses an invalid id and an unknown playback", async () => {
+    const project = newProject();
+    try {
+      await expect(createMediaFileApi().resolvePlayback(project.root, "not-a-hash")).rejects.toThrow(
+        /unknown playback/i,
+      );
+      await expect(
+        createMediaFileApi().resolvePlayback(project.root, "a".repeat(64)),
+      ).rejects.toThrow(/unknown playback/i);
+    } finally {
+      project.cleanup();
+    }
+  });
+});

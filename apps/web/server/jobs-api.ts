@@ -16,6 +16,7 @@ const KINDS: readonly JobKind[] = [
   "speech",
   "preview",
   "animatic",
+  "playback",
 ];
 
 function isRecord(value: unknown): value is Record<string, unknown> {

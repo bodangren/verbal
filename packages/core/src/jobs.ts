@@ -12,7 +12,8 @@ export type JobKind =
   | "look"
   | "speech"
   | "preview"
-  | "animatic";
+  | "animatic"
+  | "playback";
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 

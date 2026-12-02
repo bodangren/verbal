@@ -157,7 +157,7 @@ describe("skip link to the project browser", () => {
     expect(tabbables()[0]).toBe(link);
   });
 
-  it("reaches the transcript listbox within six tab stops from the Edit button", async () => {
+  it("reaches the transcript listbox within seven tab stops from the Edit button", async () => {
     await openEdit();
     const editButton = screen.getByRole("button", { name: "Edit" });
     const listbox = screen.getByRole("listbox", { name: "Transcript" });
@@ -165,8 +165,9 @@ describe("skip link to the project browser", () => {
     const afterEdit = order.slice(order.indexOf(editButton) + 1);
     const stops = afterEdit.indexOf(listbox) + 1;
 
+    // Open Export, Play edit, Play, Collapse Player, transcript search, listbox.
     expect(stops).toBeGreaterThan(0);
-    expect(stops).toBeLessThanOrEqual(6);
+    expect(stops).toBeLessThanOrEqual(7);
   });
 
   it("hides the link off-screen until focus in the stylesheet", () => {
