@@ -186,7 +186,8 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 - [~] Task V3-5: Phase V3 check and browser walkthrough
     - Walkthrough preview path (fake provider, `SPEECH_PROVIDER=fake`, no MiniMax key) dispatched 2026-12-02 to `opencode-go/muse-spark-1.3-contributor#high`. Walkthrough preview path PASS with the loudnorm fix `2ef1598` (digital silence gave NaN, AAC refused the step; Red proven). Then: `npm run check`, `npm run e2e`, `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` on a clean tree, then Sol V3 review round 1.
     - Gate on `01dff95` (2026-12-02): `npm run check` exit 0, 3,172 tests pass (7 skipped); `npm run e2e` PASS with the voice path; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en). Logs: `~/.cache/verbal-v3-check.log`, `~/.cache/verbal-v3-e2e.log`, `~/.cache/verbal-v3-draft.log`.
-    - [~] Sol V3 review round 1.
+    - [x] Sol phase-acceptance agent on `a013a6b`: blocked (V3-A01: it wants separate Review A/B/C, adversarial and UX results, which the one-reviewer rule of 2026-11-29 does not run). No code findings. Evidence: agent result 2026-12-02.
+    - [~] Sol V3 review round 1 (single reviewer, correctness + security + UX/API), base `91722a4`, HEAD `a013a6b`; audit file `~/.cache/verbal-v3-review-r1.md`.
     - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V3'.
 
