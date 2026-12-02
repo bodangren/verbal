@@ -198,6 +198,11 @@ export function DeliverWorkspace({
   const [pointer, setPointer] = useState<PreviewPointer | null>(null);
   /** Set once the choice auto-switches to a fresh pointer; a manual pick wins after that. */
   const autoPreviewRef = useRef(false);
+  /** The transcript the last render saw, for the pointer read's auto-switch. */
+  const transcriptRef = useRef(transcript);
+  useEffect(() => {
+    transcriptRef.current = transcript;
+  }, [transcript]);
 
   // A project without a transcript has no recording to preview, so a fresh
   // pointer selects the synthetic preview. A manual pick is never overridden.
@@ -286,6 +291,12 @@ export function DeliverWorkspace({
         return;
       }
       setPointer(next);
+      // Switch in the same update as the pointer, so a project without a
+      // transcript never shows "No Transcript Yet" next to the choice.
+      if (next !== null && transcriptRef.current === null && !autoPreviewRef.current) {
+        autoPreviewRef.current = true;
+        setPreviewChoice("preview");
+      }
     } catch {
       if (isStaleFamily(pointerGen, gen, targetRoot)) {
         return;

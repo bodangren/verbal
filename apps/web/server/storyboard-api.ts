@@ -1273,6 +1273,13 @@ export type StartStoryboardExportOptions = {
    * sidecar inside the job, so `done` always means file valid and pinned.
    */
   verifyRender?: (outputPath: string) => Promise<void>;
+  /**
+   * The path the verified render is published at, when it differs from the
+   * render path. Internal only: the animatic renders into a private file and
+   * renames it over the cache file, so the job result and the provenance name
+   * the published file, never the private one.
+   */
+  publishedPath?: string;
 };
 
 /**
@@ -1707,7 +1714,7 @@ export async function startStoryboardExport(
         const manifest = {
           ...buildProvenanceManifest({
             createdAt: deps.now().toISOString(),
-            outputPath: out,
+            outputPath: options.publishedPath ?? out,
             brandKit: brand,
             scenes: [...scenes.entries()].map(([sceneId, scene]) => ({
               sceneId,
@@ -1732,6 +1739,7 @@ export async function startStoryboardExport(
         return manifestPath;
       },
       ...(options.verifyRender === undefined ? {} : { verifyRender: options.verifyRender }),
+      ...(options.publishedPath === undefined ? {} : { publishedPath: options.publishedPath }),
     }).finally(async () => {
       await removeDirectory(workDirectory).catch(() => undefined);
     });
@@ -1767,6 +1775,13 @@ function privateAnimaticFile(root: string, animaticId: string): string {
 
 /** The running animatic job of each project and cache key. */
 const animaticJobs = new Map<string, string>();
+
+/**
+ * The start of each project and cache key that has not answered yet. A
+ * request reserves its key here before its first await, so simultaneous first
+ * requests share one start and one job.
+ */
+const animaticStarts = new Map<string, Promise<ApiResponse>>();
 
 /** The job still rendering this cache key, if any. */
 function runningAnimaticJob(registry: JobRegistry, key: string): string | undefined {
@@ -1933,122 +1948,141 @@ export async function startAnimaticRender(
     });
     const outPath = animaticFileFor(root, animaticId);
     const jobKey = `${path.resolve(root)}\0${animaticId}`;
-    const realpathOpts = {
-      ...(deps.realpath === undefined ? {} : { realpath: deps.realpath }),
-    };
-    const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
-    if (
-      await isAnimaticFresh({
-        fs: deps.fs,
-        root,
-        animaticId,
-        fps: geometry.fps,
-        probe,
-        ...realpathOpts,
-      })
-    ) {
-      return { status: 200, body: { ready: true as const, animaticId } };
+    // Reserve the key before the first await: a simultaneous request for the
+    // same inputs joins this start instead of rendering a second time.
+    const pending = animaticStarts.get(jobKey);
+    if (pending !== undefined) {
+      return await pending;
     }
-    // The concat writes a partial sibling next to the destination, so the
-    // cache directory must exist before the job starts. Missing components
-    // are created one level at a time; a symlinked cache refuses before
-    // anything is created outside the project.
-    try {
-      await ensureAnimaticCacheDir(root, realpathOpts);
-    } catch (error) {
-      if (error instanceof ProjectError) {
-        return {
-          status: 409,
-          body: {
-            code: "animatic-cache-invalid",
-            error: "the animatic cache is not a directory inside the project",
-          },
-        };
-      }
-      return failure(error);
-    }
-    // Identical inputs share one job: a second request joins the running
-    // render instead of writing the same cache file at the same time.
-    const running = runningAnimaticJob(deps.registry, jobKey);
-    if (running !== undefined) {
-      return { status: 202, body: { jobId: running, animaticId } };
-    }
-    // Each job renders into its own private file; only a render that matches
-    // the plan is renamed over the cache file, so a failed job never removes
-    // or replaces another job's valid output.
-    const renderPath = privateAnimaticFile(root, animaticId);
-    let plannedDurationSeconds = 0;
-    const started = await startStoryboardExport(
-      deps,
-      {
-        root,
-        outputPath: renderPath,
-        // The animatic is a fixed web-h264 preview render, whatever the
-        // export preset is; the frames are what the preview and export share.
-        // keepOutputName is internal: the cached file keeps its hashed name.
-        preset: ANIMATIC_PRESET_ID,
-        includeBrand,
-        brand,
-        geometry,
-        context: body.context,
-        sequenceId: mediaContext.sequenceId,
-        revision: mediaContext.revision,
-      },
-      {
-        jobKind: "animatic",
-        keepOutputName: true,
-        onPlanned: (durationSeconds) => {
-          plannedDurationSeconds = durationSeconds;
-        },
-        verifyRender: async (outputPath) => {
-          // Inside the job, before it completes: the render must match the
-          // plan within one frame, or the job ends failed and the off-plan
-          // file is removed, never served or reused.
-          const removeOutput = async (): Promise<void> => {
-            await deps.fs.unlink(outputPath).catch(() => undefined);
-            await deps.fs.unlink(`${outputPath}.provenance.json`).catch(() => undefined);
-          };
-          let probed: MediaInfo;
-          try {
-            probed = await probe(outputPath);
-          } catch {
-            await removeOutput();
-            throw new Error("animatic-off-plan: the rendered animatic could not be probed.");
-          }
-          const reachable =
-            probed.durationSeconds !== null &&
-            Number.isFinite(probed.durationSeconds) &&
-            Math.abs(probed.durationSeconds - plannedDurationSeconds) <= 1 / geometry.fps;
-          if (!reachable) {
-            await removeOutput();
-            throw new Error(
-              `animatic-off-plan: the render is ${probed.durationSeconds} s, the plan is ${plannedDurationSeconds} s.`,
+    const start = (async (): Promise<ApiResponse> => {
+      try {
+            const realpathOpts = {
+              ...(deps.realpath === undefined ? {} : { realpath: deps.realpath }),
+            };
+            const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
+            if (
+              await isAnimaticFresh({
+                fs: deps.fs,
+                root,
+                animaticId,
+                fps: geometry.fps,
+                probe,
+                ...realpathOpts,
+              })
+            ) {
+              return { status: 200, body: { ready: true as const, animaticId } };
+            }
+            // The concat writes a partial sibling next to the destination, so the
+            // cache directory must exist before the job starts. Missing components
+            // are created one level at a time; a symlinked cache refuses before
+            // anything is created outside the project.
+            try {
+              await ensureAnimaticCacheDir(root, realpathOpts);
+            } catch (error) {
+              if (error instanceof ProjectError) {
+                return {
+                  status: 409,
+                  body: {
+                    code: "animatic-cache-invalid",
+                    error: "the animatic cache is not a directory inside the project",
+                  },
+                };
+              }
+              return failure(error);
+            }
+            // Identical inputs share one job: a second request joins the running
+            // render instead of writing the same cache file at the same time.
+            const running = runningAnimaticJob(deps.registry, jobKey);
+            if (running !== undefined) {
+              return { status: 202, body: { jobId: running, animaticId } };
+            }
+            // Each job renders into its own private file; only a render that matches
+            // the plan is renamed over the cache file, so a failed job never removes
+            // or replaces another job's valid output.
+            const renderPath = privateAnimaticFile(root, animaticId);
+            let plannedDurationSeconds = 0;
+            const started = await startStoryboardExport(
+              deps,
+              {
+                root,
+                outputPath: renderPath,
+                // The animatic is a fixed web-h264 preview render, whatever the
+                // export preset is; the frames are what the preview and export share.
+                // keepOutputName is internal: the cached file keeps its hashed name.
+                preset: ANIMATIC_PRESET_ID,
+                includeBrand,
+                brand,
+                geometry,
+                context: body.context,
+                sequenceId: mediaContext.sequenceId,
+                revision: mediaContext.revision,
+              },
+              {
+                jobKind: "animatic",
+                keepOutputName: true,
+                publishedPath: outPath,
+                onPlanned: (durationSeconds) => {
+                  plannedDurationSeconds = durationSeconds;
+                },
+                verifyRender: async (outputPath) => {
+                  // Inside the job, before it completes: the render must match the
+                  // plan within one frame, or the job ends failed and the off-plan
+                  // file is removed, never served or reused.
+                  const removeOutput = async (): Promise<void> => {
+                    await deps.fs.unlink(outputPath).catch(() => undefined);
+                    await deps.fs.unlink(`${outputPath}.provenance.json`).catch(() => undefined);
+                  };
+                  let probed: MediaInfo;
+                  try {
+                    probed = await probe(outputPath);
+                  } catch {
+                    await removeOutput();
+                    throw new Error("animatic-off-plan: the rendered animatic could not be probed.");
+                  }
+                  const reachable =
+                    probed.durationSeconds !== null &&
+                    Number.isFinite(probed.durationSeconds) &&
+                    Math.abs(probed.durationSeconds - plannedDurationSeconds) <= 1 / geometry.fps;
+                  if (!reachable) {
+                    await removeOutput();
+                    throw new Error(
+                      `animatic-off-plan: the render is ${probed.durationSeconds} s, the plan is ${plannedDurationSeconds} s.`,
+                    );
+                  }
+                  // Publish: the verified private render replaces the cache file,
+                  // then the sidecar pins it.
+                  await deps.fs.rename(outputPath, outPath);
+                  await deps.fs
+                    .rename(`${outputPath}.provenance.json`, `${outPath}.provenance.json`)
+                    .catch(() => undefined);
+                  await writeAnimaticSidecar(root, animaticId, plannedDurationSeconds, {
+                    ...realpathOpts,
+                    fs: deps.fs,
+                  });
+                },
+              },
             );
-          }
-          // Publish: the verified private render replaces the cache file,
-          // then the sidecar pins it.
-          await deps.fs.rename(outputPath, outPath);
-          await deps.fs
-            .rename(`${outputPath}.provenance.json`, `${outPath}.provenance.json`)
-            .catch(() => undefined);
-          await writeAnimaticSidecar(root, animaticId, plannedDurationSeconds, {
-            ...realpathOpts,
-            fs: deps.fs,
-          });
-        },
-      },
-    );
-    if (started.status !== 202) {
-      return started;
+            if (started.status !== 202) {
+              return started;
+            }
+            const startedJob = started.body as { id?: unknown };
+            if (typeof startedJob.id !== "string") {
+              throw new Error("the animatic job did not start");
+            }
+            animaticJobs.set(jobKey, startedJob.id);
+            // Done now means the file matched the plan and the sidecar is pinned:
+            // the verification ran inside the job, before it completed.
+            return { status: 202, body: { jobId: startedJob.id, animaticId } };
+      } catch (error) {
+        return failure(error);
+      }
+    })();
+    animaticStarts.set(jobKey, start);
+    try {
+      return await start;
+    } finally {
+      animaticStarts.delete(jobKey);
     }
-    const startedJob = started.body as { id?: unknown };
-    if (typeof startedJob.id !== "string") {
-      throw new Error("the animatic job did not start");
-    }
-    animaticJobs.set(jobKey, startedJob.id);
-    // Done now means the file matched the plan and the sidecar is pinned:
-    // the verification ran inside the job, before it completed.
-    return { status: 202, body: { jobId: startedJob.id, animaticId } };
   } catch (error) {
     return failure(error);
   }

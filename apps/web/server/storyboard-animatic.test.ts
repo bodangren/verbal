@@ -438,6 +438,42 @@ describe("storyboard animatic (V3-A02)", () => {
     await done(registry, firstBody.jobId);
   });
 
+  it("shares one job between simultaneous first requests with identical inputs", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+
+    const [first, second] = await Promise.all([
+      runAnimatic(seed, version, {}, undefined, registry),
+      runAnimatic(seed, version, {}, undefined, registry),
+    ]);
+
+    const firstBody = first.response.body as AnimaticResponse;
+    if (!("jobId" in firstBody)) throw new Error("expected a job");
+    expect(second.response.body).toEqual(firstBody);
+    expect(registry.list()).toHaveLength(1);
+    await done(registry, firstBody.jobId);
+  });
+
+  it("reports the published cache file, not the private render, in the job and provenance", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const { response, registry } = await runAnimatic(seed, version);
+    const body = response.body as AnimaticResponse;
+    if (!("jobId" in body)) throw new Error("expected a job");
+    await done(registry, body.jobId);
+
+    const published = path.join(seed.root, "cache", "animatic", `${body.animaticId}.mp4`);
+    expect(registry.get(body.jobId)?.result).toMatchObject({
+      outputPath: published,
+      manifestPath: `${published}.provenance.json`,
+    });
+    const manifest = JSON.parse(await readFile(`${published}.provenance.json`, "utf8")) as {
+      outputPath?: string;
+    };
+    expect(manifest.outputPath).toBe(published);
+  });
+
   it("keeps a valid cached render when a later render of the same key fails", async () => {
     const seed = seedPreview();
     const version = await save(seed.root, document(seed));

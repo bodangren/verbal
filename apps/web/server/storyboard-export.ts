@@ -26,6 +26,8 @@ export type StoryboardExportInput = {
    * the job with its message. Normal exports pass none.
    */
   verifyRender?: (outputPath: string) => Promise<void>;
+  /** Where a verified render was published, when verifyRender moved it. */
+  publishedPath?: string;
 };
 
 /**
@@ -60,9 +62,11 @@ export async function runStoryboardExport(input: StoryboardExportInput): Promise
       await input.verifyRender(input.outputPath);
     }
 
+    // A render that verification moved is reported at its published path.
+    const published = input.publishedPath;
     return {
-      outputPath: input.outputPath,
-      manifestPath,
+      outputPath: published ?? input.outputPath,
+      manifestPath: published === undefined ? manifestPath : `${published}.provenance.json`,
       files: files.length,
       sequenceId: input.sequenceId,
       revision: input.revision,

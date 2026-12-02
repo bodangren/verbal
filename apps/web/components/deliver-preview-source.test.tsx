@@ -353,10 +353,22 @@ describe("Deliver preview source", () => {
   });
 
   it("shows the preview choice without a transcript when a pointer exists", async () => {
+    // Record every DOM state: the choice must never appear next to the
+    // recording's "No Transcript Yet" message, not even for one commit.
+    let flashed = false;
+    const observer = new MutationObserver(() => {
+      const choice = document.querySelector('[aria-label="Preview source"]');
+      if (choice !== null && document.body.textContent?.includes("No Transcript Yet")) {
+        flashed = true;
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     renderDeliver({ transcript: null, sequenceId: null, revision: null });
 
     const group = await screen.findByRole("group", { name: "Preview source" });
+    observer.disconnect();
     expect(group).toBeTruthy();
+    expect(flashed).toBe(false);
     expect(screen.queryByText("No Transcript Yet")).toBeNull();
     expect(
       screen.getByRole("button", { name: "Preview (synthetic voice)" }).getAttribute("aria-pressed"),
