@@ -169,15 +169,16 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - Tests: 2.0 s PREVIEW card first in the player and export; title and outro unchanged; frame count equals the complete preview plan, including the card once; output time includes the card and brand frames; the resolver's preview time equals the export frame; 48 kHz stereo; -16 LUFS within 1 LU; label in provenance; preview context in provenance; talk placeholder; full-frame inset; disabled slide as talk; unresolved anchor refuses.
     - Edge cases: `includeBrand: false`; no title; zero renderable scenes; a card longer than the title; a scene at frame 0.
 
-- [~] Task V3-4: Preview panel and label in the UI
+- [x] Task V3-4: Preview panel and label in the UI `77d64d6`
     - Green dispatched 2026-12-02 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota pick; hy4 flash free and hungerg free answered "Model not available").
     - Round 1 (uncommitted): panel, hook, label, card and placeholder in `StoryboardPreview`, quote echo of `scriptRevision` and `beats`; 512 component/hook/lib tests pass. Gap found in review: nothing loads or exports the synthetic preview. Round 2 sent: `GET /api/preview/pointer`, preview choice in Deliver, preview export with the label.
+    - Round 2 merged in the same commit: pointer route (head revision read, 404 `no-preview`, 409 `preview-sequence-missing`), Recording / Preview choice in Deliver with the full preview context, preview export with the label, root-scoped ready signal `apps/web/lib/preview-ready.ts` (page-size ratchet kept `pages/index.tsx` at 847 lines). Evidence: `npm run check` exit 0, 3,152 tests pass (7 skipped), build passes.
     - Files: `apps/web/components/StoryboardPreview.tsx`, `apps/web/components/StoryboardPreview.test.tsx`, `apps/web/components/PreviewVoicePanel.tsx`, `apps/web/components/PreviewVoicePanel.test.tsx`, `apps/web/components/EditWorkspace.tsx`, `apps/web/hooks/use-preview.ts`, `apps/web/hooks/use-preview.test.tsx`, `apps/web/lib/api-client.ts`.
     - Callers: `apps/web/pages/index.tsx`, `apps/web/components/TopBar.tsx`.
     - Tests: language choice shown for `auto`; no detection; quote shown before confirmation; cache note; "Preview (synthetic voice)" label; unresolved scene message; keyboard and focus; no paid call without confirmation; Thai and English labels.
     - Edge cases: a project with no take; a stale preview; a project with no voice set.
 
-- [ ] Task V3-5: Phase V3 check and browser walkthrough
+- [~] Task V3-5: Phase V3 check and browser walkthrough
     - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V3'.
 
