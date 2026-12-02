@@ -267,6 +267,10 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - Readings kept: a cue after the cover start shows from frame 0; plain export passes no loudness (legacy levels); deviations from the Files list (`storyboard-api.ts`, `pages/api/export.ts`) follow the spec rows for storyboard and plain export.
     - Open: playback has no client cover view yet (the schedule builder threads covers); a text-card cover in the plain export needs the Remotion renderer (503 otherwise).
 
+- [~] Task V4-7: Playback of generated items (spec D10 Playback row, D12)
+    - Gap found 2026-12-03 in the V4-5 review: the Edit player plays the raw source file and has no compiled timeline. `buildPlaybackSchedule` has no caller, and nothing sets `missingGeneratedItemId`. The creator cannot hear a punch-in in context before export.
+    - Orchestrator default (Daniel or the PM can reverse): playback is a rendered file. "Play edit" in the Edit pane renders the edited revision through the plain-export path (`plain-generated-export.ts`, the same `chooseCover` and generated-step renderer, D12 "There is no second cover policy") into a private cache file, as a job, and plays it in the existing player. A missing asset refuses with the D10 sentence. A revision change marks the file stale. The unused client schedule is removed.
+    - Green dispatched 2026-12-03 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota pick), same worker session.
 - [ ] Task V4-6: Phase V4 check and punch-in e2e
     - Full `npm run check`; `npm run e2e` Thai and English punch-in path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V4'.
