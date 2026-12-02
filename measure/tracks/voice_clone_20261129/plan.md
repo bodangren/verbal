@@ -282,6 +282,7 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
 - [~] Task V4-6: Phase V4 check and punch-in e2e
     - Green dispatched 2026-12-03 to `openai/gpt-6-luna#high` (ra-quota first pick), new worker session.
     - Worker round 1 (no changes): a coverage table and one question. Orchestrator answer: the e2e uses the selection path from V4-8 for th and en with the fake ASR, with no database fixture. The card path stays covered by unit and component tests. While V4-8 runs, the worker adds the Thai animatic path and the Thai and English fake-ASR recording fixtures.
+    - Worker round 2 PARTIAL 2026-12-03: the Thai storyboard → animatic → export path and the th and en fake-ASR recordings pass in `npm run e2e`; the punch-in steps wait behind a switch for V4-8. The orchestrator sent back a run-wide allowance for animatic 404s: find the root cause, and allow a 404 only in a narrow, explained window.
     - Full `npm run check`; `npm run e2e` Thai and English punch-in path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V4'.
 
