@@ -275,7 +275,8 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - Evidence: `npm run check` exit 0 on `3b51be3` (2026-12-03), 3,519 tests pass (7 skipped); `npm run e2e` PASS; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en). Worker Red 27 + 10 in the fix round; orchestrator Red 1 (attempt play while the edit plays).
     - Readings kept: the rendered file replaces the spec's client schedule (orchestrator default, form open for Daniel); the skip-link path has 7 stops, because Play edit sits on it (PM-reversible); a retranscription gives a new key; audio-only sources refuse 400.
     - Open: no e2e fixture with a generated item yet (V4-6 adds it); concurrent identical starts join only inside one server process.
-- [ ] Task V4-6: Phase V4 check and punch-in e2e
+- [~] Task V4-6: Phase V4 check and punch-in e2e
+    - Green dispatched 2026-12-03 to `openai/gpt-6-luna#high` (ra-quota first pick), new worker session.
     - Full `npm run check`; `npm run e2e` Thai and English punch-in path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V4'.
 
