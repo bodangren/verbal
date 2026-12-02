@@ -171,6 +171,7 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
 - [~] Task V3-4: Preview panel and label in the UI
     - Green dispatched 2026-12-02 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota pick; hy4 flash free and hungerg free answered "Model not available").
+    - Round 1 (uncommitted): panel, hook, label, card and placeholder in `StoryboardPreview`, quote echo of `scriptRevision` and `beats`; 512 component/hook/lib tests pass. Gap found in review: nothing loads or exports the synthetic preview. Round 2 sent: `GET /api/preview/pointer`, preview choice in Deliver, preview export with the label.
     - Files: `apps/web/components/StoryboardPreview.tsx`, `apps/web/components/StoryboardPreview.test.tsx`, `apps/web/components/PreviewVoicePanel.tsx`, `apps/web/components/PreviewVoicePanel.test.tsx`, `apps/web/components/EditWorkspace.tsx`, `apps/web/hooks/use-preview.ts`, `apps/web/hooks/use-preview.test.tsx`, `apps/web/lib/api-client.ts`.
     - Callers: `apps/web/pages/index.tsx`, `apps/web/components/TopBar.tsx`.
     - Tests: language choice shown for `auto`; no detection; quote shown before confirmation; cache note; "Preview (synthetic voice)" label; unresolved scene message; keyboard and focus; no paid call without confirmation; Thai and English labels.
