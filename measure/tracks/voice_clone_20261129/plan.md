@@ -194,6 +194,7 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - [~] Fix round 2 findings (server A07, B01-B03; UI A03-A05, B04 in two workers).
       - UI worker failed with a model server error before any change (2026-12-02); restarted in a fresh session on `opencode-go/muse-spark-1.3-contributor#high`.
       - Server part `256c96b`: A07 (silence needs a silent true peak; `short` kind peak-normalized and capped), B01 (lstat/realpath containment), B02 (key binds music content, preset, renderer; sidecar pins the planned duration), B03 (`keepOutputName` internal). Red 13 + 3. Evidence: server suite 966 pass (5 skipped), tsc and eslint clean.
+      - UI part round 1 (uncommitted): A03 snapshot and stale mark, A04 Confirmed through all stages and Recorded unknown vs zero, A05 full reset and request generations, B04 player only on done, A07 capped loudness line; apps/web 1,541 tests pass; e2e PASS. Follow-up sent: stale plan disables preview Export and Play animatic; the same snapshot rule for the recording plan.
     - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V3'.
 
