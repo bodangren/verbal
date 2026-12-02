@@ -257,6 +257,7 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
 
 - [~] Task V4-5: Automatic cover and export rendering
     - Green dispatched 2026-12-03 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota pick), same worker session as V4-1 to V4-4.
+    - Worker PASS 2026-12-03 (Red 35, 3,270 tests). Orchestrator review sent back 7 items: removed-word anchor position with a generated item, plain-export output aliasing against the matched audio, a thin export route, the probed duration for the keep-picture clamp, one renderer-missing message, a warning for a missing scene picture, and a real-ffmpeg concat proof.
     - Files: `apps/web/server/cover.ts`, `apps/web/server/cover.test.ts`, `packages/compose/src/assemble.ts`, `packages/compose/src/render-step.ts`, `packages/compose/src/slice-media.ts`, `packages/compose/src/types.ts`, `apps/web/server/storyboard-export.ts`, `apps/web/server/storyboard-export.test.ts`.
     - Callers: `apps/web/pages/api/storyboard/export.ts`, `apps/web/server/talk-ranges.ts`.
     - Tests: the four precedence rules; keep-picture is one muted source-video policy with last-frame freeze and `coverSourceSeconds + visualOffsetSeconds`; no audio-bearing still; slide props with a clamped cue; generated image and video; video loop; disabled slide falls to text card; missing asset falls to text card with a warning; scene boundary does not change the cover and the split piece keeps the offset; cut pieces use coherent offsets; plain export and playback call the same cover; muted source audio.
