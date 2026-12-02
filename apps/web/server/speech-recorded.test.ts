@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import path from "node:path";
 import { createFakeSpeechProvider } from "@verbal/ai";
 import { VOICE_CONSENT_SENTENCE, ProjectDb, hashScriptSnapshot } from "@verbal/core/project-db";
 import { canonicalJson } from "@verbal/storyboard/hash";
@@ -69,7 +71,7 @@ function seedVoice(root: string): void {
 }
 
 describe("speech recorded cost route", () => {
-  it("reports zero for the free fake path and unknown jobs", async () => {
+  it("reports zero for the free fake path and null for unknown jobs", async () => {
     vi.stubEnv("SPEECH_PROVIDER", "fake");
     vi.stubEnv("SPEECH_LIVE", "1");
     const project = makeTestProject();
@@ -84,9 +86,43 @@ describe("speech recorded cost route", () => {
     });
     expect(api.read({ root: project.root, jobId: "job-unknown" })).toEqual({
       status: 200,
-      body: { recordedPriceCents: 0 },
+      body: { recordedPriceCents: null },
     });
     expect(api.read({ root: "relative/path", jobId: "job-9" }).status).toBe(400);
+  });
+
+  it("reports null when a sent row has no reported cost", async () => {
+    vi.stubEnv("SPEECH_LIVE", "1");
+    vi.stubEnv("MINIMAX_API_KEY", "route-fake-key");
+    const project = makeTestProject();
+    projects.push(project);
+    seedVoice(project.root);
+    setSpeechPricing(project.root, {
+      model: MODEL,
+      usdPerCharacter: 0.5,
+      firstUseFeeUsd: 0.01,
+      approvedBy: "owner",
+    });
+    approveSpeechLanguage(project.root, {
+      language: "en",
+      model: MODEL,
+      probeId: "probe-en",
+      approvedBy: "owner",
+    });
+    await publishPriced(project.root, "job-9");
+    const db = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      db.prepare("UPDATE speech_requests SET sent_at = ?, cost_usd = NULL WHERE job_id = 'job-9'").run(
+        new Date("2026-12-02T10:00:00.000Z").toISOString(),
+      );
+    } finally {
+      db.close();
+    }
+
+    expect(createSpeechRecordedApi().read({ root: project.root, jobId: "job-9" })).toEqual({
+      status: 200,
+      body: { recordedPriceCents: null },
+    });
   });
 
   it("reports the priced usage of one job in cents", async () => {

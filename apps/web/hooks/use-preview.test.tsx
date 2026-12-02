@@ -396,8 +396,9 @@ describe("usePreview", () => {
       { wrapper, initialProps: { root: "/p1" } },
     );
 
-    const started = act(async () => {
-      await result.current.start();
+    let started!: Promise<void>;
+    act(() => {
+      started = result.current.start();
     });
     rerender({ root: "/p2" });
     await act(async () => {
@@ -408,5 +409,224 @@ describe("usePreview", () => {
     expect(result.current.state.stage).toBe("idle");
     expect(api.quotePreview).toHaveBeenCalledTimes(1);
     expect(api.quotePreview).toHaveBeenCalledWith({ root: "/p1", language: "th" });
+  });
+
+  it("shows the confirmed amount while the speech job runs", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.buildPreview.mockResolvedValue({ jobId: "preview-1" });
+    let resolveSpeech!: (value: JobRecord) => void;
+    const speechDone = new Promise<JobRecord>((resolve) => {
+      resolveSpeech = resolve;
+    });
+    api.getJob.mockImplementation(async (id: string) => {
+      if (id === "speech-1") {
+        return speechDone;
+      }
+      return jobRecord({
+        id,
+        kind: "preview",
+        result: { sourceId: "src-1", sequenceId: "seq-1", transcriptVersion: 2 },
+      });
+    });
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    let confirmed: Promise<void>;
+    await act(async () => {
+      confirmed = result.current.confirm();
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(result.current.state).toMatchObject({
+        stage: "generating",
+        confirmedPriceCents: 60,
+      }),
+    );
+
+    await act(async () => {
+      resolveSpeech(jobRecord({ id: "speech-1", kind: "speech" }));
+      await confirmed!;
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("ready"));
+  });
+
+  it("reads the recorded amount after a speech failure and keeps both on the error", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getJob.mockResolvedValue(
+      jobRecord({ id: "speech-1", kind: "speech", status: "failed", error: "no voice" }),
+    );
+    api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: 5 });
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    await act(async () => {
+      await result.current.confirm();
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("error"));
+    expect(api.getRecordedSpeechCost).toHaveBeenCalledWith("/p", "speech-1");
+    expect(result.current.state).toMatchObject({
+      stage: "error",
+      confirmedPriceCents: 60,
+      recordedPriceCents: 5,
+    });
+  });
+
+  it("reports an unknown recorded cost when the recorded read fails", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getRecordedSpeechCost.mockRejectedValue(new Error("cost store is down"));
+    api.buildPreview.mockResolvedValue({ jobId: "preview-1" });
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    await act(async () => {
+      await result.current.confirm();
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("ready"));
+    expect(result.current.state).toMatchObject({
+      stage: "ready",
+      confirmedPriceCents: 60,
+      recordedPriceCents: null,
+    });
+  });
+
+  it("keeps the confirmed and recorded amounts when the preview build fails", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: 5 });
+    api.buildPreview.mockResolvedValue({ jobId: "preview-1" });
+    api.getJob.mockImplementation(async (id: string) => {
+      if (id === "preview-1") {
+        return jobRecord({ id, kind: "preview", status: "failed", error: "render broke" });
+      }
+      return jobRecord({ id, kind: "speech" });
+    });
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    await act(async () => {
+      await result.current.confirm();
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("error"));
+    expect(result.current.state).toMatchObject({
+      stage: "error",
+      confirmedPriceCents: 60,
+      recordedPriceCents: 5,
+    });
+  });
+
+  it("carries the capped loudness of the preview build to the ready state", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({ ready: true, parts: [] });
+    api.buildPreview.mockResolvedValue({ jobId: "preview-1" });
+    api.getJob.mockImplementation(async (id: string) =>
+      jobRecord({
+        id,
+        kind: "preview",
+        result: {
+          sourceId: "src-1",
+          sequenceId: "seq-1",
+          transcriptVersion: 2,
+          loudnessCapped: true,
+          loudnessLufs: -19.2,
+        },
+      }),
+    );
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    await act(async () => {
+      await result.current.confirm();
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("ready"));
+    expect(result.current.state).toMatchObject({
+      stage: "ready",
+      loudnessCapped: true,
+      loudnessLufs: -19.2,
+    });
+  });
+
+  it("reads a build result without loudness fields as uncapped", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({ ready: true, parts: [] });
+    api.buildPreview.mockResolvedValue({ jobId: "preview-1" });
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    await act(async () => {
+      await result.current.confirm();
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("ready"));
+    expect(result.current.state).toMatchObject({
+      stage: "ready",
+      loudnessCapped: false,
+      loudnessLufs: null,
+    });
   });
 });

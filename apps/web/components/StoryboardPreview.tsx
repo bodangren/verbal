@@ -41,6 +41,10 @@ export type StoryboardPreviewProps = {
   onPlayAnimatic?: (() => void) | null;
   /** True while the animatic render runs. */
   animaticBusy?: boolean;
+  /** True while the shown plan is stale; the render stays unavailable. */
+  animaticDisabled?: boolean;
+  /** The stale note shown next to the animatic action, or null when fresh. */
+  animaticNote?: string | null;
   /** Job progress of the running animatic render, or null when unknown. */
   animaticProgress?: number | null;
   /** The playable animatic URL once a render is ready. */
@@ -65,6 +69,8 @@ export function StoryboardPreview({
   unresolved,
   onPlayAnimatic = null,
   animaticBusy = false,
+  animaticDisabled = false,
+  animaticNote = null,
   animaticProgress = null,
   animaticUrl = null,
 }: StoryboardPreviewProps) {
@@ -114,12 +120,12 @@ export function StoryboardPreview({
               <button
                 type="button"
                 className="button button--primary"
-                disabled={animaticBusy}
+                disabled={animaticBusy || animaticDisabled}
                 onClick={onPlayAnimatic}
               >
                 {animaticBusy ? "Rendering animatic…" : "Play animatic"}
               </button>
-              {animaticBusy && animaticProgress !== null && (
+              {animaticNote !== null && <p className="muted">{animaticNote}</p>}              {animaticBusy && animaticProgress !== null && (
                 <div className="export-busy">
                   <span className="export-busy__label">
                     Rendering animatic · {animaticProgress}%

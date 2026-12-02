@@ -7,7 +7,7 @@ import { asRecord, requireAbsolutePath, requireString } from "./validation";
  * Reads the recorded cost of one speech job in cents.
  *
  * The sum covers the usage the provider reported for that job's sends.
- * An unknown job reports zero.
+ * An unknown job, or a sent row without a reported cost, answers null.
  */
 export function createSpeechRecordedApi() {
   return {

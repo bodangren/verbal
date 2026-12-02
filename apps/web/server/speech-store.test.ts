@@ -445,7 +445,69 @@ describe("speech recorded cost", () => {
     await publishFake(store, project, "Hello.");
 
     expect(store.recordedJobCents("job-1")).toBe(300);
-    expect(store.recordedJobCents("job-unknown")).toBe(0);
+  });
+
+  it("reports null for a job the store never saw", async () => {
+    const { store } = setup(fake);
+
+    expect(store.recordedJobCents("job-unknown")).toBeNull();
+  });
+
+  it("reports zero for the free fake path", async () => {
+    const { project, store } = setup(fake);
+    await publishFake(store, project, "Hello.");
+
+    expect(store.recordedJobCents("job-1")).toBe(0);
+  });
+
+  it("reports null when a sent row has no reported cost", async () => {
+    const { project, store } = setup(minimax);
+    setSpeechPricing(project.root, {
+      model: MODEL,
+      usdPerCharacter: 0.5,
+      firstUseFeeUsd: 0.01,
+      approvedBy: "owner",
+    });
+    approveSpeechLanguage(project.root, {
+      language: "en",
+      model: MODEL,
+      probeId: "probe-en",
+      approvedBy: "owner",
+    });
+    const quote = store.quote(preview(project, ["Hello."]));
+    const confirmation = store.confirm({
+      quoteId: quote.quoteId!,
+      confirmationId: "c1",
+      jobId: "job-1",
+    });
+    if (confirmation.status !== "job") throw new Error("expected job");
+    const db = raw(project);
+    try {
+      db.prepare("UPDATE speech_requests SET sent_at = ? WHERE request_key = ?").run(
+        NOW.toISOString(),
+        confirmation.requestKeys[0]!,
+      );
+    } finally {
+      db.close();
+    }
+
+    expect(store.recordedJobCents("job-1")).toBeNull();
+  });
+
+  it("sums exact costs before rounding once", () => {
+    const { project, store } = setup(fake);
+    const db = raw(project);
+    try {
+      for (const [key, cost] of [["k1", 0.005], ["k2", 0.005]] as const) {
+        db.prepare(
+          "INSERT INTO speech_requests (request_key, provider, project_id, voice_id, model, language, text, settings_json, characters, status, charge_state, job_id, sent_at, cost_usd, created_at, updated_at) VALUES (?, 'fake', (SELECT id FROM project), 'voice-1', ?, 'en', 'Hello.', '{}', 6, 'ready', 'charged', 'job-1', ?, ?, ?, ?)",
+        ).run(key, MODEL, NOW.toISOString(), cost, NOW.toISOString(), NOW.toISOString());
+      }
+    } finally {
+      db.close();
+    }
+
+    expect(store.recordedJobCents("job-1")).toBe(1);
   });
 });
 

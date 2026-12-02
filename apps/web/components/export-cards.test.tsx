@@ -196,6 +196,19 @@ describe("Export cards", () => {
     expect(screen.queryByLabelText("Outro")).toBeNull();
     expect(screen.queryByLabelText("Contact")).toBeNull();
 
+    // A brand change marks the shown plan stale and disables the export, so
+    // reload the preview before exporting without the bookends.
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Export" })).getByRole("button", {
+        name: "Preview",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: "Export Video" }) as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+
     fireEvent.click(screen.getByRole("button", { name: "Export Video" }));
     await waitFor(() => expect(exportBody).not.toBeNull());
     expect(exportBody?.includeBrand).toBe(false);

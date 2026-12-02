@@ -679,12 +679,12 @@ export function buildPreview(input: PreviewBuildRequest): Promise<{ jobId: strin
   return postJson<{ jobId: string }>("/api/preview/build", input);
 }
 
-/** The recorded cost of one speech job in cents, from the provider usage. */
+/** The recorded cost of one speech job in cents, or null when unknown. */
 export function getRecordedSpeechCost(
   root: string,
   jobId: string,
-): Promise<{ recordedPriceCents: number }> {
-  return request<{ recordedPriceCents: number }>(
+): Promise<{ recordedPriceCents: number | null }> {
+  return request<{ recordedPriceCents: number | null }>(
     `/api/speech/recorded?root=${encodeURIComponent(root)}&jobId=${encodeURIComponent(jobId)}`,
   );
 }

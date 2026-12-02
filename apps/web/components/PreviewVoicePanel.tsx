@@ -17,6 +17,21 @@ function formatPrice(priceCents: number): string {
   return `$${(priceCents / 100).toFixed(2)}`;
 }
 
+function formatRecorded(priceCents: number | null): string {
+  return priceCents === null ? "unknown" : formatPrice(priceCents);
+}
+
+/** The reached loudness when the build could not hit its target, else null. */
+function loudnessCopy(capped: boolean, lufs: number | null): string | null {
+  if (!capped) {
+    return null;
+  }
+  if (lufs === null) {
+    return "Loudness: below the measurable range (target -16; limited to avoid clipping)";
+  }
+  return `Loudness: ${lufs.toFixed(1)} LUFS (target -16; limited to avoid clipping)`;
+}
+
 /**
  * The preview-with-voice action: language, quote, one paid confirm, build.
  *
@@ -115,18 +130,29 @@ export function PreviewVoicePanel({ root, projectLanguage }: PreviewVoicePanelPr
 
       {state.stage === "confirming" && <p className="muted">Confirming the quote…</p>}
 
+      {state.stage === "generating" && (
+        <div className="export-busy">
+          <span className="export-busy__label">Generating the voice…</span>
+          <progress aria-label="Voice generation progress" max={100} />
+          <p className="muted">{`Confirmed ${formatPrice(state.confirmedPriceCents)}`}</p>
+        </div>
+      )}
+
       {state.stage === "building" && (
         <div className="export-busy">
           <span className="export-busy__label">Building the preview…</span>
           <progress aria-label="Preview build progress" max={100} />
-          <p className="muted">{`Confirmed ${formatPrice(state.confirmedPriceCents)}`}</p>
+          <p className="muted">{`Confirmed ${formatPrice(state.confirmedPriceCents)} · Recorded: ${formatRecorded(state.recordedPriceCents)}`}</p>
         </div>
       )}
 
       {state.stage === "ready" && (
         <>
           <p className="muted">Preview (synthetic voice) is ready.</p>
-          <p className="muted">{`Confirmed ${formatPrice(state.confirmedPriceCents)} · Recorded ${formatPrice(state.recordedPriceCents)}`}</p>
+          <p className="muted">{`Confirmed ${formatPrice(state.confirmedPriceCents)} · Recorded: ${formatRecorded(state.recordedPriceCents)}`}</p>
+          {loudnessCopy(state.loudnessCapped, state.loudnessLufs) !== null && (
+            <p className="muted">{loudnessCopy(state.loudnessCapped, state.loudnessLufs)}</p>
+          )}
           <div className="toolbar">
             <button type="button" className="button button--ghost" onClick={reset}>
               Preview again
@@ -143,6 +169,18 @@ export function PreviewVoicePanel({ root, projectLanguage }: PreviewVoicePanelPr
           tabIndex={-1}
         >
           <p className="pane-alert__message">{state.message}</p>
+          {(state.confirmedPriceCents !== undefined ||
+            state.recordedPriceCents !== undefined) && (
+            <p className="muted">
+              {state.confirmedPriceCents !== undefined &&
+                `Confirmed ${formatPrice(state.confirmedPriceCents)}`}
+              {state.confirmedPriceCents !== undefined &&
+                state.recordedPriceCents !== undefined &&
+                " · "}
+              {state.recordedPriceCents !== undefined &&
+                `Recorded: ${formatRecorded(state.recordedPriceCents)}`}
+            </p>
+          )}
           <details className="export-error__detail">
             <summary>Error detail</summary>
             <pre className="pane-alert__detail">{state.detail}</pre>

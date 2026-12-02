@@ -229,6 +229,24 @@ describe("StoryboardPreview synthetic voice", () => {
     expect(button.disabled).toBe(true);
   });
 
+  it("disables Play animatic and shows the stale note without mounting a player", () => {
+    const onPlayAnimatic = vi.fn();
+    renderSynthetic({
+      onPlayAnimatic,
+      animaticDisabled: true,
+      animaticNote: "The brand settings changed. Reload the preview to use them.",
+    });
+
+    const button = screen.getByRole("button", { name: "Play animatic" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(
+      screen.getByText("The brand settings changed. Reload the preview to use them."),
+    ).toBeTruthy();
+    fireEvent.click(button);
+    expect(onPlayAnimatic).not.toHaveBeenCalled();
+    expect(document.querySelector("video")).toBeNull();
+  });
+
   it("shows no player or button without an animatic action", () => {
     renderSynthetic();
 

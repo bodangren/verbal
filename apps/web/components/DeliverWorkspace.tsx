@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
-import type { PreviewPlan, PreviewTier } from "@verbal/compose";
+import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose";
 import {
   applyAcceptedPatches,
   parsePatchResponse,
@@ -82,6 +82,44 @@ export type DeliverWorkspaceProps = {
 export type PreviewSourceChoice = "recording" | "preview";
 
 /**
+ * True when two brand kits name the same cards, contact, and loudness.
+ *
+ * The snapshot comparison reads the same fields the plan, the animatic, and
+ * the export send, so no other brand field can stale the shown plan.
+ */
+function sameBrand(left: StoryboardBrand, right: StoryboardBrand): boolean {
+  return (
+    left.title.text === right.title.text &&
+    (left.title.subtitle ?? null) === (right.title.subtitle ?? null) &&
+    left.outro.text === right.outro.text &&
+    (left.outro.subtitle ?? null) === (right.outro.subtitle ?? null) &&
+    left.contact.name === right.contact.name &&
+    left.lowerThird.name === right.lowerThird.name &&
+    left.loudnessLufs === right.loudnessLufs &&
+    (left.music?.assetPath ?? null) === (right.music?.assetPath ?? null)
+  );
+}
+
+/** True when two preview contexts name the same published preview. */
+function sameContext(left: MediaContext | null, right: MediaContext | null): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  return (
+    left.kind === right.kind &&
+    left.sourceId === right.sourceId &&
+    left.sequenceId === right.sequenceId &&
+    left.revision === right.revision &&
+    left.transcriptVersion === right.transcriptVersion &&
+    left.scriptRevision === right.scriptRevision &&
+    (left.storyboardVersion ?? null) === (right.storyboardVersion ?? null)
+  );
+}
+
+/** Shown next to Export and Play animatic while the shown plan is stale. */
+const STALE_MESSAGE = "The brand settings changed. Reload the preview to use them.";
+
+/**
  * Maps a preview read failure to one sentence with a next step.
  *
  * The raw text stays in `detail` for the error panel.
@@ -145,6 +183,16 @@ export function DeliverWorkspace({
   const [plan, setPlan] = useState<PreviewPlan | null>(null);
   /** Which source the shown plan was read with. */
   const [planChoice, setPlanChoice] = useState<PreviewSourceChoice | null>(null);
+  /**
+   * The exact inputs the shown plan was read with. The animatic and the
+   * export of that plan use this snapshot, never the live settings.
+   */
+  const [planSnapshot, setPlanSnapshot] = useState<{
+    brand: StoryboardBrand;
+    includeBrand: boolean;
+    geometry: PreviewGeometry;
+    context: MediaContext | null;
+  } | null>(null);
   /** The source the preview and the export read. */
   const [previewChoice, setPreviewChoice] = useState<PreviewSourceChoice>("recording");
   const [pointer, setPointer] = useState<PreviewPointer | null>(null);
@@ -194,6 +242,19 @@ export function DeliverWorkspace({
   const brandTitleProjectRef = useRef<string | null>(null);
   const outputPathRootRef = useRef<string | null>(null);
   const rootRef = useRef(root);
+  /** One id per async request; a completion from an older request is dropped. */
+  const requestGen = useRef(0);
+
+  /** A reply for this request must be dropped once a newer request or project replaces it. */
+  function isStaleRequest(gen: number, targetRoot: string): boolean {
+    return requestGen.current !== gen || rootRef.current !== targetRoot;
+  }
+
+  /** Starts one async request; its completion is dropped once replaced. */
+  function beginRequest(): number {
+    requestGen.current += 1;
+    return requestGen.current;
+  }
 
   /** A reply for this root must be dropped once another project is open. */
   function isStaleRoot(targetRoot: string): boolean {
@@ -202,18 +263,22 @@ export function DeliverWorkspace({
 
   useEffect(() => {
     rootRef.current = root;
+    // A new project retires every in-flight reply: later completions carry
+    // the older generation and are dropped where they land.
+    requestGen.current += 1;
   }, [root]);
 
   /** Loads the published preview pointer, or clears it when there is none. */
   const loadPointer = useCallback(async (targetRoot: string): Promise<void> => {
+    const gen = requestGen.current;
     try {
       const next = await getPreviewPointer(targetRoot);
-      if (isStaleRoot(targetRoot)) {
+      if (isStaleRequest(gen, targetRoot)) {
         return;
       }
       setPointer(next);
     } catch {
-      if (isStaleRoot(targetRoot)) {
+      if (isStaleRequest(gen, targetRoot)) {
         return;
       }
       setPointer(null);
@@ -227,15 +292,18 @@ export function DeliverWorkspace({
       return;
     }
     let cancelled = false;
+    // A passive refetch shares the current generation: it never retires a
+    // user request that is still in flight.
+    const gen = requestGen.current;
     const refresh = () => {
       void (async () => {
         try {
           const next = await getPreviewPointer(root);
-          if (!cancelled) {
+          if (!cancelled && !isStaleRequest(gen, root)) {
             setPointer(next);
           }
         } catch {
-          if (!cancelled) {
+          if (!cancelled && !isStaleRequest(gen, root)) {
             setPointer(null);
           }
         }
@@ -260,10 +328,11 @@ export function DeliverWorkspace({
     }
     return subscribePreviewBuild(root, (jobId) => {
       const targetRoot = root;
+      const gen = requestGen.current;
       void (async () => {
         try {
           const finished = await pollJobRef.current(jobId);
-          if (finished.status !== "done" || isStaleRoot(targetRoot)) {
+          if (finished.status !== "done" || isStaleRequest(gen, targetRoot)) {
             return;
           }
           await loadPointer(targetRoot);
@@ -294,12 +363,23 @@ export function DeliverWorkspace({
     if (loadedRootRef.current === root && plan !== null) {
       return;
     }
+    // A new project starts empty: every project-bound value resets, and the
+    // root bump above already retired any completion for the old root. A
+    // same-root reload retires the other in-flight work instead.
+    const isNewRoot = loadedRootRef.current !== root;
     loadedRootRef.current = root;
+    const gen = isNewRoot ? requestGen.current : beginRequest();
     setPlan(null);
     setPlanChoice(null);
+    setPlanSnapshot(null);
     setUnresolved(null);
+    setPointer(null);
     setPreviewChoice("recording");
     setAnimaticId(null);
+    setAnimaticBusy(false);
+    setAnimaticJobId(null);
+    setPreviewChoiceError(null);
+    setRequestError(null);
 
     let cancelled = false;
     void (async () => {
@@ -307,7 +387,7 @@ export function DeliverWorkspace({
       setConflict(null);
       try {
         const snapshot = await getStoryboard(root);
-        if (cancelled || isStaleRoot(root)) {
+        if (cancelled || isStaleRequest(gen, root)) {
           return;
         }
         setStoryboardText(JSON.stringify(snapshot.document, null, 2));
@@ -323,11 +403,17 @@ export function DeliverWorkspace({
             version: 1,
             geometry: GEOMETRY,
           });
-          if (cancelled || isStaleRoot(root)) {
+          if (cancelled || isStaleRequest(gen, root)) {
             return;
           }
           setPlan(next);
           setPlanChoice("recording");
+          setPlanSnapshot({
+            brand: exportBrand(),
+            includeBrand,
+            geometry: GEOMETRY,
+            context: null,
+          });
         } catch {
           // The Render Preview button stays as the way to try again.
         }
@@ -339,19 +425,37 @@ export function DeliverWorkspace({
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [root, transcript, plan]);
 
   // A new project resets the title card to the project name, keeping the other
-  // card fields. Reopening the same project keeps any edited title.
+  // card fields. Reopening the same project keeps any edited title. The
+  // initialization is part of opening the project, not a creator edit, so a
+  // recording snapshot taken before it keeps matching the initialized title.
   useEffect(() => {
     if (project === null) {
       return;
     }
     if (brandTitleProjectRef.current !== root) {
       brandTitleProjectRef.current = root;
-      setBrand((current) => ({ ...current, title: project.name }));
+      const nextTitle = project.name;
+      setBrand((current) => ({ ...current, title: nextTitle }));
     }
-  }, [root, project]);
+    queueMicrotask(() => {
+      setPlanSnapshot((snapshot) => {
+        if (snapshot === null || snapshot.context !== null) {
+          return snapshot;
+        }
+        if (snapshot.brand.title.text !== "") {
+          return snapshot;
+        }
+        return {
+          ...snapshot,
+          brand: { ...snapshot.brand, title: { text: project.name } },
+        };
+      });
+    });
+  }, [root, project, planSnapshot]);
 
   // A new project resets the export destination to its default path. A preset
   // change swaps the extension instead, so the typed path is kept.
@@ -453,6 +557,7 @@ export function DeliverWorkspace({
   function preview(nextTier: PreviewTier, choice: PreviewSourceChoice = previewChoice) {
     return guard(async () => {
       const targetRoot = root;
+      const gen = beginRequest();
       setTier(nextTier);
       setPreviewChoiceError(null);
       if (choice === "preview") {
@@ -472,6 +577,7 @@ export function DeliverWorkspace({
           scriptRevision: pointer.scriptRevision,
           storyboardVersion,
         };
+        const brand = exportBrand();
         try {
           const next = await previewStoryboard(
             {
@@ -479,19 +585,20 @@ export function DeliverWorkspace({
               tier: nextTier,
               version: (plan?.version ?? 0) + 1,
               geometry: GEOMETRY,
-              brand: exportBrand(),
+              brand,
               includeBrand,
             },
             context,
           );
-          if (isStaleRoot(targetRoot)) {
+          if (isStaleRequest(gen, targetRoot)) {
             return;
           }
           setPlan(next);
           setPlanChoice("preview");
+          setPlanSnapshot({ brand, includeBrand, geometry: GEOMETRY, context });
           setUnresolved(null);
         } catch (cause) {
-          if (isStaleRoot(targetRoot)) {
+          if (isStaleRequest(gen, targetRoot)) {
             return;
           }
           if (cause instanceof PreviewUnresolvedError) {
@@ -520,11 +627,12 @@ export function DeliverWorkspace({
         version: (plan?.version ?? 0) + 1,
         geometry: GEOMETRY,
       });
-      if (isStaleRoot(targetRoot)) {
+      if (isStaleRequest(gen, targetRoot)) {
         return;
       }
       setPlan(next);
       setPlanChoice("recording");
+      setPlanSnapshot({ brand: exportBrand(), includeBrand, geometry: GEOMETRY, context: null });
       setUnresolved(null);
     });
   }
@@ -540,8 +648,12 @@ export function DeliverWorkspace({
   function playAnimatic() {
     return guard(async () => {
       const targetRoot = root;
+      const gen = beginRequest();
       setPreviewChoiceError(null);
-      const context = previewExportContext();
+      // The animatic renders the shown plan, so it reads the snapshot the
+      // plan was read with, never the live settings.
+      const snapshot = planSnapshot !== null && planSnapshot.context !== null ? planSnapshot : null;
+      const context = snapshot?.context ?? previewExportContext();
       if (context === undefined) {
         setPreviewChoiceError({
           message: "The preview is still loading. Try again in a moment.",
@@ -549,6 +661,8 @@ export function DeliverWorkspace({
         });
         return;
       }
+      const brand = snapshot?.brand ?? exportBrand();
+      const include = snapshot?.includeBrand ?? includeBrand;
       setAnimaticId(null);
       setAnimaticJobId(null);
       setAnimaticBusy(true);
@@ -556,11 +670,11 @@ export function DeliverWorkspace({
         const res = await requestAnimatic({
           root: targetRoot,
           context,
-          brand: exportBrand(),
-          includeBrand,
+          brand,
+          includeBrand: include,
           geometry: GEOMETRY,
         });
-        if (isStaleRoot(targetRoot)) {
+        if (isStaleRequest(gen, targetRoot)) {
           return;
         }
         // The player mounts only once the file is on disk: a <video> element
@@ -568,10 +682,10 @@ export function DeliverWorkspace({
         if ("jobId" in res) {
           setAnimaticJobId(res.jobId);
           const finished = await pollJob(res.jobId);
-          if (isStaleRoot(targetRoot)) {
+          if (isStaleRequest(gen, targetRoot)) {
             return;
           }
-          if (finished.status === "failed") {
+          if (finished.status !== "done") {
             setPreviewChoiceError({
               message: "The animatic could not be rendered. Try again.",
               detail: finished.error ?? "",
@@ -581,7 +695,7 @@ export function DeliverWorkspace({
         }
         setAnimaticId(res.animaticId);
       } catch (cause) {
-        if (isStaleRoot(targetRoot)) {
+        if (isStaleRequest(gen, targetRoot)) {
           return;
         }
         setAnimaticId(null);
@@ -590,7 +704,7 @@ export function DeliverWorkspace({
           detail: cause instanceof Error ? cause.message : String(cause),
         });
       } finally {
-        if (!isStaleRoot(targetRoot)) {
+        if (!isStaleRequest(gen, targetRoot)) {
           setAnimaticBusy(false);
           setAnimaticJobId(null);
         }
@@ -686,12 +800,41 @@ export function DeliverWorkspace({
   const previewExport = previewChoice === "preview" && pointer !== null;
   const previewExportBlocked = previewChoice === "preview" && previewExportContext() === undefined;
 
+  /**
+   * True while the brand or the context changed after the shown plan was
+   * read. The player hides and the animatic and export actions stay
+   * disabled until the preview is reloaded; changing the settings back
+   * clears the mark at once. The project title initializes after the first
+   * plan loads; that initialization is not a creator edit.
+   */
+  const planStale = (() => {
+    if (planSnapshot === null) {
+      return false;
+    }
+    const liveBrand = exportBrand();
+    const snapshotBrand =
+      planSnapshot.brand.title.text === "" &&
+      project !== null &&
+      liveBrand.title.text === project.name
+        ? { ...planSnapshot.brand, title: { text: liveBrand.title.text } }
+        : planSnapshot.brand;
+    return (
+      planSnapshot.includeBrand !== includeBrand ||
+      !sameBrand(snapshotBrand, liveBrand) ||
+      !sameContext(planSnapshot.context, previewExportContext() ?? null)
+    );
+  })();
+
   function exportStoryboard() {
     return guard(async () => {
       const targetRoot = root;
+      const gen = beginRequest();
       setRequestError(null);
       setMessage(null);
-      const context = previewExportContext();
+      // The export renders the shown plan, so it reads the snapshot the plan
+      // was read with, never the live settings.
+      const snapshot = planSnapshot;
+      const context = snapshot?.context ?? previewExportContext();
       if (previewChoice === "preview" && context === undefined) {
         setRequestError({
           message: "The preview is still loading. Try again in a moment.",
@@ -717,8 +860,8 @@ export function DeliverWorkspace({
           revision: exportRevision,
           outputPath,
           preset: presetId,
-          includeBrand,
-          brand: exportBrand(),
+          includeBrand: snapshot?.includeBrand ?? includeBrand,
+          brand: snapshot?.brand ?? exportBrand(),
           geometry: GEOMETRY,
         },
         context,
@@ -727,12 +870,12 @@ export function DeliverWorkspace({
         setMessage("Export failed");
         return null;
       });
-      if (record === null || isStaleRoot(targetRoot)) {
+      if (record === null || isStaleRequest(gen, targetRoot)) {
         return;
       }
       setJob(record);
       const finished = await pollJob(record.id);
-      if (isStaleRoot(targetRoot)) {
+      if (isStaleRequest(gen, targetRoot)) {
         return;
       }
       const result = finished.result as { outputPath?: string } | null;
@@ -953,12 +1096,14 @@ export function DeliverWorkspace({
                 unresolved={unresolved ?? undefined}
                 onPlayAnimatic={planChoice === "preview" ? playAnimatic : null}
                 animaticBusy={animaticBusy}
+                animaticDisabled={planStale}
+                animaticNote={planStale ? STALE_MESSAGE : null}
                 animaticProgress={
                   animaticJobId !== null && job !== null && job.id === animaticJobId
                     ? Math.round(job.progress * 100)
                     : null
                 }
-                animaticUrl={animaticId === null ? null : animaticUrl(root, animaticId)}
+                animaticUrl={animaticId === null || planStale ? null : animaticUrl(root, animaticId)}
               />
             </div>
           )}
@@ -1224,6 +1369,7 @@ export function DeliverWorkspace({
           )}
           <ExportControls
             disabled={
+              planStale ||
               project === null ||
               storyboardEmpty ||
               previewExportBlocked ||
@@ -1239,7 +1385,9 @@ export function DeliverWorkspace({
                     ? "Open a transcript before exporting."
                     : includeBrand && brand.title.trim() === ""
                       ? "Enter a title for the title card."
-                      : null
+                      : planStale
+                        ? STALE_MESSAGE
+                        : null
             }
             job={exportJob}
             requestError={requestError}

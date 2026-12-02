@@ -2555,19 +2555,30 @@ export function createSpeechStore(config: SpeechStoreConfig) {
 
     /**
      * The recorded cost of one job in cents, summed over the usage the
-     * provider reported for its sends. Unknown usage counts as zero; a job
-     * that sent nothing reports zero.
+     * provider reported for its sends. Null means unknown: no row names the
+     * job, or a sent row has no reported cost. Known costs sum the exact
+     * amounts first, then round once.
      */
-    recordedJobCents(jobId: string): number {
+    recordedJobCents(jobId: string): number | null {
       const db = openSpeechDatabase(root);
       try {
         const rows = db
-          .prepare("SELECT cost_usd FROM speech_requests WHERE job_id = ?")
-          .all(jobId) as { cost_usd: unknown }[];
-        return rows.reduce(
-          (sum, row) => sum + (typeof row.cost_usd === "number" ? Math.round(row.cost_usd * 100) : 0),
-          0,
-        );
+          .prepare("SELECT sent_at, cost_usd FROM speech_requests WHERE job_id = ?")
+          .all(jobId) as { sent_at: unknown; cost_usd: unknown }[];
+        if (rows.length === 0) {
+          return null;
+        }
+        let total = 0;
+        for (const row of rows) {
+          if (typeof row.cost_usd !== "number") {
+            if (typeof row.sent_at === "string") {
+              return null;
+            }
+            continue;
+          }
+          total += row.cost_usd;
+        }
+        return Math.round(total * 100);
       } finally {
         db.close();
       }

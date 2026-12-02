@@ -13,11 +13,15 @@ import { useJobActions } from "./use-job";
 /** The spoken language of one preview quote. Auto never reaches the server. */
 export type PreviewSpeechLanguage = "th" | "en";
 
-/** The preview the build job published. */
+/** The preview the build job published, with its reached loudness. */
 export type PreviewReady = {
   sourceId: string;
   sequenceId: string;
   transcriptVersion: number;
+  /** True when the build could not reach its loudness target. */
+  loudnessCapped: boolean;
+  /** The reached loudness in LUFS, or null when it was not measured. */
+  loudnessLufs: number | null;
 };
 
 export type PreviewFlowState =
@@ -26,15 +30,24 @@ export type PreviewFlowState =
   | { stage: "quoting" }
   | { stage: "quote"; quote: SpeechQuoteView; language: PreviewSpeechLanguage }
   | { stage: "confirming" }
-  | { stage: "building"; confirmedPriceCents: number; recordedPriceCents: number }
+  | { stage: "generating"; confirmedPriceCents: number }
+  | { stage: "building"; confirmedPriceCents: number; recordedPriceCents: number | null }
   | {
       stage: "ready";
       preview: PreviewReady;
       language: PreviewSpeechLanguage;
       confirmedPriceCents: number;
-      recordedPriceCents: number;
+      recordedPriceCents: number | null;
+      loudnessCapped: boolean;
+      loudnessLufs: number | null;
     }
-  | { stage: "error"; message: string; detail: string };
+  | {
+      stage: "error";
+      message: string;
+      detail: string;
+      confirmedPriceCents?: number;
+      recordedPriceCents?: number | null;
+    };
 
 export type PreviewFlowError = { message: string; detail: string };
 
@@ -134,10 +147,13 @@ function readyPreview(result: unknown): PreviewReady {
   ) {
     throw new Error("The preview build finished without a preview source.");
   }
+  const loudness = record["loudnessLufs"];
   return {
     sourceId: record.sourceId,
     sequenceId: record.sequenceId,
     transcriptVersion: record.transcriptVersion,
+    loudnessCapped: record["loudnessCapped"] === true,
+    loudnessLufs: typeof loudness === "number" && Number.isFinite(loudness) ? loudness : null,
   };
 }
 
@@ -218,7 +234,7 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
       run: number;
       runRoot: string;
       confirmedPriceCents: number;
-      recordedPriceCents: number;
+      recordedPriceCents: number | null;
     }): Promise<void> => {
       const { quoted, language, quoteId, run, runRoot, confirmedPriceCents, recordedPriceCents } =
         input;
@@ -226,6 +242,8 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
         setState({
           stage: "error",
           ...previewErrorCopy(new Error("The quote is missing its script. Make a new quote.")),
+          confirmedPriceCents,
+          recordedPriceCents,
         });
         return;
       }
@@ -247,19 +265,29 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
           setState({
             stage: "error",
             ...previewErrorCopy(new Error(finished.error ?? "The preview build failed.")),
+            confirmedPriceCents,
+            recordedPriceCents,
           });
           return;
         }
+        const preview = readyPreview(finished.result);
         setState({
           stage: "ready",
-          preview: readyPreview(finished.result),
+          preview,
           language,
           confirmedPriceCents,
           recordedPriceCents,
+          loudnessCapped: preview.loudnessCapped,
+          loudnessLufs: preview.loudnessLufs,
         });
       } catch (cause) {
         if (isStaleRun(run, runRoot)) return;
-        setState({ stage: "error", ...previewErrorCopy(cause) });
+        setState({
+          stage: "error",
+          ...previewErrorCopy(cause),
+          confirmedPriceCents,
+          recordedPriceCents,
+        });
       }
     },
     [pollJob],
@@ -310,12 +338,18 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
         });
         return;
       }
+      const confirmedPriceCents = confirmed.confirmedPriceCents;
+      setState({ stage: "generating", confirmedPriceCents });
       const finished = await pollJob(confirmed.jobId);
       if (isStaleRun(run, runRoot)) return;
       if (finished.status === "failed") {
+        const recorded = await getRecordedSpeechCost(runRoot, confirmed.jobId).catch(() => null);
+        if (isStaleRun(run, runRoot)) return;
         setState({
           stage: "error",
           ...previewErrorCopy(new Error(finished.error ?? "Speech generation failed.")),
+          confirmedPriceCents,
+          recordedPriceCents: recorded === null ? null : recorded.recordedPriceCents,
         });
         return;
       }
@@ -327,8 +361,8 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
         quoteId,
         run,
         runRoot,
-        confirmedPriceCents: confirmed.confirmedPriceCents,
-        recordedPriceCents: recorded === null ? 0 : recorded.recordedPriceCents,
+        confirmedPriceCents,
+        recordedPriceCents: recorded === null ? null : recorded.recordedPriceCents,
       });
     } catch (cause) {
       if (isStaleRun(run, runRoot)) return;
@@ -354,7 +388,11 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
     setState({ stage: "idle" });
   }, []);
 
-  const busy = state.stage === "quoting" || state.stage === "confirming" || state.stage === "building";
+  const busy =
+    state.stage === "quoting" ||
+    state.stage === "confirming" ||
+    state.stage === "generating" ||
+    state.stage === "building";
 
   return { state, busy, start, chooseLanguage, confirm, retry, reset };
 }

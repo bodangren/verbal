@@ -332,7 +332,109 @@ describe("PreviewVoicePanel", () => {
     await waitFor(() => resolveBuild({ jobId: "preview-1" }));
     expect(await screen.findByText("Preview (synthetic voice) is ready.")).toBeTruthy();
     expect(screen.getByText(/Confirmed \$0\.60/)).toBeTruthy();
-    expect(screen.getByText(/Recorded \$0\.05/)).toBeTruthy();
+    expect(screen.getByText(/Recorded: \$0\.05/)).toBeTruthy();
+  });
+
+  it("shows Recorded unknown while building when the recorded read fails", async () => {    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getRecordedSpeechCost.mockRejectedValue(new Error("cost store is down"));
+    let resolveBuild!: (value: { jobId: string }) => void;
+    api.buildPreview.mockReturnValue(
+      new Promise<{ jobId: string }>((resolve) => {
+        resolveBuild = resolve;
+      }),
+    );
+    renderPanel("th");
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview with my voice" }));
+    await screen.findByRole("region", { name: "Preview quote" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm $0.60" }));
+
+    await screen.findByText("Building the preview…");
+    expect(screen.getByText(/Confirmed \$0\.60/)).toBeTruthy();
+    expect(screen.getByText(/Recorded: unknown/)).toBeTruthy();
+
+    await waitFor(() => resolveBuild({ jobId: "preview-1" }));
+    expect(await screen.findByText("Preview (synthetic voice) is ready.")).toBeTruthy();
+    expect(screen.getByText(/Recorded: unknown/)).toBeTruthy();
+    expect(screen.queryByText(/Recorded \$0\.00/)).toBeNull();
+  });
+
+  it("keeps the confirmed amount on a speech failure and never shows Recorded zero", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getJob.mockImplementation(async (id: string) =>
+      id === "speech-1"
+        ? { ...doneJob(id, "speech"), status: "failed", error: "no voice" }
+        : doneJob(id, "speech"),
+    );
+    api.getRecordedSpeechCost.mockRejectedValue(new Error("cost store is down"));
+    renderPanel("th");
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview with my voice" }));
+    await screen.findByRole("region", { name: "Preview quote" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm $0.60" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Confirmed $0.60");
+    expect(alert.textContent).toContain("Recorded: unknown");
+    expect(alert.textContent).not.toContain("$0.00");
+  });
+
+  it("names the reached loudness when the preview could not hit its target", async () => {
+    api.quotePreview.mockResolvedValue(
+      quote({ quoteId: null, state: "all-cached", priceCents: 0, priceUsd: 0 }),
+    );
+    api.confirmSpeech.mockResolvedValue({ ready: true, parts: [] });
+    api.buildPreview.mockResolvedValue({ jobId: "preview-1" });
+    api.getJob.mockImplementation(async (id: string) =>
+      id === "preview-1"
+        ? {
+            ...doneJob(id, "preview"),
+            result: {
+              sourceId: "src-1",
+              sequenceId: "seq-1",
+              transcriptVersion: 2,
+              loudnessCapped: true,
+              loudnessLufs: -19.2,
+            },
+          }
+        : doneJob(id, "speech"),
+    );
+    renderPanel("th");
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview with my voice" }));
+    await screen.findByRole("region", { name: "Preview quote" });
+    fireEvent.click(screen.getByRole("button", { name: "Build preview" }));
+
+    expect(await screen.findByText("Preview (synthetic voice) is ready.")).toBeTruthy();
+    expect(
+      screen.getByText("Loudness: -19.2 LUFS (target -16; limited to avoid clipping)"),
+    ).toBeTruthy();
+  });
+
+  it("stays silent on loudness when the build reached its target", async () => {
+    api.quotePreview.mockResolvedValue(
+      quote({ quoteId: null, state: "all-cached", priceCents: 0, priceUsd: 0 }),
+    );
+    api.confirmSpeech.mockResolvedValue({ ready: true, parts: [] });
+    api.buildPreview.mockResolvedValue({ jobId: "preview-1" });
+    renderPanel("th");
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview with my voice" }));
+    await screen.findByRole("region", { name: "Preview quote" });
+    fireEvent.click(screen.getByRole("button", { name: "Build preview" }));
+
+    expect(await screen.findByText("Preview (synthetic voice) is ready.")).toBeTruthy();
+    expect(screen.queryByText(/Loudness:/)).toBeNull();
   });
 });
 
