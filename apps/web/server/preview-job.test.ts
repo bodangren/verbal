@@ -21,10 +21,12 @@ import {
   PreviewJobError,
   buildGainArgs,
   buildMeasureLoudnessArgs,
+  cappedGainDb,
   checkNormalizedDuration,
   gainDbForTarget,
   joinPreviewAudio,
   parseIntegratedLoudness,
+  parseLoudnessSummary,
   previewIdentity,
   previewTimingHash,
   shiftedPreviewWords,
@@ -34,9 +36,9 @@ import {
 } from "./preview-job";
 import quoteHandler from "../pages/api/preview/quote";
 
-// Far in the future: the project DB stamps preview sources with the real clock, so a fixed
-// past date would make a first publish look newer than its own job.
-const NOW = new Date("2030-01-01T10:00:00.000Z");
+// One fixed clock for the job registry, the speech store and the project rows.
+// The publication order no longer depends on this clock.
+const NOW = new Date("2026-12-01T10:00:00.000Z");
 const MODEL = "speech-2.8-hd";
 const projects: TestProject[] = [];
 
@@ -141,13 +143,18 @@ function raw(project: TestProject): DatabaseSync {
   return new DatabaseSync(path.join(project.root, "project.db"));
 }
 
-function makeStore(project: TestProject, provider = createFakeSpeechProvider()) {
+function makeStore(
+  project: TestProject,
+  provider = createFakeSpeechProvider(),
+  model = MODEL,
+  now: () => Date = () => NOW,
+) {
   return createSpeechStore({
     root: project.root,
     provider,
-    model: MODEL,
+    model,
     env: { SPEECH_LIVE: "1" },
-    now: () => NOW,
+    now,
   });
 }
 
@@ -201,26 +208,48 @@ function buildRequest(
   };
 }
 
-function fakeRunner(options: {
+type FakeRunnerOptions = {
+  /** The integrated LUFS of the first measurement. */
   measured?: string;
-  gainDb?: number;
-  onMeasure?: () => void;
-  onGain?: () => void;
+  /** The true peak in dBFS of every measurement. */
+  truePeak?: string;
+  /** The integrated LUFS of the second measurement. Defaults to the first plus the gain. */
+  measuredAfterGain?: string;
+  onMeasure?: (count: number) => void | Promise<void>;
+  onGain?: () => void | Promise<void>;
   corruptDuration?: number;
-} = {}): PreviewCommandRunner {
-  let measured = false;
+  /** The measurement returns no summary at all. */
+  noSummary?: boolean;
+  /** The gain step throws. */
+  failOnGain?: boolean;
+};
+
+function fakeRunner(options: FakeRunnerOptions = {}): PreviewCommandRunner {
+  let measurements = 0;
+  let gainDb = 0;
   return async (file, args) => {
-    if (args.includes("ebur128")) {
-      measured = true;
-      options.onMeasure?.();
+    if (args.some((arg) => arg.includes("ebur128"))) {
+      measurements += 1;
+      await options.onMeasure?.(measurements);
+      if (options.noSummary === true) return { stdout: "", stderr: "" };
+      const first = options.measured ?? "-20.0";
+      const integrated =
+        measurements === 1
+          ? first
+          : (options.measuredAfterGain ??
+            (first === "-inf" ? "-inf" : String(Number(first) + gainDb)));
+      const peak = first === "-inf" ? "-inf" : (options.truePeak ?? "-12.0");
       return {
         stdout: "",
-        stderr: `Integrated loudness:\n I: ${options.measured ?? "-20.0"} LUFS\n`,
+        stderr: `Integrated loudness:\n I: ${integrated} LUFS\n\nTrue peak:\n Peak: ${peak} dBFS\n`,
       };
     }
     if (args.some((arg) => arg.startsWith("volume="))) {
-      if (!measured) throw new Error("expected a loudness measurement before the gain");
-      options.onGain?.();
+      if (measurements === 0) throw new Error("expected a loudness measurement before the gain");
+      await options.onGain?.();
+      if (options.failOnGain === true) throw new Error("the ffmpeg gain step failed");
+      const volume = args.find((arg) => arg.startsWith("volume=")) ?? "volume=0dB";
+      gainDb = Number(volume.slice("volume=".length).replace("dB", ""));
       const inputIndex = args.indexOf("-i");
       const input = inputIndex < 0 ? "" : (args[inputIndex + 1] ?? "");
       const output = args.at(-1) ?? "";
@@ -317,7 +346,7 @@ describe("preview loudness and identity", () => {
   it("builds an argv array for ebur128 and parses integrated loudness", () => {
     const args = buildMeasureLoudnessArgs("/project/audio.wav");
     expect(Array.isArray(args)).toBe(true);
-    expect(args).toContain("ebur128");
+    expect(args.join(" ")).toContain("ebur128=peak=true");
     expect(args).not.toContain("shell");
     expect(parseIntegratedLoudness("Integrated loudness:\n\tI: -18.7 LUFS\n")).toBeCloseTo(-18.7, 1);
     expect(parseIntegratedLoudness("Integrated loudness:\n\tI: -inf LUFS\n")).toBeNull();
@@ -333,7 +362,38 @@ describe("preview loudness and identity", () => {
   it("computes the gain from the measured integrated loudness", () => {
     expect(gainDbForTarget(-20)).toBeCloseTo(4, 6);
     expect(gainDbForTarget(-16)).toBeCloseTo(0, 6);
-    expect(gainDbForTarget(null)).toBe(0);
+    expect(() => gainDbForTarget(Number.NaN)).toThrow(/finite/i);
+  });
+
+  it("caps the gain so the true peak stays under the ceiling", () => {
+    expect(cappedGainDb(4, -12)).toBeCloseTo(4, 6);
+    expect(cappedGainDb(4, -2)).toBeLessThan(4);
+    expect(cappedGainDb(4, -2)).toBeCloseTo(-1.5 - -2, 6);
+    expect(cappedGainDb(-3, 0)).toBeCloseTo(-3, 6);
+  });
+
+  it("reads one loudness summary with its integrated value and true peak", () => {
+    const reading = parseLoudnessSummary(
+      "Integrated loudness:\n I: -18.7 LUFS\n\nTrue peak:\n Peak: -3.2 dBFS\n",
+    );
+    expect(reading.kind).toBe("measured");
+    expect(reading.integratedLufs).toBeCloseTo(-18.7, 1);
+    expect(reading.truePeakDbtp).toBeCloseTo(-3.2, 1);
+  });
+
+  it("reads digital silence as a valid measurement", () => {
+    const reading = parseLoudnessSummary("Integrated loudness:\n I: -inf LUFS\n");
+    expect(reading.kind).toBe("silent");
+    expect(reading.integratedLufs).toBeNull();
+  });
+
+  it("reads a quiet measurement as digital silence", () => {
+    const reading = parseLoudnessSummary("Integrated loudness:\n I: -80.0 LUFS\n");
+    expect(reading.kind).toBe("silent");
+  });
+
+  it("reads a missing summary as a measurement failure", () => {
+    expect(parseLoudnessSummary("no summary here").kind).toBe("unmeasured");
   });
 
   it("rejects a normalization that changes duration above 1 ms", () => {
@@ -452,9 +512,10 @@ describe("preview job", () => {
   it("reads and normalizes ready bytes, then stores -16 LUFS gain", async () => {
     const { project, saved } = await readyProject(["Hello world."]);
     const requests: string[][] = [];
-    const runner: PreviewCommandRunner = async (file, args) => {
+    const runner = fakeRunner({ measured: "-20.0" });
+    const recording: PreviewCommandRunner = async (file, args) => {
       requests.push([...args]);
-      return fakeRunner({ measured: "-20.0" })(file, args);
+      return runner(file, args);
     };
     const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
     await (
@@ -464,7 +525,7 @@ describe("preview job", () => {
         store: makeStore(project),
         providerId: "fake",
         request: buildRequest(project, saved),
-        runner,
+        runner: recording,
       })
     ).run;
     expect(requests.some((args) => args.includes("volume=4dB"))).toBe(true);
@@ -883,6 +944,266 @@ describe("preview job", () => {
         quoteId,
       }),
     ).toThrow(/pricing/i);
+  });
+
+  it("publishes a cached preview without an owner pricing row", async () => {
+    const { project, saved } = await readyProject(["Hello world."]);
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store: makeStore(project),
+      providerId: "minimax",
+      request: buildRequest(project, saved),
+      runner: fakeRunner(),
+    });
+    await outcome.run;
+    expect(registry.get(outcome.jobId)?.status).toBe("done");
+    expect(previewState(project).pointer).toBeDefined();
+  });
+
+  it("uses the model of its own quote and not the model of the latest quote", async () => {
+    const project = projectWithVoice();
+    const saved = saveEditor(project, ["Hello world."]);
+    const storeA = makeStore(project, createFakeSpeechProvider(), "model-a");
+    const quoteA = storeA.quote({
+      purpose: "preview",
+      language: "en",
+      scriptRevision: saved.scriptRevision,
+      beats: saved.beats,
+    });
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const speechJob = await registry.create("speech");
+    const confirmed = storeA.confirm({
+      quoteId: quoteA.quoteId!,
+      confirmationId: "c1",
+      jobId: speechJob.id,
+    });
+    if (confirmed.status !== "job") throw new Error("expected a job");
+    await runSpeechJob(
+      { registry, store: storeA, provider: createFakeSpeechProvider() },
+      { jobId: speechJob.id },
+    );
+    const storeB = makeStore(
+      project,
+      createFakeSpeechProvider(),
+      "model-b",
+      () => new Date("2026-12-01T10:05:00.000Z"),
+    );
+    storeB.quote({
+      purpose: "preview",
+      language: "en",
+      scriptRevision: saved.scriptRevision,
+      beats: saved.beats,
+    });
+    setSpeechPricing(project.root, {
+      model: "model-a",
+      usdPerCharacter: 0.0001,
+      firstUseFeeUsd: 0,
+      approvedBy: "owner",
+    });
+    const context = storeA.previewBuildContext({
+      language: "en",
+      scriptRevision: saved.scriptRevision,
+      beats: saved.beats,
+      quoteId: quoteA.quoteId!,
+    });
+    const build = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry: build,
+      root: project.root,
+      store: storeA,
+      providerId: "minimax",
+      request: {
+        root: project.root,
+        quoteId: context.quoteId,
+        language: "en",
+        scriptRevision: saved.scriptRevision,
+        beats: saved.beats,
+        requestKeys: context.requestKeys,
+        parts: context.parts,
+        beatRows: context.beatRows,
+      },
+      runner: fakeRunner(),
+    });
+    await outcome.run;
+    expect(build.get(outcome.jobId)?.status).toBe("done");
+    expect((build.get(outcome.jobId)?.result as { model: string }).model).toBe("model-a");
+  });
+
+  it("fails the job when the loudness cannot be measured", async () => {
+    const { project, saved } = await readyProject(["Hello world."]);
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store: makeStore(project),
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: fakeRunner({ noSummary: true }),
+    });
+    await outcome.run;
+    expect(registry.get(outcome.jobId)?.status).toBe("failed");
+    expect(registry.get(outcome.jobId)?.error).toMatch(/loudness-unmeasured/);
+    expect(previewState(project).pointer).toBeUndefined();
+  });
+
+  it("fails the job when the normalized loudness misses the target", async () => {
+    const { project, saved } = await readyProject(["Hello world."]);
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store: makeStore(project),
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: fakeRunner({ measured: "-20.0", measuredAfterGain: "-20.0" }),
+    });
+    await outcome.run;
+    expect(registry.get(outcome.jobId)?.status).toBe("failed");
+    expect(registry.get(outcome.jobId)?.error).toMatch(/loudness-off-target/);
+    expect(previewState(project).pointer).toBeUndefined();
+  });
+
+  it("publishes digital silence with no gain", async () => {
+    const { project, saved } = await readyProject(["Hello world."]);
+    const requests: string[][] = [];
+    const runner = fakeRunner({ measured: "-inf" });
+    const recording: PreviewCommandRunner = async (file, args) => {
+      requests.push([...args]);
+      return runner(file, args);
+    };
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store: makeStore(project),
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: recording,
+    });
+    await outcome.run;
+    expect(registry.get(outcome.jobId)?.status).toBe("done");
+    expect(requests.some((args) => args.includes("volume=0dB"))).toBe(true);
+    const result = registry.get(outcome.jobId)?.result as {
+      loudnessLufs: number | null;
+      loudnessCapped: boolean;
+    };
+    expect(result.loudnessLufs).toBeNull();
+    expect(result.loudnessCapped).toBe(false);
+  });
+
+  it("caps the gain at the peak ceiling and publishes the reached loudness", async () => {
+    const { project, saved } = await readyProject(["Hello world."]);
+    const requests: string[][] = [];
+    const runner = fakeRunner({ measured: "-20.0", truePeak: "-2.0" });
+    const recording: PreviewCommandRunner = async (file, args) => {
+      requests.push([...args]);
+      return runner(file, args);
+    };
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store: makeStore(project),
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: recording,
+    });
+    await outcome.run;
+    expect(registry.get(outcome.jobId)?.status).toBe("done");
+    expect(requests.some((args) => args.includes("volume=0.5dB"))).toBe(true);
+    const result = registry.get(outcome.jobId)?.result as {
+      loudnessLufs: number | null;
+      loudnessCapped: boolean;
+    };
+    expect(result.loudnessCapped).toBe(true);
+    expect(result.loudnessLufs).toBeCloseTo(-19.5, 1);
+  });
+
+  it("removes its own temp files after a runner failure", async () => {
+    const { project, saved, store } = await readyProject(["Hello world."]);
+    const first = await startPreviewBuild({
+      registry: await JobRegistry.open(createMemoryJobStore(), () => NOW),
+      root: project.root,
+      store,
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: fakeRunner(),
+    });
+    await first.run;
+    const published = path.join(
+      project.root,
+      String(previewState(project).sources[0]?.path),
+    );
+    expect(existsSync(published)).toBe(true);
+
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const second = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store,
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: fakeRunner({ failOnGain: true }),
+    });
+    await second.run;
+    expect(registry.get(second.jobId)?.status).toBe("failed");
+    const names = readdirSync(path.join(project.root, "assets", "preview"));
+    const temps = names.filter(
+      (name) =>
+        name.includes(".joined.wav") ||
+        name.includes(".normalized.wav") ||
+        name.endsWith(".part"),
+    );
+    expect(temps).toEqual([]);
+    expect(existsSync(published)).toBe(true);
+  });
+
+  it("refuses to publish over a preview published while the job ran", async () => {
+    const { project, saved, store } = await readyProject(["Hello world."]);
+    const registryA = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const registryB = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const runnerA = fakeRunner({
+      onMeasure: async () => {
+        const second = await startPreviewBuild({
+          registry: registryB,
+          root: project.root,
+          store,
+          providerId: "fake",
+          request: buildRequest(project, saved),
+          runner: fakeRunner(),
+        });
+        await second.run;
+        expect(registryB.get(second.jobId)?.status).toBe("done");
+      },
+    });
+    const first = await startPreviewBuild({
+      registry: registryA,
+      root: project.root,
+      store,
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: runnerA,
+    });
+    await first.run;
+    expect(registryA.get(first.jobId)?.status).toBe("failed");
+    expect(registryA.get(first.jobId)?.error).toMatch(/stale-preview-script/);
+
+    const registryC = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const third = await startPreviewBuild({
+      registry: registryC,
+      root: project.root,
+      store,
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: fakeRunner(),
+    });
+    await third.run;
+    expect(registryC.get(third.jobId)?.status).toBe("done");
+    const state = previewState(project);
+    expect(state.sources).toHaveLength(1);
+    expect(state.pointer?.source_id).toBe(state.sources[0]?.id);
   });
 });
 

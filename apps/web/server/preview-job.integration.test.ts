@@ -16,9 +16,10 @@ import {
   buildGainArgs,
   buildMeasureLoudnessArgs,
   parseIntegratedLoudness,
+  parseLoudnessSummary,
   startPreviewBuild,
 } from "./preview-job";
-import { createSpeechStore } from "./speech-store";
+import { createSpeechStore, type SpeechQuotePart } from "./speech-store";
 import { runSpeechJob } from "./speech-job";
 import { makeTestProject, type TestProject } from "./test-project";
 
@@ -33,6 +34,7 @@ function hasBinary(name: string): boolean {
 
 const ffmpegAvailable = hasBinary("ffmpeg") && hasBinary("ffprobe");
 const MODEL = "speech-2.8-hd";
+const SCRIPT = "Hello world.\nSecond beat.";
 const projects: TestProject[] = [];
 
 afterEach(() => {
@@ -41,22 +43,17 @@ afterEach(() => {
   }
 });
 
-function toneWav(seconds: number): Uint8Array {
-  const frames = Math.round(seconds * PREVIEW_SAMPLE_RATE);
-  const bytes = new Uint8Array(44 + frames * 2);
-  const view = new DataView(bytes.buffer);
-  for (const [offset, text] of [
-    [0, "RIFF"],
-    [8, "WAVE"],
-    [12, "fmt "],
-    [36, "data"],
-  ] as const) {
+function wavHeader(bytes: Uint8Array, frames: number): DataView {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const put = (offset: number, text: string): void => {
     for (let index = 0; index < text.length; index += 1) {
       bytes[offset + index] = text.charCodeAt(index);
     }
-  }
-  const dataSize = frames * 2;
-  view.setUint32(4, 36 + dataSize, true);
+  };
+  put(0, "RIFF");
+  view.setUint32(4, 36 + frames * 2, true);
+  put(8, "WAVE");
+  put(12, "fmt ");
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true);
   view.setUint16(22, 1, true);
@@ -64,11 +61,163 @@ function toneWav(seconds: number): Uint8Array {
   view.setUint32(28, PREVIEW_SAMPLE_RATE * 2, true);
   view.setUint16(32, 2, true);
   view.setUint16(34, 16, true);
-  view.setUint32(40, dataSize, true);
+  put(36, "data");
+  view.setUint32(40, frames * 2, true);
+  return view;
+}
+
+function toneWav(seconds: number): Uint8Array {
+  const frames = Math.round(seconds * PREVIEW_SAMPLE_RATE);
+  const bytes = new Uint8Array(44 + frames * 2);
+  const view = wavHeader(bytes, frames);
   for (let index = 0; index < frames; index += 1) {
-    view.setInt16(44 + index * 2, Math.round(8000 * Math.sin((2 * Math.PI * 440 * index) / 44100)), true);
+    view.setInt16(
+      44 + index * 2,
+      Math.round(8000 * Math.sin((2 * Math.PI * 440 * index) / 44100)),
+      true,
+    );
   }
   return bytes;
+}
+
+/** A quiet tone that needs a large gain to reach the target loudness. */
+function quietToneWav(seconds: number, amplitude: number): Uint8Array {
+  const frames = Math.round(seconds * PREVIEW_SAMPLE_RATE);
+  const bytes = new Uint8Array(44 + frames * 2);
+  const view = wavHeader(bytes, frames);
+  for (let index = 0; index < frames; index += 1) {
+    view.setInt16(
+      44 + index * 2,
+      Math.round(amplitude * Math.sin((2 * Math.PI * 440 * index) / 44100)),
+      true,
+    );
+  }
+  return bytes;
+}
+
+/** A quiet signal with short loud bursts, so the gain to the target would clip. */
+function peakyWav(seconds: number, peak: number): Uint8Array {
+  const frames = Math.round(seconds * PREVIEW_SAMPLE_RATE);
+  const bytes = new Uint8Array(44 + frames * 2);
+  const view = wavHeader(bytes, frames);
+  const burst = Math.round(0.002 * PREVIEW_SAMPLE_RATE);
+  const period = Math.round(0.5 * PREVIEW_SAMPLE_RATE);
+  for (let index = 0; index < frames; index += 1) {
+    view.setInt16(44 + index * 2, index % period < burst ? peak : 0, true);
+  }
+  return bytes;
+}
+
+function silentWav(seconds: number): Uint8Array {
+  const frames = Math.round(seconds * PREVIEW_SAMPLE_RATE);
+  const bytes = new Uint8Array(44 + frames * 2);
+  wavHeader(bytes, frames);
+  return bytes;
+}
+
+type PreviewFixture = {
+  project: TestProject;
+  store: ReturnType<typeof createSpeechStore>;
+  registry: JobRegistry;
+  scriptRevision: string;
+  beats: { beatId: string; text: string }[];
+  requestKeys: string[];
+  parts: SpeechQuotePart[];
+  beatRows: { ordinal: number; beatId: string; requestKey: string }[];
+  quoteId: string | null;
+};
+
+async function readyPreviewFixture(
+  data: Uint8Array,
+  durationSeconds: number,
+): Promise<PreviewFixture> {
+  const project = makeTestProject();
+  projects.push(project);
+  const snapshot = scriptSnapshot(SCRIPT);
+  const settingsJson = canonicalJson({});
+  const scriptRevision = hashScriptSnapshot(snapshot.snapshotJson);
+  const db = project.open();
+  try {
+    db.setVoiceId("voice-1");
+    db.recordVoiceConsent(VOICE_CONSENT_SENTENCE, () => new Date("2026-11-30T10:00:00.000Z"));
+    db.saveEditorScript({
+      scriptText: SCRIPT,
+      snapshotJson: snapshot.snapshotJson,
+      scriptRevision,
+      speechSettingsJson: settingsJson,
+      settingsHash: createHash("sha256").update(settingsJson).digest("hex"),
+    });
+  } finally {
+    db.close();
+  }
+  const provider = createFakeSpeechProvider({
+    data,
+    durationSeconds,
+    words: [{ text: "Hello", startSeconds: 0, endSeconds: 0.2 }],
+  });
+  const store = createSpeechStore({
+    root: project.root,
+    provider,
+    model: MODEL,
+    env: { SPEECH_LIVE: "0" },
+  });
+  const beats = snapshot.beats.map((beat) => ({ beatId: beat.id, text: beat.text }));
+  const quote = store.quote({ purpose: "preview", language: "en", scriptRevision, beats });
+  const registry = await JobRegistry.open(createMemoryJobStore());
+  const speechJob = await registry.create("speech");
+  const confirmed = store.confirm({
+    quoteId: quote.quoteId!,
+    confirmationId: "c1",
+    jobId: speechJob.id,
+  });
+  if (confirmed.status !== "job") throw new Error("expected a speech job");
+  await runSpeechJob({ registry, store, provider }, { jobId: speechJob.id });
+  const context = store.previewBuildContext({ language: "en", scriptRevision, beats });
+  return {
+    project,
+    store,
+    registry,
+    scriptRevision,
+    beats,
+    requestKeys: context.requestKeys,
+    parts: context.parts,
+    beatRows: context.beatRows,
+    quoteId: context.quoteId,
+  };
+}
+
+async function buildPreview(fixture: PreviewFixture): Promise<string> {
+  const outcome = await startPreviewBuild({
+    registry: fixture.registry,
+    root: fixture.project.root,
+    store: fixture.store,
+    providerId: "fake",
+    request: {
+      root: fixture.project.root,
+      quoteId: fixture.quoteId,
+      language: "en",
+      scriptRevision: fixture.scriptRevision,
+      beats: fixture.beats,
+      requestKeys: fixture.requestKeys,
+      parts: fixture.parts,
+      beatRows: fixture.beatRows,
+    },
+  });
+  await outcome.run;
+  return outcome.jobId;
+}
+
+function publishedAsset(project: TestProject): string {
+  const db = project.open();
+  try {
+    const pointer = db.previewPointer();
+    if (pointer === null) throw new Error("no preview pointer");
+    const source = db.source(pointer.sourceId);
+    if (source === null) throw new Error("no preview source");
+    return path.join(project.root, source.path);
+  } finally {
+    db.close();
+  }
 }
 
 describe.skipIf(!ffmpegAvailable)("preview job integration", () => {
@@ -124,108 +273,70 @@ describe.skipIf(!ffmpegAvailable)("preview job integration", () => {
   }, 60_000);
 
   it("runs the real job registry and ffmpeg with fake provider bytes", async () => {
-    const project = makeTestProject();
-    projects.push(project);
-    const db = project.open();
-    try {
-      db.setVoiceId("voice-1");
-      db.recordVoiceConsent(VOICE_CONSENT_SENTENCE, () => new Date("2026-11-30T10:00:00.000Z"));
-      const snapshot = scriptSnapshot("Hello world.\nSecond beat.");
-      const settingsJson = canonicalJson({});
-      db.saveEditorScript({
-        scriptText: "Hello world.\nSecond beat.",
-        snapshotJson: snapshot.snapshotJson,
-        scriptRevision: hashScriptSnapshot(snapshot.snapshotJson),
-        speechSettingsJson: settingsJson,
-        settingsHash: createHash("sha256").update(settingsJson).digest("hex"),
-      });
-    } finally {
-      db.close();
-    }
+    const fixture = await readyPreviewFixture(toneWav(0.25), 0.25);
+    const jobId = await buildPreview(fixture);
+    const job = fixture.registry.get(jobId);
+    expect(job?.status).toBe("done");
 
-    const provider = createFakeSpeechProvider({
-      data: toneWav(0.25),
-      durationSeconds: 0.25,
-      words: [{ text: "Hello", startSeconds: 0, endSeconds: 0.2 }],
-    });
-    const store = createSpeechStore({
-      root: project.root,
-      provider,
-      model: MODEL,
-      env: { SPEECH_LIVE: "0" },
-    });
-    const quote = store.quote({
-      purpose: "preview",
-      language: "en",
-      scriptRevision: hashScriptSnapshot(scriptSnapshot("Hello world.\nSecond beat.").snapshotJson),
-      beats: scriptSnapshot("Hello world.\nSecond beat.").beats.map((beat) => ({
-        beatId: beat.id,
-        text: beat.text,
-      })),
-    });
-    const registry = await JobRegistry.open(createMemoryJobStore());
-    const speechJob = await registry.create("speech");
-    const confirmed = store.confirm({
-      quoteId: quote.quoteId!,
-      confirmationId: "c1",
-      jobId: speechJob.id,
-    });
-    if (confirmed.status !== "job") throw new Error("expected a speech job");
-    await runSpeechJob({ registry, store, provider }, { jobId: speechJob.id });
-
-    const context = store.previewBuildContext({
-      language: "en",
-      scriptRevision: hashScriptSnapshot(scriptSnapshot("Hello world.\nSecond beat.").snapshotJson),
-      beats: scriptSnapshot("Hello world.\nSecond beat.").beats.map((beat) => ({
-        beatId: beat.id,
-        text: beat.text,
-      })),
-    });
-    const outcome = await startPreviewBuild({
-      registry,
-      root: project.root,
-      store,
-      providerId: "fake",
-      request: {
-        root: project.root,
-        quoteId: context.quoteId,
-        language: "en",
-        scriptRevision: hashScriptSnapshot(scriptSnapshot("Hello world.\nSecond beat.").snapshotJson),
-        beats: scriptSnapshot("Hello world.\nSecond beat.").beats.map((beat) => ({
-          beatId: beat.id,
-          text: beat.text,
-        })),
-        requestKeys: context.requestKeys,
-        parts: context.parts,
-        beatRows: context.beatRows,
-      },
-    });
-    await outcome.run;
-    expect(registry.get(outcome.jobId)?.status).toBe("done");
-
-    const stateDb = project.open();
-    let assetPath = "";
-    let transcriptVersion = 0;
-    try {
-      const pointer = stateDb.previewPointer();
-      expect(pointer).not.toBeNull();
-      transcriptVersion = pointer?.transcriptVersion ?? 0;
-      const source = stateDb.source(pointer?.sourceId ?? "");
-      expect(source?.origin).toBe("preview");
-      assetPath = path.join(project.root, source?.path ?? "");
-      expect(existsSync(assetPath)).toBe(true);
-      expect(provider.synthesize).toBeDefined();
-    } finally {
-      stateDb.close();
-    }
-
+    const assetPath = publishedAsset(fixture.project);
+    expect(existsSync(assetPath)).toBe(true);
     const measured = parseIntegratedLoudness(
       (await runCommand("ffmpeg", buildMeasureLoudnessArgs(assetPath))).stderr,
     );
     expect(measured).not.toBeNull();
     expect(Math.abs((measured ?? 0) - -16)).toBeLessThan(1);
-    expect(transcriptVersion).toBe(1);
     const bytes = readFileSync(assetPath);
     expect(bytes.length).toBeGreaterThan(44);
+  }, 120_000);
+
+  it("reaches -16 LUFS within one LU for a quiet signal", async () => {
+    const fixture = await readyPreviewFixture(quietToneWav(0.25, 500), 0.25);
+    const jobId = await buildPreview(fixture);
+    const job = fixture.registry.get(jobId);
+    expect(job?.status).toBe("done");
+    const result = job?.result as { loudnessLufs: number | null; loudnessCapped: boolean };
+    expect(result.loudnessCapped).toBe(false);
+    expect(result.loudnessLufs).not.toBeNull();
+    expect(Math.abs((result.loudnessLufs ?? 0) - -16)).toBeLessThan(1);
+    const measured = parseLoudnessSummary(
+      (await runCommand("ffmpeg", buildMeasureLoudnessArgs(publishedAsset(fixture.project))))
+        .stderr,
+    );
+    expect(measured.kind).toBe("measured");
+    expect(Math.abs((measured.integratedLufs ?? 0) - -16)).toBeLessThan(1);
+  }, 120_000);
+
+  it("caps the gain so a peaky signal keeps its true peak under -1 dBTP", async () => {
+    const fixture = await readyPreviewFixture(peakyWav(0.25, 20000), 0.25);
+    const jobId = await buildPreview(fixture);
+    const job = fixture.registry.get(jobId);
+    expect(job?.status).toBe("done");
+    const result = job?.result as { loudnessLufs: number | null; loudnessCapped: boolean };
+    expect(result.loudnessCapped).toBe(true);
+    expect(result.loudnessLufs).not.toBeNull();
+    expect(result.loudnessLufs ?? 0).toBeLessThan(-16);
+    const assetPath = publishedAsset(fixture.project);
+    const measured = parseLoudnessSummary(
+      (await runCommand("ffmpeg", buildMeasureLoudnessArgs(assetPath))).stderr,
+    );
+    expect(measured.kind).toBe("measured");
+    expect(measured.truePeakDbtp ?? 0).toBeLessThanOrEqual(-1);
+    const bytes = readFileSync(assetPath);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let peak = 0;
+    for (let offset = 44; offset + 1 < bytes.length; offset += 2) {
+      peak = Math.max(peak, Math.abs(view.getInt16(offset, true)));
+    }
+    expect(peak).toBeLessThan(32767);
+  }, 120_000);
+
+  it("publishes digital silence with no gain", async () => {
+    const fixture = await readyPreviewFixture(silentWav(0.25), 0.25);
+    const jobId = await buildPreview(fixture);
+    const job = fixture.registry.get(jobId);
+    expect(job?.status).toBe("done");
+    const result = job?.result as { loudnessLufs: number | null };
+    expect(result.loudnessLufs).toBeNull();
+    expect(existsSync(publishedAsset(fixture.project))).toBe(true);
   }, 120_000);
 });

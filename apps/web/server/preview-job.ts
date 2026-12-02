@@ -29,6 +29,16 @@ export const PREVIEW_SAMPLE_RATE = 44100;
 export const PREVIEW_TARGET_LUFS = -16;
 export const PREVIEW_DURATION_TOLERANCE_SECONDS = 0.001;
 export const PREVIEW_ASSET_DIR = "assets/preview";
+/** A measurement at or below this value is digital silence, not a failure. */
+export const PREVIEW_SILENCE_FLOOR_LUFS = -70;
+/** The true peak of a published preview never goes above this ceiling. */
+export const PREVIEW_TRUE_PEAK_CEILING_DBTP = -1;
+/** The margin the cap keeps below the ceiling, so the measurement rounding cannot clip. */
+export const PREVIEW_PEAK_SAFETY_DB = 0.5;
+/** The rounding tolerance of the published peak check. */
+export const PREVIEW_PEAK_VERIFY_TOLERANCE_DB = 0.1;
+/** The loudness tolerance of a published preview in LU. */
+export const PREVIEW_LOUDNESS_TOLERANCE_LU = 1;
 
 export type PreviewJobErrorCode =
   | "empty-script"
@@ -37,6 +47,9 @@ export type PreviewJobErrorCode =
   | "invalid-state"
   | "duration-changed"
   | "missing-beat"
+  | "loudness-unmeasured"
+  | "loudness-off-target"
+  | "peak-clip"
   | "preview-failed";
 
 export class PreviewJobError extends Error {
@@ -72,6 +85,12 @@ export type PreviewJobResult = {
   sourceId: string;
   sequenceId: string;
   transcriptVersion: number;
+  /** The speech model this build is bound to. */
+  model: string;
+  /** The integrated loudness of the published preview; null for digital silence. */
+  loudnessLufs: number | null;
+  /** True when the peak cap held the gain below the target loudness. */
+  loudnessCapped: boolean;
 };
 
 export type PreviewCommandRunner = CommandRunner;
@@ -224,9 +243,19 @@ export function shiftedPreviewWords(
   return words;
 }
 
-/** The argv that measures integrated loudness with ffmpeg's ebur128 filter. */
+/** The argv that measures the integrated loudness and the true peak. */
 export function buildMeasureLoudnessArgs(inputPath: string): string[] {
-  return ["-hide_banner", "-nostats", "-i", inputPath, "-af", "ebur128", "-f", "null", "-"];
+  return [
+    "-hide_banner",
+    "-nostats",
+    "-i",
+    inputPath,
+    "-af",
+    "ebur128=peak=true",
+    "-f",
+    "null",
+    "-",
+  ];
 }
 
 /** The argv that applies one gain, with no limiter or compressor. */
@@ -252,18 +281,80 @@ export function buildGainArgs(inputPath: string, outputPath: string, gainDb: num
   ];
 }
 
-/** Parses the integrated LUFS value from ebur128's summary. */
-export function parseIntegratedLoudness(stderr: string): number | null {
+function parseIntegratedValue(stderr: string): number | null {
   const match = /Integrated loudness:[\s\S]*?I:\s*(-?\d+(?:\.\d+)?|-inf)\s*LUFS/i.exec(stderr);
   if (match === null) return null;
-  const value = match[1] === "-inf" ? Number.NEGATIVE_INFINITY : Number(match[1]);
-  return Number.isFinite(value) ? value : null;
+  return match[1] === "-inf" ? Number.NEGATIVE_INFINITY : Number(match[1]);
 }
 
-/** Gain-only correction to the target; silence and failed measurements use 0 dB. */
-export function gainDbForTarget(measured: number | null, target = PREVIEW_TARGET_LUFS): number {
-  if (measured === null || !Number.isFinite(measured)) return 0;
-  return target - measured;
+function parseTruePeakValue(stderr: string): number | null {
+  const match = /True peak:[\s\S]*?Peak:\s*(-?\d+(?:\.\d+)?|-inf)\s*dBFS/i.exec(stderr);
+  if (match === null) return null;
+  return match[1] === "-inf" ? Number.NEGATIVE_INFINITY : Number(match[1]);
+}
+
+/** Parses the integrated LUFS value from ebur128's summary. */
+export function parseIntegratedLoudness(stderr: string): number | null {
+  const value = parseIntegratedValue(stderr);
+  return value === null || !Number.isFinite(value) ? null : value;
+}
+
+/** One loudness reading of a preview file. */
+export type PreviewLoudnessReading = {
+  /** `measured` is a finite loudness, `silent` is digital silence, `unmeasured` is a failure. */
+  kind: "measured" | "silent" | "unmeasured";
+  integratedLufs: number | null;
+  truePeakDbtp: number | null;
+};
+
+/**
+ * Reads one ebur128 summary.
+ *
+ * Digital silence is a valid measurement. A missing summary is a measurement
+ * failure, never a zero gain.
+ */
+export function parseLoudnessSummary(stderr: string): PreviewLoudnessReading {
+  const integrated = parseIntegratedValue(stderr);
+  if (integrated === null) {
+    return { kind: "unmeasured", integratedLufs: null, truePeakDbtp: null };
+  }
+  const truePeakDbtp = parseTruePeakValue(stderr);
+  if (!Number.isFinite(integrated)) {
+    return { kind: "silent", integratedLufs: null, truePeakDbtp };
+  }
+  if (integrated <= PREVIEW_SILENCE_FLOOR_LUFS) {
+    return { kind: "silent", integratedLufs: integrated, truePeakDbtp };
+  }
+  return { kind: "measured", integratedLufs: integrated, truePeakDbtp };
+}
+
+/** The gain that reaches the target loudness. */
+export function gainDbForTarget(measuredLufs: number, target = PREVIEW_TARGET_LUFS): number {
+  if (!Number.isFinite(measuredLufs)) {
+    throw new PreviewJobError("invalid-state", "The loudness gain is not finite.", 409);
+  }
+  return target - measuredLufs;
+}
+
+/**
+ * The gain that keeps the true peak at or below the ceiling.
+ *
+ * A missing peak is treated as a full-scale peak, so an unknown peak never
+ * raises the level. A silent file cannot clip and keeps its gain.
+ */
+export function cappedGainDb(
+  desiredGainDb: number,
+  truePeakDbtp: number | null,
+  ceilingDb = PREVIEW_TRUE_PEAK_CEILING_DBTP,
+): number {
+  if (!Number.isFinite(desiredGainDb)) {
+    throw new PreviewJobError("invalid-state", "The loudness gain is not finite.", 409);
+  }
+  if (truePeakDbtp !== null && Number.isFinite(truePeakDbtp)) {
+    return Math.min(desiredGainDb, ceilingDb - PREVIEW_PEAK_SAFETY_DB - truePeakDbtp);
+  }
+  if (truePeakDbtp === Number.NEGATIVE_INFINITY) return desiredGainDb;
+  return Math.min(desiredGainDb, ceilingDb - PREVIEW_PEAK_SAFETY_DB);
 }
 
 /** Refuses a normalized file whose duration moved beyond the word-timing budget. */
@@ -314,7 +405,12 @@ function beatKeysHash(rows: readonly PreviewPlanBeatRow[]): string {
   return sha256(canonicalJson(rows.map((row) => [row.beatId, row.requestKey])));
 }
 
-async function writePreviewAsset(root: string, data: Uint8Array, bytesHash: string): Promise<string> {
+async function writePreviewAsset(
+  root: string,
+  data: Uint8Array,
+  bytesHash: string,
+  temps: string[],
+): Promise<string> {
   if (!isHexHash(bytesHash)) {
     throw new PreviewJobError("invalid-state", "The preview bytes hash is invalid.", 409);
   }
@@ -326,6 +422,7 @@ async function writePreviewAsset(root: string, data: Uint8Array, bytesHash: stri
   }
   await fs.mkdir(directory, { recursive: true });
   const partial = path.join(directory, `.${bytesHash}.${randomUUID()}.part`);
+  temps.push(partial);
   try {
     const handle = await fs.open(partial, "w");
     try {
@@ -350,14 +447,58 @@ type PublicationCheck = {
   snapshotJson: string;
   quoteId: string | null;
   providerId: "minimax" | "fake";
+  /** The model this build is bound to: its own quote or its own ready parts. */
   model: string;
   orderedKeysHash: string;
   beatRows: readonly PreviewPlanBeatRow[];
-  jobCreatedAt: string;
+  /** The pointer row read when the job started. */
+  pointerAtStart: string | null;
 };
 
 function stale(message: string): PreviewJobError {
   return new PreviewJobError("stale-preview-script", message, 409);
+}
+
+/** The identity of the pointer row, so two reads can be compared. */
+function pointerFingerprint(db: DatabaseSync, projectId: string): string | null {
+  const row = db.prepare("SELECT * FROM preview_sources WHERE project_id = ?").get(projectId) as
+    | Record<string, unknown>
+    | undefined;
+  return row === undefined ? null : canonicalJson(row);
+}
+
+/**
+ * The model of the ready parts, checked against the quote of this build.
+ *
+ * The model never comes from another quote in the database.
+ */
+function boundModel(
+  db: DatabaseSync,
+  requestKeys: readonly string[],
+  quoteId: string | null,
+): string {
+  const models = new Set<string>();
+  for (const requestKey of requestKeys) {
+    const row = db
+      .prepare("SELECT model FROM speech_requests WHERE request_key = ?")
+      .get(requestKey) as
+      | { model: string }
+      | undefined;
+    if (row !== undefined && typeof row.model === "string") models.add(row.model);
+  }
+  if (models.size !== 1) {
+    throw stale("The preview parts changed. Make a new quote.");
+  }
+  const model = [...models][0]!;
+  if (quoteId !== null) {
+    const quote = db.prepare("SELECT model FROM speech_quotes WHERE id = ?").get(quoteId) as
+      | { model: string }
+      | undefined;
+    if (quote === undefined || quote.model !== model) {
+      throw stale("The preview quote changed. Make a new quote.");
+    }
+  }
+  return model;
 }
 
 function publicationValidator(check: PublicationCheck): (db: DatabaseSync) => void {
@@ -401,7 +542,8 @@ function publicationValidator(check: PublicationCheck): (db: DatabaseSync) => vo
         quote.voice_id !== check.voiceId ||
         quote.script_revision !== check.scriptRevision ||
         quote.settings_hash !== check.settingsHash ||
-        quote.ordered_keys_hash !== check.orderedKeysHash
+        quote.ordered_keys_hash !== check.orderedKeysHash ||
+        quote.model !== check.model
       ) {
         throw stale("The preview quote changed. Make a new quote.");
       }
@@ -414,19 +556,16 @@ function publicationValidator(check: PublicationCheck): (db: DatabaseSync) => vo
       ) {
         throw stale("The preview beats changed. Make a new quote.");
       }
-    }
-    if (check.providerId === "minimax") {
-      const pricing = db
-        .prepare("SELECT revision FROM speech_pricing WHERE model = ?")
-        .get(check.model) as { revision: number } | undefined;
-      if (pricing === undefined) {
-        throw stale("The owner pricing changed. Make a new preview.");
+      if (check.providerId === "minimax") {
+        const pricing = db
+          .prepare("SELECT revision FROM speech_pricing WHERE model = ?")
+          .get(check.model) as { revision: number } | undefined;
+        if (pricing === undefined) {
+          throw stale("The owner pricing changed. Make a new preview.");
+        }
       }
     }
-    const pointer = db
-      .prepare("SELECT created_at FROM preview_sources WHERE project_id = ?")
-      .get(check.projectId) as { created_at: string } | undefined;
-    if (pointer !== undefined && pointer.created_at > check.jobCreatedAt) {
+    if (pointerFingerprint(db, check.projectId) !== check.pointerAtStart) {
       throw stale("A newer preview was published while this job was running.");
     }
   };
@@ -449,6 +588,7 @@ export async function runPreviewJob(
   const stop = async (): Promise<void> => {
     await registry.cancel(jobId).catch(() => undefined);
   };
+  const tempFiles: string[] = [];
 
   try {
     if (signal === undefined) throw new Error(`job ${jobId} has no abort signal`);
@@ -473,6 +613,8 @@ export async function runPreviewJob(
     let voiceId: string;
     let settingsHash: string;
     let snapshotJson: string;
+    let pointerAtStart: string | null;
+    let model: string;
     try {
       const project = readProjectSpeechContext(db);
       projectId = project.id;
@@ -484,6 +626,8 @@ export async function runPreviewJob(
       if (editor === undefined) throw stale("The script changed while the preview was building.");
       settingsHash = editor.settings_hash;
       snapshotJson = editor.snapshot_json;
+      pointerAtStart = pointerFingerprint(db, project.id);
+      model = boundModel(db, storeContext.requestKeys, request.quoteId);
     } finally {
       db.close();
     }
@@ -528,22 +672,32 @@ export async function runPreviewJob(
       throw new PreviewJobError("invalid-state", "The preview path leaves the project.", 409);
     }
     await fs.mkdir(directory, { recursive: true });
+    tempFiles.push(joinedPath);
     await fs.writeFile(joinedPath, joined.data);
 
     await registry.progress(jobId, 0.4, "measuring loudness");
     if (signal.aborted) {
-      await fs.unlink(joinedPath).catch(() => undefined);
       await stop();
       return;
     }
-    const measured = parseIntegratedLoudness(
+    const loudness = parseLoudnessSummary(
       (await runner("ffmpeg", buildMeasureLoudnessArgs(joinedPath))).stderr,
     );
-    const gainDb = gainDbForTarget(measured);
+    if (loudness.kind === "unmeasured") {
+      throw new PreviewJobError(
+        "loudness-unmeasured",
+        "The preview loudness could not be measured.",
+        409,
+      );
+    }
+    const desiredGainDb =
+      loudness.kind === "silent" ? 0 : gainDbForTarget(loudness.integratedLufs ?? 0);
+    const gainDb =
+      loudness.kind === "silent" ? 0 : cappedGainDb(desiredGainDb, loudness.truePeakDbtp);
+    const capped = gainDb < desiredGainDb;
 
     await registry.progress(jobId, 0.6, "applying gain");
     if (signal.aborted) {
-      await fs.unlink(joinedPath).catch(() => undefined);
       await stop();
       return;
     }
@@ -555,6 +709,7 @@ export async function runPreviewJob(
     if (!normalizedPath.startsWith(`${directory}${path.sep}`)) {
       throw new PreviewJobError("invalid-state", "The preview path leaves the project.", 409);
     }
+    tempFiles.push(normalizedPath);
     await runner("ffmpeg", buildGainArgs(joinedPath, normalizedPath, gainDb));
     const normalized = readPcm16Mono(new Uint8Array(await fs.readFile(normalizedPath)));
     checkNormalizedDuration(
@@ -562,12 +717,49 @@ export async function runPreviewJob(
       normalized.length / PREVIEW_SAMPLE_RATE,
     );
 
+    await registry.progress(jobId, 0.7, "checking loudness");
+    if (signal.aborted) {
+      await stop();
+      return;
+    }
+    const final = parseLoudnessSummary(
+      (await runner("ffmpeg", buildMeasureLoudnessArgs(normalizedPath))).stderr,
+    );
+    if (final.kind === "unmeasured") {
+      throw new PreviewJobError(
+        "loudness-unmeasured",
+        "The normalized preview loudness could not be measured.",
+        409,
+      );
+    }
+    if (
+      final.kind === "measured" &&
+      final.truePeakDbtp !== null &&
+      Number.isFinite(final.truePeakDbtp) &&
+      final.truePeakDbtp > PREVIEW_TRUE_PEAK_CEILING_DBTP + PREVIEW_PEAK_VERIFY_TOLERANCE_DB
+    ) {
+      throw new PreviewJobError(
+        "peak-clip",
+        "The normalized preview peak is above the -1 dBTP ceiling.",
+        409,
+      );
+    }
+    const silentPreview = loudness.kind === "silent" && final.kind === "silent";
+    if (!capped && !silentPreview) {
+      if (
+        final.kind !== "measured" ||
+        Math.abs((final.integratedLufs ?? 0) - PREVIEW_TARGET_LUFS) > PREVIEW_LOUDNESS_TOLERANCE_LU
+      ) {
+        throw new PreviewJobError(
+          "loudness-off-target",
+          "The normalized preview is not within one LU of -16 LUFS.",
+          409,
+        );
+      }
+    }
+
     await registry.progress(jobId, 0.8, "saving preview");
     if (signal.aborted) {
-      await Promise.all([
-        fs.unlink(joinedPath).catch(() => undefined),
-        fs.unlink(normalizedPath).catch(() => undefined),
-      ]);
       await stop();
       return;
     }
@@ -582,12 +774,13 @@ export async function runPreviewJob(
       bytesHash: finalBytesHash,
       timingHash: finalWordsHash,
     });
-    const relativeAsset = await writePreviewAsset(safeRoot, normalizedBytes, finalBytesHash);
+    const relativeAsset = await writePreviewAsset(
+      safeRoot,
+      normalizedBytes,
+      finalBytesHash,
+      tempFiles,
+    );
     const info = await fs.stat(path.resolve(safeRoot, relativeAsset));
-    await Promise.all([
-      fs.unlink(joinedPath).catch(() => undefined),
-      fs.unlink(normalizedPath).catch(() => undefined),
-    ]);
 
     await registry.progress(jobId, 0.9, "publishing preview");
     if (signal.aborted) {
@@ -631,10 +824,10 @@ export async function runPreviewJob(
             snapshotJson,
             quoteId: request.quoteId,
             providerId,
-            model: providerModel(safeRoot),
+            model,
             orderedKeysHash: orderedKeysHash(storeContext.requestKeys),
             beatRows: storeContext.beatRows,
-            jobCreatedAt: registry.get(jobId)?.createdAt ?? clock().toISOString(),
+            pointerAtStart,
           }),
         },
         clock,
@@ -648,6 +841,9 @@ export async function runPreviewJob(
       sourceId: published.source.id,
       sequenceId: published.sequenceId,
       transcriptVersion: published.transcriptVersion,
+      model,
+      loudnessLufs: final.kind === "measured" ? final.integratedLufs : null,
+      loudnessCapped: capped,
     } satisfies PreviewJobResult);
   } catch (error) {
     if (error instanceof SpeechStoreError || error instanceof PreviewJobError) {
@@ -655,18 +851,8 @@ export async function runPreviewJob(
       return;
     }
     await registry.fail(jobId, messageOf(error)).catch(() => undefined);
-  }
-}
-
-function providerModel(root: string): string {
-  const db = openSpeechDatabase(root);
-  try {
-    const row = db.prepare("SELECT model FROM speech_quotes ORDER BY created_at DESC LIMIT 1").get() as
-      | { model: string }
-      | undefined;
-    return row?.model ?? "";
   } finally {
-    db.close();
+    await Promise.all(tempFiles.map((file) => fs.unlink(file).catch(() => undefined)));
   }
 }
 
