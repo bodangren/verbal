@@ -178,12 +178,15 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - Tests: language choice shown for `auto`; no detection; quote shown before confirmation; cache note; "Preview (synthetic voice)" label; unresolved scene message; keyboard and focus; no paid call without confirmation; Thai and English labels.
     - Edge cases: a project with no take; a stale preview; a project with no voice set.
 
-- [~] Task V3-4b: Project voice setting with the consent sentence (found at V3-5: spec line 125 requires it, no route or UI existed; the walkthrough wrote `project.voice_id` in SQLite)
+- [x] Task V3-4b: Project voice setting with the consent sentence (found at V3-5: spec line 125 requires it, no route or UI existed; the walkthrough wrote `project.voice_id` in SQLite)
     - Files: `apps/web/server/` voice handler, `apps/web/pages/api/projects/voice.ts` or the projects route, `apps/web/lib/api-client.ts`, a voice control component next to `SpokenLanguageControl`, `tools/e2e/walkthrough.mjs`.
     - Tests: save needs the exact sentence "Use only your own voice. This app does not clone voices." accepted; save records `voice_consent_at`; clearing the voice; empty or overlong voice id refused; no clone, upload or voice library; the panel's "no voice set" message points to the setting; the walkthrough sets the voice through the UI.
+    - Evidence: `01dff95`. Route, control and walkthrough; consent sentence in one browser-safe constant `packages/core/src/voice-consent.ts`; a body without `voiceId` is refused (does not clear).
 
 - [~] Task V3-5: Phase V3 check and browser walkthrough
     - Walkthrough preview path (fake provider, `SPEECH_PROVIDER=fake`, no MiniMax key) dispatched 2026-12-02 to `opencode-go/muse-spark-1.3-contributor#high`. Walkthrough preview path PASS with the loudnorm fix `2ef1598` (digital silence gave NaN, AAC refused the step; Red proven). Then: `npm run check`, `npm run e2e`, `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` on a clean tree, then Sol V3 review round 1.
+    - Gate on `01dff95` (2026-12-02): `npm run check` exit 0, 3,172 tests pass (7 skipped); `npm run e2e` PASS with the voice path; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en). Logs: `~/.cache/verbal-v3-check.log`, `~/.cache/verbal-v3-e2e.log`, `~/.cache/verbal-v3-draft.log`.
+    - [~] Sol V3 review round 1.
     - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V3'.
 
