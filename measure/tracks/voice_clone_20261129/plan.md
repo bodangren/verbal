@@ -192,6 +192,7 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - Evidence: gate on `74c948a` (2026-12-02): `npm run check` exit 0, 3,226 tests pass (7 skipped); `npm run e2e` PASS (voice project with no media: estimate labeled, one confirm, recorded amount, animatic plays 6.7 s, preview export 48 kHz stereo with the label); `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en).
     - [x] Sol V3 review round 2 on `a186b95`: REJECT. Audit `~/.cache/verbal-v3-review-r2.md`. Closed: A01, A02, A06, A08, A09. Open: A03 brand snapshot and player invalidation; A04 confirmed amount during generation, cost kept on failure, unknown vs zero; A05 project switch clears pointer and busy state; A07 -70 LUFS floor is not proof of silence, report a capped result. New: B01 High canonical path containment for the animatic cache; B02 Medium cache key misses music content, cached file not validated; B03 High `keepOutputName` reachable from the public export body; B04 Medium player mounts before the job is done.
     - [~] Fix round 2 findings (server A07, B01-B03; UI A03-A05, B04 in two workers).
+      - UI worker failed with a model server error before any change (2026-12-02); restarted in a fresh session on `opencode-go/muse-spark-1.3-contributor#high`.
     - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V3'.
 
