@@ -267,11 +267,14 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - Readings kept: a cue after the cover start shows from frame 0; plain export passes no loudness (legacy levels); deviations from the Files list (`storyboard-api.ts`, `pages/api/export.ts`) follow the spec rows for storyboard and plain export.
     - Open: playback has no client cover view yet (the schedule builder threads covers); a text-card cover in the plain export needs the Remotion renderer (503 otherwise).
 
-- [~] Task V4-7: Playback of generated items (spec D10 Playback row, D12)
+- [x] Task V4-7: Playback of generated items (spec D10 Playback row, D12) `3b51be3`
     - Gap found 2026-12-03 in the V4-5 review: the Edit player plays the raw source file and has no compiled timeline. `buildPlaybackSchedule` has no caller, and nothing sets `missingGeneratedItemId`. The creator cannot hear a punch-in in context before export.
     - Orchestrator default (Daniel or the PM can reverse): playback is a rendered file. "Play edit" in the Edit pane renders the edited revision through the plain-export path (`plain-generated-export.ts`, the same `chooseCover` and generated-step renderer, D12 "There is no second cover policy") into a private cache file, as a job, and plays it in the existing player. A missing asset refuses with the D10 sentence. A revision change marks the file stale. The unused client schedule is removed.
     - Green dispatched 2026-12-03 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota pick), same worker session.
     - Worker PASS 2026-12-03 (Red 27, 3,321 tests). The orchestrator review sent back 6 items: a missing or escaping matched file must give the 409 sentence, a `playback` job kind, the shared `pollJob` in place of a private poll loop, no source-time highlight, seek or waveform while the edit plays, a creator error sentence, and a limit on old play-edit files (newest 3 per sequence).
+    - Evidence: `npm run check` exit 0 on `3b51be3` (2026-12-03), 3,519 tests pass (7 skipped); `npm run e2e` PASS; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en). Worker Red 27 + 10 in the fix round; orchestrator Red 1 (attempt play while the edit plays).
+    - Readings kept: the rendered file replaces the spec's client schedule (orchestrator default, form open for Daniel); the skip-link path has 7 stops, because Play edit sits on it (PM-reversible); a retranscription gives a new key; audio-only sources refuse 400.
+    - Open: no e2e fixture with a generated item yet (V4-6 adds it); concurrent identical starts join only inside one server process.
 - [ ] Task V4-6: Phase V4 check and punch-in e2e
     - Full `npm run check`; `npm run e2e` Thai and English punch-in path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V4'.
