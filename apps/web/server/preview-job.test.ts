@@ -27,6 +27,7 @@ import {
   joinPreviewAudio,
   parseIntegratedLoudness,
   parseLoudnessSummary,
+  peakGainDb,
   previewIdentity,
   previewTimingHash,
   shiftedPreviewWords,
@@ -220,6 +221,8 @@ type FakeRunnerOptions = {
   corruptDuration?: number;
   /** The measurement returns no summary at all. */
   noSummary?: boolean;
+  /** The measurement omits the true peak line, so silence cannot be proven. */
+  noPeak?: boolean;
   /** The gain step throws. */
   failOnGain?: boolean;
 };
@@ -239,10 +242,11 @@ function fakeRunner(options: FakeRunnerOptions = {}): PreviewCommandRunner {
           : (options.measuredAfterGain ??
             (first === "-inf" ? "-inf" : String(Number(first) + gainDb)));
       const peak = first === "-inf" ? "-inf" : (options.truePeak ?? "-12.0");
-      return {
-        stdout: "",
-        stderr: `Integrated loudness:\n I: ${integrated} LUFS\n\nTrue peak:\n Peak: ${peak} dBFS\n`,
-      };
+      const summary =
+        options.noPeak === true
+          ? `Integrated loudness:\n I: ${integrated} LUFS\n`
+          : `Integrated loudness:\n I: ${integrated} LUFS\n\nTrue peak:\n Peak: ${peak} dBFS\n`;
+      return { stdout: "", stderr: summary };
     }
     if (args.some((arg) => arg.startsWith("volume="))) {
       if (measurements === 0) throw new Error("expected a loudness measurement before the gain");
@@ -381,15 +385,44 @@ describe("preview loudness and identity", () => {
     expect(reading.truePeakDbtp).toBeCloseTo(-3.2, 1);
   });
 
-  it("reads digital silence as a valid measurement", () => {
-    const reading = parseLoudnessSummary("Integrated loudness:\n I: -inf LUFS\n");
-    expect(reading.kind).toBe("silent");
-    expect(reading.integratedLufs).toBeNull();
+  it("proves digital silence with a silent peak, not with the loudness floor", () => {
+    const silent = parseLoudnessSummary(
+      "Integrated loudness:\n I: -inf LUFS\n\nTrue peak:\n Peak: -inf dBFS\n",
+    );
+    expect(silent.kind).toBe("silent");
+    expect(silent.integratedLufs).toBeNull();
   });
 
-  it("reads a quiet measurement as digital silence", () => {
-    const reading = parseLoudnessSummary("Integrated loudness:\n I: -80.0 LUFS\n");
-    expect(reading.kind).toBe("silent");
+  it("reads a short audible tone as too short to gate, never as silence", () => {
+    const short = parseLoudnessSummary(
+      "Integrated loudness:\n I: -70.0 LUFS\n\nTrue peak:\n Peak: -18.1 dBFS\n",
+    );
+    expect(short.kind).toBe("short");
+    expect(short.integratedLufs).toBeNull();
+    expect(short.truePeakDbtp).toBeCloseTo(-18.1, 1);
+  });
+
+  it("refuses silence without a peak proof", () => {
+    expect(parseLoudnessSummary("Integrated loudness:\n I: -inf LUFS\n").kind).toBe("unmeasured");
+    expect(parseLoudnessSummary("Integrated loudness:\n I: -80.0 LUFS\n").kind).toBe(
+      "unmeasured",
+    );
+    const floorSilent = parseLoudnessSummary(
+      "Integrated loudness:\n I: -80.0 LUFS\n\nTrue peak:\n Peak: -inf dBFS\n",
+    );
+    expect(floorSilent.kind).toBe("silent");
+  });
+
+  it("keeps a finite measurement when the peak line is missing", () => {
+    const reading = parseLoudnessSummary("Integrated loudness:\n I: -20.0 LUFS\n");
+    expect(reading.kind).toBe("measured");
+    expect(reading.truePeakDbtp).toBeNull();
+  });
+
+  it("computes a peak-based gain for a signal that is too short to gate", () => {
+    expect(peakGainDb(-18.1)).toBeCloseTo(16.6, 6);
+    expect(() => peakGainDb(null)).toThrow(/too short/i);
+    expect(() => peakGainDb(Number.NaN)).toThrow(/too short/i);
   });
 
   it("reads a missing summary as a measurement failure", () => {
@@ -1091,6 +1124,58 @@ describe("preview job", () => {
     };
     expect(result.loudnessLufs).toBeNull();
     expect(result.loudnessCapped).toBe(false);
+  });
+
+  it("applies a peak-based gain when the signal is too short to gate", async () => {
+    const { project, saved } = await readyProject(["Hello world."]);
+    const requests: string[][] = [];
+    const runner = fakeRunner({ measured: "-70.0", truePeak: "-18.1", measuredAfterGain: "-70.0" });
+    const recording: PreviewCommandRunner = async (file, args) => {
+      requests.push([...args]);
+      return runner(file, args);
+    };
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store: makeStore(project),
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: recording,
+    });
+    await outcome.run;
+    expect(registry.get(outcome.jobId)?.status).toBe("done");
+    const volumes = requests
+      .flat()
+      .filter((arg) => arg.startsWith("volume="))
+      .map((arg) => Number(arg.slice("volume=".length, -"dB".length)));
+    expect(volumes).toHaveLength(1);
+    expect(volumes[0]!).toBeCloseTo(16.6, 1);
+    const result = registry.get(outcome.jobId)?.result as {
+      loudnessLufs: number | null;
+      loudnessCapped: boolean;
+      loudnessKind: string;
+    };
+    expect(result.loudnessKind).toBe("short");
+    expect(result.loudnessCapped).toBe(true);
+    expect(result.loudnessLufs).toBeNull();
+  });
+
+  it("fails a floor reading that carries no peak proof", async () => {
+    const { project, saved } = await readyProject(["Hello world."]);
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => NOW);
+    const outcome = await startPreviewBuild({
+      registry,
+      root: project.root,
+      store: makeStore(project),
+      providerId: "fake",
+      request: buildRequest(project, saved),
+      runner: fakeRunner({ measured: "-70.0", noPeak: true }),
+    });
+    await outcome.run;
+    expect(registry.get(outcome.jobId)?.status).toBe("failed");
+    expect(registry.get(outcome.jobId)?.error).toMatch(/loudness-unmeasured/);
+    expect(previewState(project).pointer).toBeUndefined();
   });
 
   it("caps the gain at the peak ceiling and publishes the reached loudness", async () => {

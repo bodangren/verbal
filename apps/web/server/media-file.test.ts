@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -172,6 +172,91 @@ describe("media file resolution", () => {
     await expect(
       makeApi({ statSize: async () => Promise.reject(missing) }).resolve(project.root),
     ).rejects.toThrow(/no media file/i);
+  });
+});
+
+describe("animatic cache containment", () => {
+  const animaticId = "d".repeat(64);
+
+  function seedAnimatic(project: TestProject): string {
+    const dir = path.join(project.root, "cache", "animatic");
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${animaticId}.mp4`);
+    writeFileSync(file, Buffer.from("animatic bytes"));
+    return file;
+  }
+
+  it("resolves a regular cache file inside the project", async () => {
+    const project = newProject();
+    const file = seedAnimatic(project);
+
+    const resolved = await createMediaFileApi().resolveAnimatic(project.root, animaticId);
+
+    expect(resolved.path).toBe(file);
+    expect(resolved.size).toBeGreaterThan(0);
+  });
+
+  it("refuses a symlinked cache directory that points outside the project", async () => {
+    const project = newProject();
+    const outside = await mkdtemp(path.join(SCRATCH, "verbal-animatic-outside-"));
+    try {
+      const outsideAnimatic = path.join(outside, "animatic");
+      mkdirSync(outsideAnimatic, { recursive: true });
+      writeFileSync(path.join(outsideAnimatic, `${animaticId}.mp4`), "outside bytes");
+      rmSync(path.join(project.root, "cache"), { recursive: true, force: true });
+      await symlink(outside, path.join(project.root, "cache"));
+
+      await expect(createMediaFileApi().resolveAnimatic(project.root, animaticId)).rejects.toThrow(
+        /unknown animatic/i,
+      );
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a symlinked animatic directory that points outside the project", async () => {
+    const project = newProject();
+    const outside = await mkdtemp(path.join(SCRATCH, "verbal-animatic-outside-"));
+    try {
+      mkdirSync(path.join(project.root, "cache"), { recursive: true });
+      writeFileSync(path.join(outside, `${animaticId}.mp4`), "outside bytes");
+      await symlink(outside, path.join(project.root, "cache", "animatic"));
+
+      await expect(createMediaFileApi().resolveAnimatic(project.root, animaticId)).rejects.toThrow(
+        /unknown animatic/i,
+      );
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a symlinked animatic file that points outside the project", async () => {
+    const project = newProject();
+    const outside = await mkdtemp(path.join(SCRATCH, "verbal-animatic-outside-"));
+    try {
+      const dir = path.join(project.root, "cache", "animatic");
+      mkdirSync(dir, { recursive: true });
+      const target = path.join(outside, "secret.mp4");
+      writeFileSync(target, "outside bytes");
+      await symlink(target, path.join(dir, `${animaticId}.mp4`));
+
+      await expect(createMediaFileApi().resolveAnimatic(project.root, animaticId)).rejects.toThrow(
+        /unknown animatic/i,
+      );
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a directory named like the cached animatic", async () => {
+    const project = newProject();
+    const dir = path.join(project.root, "cache", "animatic");
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(path.join(dir, `${animaticId}.mp4`), { recursive: true });
+
+    await expect(createMediaFileApi().resolveAnimatic(project.root, animaticId)).rejects.toThrow(
+      /unknown animatic/i,
+    );
   });
 });
 

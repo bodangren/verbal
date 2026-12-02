@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
+import type { Stats } from "node:fs";
 import type { Readable } from "node:stream";
-import { readFile, stat } from "node:fs/promises";
+import { lstat as nodeLstat, readFile, realpath as nodeRealpath, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import {
@@ -14,6 +15,7 @@ import {
   resolveMediaPath,
   type ByteRange,
   type FileSystem,
+  type RealpathFn,
 } from "@verbal/core";
 import { openSpeechDatabase, resolveSpeechAssetPath, speechAssetRelativePath } from "./speech-db";
 
@@ -112,6 +114,10 @@ export type MediaFileDeps = {
   statSize: (filePath: string) => Promise<number>;
   openStream: (filePath: string, range: ByteRange | null) => Readable;
   hashFile: (filePath: string) => Promise<string>;
+  /** Resolves symlinks. Defaults to the real file system. */
+  realpath?: RealpathFn;
+  /** Stats without following symlinks. Defaults to the real file system. */
+  lstat?: (filePath: string) => Promise<Stats>;
 };
 
 const SPEECH_ASSET_ID = /^[0-9a-f]{64}$/;
@@ -127,6 +133,83 @@ function isNotFound(error: unknown): boolean {
     "code" in error &&
     (error as { code?: unknown }).code === "ENOENT"
   );
+}
+
+/** The file operations the animatic cache checks need. */
+export type AnimaticFsOps = {
+  /** Resolves symlinks. Defaults to the real file system. */
+  realpath?: RealpathFn;
+  /** Stats without following symlinks. Defaults to the real file system. */
+  lstat?: (filePath: string) => Promise<Stats>;
+};
+
+/**
+ * The real animatic cache directory of a project.
+ *
+ * Both `cache` and `cache/animatic` must be real directories (never
+ * symlinks) inside the canonical project root. Anything else refuses with
+ * an unknown animatic, so a linked directory can never stand in for the
+ * cache on read or before a render.
+ */
+export async function resolveAnimaticCacheDir(
+  root: string,
+  ops: AnimaticFsOps = {},
+): Promise<string> {
+  const realpath = ops.realpath ?? nodeRealpath;
+  const lstat = ops.lstat ?? nodeLstat;
+  const unknown = (): ProjectError => new ProjectError("not-found", "unknown animatic");
+  const realRoot = await realpath(path.resolve(root));
+  const cacheDir = path.join(realRoot, "cache");
+  const animaticDir = path.join(cacheDir, "animatic");
+  for (const directory of [cacheDir, animaticDir]) {
+    let entry: Stats;
+    try {
+      entry = await lstat(directory);
+    } catch (error) {
+      if (isNotFound(error)) throw unknown();
+      throw error;
+    }
+    if (!entry.isDirectory() || entry.isSymbolicLink()) throw unknown();
+    if ((await realpath(directory)) !== directory) throw unknown();
+  }
+  return animaticDir;
+}
+
+/**
+ * Resolves one rendered animatic of a project to its real file.
+ *
+ * The id must be a sha256, both cache directories must be real directories
+ * inside the project, and the file itself must be a nonempty regular file
+ * (never a symlink) inside the real animatic directory. Anything else
+ * refuses with an unknown animatic.
+ */
+export async function resolveAnimaticFile(
+  root: string,
+  animaticId: string,
+  ops: AnimaticFsOps = {},
+): Promise<MediaFile> {
+  const unknown = (): ProjectError => new ProjectError("not-found", "unknown animatic");
+  if (!/^[0-9a-f]{64}$/.test(animaticId)) {
+    throw unknown();
+  }
+  const realpath = ops.realpath ?? nodeRealpath;
+  const lstat = ops.lstat ?? nodeLstat;
+  const directory = await resolveAnimaticCacheDir(root, { realpath, lstat });
+  const filePath = path.join(directory, `${animaticId}.mp4`);
+  let entry: Stats;
+  try {
+    entry = await lstat(filePath);
+  } catch (error) {
+    if (isNotFound(error)) throw unknown();
+    throw error;
+  }
+  if (!entry.isFile() || entry.isSymbolicLink() || entry.size === 0) {
+    throw unknown();
+  }
+  if ((await realpath(filePath)) !== filePath) {
+    throw unknown();
+  }
+  return { path: filePath, size: entry.size };
 }
 
 /** Serves the media a project references, with byte-range support. */
@@ -149,37 +232,18 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
     /**
      * Resolves one rendered animatic of this project.
      *
-     * The id must be a sha256 and the file must be the exact cache file that
-     * id names; any other value, a missing file, or a path that escapes the
-     * animatic cache refuses with an unknown animatic. No other path is ever
-     * read.
+     * The id must be a sha256, both cache directories must be real
+     * directories inside the project, and the file must be the exact regular
+     * cache file that id names; any other value, a missing file, a symlink,
+     * or a path that escapes the animatic cache refuses with an unknown
+     * animatic. No other path is ever read.
      */
     async resolveAnimatic(root: string, animaticId: string): Promise<MediaFile> {
-      const unknown = (): ProjectError => new ProjectError("not-found", "unknown animatic");
-      if (!/^[0-9a-f]{64}$/.test(animaticId)) {
-        throw unknown();
-      }
-
       await openProject(deps.fs, root);
-      const base = path.resolve(root, "cache", "animatic");
-      const filePath = path.resolve(base, `${animaticId}.mp4`);
-      if (!filePath.startsWith(`${base}${path.sep}`)) {
-        throw unknown();
-      }
-
-      let size: number;
-      try {
-        size = await deps.statSize(filePath);
-      } catch (error) {
-        if (isNotFound(error)) {
-          throw unknown();
-        }
-        throw error;
-      }
-      if (size === 0) {
-        throw unknown();
-      }
-      return { path: filePath, size };
+      return resolveAnimaticFile(root, animaticId, {
+        ...(deps.realpath === undefined ? {} : { realpath: deps.realpath }),
+        ...(deps.lstat === undefined ? {} : { lstat: deps.lstat }),
+      });
     },
 
     /** Resolves the project's media to an absolute path and its size. */

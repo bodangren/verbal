@@ -29,8 +29,12 @@ export const PREVIEW_SAMPLE_RATE = 44100;
 export const PREVIEW_TARGET_LUFS = -16;
 export const PREVIEW_DURATION_TOLERANCE_SECONDS = 0.001;
 export const PREVIEW_ASSET_DIR = "assets/preview";
-/** A measurement at or below this value is digital silence, not a failure. */
+/** A measurement at or below this value is not valid on its own: a short
+ * signal never fills the ebur128 gating window, so the floor alone cannot
+ * prove silence. Silence needs a silent peak too. */
 export const PREVIEW_SILENCE_FLOOR_LUFS = -70;
+/** A peak at or below this value is digital silence, never an audible signal. */
+export const PREVIEW_SILENCE_PEAK_FLOOR_DBFS = -90;
 /** The true peak of a published preview never goes above this ceiling. */
 export const PREVIEW_TRUE_PEAK_CEILING_DBTP = -1;
 /** The margin the cap keeps below the ceiling, so the measurement rounding cannot clip. */
@@ -91,6 +95,12 @@ export type PreviewJobResult = {
   loudnessLufs: number | null;
   /** True when the peak cap held the gain below the target loudness. */
   loudnessCapped: boolean;
+  /**
+   * How the published loudness was decided. `short` means the signal was too
+   * short to gate, so a peak-based gain under the ceiling was applied instead
+   * of a loudness-based one. The target loudness was not reached then.
+   */
+  loudnessKind: "measured" | "silent" | "short";
 };
 
 export type PreviewCommandRunner = CommandRunner;
@@ -301,8 +311,12 @@ export function parseIntegratedLoudness(stderr: string): number | null {
 
 /** One loudness reading of a preview file. */
 export type PreviewLoudnessReading = {
-  /** `measured` is a finite loudness, `silent` is digital silence, `unmeasured` is a failure. */
-  kind: "measured" | "silent" | "unmeasured";
+  /**
+   * `measured` is a finite loudness, `silent` is proven digital silence,
+   * `short` is an audible signal with no valid integrated loudness (too
+   * short to gate), `unmeasured` is a failure.
+   */
+  kind: "measured" | "silent" | "short" | "unmeasured";
   integratedLufs: number | null;
   truePeakDbtp: number | null;
 };
@@ -310,8 +324,10 @@ export type PreviewLoudnessReading = {
 /**
  * Reads one ebur128 summary.
  *
- * Digital silence is a valid measurement. A missing summary is a measurement
- * failure, never a zero gain.
+ * Digital silence is a valid measurement, but only with a silent peak: a
+ * short audible signal never fills the gating window and can read at or
+ * below the floor. That signal is `short`, not silence, and a missing
+ * summary or a missing peak proof is a measurement failure, never a zero gain.
  */
 export function parseLoudnessSummary(stderr: string): PreviewLoudnessReading {
   const integrated = parseIntegratedValue(stderr);
@@ -319,13 +335,55 @@ export function parseLoudnessSummary(stderr: string): PreviewLoudnessReading {
     return { kind: "unmeasured", integratedLufs: null, truePeakDbtp: null };
   }
   const truePeakDbtp = parseTruePeakValue(stderr);
-  if (!Number.isFinite(integrated)) {
-    return { kind: "silent", integratedLufs: null, truePeakDbtp };
-  }
-  if (integrated <= PREVIEW_SILENCE_FLOOR_LUFS) {
-    return { kind: "silent", integratedLufs: integrated, truePeakDbtp };
+  if (!Number.isFinite(integrated) || integrated <= PREVIEW_SILENCE_FLOOR_LUFS) {
+    if (peakIsSilent(truePeakDbtp)) {
+      return {
+        kind: "silent",
+        integratedLufs: Number.isFinite(integrated) ? integrated : null,
+        truePeakDbtp,
+      };
+    }
+    if (peakIsAudible(truePeakDbtp)) {
+      return { kind: "short", integratedLufs: null, truePeakDbtp };
+    }
+    return { kind: "unmeasured", integratedLufs: null, truePeakDbtp };
   }
   return { kind: "measured", integratedLufs: integrated, truePeakDbtp };
+}
+
+/** True when the peak proves digital silence. */
+function peakIsSilent(truePeakDbtp: number | null): boolean {
+  return (
+    truePeakDbtp !== null &&
+    (truePeakDbtp === Number.NEGATIVE_INFINITY ||
+      truePeakDbtp <= PREVIEW_SILENCE_PEAK_FLOOR_DBFS)
+  );
+}
+
+/** True when the peak proves an audible signal. */
+function peakIsAudible(truePeakDbtp: number | null): boolean {
+  return (
+    truePeakDbtp !== null &&
+    Number.isFinite(truePeakDbtp) &&
+    truePeakDbtp > PREVIEW_SILENCE_PEAK_FLOOR_DBFS
+  );
+}
+
+/**
+ * The peak-based gain for a signal that is too short to gate.
+ *
+ * The true peak lands on the ceiling minus the safety margin. A missing peak
+ * cannot base a gain, so it fails with a creator-readable message.
+ */
+export function peakGainDb(truePeakDbtp: number | null): number {
+  if (truePeakDbtp === null || !Number.isFinite(truePeakDbtp)) {
+    throw new PreviewJobError(
+      "loudness-unmeasured",
+      "The preview is too short to measure its loudness.",
+      409,
+    );
+  }
+  return PREVIEW_TRUE_PEAK_CEILING_DBTP - PREVIEW_PEAK_SAFETY_DB - truePeakDbtp;
 }
 
 /** The gain that reaches the target loudness. */
@@ -690,11 +748,22 @@ export async function runPreviewJob(
         409,
       );
     }
-    const desiredGainDb =
-      loudness.kind === "silent" ? 0 : gainDbForTarget(loudness.integratedLufs ?? 0);
-    const gainDb =
-      loudness.kind === "silent" ? 0 : cappedGainDb(desiredGainDb, loudness.truePeakDbtp);
-    const capped = gainDb < desiredGainDb;
+    let desiredGainDb: number;
+    let gainDb: number;
+    let shortPreview = false;
+    if (loudness.kind === "silent") {
+      desiredGainDb = 0;
+      gainDb = 0;
+    } else if (loudness.kind === "short") {
+      // Too short to gate, but audible: a peak-based gain under the ceiling.
+      shortPreview = true;
+      desiredGainDb = peakGainDb(loudness.truePeakDbtp);
+      gainDb = desiredGainDb;
+    } else {
+      desiredGainDb = gainDbForTarget(loudness.integratedLufs ?? 0);
+      gainDb = cappedGainDb(desiredGainDb, loudness.truePeakDbtp);
+    }
+    const capped = shortPreview || gainDb < desiredGainDb;
 
     await registry.progress(jobId, 0.6, "applying gain");
     if (signal.aborted) {
@@ -733,7 +802,6 @@ export async function runPreviewJob(
       );
     }
     if (
-      final.kind === "measured" &&
       final.truePeakDbtp !== null &&
       Number.isFinite(final.truePeakDbtp) &&
       final.truePeakDbtp > PREVIEW_TRUE_PEAK_CEILING_DBTP + PREVIEW_PEAK_VERIFY_TOLERANCE_DB
@@ -844,6 +912,7 @@ export async function runPreviewJob(
       model,
       loudnessLufs: final.kind === "measured" ? final.integratedLufs : null,
       loudnessCapped: capped,
+      loudnessKind: shortPreview ? "short" : silentPreview ? "silent" : "measured",
     } satisfies PreviewJobResult);
   } catch (error) {
     if (error instanceof SpeechStoreError || error instanceof PreviewJobError) {

@@ -429,3 +429,112 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
     expect(manifest.previewContext).toBeUndefined();
   });
 });
+
+describe("preview output naming (V3-B03)", () => {
+  async function runWithBody(
+    root: string,
+    outputPath: string,
+    ctx: Record<string, unknown>,
+    sequenceId: string,
+    extraBody: Record<string, unknown> = {},
+  ) {
+    const run = vi.fn(async (_command: string, args: readonly string[]) => {
+      const target = args[args.length - 1];
+      if (target !== undefined && /\.mp4$/.test(target)) {
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, "x");
+      }
+    });
+    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const response = await startStoryboardExport(
+      {
+        fs: nodeFileSystem,
+        registry,
+        renderer: { render: vi.fn(async () => MANIFEST) },
+        run,
+        now,
+        rendererReady: () => true,
+        probeStep: async () => STEREO_STEP,
+      },
+      {
+        root,
+        outputPath,
+        brand: BRAND,
+        geometry: GEOMETRY,
+        context: ctx,
+        sequenceId,
+        revision: 0,
+        ...extraBody,
+      },
+    );
+    return { response, registry };
+  }
+
+  it("ignores keepOutputName from the public body for preview exports", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const outputPath = path.join(seed.root, "exports", "recording.mp4");
+    const { response, registry } = await runWithBody(
+      seed.root,
+      outputPath,
+      context(seed, version),
+      seed.sequenceId,
+      { keepOutputName: true },
+    );
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    await done(registry, jobId);
+    const result = registry.get(jobId)?.result as { outputPath: string };
+    expect(path.dirname(result.outputPath)).toBe(path.dirname(outputPath));
+    expect(path.basename(result.outputPath)).toMatch(/^preview-[0-9a-f]{8}\.mp4$/);
+  });
+
+  it("leaves a recording export name unchanged by keepOutputName", async () => {
+    const project = makeTestProject({
+      media: { fileName: "take.mp4", durationSeconds: 5, hasVideo: true, hasAudio: true },
+      words: sampleWords(["Hello", "world"], 0),
+    });
+    projects.push(project);
+    const doc: StoryboardDocument = {
+      schemaVersion: STORYBOARD_SCHEMA_VERSION,
+      scenes: [
+        {
+          id: "s1",
+          anchor: {
+            kind: "words",
+            sourceId: "",
+            transcriptVersion: 0,
+            startWordId: "w0",
+            endWordId: "w1",
+          },
+          visual: "slide",
+          layer: "full-frame",
+          template: "title",
+          props: {},
+        },
+      ],
+    };
+    const version = await save(project.root, doc);
+    const outputPath = path.join(project.root, "exports", "final.mp4");
+    const { response, registry } = await runWithBody(
+      project.root,
+      outputPath,
+      {
+        kind: "recording",
+        sourceId: project.sourceId!,
+        sequenceId: project.sequenceId!,
+        revision: 0,
+        transcriptVersion: 1,
+        scriptRevision: HASH,
+        storyboardVersion: version,
+      },
+      project.sequenceId!,
+      { keepOutputName: true },
+    );
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    await done(registry, jobId);
+    const result = registry.get(jobId)?.result as { outputPath: string };
+    expect(result.outputPath).toBe(outputPath);
+  });
+});

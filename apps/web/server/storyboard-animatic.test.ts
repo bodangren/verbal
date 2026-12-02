@@ -1,4 +1,6 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, nodeFileSystem } from "@verbal/core";
@@ -6,7 +8,7 @@ import { hashScriptSnapshot } from "@verbal/core/project-db";
 import { STORYBOARD_SCHEMA_VERSION, type StoryboardDocument } from "@verbal/storyboard";
 import type { MediaInfo } from "@verbal/media";
 import { splitBeats } from "@verbal/takes";
-import { animaticIdFor, createStoryboardApi, startAnimaticRender } from "./storyboard-api";
+import { animaticIdFor, animaticSidecarFor, createStoryboardApi, startAnimaticRender, watchAnimaticRender } from "./storyboard-api";
 import { makeTestProject, type TestProject } from "./test-project";
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -147,6 +149,7 @@ async function runAnimatic(
   seed: Seed,
   version: string,
   body: Record<string, unknown> = {},
+  probe: (file: string) => Promise<MediaInfo> = async () => STEREO_STEP,
 ): Promise<{
   response: Awaited<ReturnType<typeof startAnimaticRender>>;
   registry: JobRegistry;
@@ -171,6 +174,7 @@ async function runAnimatic(
       now,
       rendererReady: () => true,
       probeStep: async () => STEREO_STEP,
+      probe,
     },
     {
       root: seed.root,
@@ -185,6 +189,23 @@ async function runAnimatic(
   return { response, registry, rendererRender, run };
 }
 
+/** The planned animatic duration: the preview plan's total frames per second. */
+async function plannedDurationSeconds(seed: Seed, version: string): Promise<number> {
+  const api = createStoryboardApi({ fs: nodeFileSystem });
+  const previewed = await api.preview({
+    root: seed.root,
+    tier: "fast",
+    version: 1,
+    geometry: GEOMETRY,
+    brand: BRAND,
+    includeBrand: true,
+    context: context(seed, version),
+  });
+  expect(previewed.status).toBe(200);
+  const totalFrames = (previewed.body as { output: { totalFrames: number } }).output.totalFrames;
+  return totalFrames / GEOMETRY.fps;
+}
+
 async function done(registry: JobRegistry, jobId: string): Promise<void> {
   await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
     timeout: 20_000,
@@ -192,20 +213,39 @@ async function done(registry: JobRegistry, jobId: string): Promise<void> {
   });
 }
 
+/** Waits for the animatic sidecar the background writer stores after a render. */
+async function sidecarReady(root: string, animaticId: string): Promise<void> {
+  await vi.waitFor(
+    async () => {
+      await readFile(animaticSidecarFor(root, animaticId), "utf8");
+    },
+    { timeout: 20_000, interval: 10 },
+  );
+}
+
 describe("storyboard animatic (V3-A02)", () => {
   it("keys the cached render on the preview sequence revision", () => {
     const inputs = {
       previewIdentity: "identity",
       brand: { title: "Title", outro: "" },
+      musicSha256: "m1",
       includeBrand: true,
       geometry: { width: 1280, height: 720, fps: 30 },
       storyboardVersion: "v1",
       sequenceId: "seq_preview",
       revision: 0,
+      preset: "web-h264",
+      renderer: "1",
     } as unknown as Parameters<typeof animaticIdFor>[0];
+    const idFor = (patch: Record<string, unknown>): string =>
+      animaticIdFor({ ...inputs, ...patch } as unknown as Parameters<typeof animaticIdFor>[0]);
 
-    expect(animaticIdFor({ ...inputs, revision: 1 })).not.toBe(animaticIdFor(inputs));
-    expect(animaticIdFor({ ...inputs, sequenceId: "seq_other" })).not.toBe(animaticIdFor(inputs));
+    expect(idFor({ revision: 1 })).not.toBe(animaticIdFor(inputs));
+    expect(idFor({ sequenceId: "seq_other" })).not.toBe(animaticIdFor(inputs));
+    expect(idFor({ musicSha256: "m2" })).not.toBe(animaticIdFor(inputs));
+    expect(idFor({ musicSha256: null })).not.toBe(animaticIdFor(inputs));
+    expect(idFor({ preset: "other" })).not.toBe(animaticIdFor(inputs));
+    expect(idFor({ renderer: "2" })).not.toBe(animaticIdFor(inputs));
   });
 
   it("renders the preview to the animatic cache with an animatic job", async () => {
@@ -232,15 +272,18 @@ describe("storyboard animatic (V3-A02)", () => {
   it("reuses the cached render when the inputs hash is the same", async () => {
     const seed = seedPreview();
     const version = await save(seed.root, document(seed));
+    const planned = await plannedDurationSeconds(seed, version);
+    const probe = async (): Promise<MediaInfo> => ({ ...STEREO_STEP, durationSeconds: planned });
 
-    const first = await runAnimatic(seed, version);
+    const first = await runAnimatic(seed, version, {}, probe);
     expect(first.response.status).toBe(202);
     const firstBody = first.response.body as AnimaticResponse;
     if (!("jobId" in firstBody)) throw new Error("expected a job");
     await done(first.registry, firstBody.jobId);
+    await sidecarReady(seed.root, firstBody.animaticId);
     expect(first.registry.list()).toHaveLength(1);
 
-    const second = await runAnimatic(seed, version);
+    const second = await runAnimatic(seed, version, {}, probe);
     expect(second.response.status).toBe(200);
     expect(second.response.body).toEqual({ ready: true, animaticId: firstBody.animaticId });
     expect(second.registry.list()).toHaveLength(0);
@@ -287,6 +330,151 @@ describe("storyboard animatic (V3-A02)", () => {
       context: { ...context(seed, version), storyboardVersion: "0".repeat(64) },
     });
     expect(stale.response.status).toBe(409);
+  });
+
+  it("renders a new file when the music bed bytes change under the same path", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const musicPath = path.join(seed.root, "assets", "music.mp3");
+    await mkdir(path.dirname(musicPath), { recursive: true });
+    await writeFile(musicPath, "music take one, a longer bed");
+    const brandWithMusic = { ...BRAND, music: { assetPath: "assets/music.mp3", volume: 0.25 } };
+
+    const first = await runAnimatic(seed, version, { brand: brandWithMusic });
+    expect(first.response.status).toBe(202);
+    const firstBody = first.response.body as AnimaticResponse;
+    if (!("jobId" in firstBody)) throw new Error("expected a job");
+    await done(first.registry, firstBody.jobId);
+
+    await writeFile(musicPath, "music take two, different bytes!!");
+    const second = await runAnimatic(seed, version, { brand: brandWithMusic });
+    expect(second.response.status).toBe(202);
+    const secondBody = second.response.body as AnimaticResponse;
+    if (!("jobId" in secondBody)) throw new Error("expected a new render");
+    expect(secondBody.animaticId).not.toBe(firstBody.animaticId);
+    await done(second.registry, secondBody.jobId);
+  });
+
+  it("re-renders a truncated cached file or a missing sidecar", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const planned = await plannedDurationSeconds(seed, version);
+    const probe = async (file: string): Promise<MediaInfo> => ({
+      ...STEREO_STEP,
+      durationSeconds: (await readFile(file)).toString() === "x" ? planned : 0.05,
+    });
+
+    const first = await runAnimatic(seed, version, {}, probe);
+    expect(first.response.status).toBe(202);
+    const firstBody = first.response.body as AnimaticResponse;
+    if (!("jobId" in firstBody)) throw new Error("expected a job");
+    await done(first.registry, firstBody.jobId);
+    await sidecarReady(seed.root, firstBody.animaticId);
+
+    const cached = path.join(seed.root, "cache", "animatic", `${firstBody.animaticId}.mp4`);
+    await writeFile(cached, "y");
+    const truncated = await runAnimatic(seed, version, {}, probe);
+    expect(truncated.response.status).toBe(202);
+
+    await writeFile(cached, "x");
+    await rm(path.join(seed.root, "cache", "animatic", `${firstBody.animaticId}.json`), {
+      force: true,
+    });
+    const missing = await runAnimatic(seed, version, {}, probe);
+    expect(missing.response.status).toBe(202);
+  });
+
+  it("pins no sidecar when the render misses the plan, and renders again", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    let probes = 0;
+    const probe = async (): Promise<MediaInfo> => {
+      probes += 1;
+      return { ...STEREO_STEP, durationSeconds: 60 };
+    };
+    const first = await runAnimatic(seed, version, {}, probe);
+    expect(first.response.status).toBe(202);
+    const firstBody = first.response.body as AnimaticResponse;
+    if (!("jobId" in firstBody)) throw new Error("expected a job");
+    await done(first.registry, firstBody.jobId);
+    await vi.waitFor(() => expect(probes).toBeGreaterThan(0), {
+      timeout: 20_000,
+      interval: 10,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(existsSync(animaticSidecarFor(seed.root, firstBody.animaticId))).toBe(false);
+
+    const second = await runAnimatic(seed, version, {}, probe);
+    expect(second.response.status).toBe(202);
+  });
+
+  it("writes the sidecar for a job that finished before the watcher subscribed", async () => {
+    const project = makeTestProject();
+    projects.push(project);
+    const dir = path.join(project.root, "cache", "animatic");
+    await mkdir(dir, { recursive: true });
+    const animaticId = "e".repeat(64);
+    await writeFile(path.join(dir, `${animaticId}.mp4`), "x");
+    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const job = await registry.create("animatic");
+    await registry.start(job.id);
+    await registry.complete(job.id, { outputPath: "whatever" });
+
+    watchAnimaticRender({
+      registry,
+      fs: nodeFileSystem,
+      root: project.root,
+      animaticId,
+      jobId: job.id,
+      plannedDurationSeconds: 1,
+      fps: GEOMETRY.fps,
+      probe: async () => STEREO_STEP,
+    });
+    await sidecarReady(project.root, animaticId);
+    const sidecar = JSON.parse(await readFile(animaticSidecarFor(project.root, animaticId), "utf8"));
+    expect(sidecar).toMatchObject({ animaticId, durationSeconds: 1 });
+  });
+
+  it("writes no sidecar for a failed job", async () => {
+    const project = makeTestProject();
+    projects.push(project);
+    const dir = path.join(project.root, "cache", "animatic");
+    await mkdir(dir, { recursive: true });
+    const animaticId = "f".repeat(64);
+    await writeFile(path.join(dir, `${animaticId}.mp4`), "x");
+    const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const job = await registry.create("animatic");
+    await registry.start(job.id);
+    await registry.fail(job.id, "the render failed");
+
+    watchAnimaticRender({
+      registry,
+      fs: nodeFileSystem,
+      root: project.root,
+      animaticId,
+      jobId: job.id,
+      plannedDurationSeconds: 1,
+      fps: GEOMETRY.fps,
+      probe: async () => STEREO_STEP,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(existsSync(path.join(dir, `${animaticId}.json`))).toBe(false);
+  });
+
+  it("refuses to render when the animatic cache is a symlink", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const outside = await mkdtemp(path.join(tmpdir(), "verbal-animatic-outside-"));
+    try {
+      await rm(path.join(seed.root, "cache"), { recursive: true, force: true });
+      await symlink(outside, path.join(seed.root, "cache"));
+
+      const { response } = await runAnimatic(seed, version);
+      expect(response.status).toBe(409);
+      expect(response.body).toMatchObject({ code: "animatic-cache-invalid" });
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 
   it("creates the animatic cache directory before the job writes", async () => {

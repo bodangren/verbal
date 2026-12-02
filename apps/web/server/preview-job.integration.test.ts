@@ -339,4 +339,27 @@ describe.skipIf(!ffmpegAvailable)("preview job integration", () => {
     expect(result.loudnessLufs).toBeNull();
     expect(existsSync(publishedAsset(fixture.project))).toBe(true);
   }, 120_000);
+
+  it("reads a real 100 ms tone as too short to gate, never as silence", async () => {
+    const tone = path.join(directory, "short-440.wav");
+    await runCommand("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=44100:duration=0.1",
+      "-af",
+      "volume=0.125",
+      "-ac",
+      "1",
+      "-c:a",
+      "pcm_s16le",
+      tone,
+    ]);
+    const { stderr } = await runCommand("ffmpeg", buildMeasureLoudnessArgs(tone));
+    const reading = parseLoudnessSummary(stderr);
+    expect(reading.truePeakDbtp).not.toBeNull();
+    expect(Number.isFinite(reading.truePeakDbtp)).toBe(true);
+    expect(reading.kind).toBe("short");
+  }, 60_000);
 });

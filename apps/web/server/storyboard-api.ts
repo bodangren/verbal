@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { readFile as readFileBytes, rm } from "node:fs/promises";
 import path from "node:path";
 import {
   nodeFileSystem,
@@ -86,6 +86,7 @@ import {
 import { canonicalJson } from "@verbal/storyboard/hash";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
+import { resolveAnimaticCacheDir, resolveAnimaticFile } from "./media-file";
 import { requireCurrentProject } from "./project-guard";
 import { withProjectLock } from "./project-lock";
 import { rendererDependenciesInstalled, resolveRendererPath } from "./remotion-renderer";
@@ -1252,7 +1253,36 @@ async function checkDestination(
 export type StartStoryboardExportOptions = {
   /** The registry kind of the created job. Defaults to "export". */
   jobKind?: JobKind;
+  /**
+   * Keeps the requested output name for a preview context. Internal only:
+   * the animatic render passes it so the cached file keeps its hashed name.
+   * The public export handler never reads this from the HTTP body, so a
+   * preview export cannot bypass the `preview-<8 hex>` naming rule.
+   */
+  keepOutputName?: boolean;
+  /**
+   * Receives the planned total duration (the export plan's total frames at
+   * the output frame rate) before the job starts. Internal only: the
+   * animatic render pins its sidecar to the plan, never to the rendered file.
+   */
+  onPlanned?: (durationSeconds: number) => void;
 };
+
+/**
+ * The total frames of an export plan at the output frame rate.
+ *
+ * Boundaries round cumulatively, exactly like the preview plan's output, so
+ * the planned duration is the same value the preview reports.
+ */
+function planTotalFrames(plan: readonly { durationSeconds: number }[], fps: number): number {
+  let frame = 0;
+  let seconds = 0;
+  for (const step of plan) {
+    seconds += step.durationSeconds;
+    frame = Math.round(seconds * fps);
+  }
+  return frame;
+}
 
 /**
  * Starts a storyboard export as a job.
@@ -1270,7 +1300,7 @@ export async function startStoryboardExport(
     const body = asRecord(input);
     const root = requireAbsolutePath(body.root, "root");
     const requestedOutput = requireAbsolutePath(body.outputPath, "outputPath");
-    const keepOutputName = body.keepOutputName === true;
+    const keepOutputName = options.keepOutputName === true;
     const preset = resolvePreset(typeof body.preset === "string" ? body.preset : undefined);
     if (preset.id === "podcast-audio") {
       return { status: 400, body: { error: "storyboard export needs a video preset" } };
@@ -1557,6 +1587,7 @@ export async function startStoryboardExport(
       includeBrand: body.includeBrand !== false,
       preview,
     });
+    options.onPlanned?.(planTotalFrames(plan, geometry.fps) / geometry.fps);
     const needsRenderer = plan.some((step) => {
       if (step.kind === "brand" || step.kind === "preview-card") {
         return true;
@@ -1706,29 +1737,149 @@ export async function startStoryboardExport(
 /** The directory inside a project that holds rendered animatics. */
 const ANIMATIC_DIR = "animatic";
 
+/** The fixed export preset of an animatic render. */
+export const ANIMATIC_PRESET_ID = "web-h264";
+
+/** The renderer pipeline version. Bump when the renderer changes. */
+export const ANIMATIC_RENDERER_VERSION = "1";
+
 /** The cache file of one animatic render, named by the hash of its inputs. */
 export function animaticFileFor(root: string, animaticId: string): string {
   return path.join(root, "cache", ANIMATIC_DIR, `${animaticId}.mp4`);
+}
+
+/** The sidecar next to a cached animatic: the inputs key and expected duration. */
+export function animaticSidecarFor(root: string, animaticId: string): string {
+  return path.join(root, "cache", ANIMATIC_DIR, `${animaticId}.json`);
 }
 
 /** The exact inputs one animatic render reads. A repeat render is a cache hit. */
 export type AnimaticInputs = {
   previewIdentity: string;
   brand: BrandKit;
+  /**
+   * The sha256 of the music bed bytes, or null without music. The finding
+   * chose content hashing over size/mtime because a bed can change without
+   * touching its path. The path alone can hide changed bytes.
+   */
+  musicSha256: string | null;
   includeBrand: boolean;
   geometry: PreviewGeometry;
   storyboardVersion: string;
   /** The preview sequence and its revision: an edit to the sequence renders anew. */
   sequenceId: string;
   revision: number;
+  /** The fixed export preset of an animatic render. */
+  preset: typeof ANIMATIC_PRESET_ID;
+  /** The renderer pipeline version. */
+  renderer: string;
 };
 
 /**
  * Hashes the exact inputs one animatic render reads, so the same plan, brand
- * and geometry reuse one cached file and any change renders a new one.
+ * (with its music bytes), geometry, preset and renderer reuse one cached
+ * file and any change renders a new one.
  */
 export function animaticIdFor(input: AnimaticInputs): string {
-  return createHash("sha256").update(`animatic-v1\n${canonicalJson(input)}`).digest("hex");
+  return createHash("sha256").update(`animatic-v2\n${canonicalJson(input)}`).digest("hex");
+}
+
+/**
+ * Watches one animatic job and pins its sidecar after a successful render.
+ *
+ * The sidecar stores the planned duration, never the rendered file's: a
+ * render that missed the plan pins nothing, so a later request renders
+ * again. The subscription is registered before the current state is read,
+ * with no await between the two, so a job that finished before the watcher
+ * started still gets its sidecar.
+ */
+export function watchAnimaticRender(input: {
+  registry: JobRegistry;
+  fs: FileSystem;
+  root: string;
+  animaticId: string;
+  jobId: string;
+  plannedDurationSeconds: number;
+  fps: number;
+  probe: (file: string) => Promise<MediaInfo>;
+  realpath?: RealpathFn;
+}): void {
+  const writeSidecar = async (): Promise<void> => {
+    try {
+      const resolved = await resolveAnimaticFile(input.root, input.animaticId, {
+        ...(input.realpath === undefined ? {} : { realpath: input.realpath }),
+      });
+      const probed = await input.probe(resolved.path);
+      if (probed.durationSeconds === null || !Number.isFinite(probed.durationSeconds)) return;
+      if (Math.abs(probed.durationSeconds - input.plannedDurationSeconds) > 1 / input.fps) {
+        return;
+      }
+      await writeFileAtomic(
+        input.fs,
+        path.join(path.dirname(resolved.path), `${input.animaticId}.json`),
+        JSON.stringify({
+          animaticId: input.animaticId,
+          durationSeconds: input.plannedDurationSeconds,
+        }),
+      );
+    } catch {
+      return;
+    }
+  };
+  const settle = (status: string): void => {
+    if (status === "done") void writeSidecar();
+  };
+  const unsubscribe = input.registry.subscribe((jobs) => {
+    const job = jobs.find((candidate) => candidate.id === input.jobId);
+    if (job === undefined || job.status === "queued" || job.status === "running") return;
+    unsubscribe();
+    settle(job.status);
+  });
+  const current = input.registry.get(input.jobId);
+  if (current !== undefined && current.status !== "queued" && current.status !== "running") {
+    unsubscribe();
+    settle(current.status);
+  }
+}
+
+/**
+ * Answers whether the cached animatic is fresh enough to reuse.
+ *
+ * Reuse needs all three: the directories and file pass the canonical cache
+ * check, the sidecar names this exact inputs key, and ffprobe reads the
+ * planned duration within one frame. Anything else renders again.
+ */
+async function isAnimaticFresh(input: {
+  fs: FileSystem;
+  root: string;
+  animaticId: string;
+  fps: number;
+  probe: (file: string) => Promise<MediaInfo>;
+  realpath?: RealpathFn;
+}): Promise<boolean> {
+  try {
+    const resolved = await resolveAnimaticFile(input.root, input.animaticId, {
+      ...(input.realpath === undefined ? {} : { realpath: input.realpath }),
+    });
+    const sidecar = JSON.parse(
+      await input.fs.readFile(
+        path.join(path.dirname(resolved.path), `${input.animaticId}.json`),
+      ),
+    ) as { animaticId?: unknown; durationSeconds?: unknown };
+    if (sidecar.animaticId !== input.animaticId) return false;
+    if (
+      typeof sidecar.durationSeconds !== "number" ||
+      !Number.isFinite(sidecar.durationSeconds) ||
+      sidecar.durationSeconds <= 0
+    ) {
+      return false;
+    }
+    const probed = await input.probe(resolved.path);
+    if (probed.durationSeconds === null || !Number.isFinite(probed.durationSeconds)) return false;
+    return Math.abs(probed.durationSeconds - sidecar.durationSeconds) <= 1 / input.fps;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1797,36 +1948,70 @@ export async function startAnimaticRender(
     if (stale !== undefined) {
       return stale;
     }
+    // The music bed can change without touching its path, so the cache key
+    // binds the bed's content hash, not its path.
+    let musicSha256: string | null = null;
+    if (brand.music !== undefined) {
+      const musicPath = await resolveContainedFile(root, brand.music.assetPath, deps.realpath);
+      musicSha256 = createHash("sha256").update(await readFileBytes(musicPath)).digest("hex");
+    }
     const animaticId = animaticIdFor({
       previewIdentity: pointer.previewIdentity,
       brand,
+      musicSha256,
       includeBrand,
       geometry,
       storyboardVersion: mediaContext.storyboardVersion,
       sequenceId: mediaContext.sequenceId,
       revision: mediaContext.revision,
+      preset: ANIMATIC_PRESET_ID,
+      renderer: ANIMATIC_RENDERER_VERSION,
     });
     const outPath = animaticFileFor(root, animaticId);
-    try {
-      const cached = statSync(outPath);
-      if (cached.isFile() && cached.size > 0) {
-        return { status: 200, body: { ready: true as const, animaticId } };
-      }
-    } catch {
-      // A missing cache file renders below.
+    const realpathOpts = {
+      ...(deps.realpath === undefined ? {} : { realpath: deps.realpath }),
+    };
+    const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
+    if (
+      await isAnimaticFresh({
+        fs: deps.fs,
+        root,
+        animaticId,
+        fps: geometry.fps,
+        probe,
+        ...realpathOpts,
+      })
+    ) {
+      return { status: 200, body: { ready: true as const, animaticId } };
     }
     // The concat writes a partial sibling next to the destination, so the
-    // cache directory must exist before the job starts.
+    // cache directory must exist before the job starts. The directories pass
+    // the same canonical check as a cache read before the job may write.
     await deps.fs.mkdir(path.dirname(outPath));
+    try {
+      await resolveAnimaticCacheDir(root, realpathOpts);
+    } catch (error) {
+      if (error instanceof ProjectError) {
+        return {
+          status: 409,
+          body: {
+            code: "animatic-cache-invalid",
+            error: "the animatic cache is not a directory inside the project",
+          },
+        };
+      }
+      return failure(error);
+    }
+    let plannedDurationSeconds = 0;
     const started = await startStoryboardExport(
       deps,
       {
         root,
         outputPath: outPath,
-        keepOutputName: true,
         // The animatic is a fixed web-h264 preview render, whatever the
         // export preset is; the frames are what the preview and export share.
-        preset: "web-h264",
+        // keepOutputName is internal: the cached file keeps its hashed name.
+        preset: ANIMATIC_PRESET_ID,
         includeBrand,
         brand,
         geometry,
@@ -1834,7 +2019,13 @@ export async function startAnimaticRender(
         sequenceId: mediaContext.sequenceId,
         revision: mediaContext.revision,
       },
-      { jobKind: "animatic" },
+      {
+        jobKind: "animatic",
+        keepOutputName: true,
+        onPlanned: (durationSeconds) => {
+          plannedDurationSeconds = durationSeconds;
+        },
+      },
     );
     if (started.status !== 202) {
       return started;
@@ -1843,7 +2034,22 @@ export async function startAnimaticRender(
     if (typeof startedJob.id !== "string") {
       throw new Error("the animatic job did not start");
     }
-    return { status: 202, body: { jobId: startedJob.id, animaticId } };
+    // After a successful render the sidecar pins the inputs key and the
+    // planned duration, so reuse proves the file against the plan instead of
+    // trusting the rendered file.
+    const jobId = startedJob.id;
+    watchAnimaticRender({
+      registry: deps.registry,
+      fs: deps.fs,
+      root,
+      animaticId,
+      jobId,
+      plannedDurationSeconds,
+      fps: geometry.fps,
+      probe,
+      ...realpathOpts,
+    });
+    return { status: 202, body: { jobId, animaticId } };
   } catch (error) {
     return failure(error);
   }
