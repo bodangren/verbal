@@ -179,6 +179,7 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - Edge cases: a project with no take; a stale preview; a project with no voice set.
 
 - [~] Task V3-5: Phase V3 check and browser walkthrough
+    - Walkthrough preview path (fake provider, `SPEECH_PROVIDER=fake`, no MiniMax key) dispatched 2026-12-02 to `opencode-go/muse-spark-1.3-contributor#high`. Then: `npm run check`, `npm run e2e`, `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` on a clean tree, then Sol V3 review round 1.
     - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V3'.
 
