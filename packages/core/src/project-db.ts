@@ -308,6 +308,11 @@ export type ApplyOutcome =
   | { status: 200; view: SequenceView; replayed?: true }
   | { status: 409; code: "stale-revision"; revision: number }
   | {
+      status: 409;
+      code: "heard-not-ready" | "heard-expired" | "heard-mismatch";
+      message: string;
+    }
+  | {
       status: 422;
       code: "invalid-operation" | "nothing-to-undo" | "nothing-to-redo" | "no-source" | "limit-duration";
       message: string;

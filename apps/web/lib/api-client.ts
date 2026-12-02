@@ -113,7 +113,13 @@ type OperationRefusalCode =
  */
 export type SequenceOperationResult =
   | { ok: true; view: SequenceView }
-  | { ok: false; status: 409; revision: number }
+  | { ok: false; status: 409; code: "stale-revision"; revision: number }
+  | {
+      ok: false;
+      status: 409;
+      code: "heard-not-ready" | "heard-expired" | "heard-mismatch";
+      message: string;
+    }
   | { ok: false; status: 422; code: OperationRefusalCode; message: string }
   | { ok: false; status: number; message: string };
 
@@ -146,9 +152,18 @@ export async function postSequenceOperation(
     return { ok: true, view: record as unknown as SequenceView };
   }
   if (response.status === 409) {
+    if (typeof record.code === "string" && record.code !== "stale-revision") {
+      return {
+        ok: false,
+        status: 409,
+        code: record.code as "heard-not-ready" | "heard-expired" | "heard-mismatch",
+        message: typeof record.message === "string" ? record.message : "The Hear is not usable.",
+      };
+    }
     return {
       ok: false,
       status: 409,
+      code: "stale-revision",
       revision: typeof record.revision === "number" ? record.revision : 0,
     };
   }

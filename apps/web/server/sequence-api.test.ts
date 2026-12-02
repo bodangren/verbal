@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import {
   LINKED_SOURCE_CHANGED_MESSAGE,
   LINKED_SOURCE_MISSING_MESSAGE,
@@ -12,9 +13,12 @@ import {
   ProjectDb,
   type SequenceView,
 } from "@verbal/core/project-db";
+import { canonicalJson } from "@verbal/storyboard/hash";
 import type { Operation, Removed } from "@verbal/sequence";
 import opsHandler from "../pages/api/sequence/ops";
 import { SEQUENCE_BODY_LIMIT_BYTES, createSequenceApi, describeOperation } from "./sequence-api";
+import { setJobRegistry } from "./registry";
+import { openSpeechDatabase } from "./speech-db";
 import { makeTestProject, sampleWords, type TestProject } from "./test-project";
 
 const api = createSequenceApi();
@@ -198,32 +202,38 @@ function addLinkedSource(project: TestProject): { file: string } {
 
 describe("POST /api/sequence/ops", () => {
   it("drops client-sent punch-in asset facts and refuses until a heard clip exists", async () => {
-    const view = await currentView();
-    const forged = {
-      kind: "punchIn",
-      targets: [{ itemId: clipIdOf(view), inSeconds: 0, outSeconds: 0.95 }],
-      assetId: "any-asset",
-      heardId: "heard-1",
-      transcriptVersion: 1,
-      heardSettingsHash: "hash",
-      text: "forged words",
-      cover: "auto",
-      assetDurationSeconds: 1,
-      words: [{ id: "g0", text: "forged", start: 0, end: 0.5 }],
-      coverSourceSeconds: 0,
-      providerAssetId: "provider-asset",
-    } as unknown as Operation;
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const view = await currentView();
+      const forged = {
+        kind: "punchIn",
+        targets: [{ itemId: clipIdOf(view), inSeconds: 0, outSeconds: 0.95 }],
+        assetId: "any-asset",
+        heardId: "heard-1",
+        transcriptVersion: 1,
+        heardSettingsHash: "hash",
+        text: "forged words",
+        cover: "auto",
+        assetDurationSeconds: 1,
+        words: [{ id: "g0", text: "forged", start: 0, end: 0.5 }],
+        coverSourceSeconds: 0,
+        providerAssetId: "provider-asset",
+      } as unknown as Operation;
 
-    const result = await api.post(opBody({ op: forged }));
+      const result = await api.post(opBody({ op: forged }));
 
-    expect(result.status).toBe(422);
-    expect(result.body).toMatchObject({
-      code: "invalid-operation",
-      message: "The punch-in needs its heard clip before it can be inserted.",
-    });
-    const after = await currentView();
-    expect(after.revision).toBe(view.revision);
-    expect(after.items.some((item) => item.kind === "generated")).toBe(false);
+      expect(result.status).toBe(409);
+      expect(result.body).toMatchObject({
+        code: "heard-expired",
+        message: "The Hear expired. Make a new Hear.",
+      });
+      const after = await currentView();
+      expect(after.revision).toBe(view.revision);
+      expect(after.items.some((item) => item.kind === "generated")).toBe(false);
+    } finally {
+      setJobRegistry(undefined);
+    }
   });
 
   it("applies a cut and returns the new view", async () => {
@@ -803,5 +813,304 @@ describe("describeOperation with a punch-in", () => {
       });
       expect(label).toBe('punch in "fixed words here"');
     });
+  });
+});
+
+
+describe("POST /api/sequence/ops with a punch-in", () => {
+  const PUNCH_TEXT = "fixed words";
+  const SETTINGS_HASH = "settings-hash-for-tests";
+  const OP_ID = "11111111-2222-4333-8444-555555555555";
+
+  function targetOf(view: SequenceView): { itemId: string; inSeconds: number; outSeconds: number } {
+    return { itemId: clipIdOf(view), inSeconds: 0, outSeconds: 1 };
+  }
+
+  function writeHearRow(
+    root: string,
+    overrides: {
+      targets?: unknown;
+      textHash?: string;
+      settingsHash?: string;
+      transcriptVersion?: number;
+      revision?: number;
+      expiresAt?: string;
+      durationSeconds?: number;
+    } = {},
+  ): { heardId: string; assetId: string; matchedAssetId: string; providerAssetId: string } {
+    const heardId = randomUUID();
+    const assetBytes = Buffer.from(`matched audio for ${heardId}`);
+    const assetId = createHash("sha256").update(assetBytes).digest("hex");
+    const relative = `assets/speech/${assetId}.wav`;
+    mkdirSync(path.join(root, "assets", "speech"), { recursive: true });
+    const store = ProjectDb.open(root);
+    let projectId = "";
+    let sourceId = "";
+    let sequenceId = "";
+    try {
+      projectId = store.project().id;
+      const view = store.view();
+      sourceId = view.sourceId!;
+      sequenceId = view.sequenceId!;
+    } finally {
+      store.close();
+    }
+    writeFileSync(path.join(root, relative), assetBytes);
+    const raw = openSpeechDatabase(root);
+    try {
+      raw
+        .prepare(
+          `INSERT INTO speech_assets
+             (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+              channels, created_at)
+           VALUES (?, 'fake', 'matched', ?, 'audio/wav', 1.2, 48000, 2, ?)`,
+        )
+        .run(assetId, relative, new Date().toISOString());
+      raw
+        .prepare(
+          `INSERT INTO hear_records
+             (heard_id, project_id, source_id, sequence_id, transcript_version, revision,
+              targets_json, card_json, text_hash, settings_hash, asset_id, provider_asset_id,
+              duration_seconds, words_json, cover_source_seconds, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          heardId,
+          projectId,
+          sourceId,
+          sequenceId,
+          overrides.transcriptVersion ?? 1,
+          overrides.revision ?? 0,
+          typeof overrides.targets === "string" ? overrides.targets : canonicalJson(overrides.targets ?? []),
+          overrides.textHash ?? createHash("sha256").update(PUNCH_TEXT).digest("hex"),
+          overrides.settingsHash ?? SETTINGS_HASH,
+          assetId,
+          `provider-${assetId}`,
+          overrides.durationSeconds ?? 1.2,
+          JSON.stringify([{ id: "heard:w1", text: "fixed", start: 0, end: 0.5 }]),
+          0,
+          new Date().toISOString(),
+          overrides.expiresAt ?? new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        );
+    } finally {
+      raw.close();
+    }
+    // The client sends the matched asset the Hear job returned (spec D9).
+    return { heardId, assetId, matchedAssetId: assetId, providerAssetId: `provider-${assetId}` };
+  }
+
+  function punchBody(
+    view: SequenceView,
+    target: { itemId: string; inSeconds: number; outSeconds: number },
+    heardId: string | undefined,
+    assetId: string,
+    extraOp: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return opBody({
+      opId: OP_ID,
+      expectedRevision: view.revision,
+      sequenceId: view.sequenceId ?? undefined,
+      op: {
+        kind: "punchIn",
+        targets: [target],
+        assetId,
+        ...(heardId === undefined ? {} : { heardId }),
+        transcriptVersion: 1,
+        heardSettingsHash: SETTINGS_HASH,
+        text: PUNCH_TEXT,
+        cover: "auto",
+        assetDurationSeconds: 999,
+        words: [{ id: "forged", text: "forged", start: 0, end: 999 }],
+        coverSourceSeconds: 999,
+        providerAssetId: "forged-provider",
+        ...extraOp,
+      } as unknown as Operation,
+    });
+  }
+
+  it("refuses an Insert that names the provider asset instead of the matched asset", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const { heardId, providerAssetId } = writeHearRow(project.root, { targets: [target] });
+      const response = await api.post(punchBody(view, target, heardId, providerAssetId));
+      expect(response.status).toBe(409);
+      expect(response.body).toMatchObject({ code: "heard-mismatch" });
+      expect((await currentView()).revision).toBe(view.revision);
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("inserts the heard clip and ignores forged client values", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const { heardId, assetId, matchedAssetId } = writeHearRow(project.root, { targets: [target] });
+      const response = await api.post(punchBody(view, target, heardId, assetId));
+      expect(response.status).toBe(200);
+      if (response.status !== 200) throw new Error(JSON.stringify(response.body));
+      const result = response.body as SequenceView;
+      const generated = result.items.find((item) => item.kind === "generated");
+      expect(generated).toEqual(
+        expect.objectContaining({
+          assetId: matchedAssetId,
+          assetDurationSeconds: 1.2,
+          coverSourceSeconds: 0,
+          punchInId: OP_ID,
+        }),
+      );
+      expect(
+        result.projection.filter((word) => word.origin === "generated").map((word) => word.wordId),
+      ).toEqual([`${OP_ID}:w1`]);
+      expect(result.revision).toBe(1);
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("refuses changed targets, text and settings with heard-mismatch", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const { heardId, assetId } = writeHearRow(project.root, { targets: [target] });
+      const changedTarget = { ...target, outSeconds: 2 };
+      const mismatch = await api.post(punchBody(view, changedTarget, heardId, assetId));
+      expect(mismatch).toEqual({
+        status: 409,
+        body: { code: "heard-mismatch", message: expect.stringContaining("targets") },
+      });
+      const wrongText = await api.post({
+        ...punchBody(view, target, heardId, assetId),
+        op: {
+          ...(punchBody(view, target, heardId, assetId).op as Record<string, unknown>),
+          text: "other words",
+        },
+      });
+      expect(wrongText).toEqual({
+        status: 409,
+        body: { code: "heard-mismatch", message: expect.stringContaining("text") },
+      });
+      const wrongSettings = await api.post({
+        ...punchBody(view, target, heardId, assetId),
+        op: {
+          ...(punchBody(view, target, heardId, assetId).op as Record<string, unknown>),
+          heardSettingsHash: "other-hash",
+        },
+      });
+      expect(wrongSettings).toEqual({
+        status: 409,
+        body: { code: "heard-mismatch", message: expect.stringContaining("settings") },
+      });
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("refuses a retranscription and a changed revision", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const { heardId, assetId } = writeHearRow(project.root, { targets: [target] });
+      const db = project.open();
+      try {
+        db.addTranscriptVersion(db.view().sourceId!, {
+          engine: "test",
+          language: "en",
+          words: sampleWords(WORDS),
+        });
+      } finally {
+        db.close();
+      }
+      const stale = await api.post(punchBody(view, target, heardId, assetId));
+      expect(stale).toEqual({
+        status: 409,
+        body: { code: "heard-mismatch", message: expect.stringContaining("transcript") },
+      });
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("refuses a changed revision and an expired row with heard-expired", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const { heardId, assetId } = writeHearRow(project.root, { targets: [target] });
+      const db = project.open();
+      try {
+        const outcome = db.applyOperation(
+          {
+            opId: randomUUID(),
+            sequenceId: view.sequenceId!,
+            expectedRevision: 0,
+            op: { kind: "cut", targets: [{ itemId: target.itemId, inSeconds: 2, outSeconds: 3 }] },
+          },
+          "cut",
+        );
+        expect(outcome.status).toBe(200);
+      } finally {
+        db.close();
+      }
+      const revised = await api.post(punchBody(view, target, heardId, assetId));
+      expect(revised).toEqual({
+        status: 409,
+        body: { code: "heard-expired", message: expect.stringContaining("sequence") },
+      });
+      const view2 = await currentView();
+      const target2 = targetOf(view2);
+      const expired = writeHearRow(project.root, {
+        targets: [target2],
+        expiresAt: new Date(Date.now() - 1000).toISOString(),
+      });
+      const gone = await api.post(punchBody(view2, target2, expired.heardId, expired.assetId));
+      expect(gone).toEqual({
+        status: 409,
+        body: { code: "heard-expired", message: expect.stringContaining("expired") },
+      });
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("refuses without a row: running and failed jobs are not ready, otherwise expired", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const running = await memory.create("speech");
+      const busy = await api.post(punchBody(view, target, running.id, "any-asset"));
+      expect(busy).toEqual({
+        status: 409,
+        body: { code: "heard-not-ready", message: expect.stringContaining("running") },
+      });
+      await memory.start(running.id);
+      await memory.fail(running.id, "boom");
+      const failed = await api.post(punchBody(view, target, running.id, "any-asset"));
+      expect(failed).toEqual({
+        status: 409,
+        body: { code: "heard-not-ready", message: expect.stringContaining("failed") },
+      });
+      const missing = await api.post(punchBody(view, target, randomUUID(), "any-asset"));
+      expect(missing).toEqual({
+        status: 409,
+        body: { code: "heard-expired", message: expect.stringContaining("expired") },
+      });
+      const noHeard = await api.post(punchBody(view, target, undefined, "any-asset"));
+      expect(noHeard).toEqual({ status: 422, body: expect.objectContaining({ code: "invalid-operation" }) });
+    } finally {
+      setJobRegistry(undefined);
+    }
   });
 });

@@ -380,7 +380,11 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
       );
       if (outcome.status !== 200) {
         const detail =
-          outcome.status === 422 ? outcome.message : `stale revision ${outcome.revision}`;
+          outcome.status === 422
+            ? outcome.message
+            : "revision" in outcome
+              ? `stale revision ${outcome.revision}`
+              : outcome.message;
         throw new Error(`edit refused: ${detail}`);
       }
       return outcome.view.revision;

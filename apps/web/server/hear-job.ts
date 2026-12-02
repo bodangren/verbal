@@ -1,0 +1,892 @@
+import { createHash, randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import type { JobRegistry } from "@verbal/core";
+import { resolveInsideProject } from "@verbal/core";
+import { ProjectDb } from "@verbal/core/project-db";
+import type { SpeechWord } from "@verbal/ai";
+import type { SourceWord } from "@verbal/sequence";
+import { canonicalJson } from "@verbal/storyboard/hash";
+import { runCommand, type CommandRunner } from "@verbal/media";
+import { parseLoudnessSummary } from "./preview-job";
+import {
+  inTransaction,
+  openSpeechDatabase,
+  requireSpeechRoot,
+  speechAssetRelativePath,
+  SPEECH_ASSET_DIR,
+} from "./speech-db";
+import { SpeechStoreError, type HearPreparation, type SpeechStore } from "./speech-store";
+
+/** The matched clip format: the export's audio format. */
+export const HEAR_SAMPLE_RATE = 48000;
+export const HEAR_CHANNELS = 2;
+/** Kept source measured on each side of the targets, clamped to the source. */
+export const HEAR_SURROUND_SECONDS = 10;
+/** Room-tone search reaches this far on each side of the targets. */
+export const HEAR_ROOM_SEARCH_SECONDS = 5;
+/** One room-tone candidate window. */
+export const HEAR_ROOM_WINDOW_SECONDS = 0.5;
+/** Candidate windows start every 0.1 s. */
+export const HEAR_ROOM_HOP_SECONDS = 0.1;
+/** A candidate window must stay below this RMS. */
+export const HEAR_ROOM_FLOOR_DBFS = -45;
+/** A fade inside the clip, each side. */
+export const HEAR_FADE_SECONDS = 0.02;
+/** The true peak of a matched clip never goes above this ceiling. */
+export const HEAR_TRUE_PEAK_CEILING_DBTP = -1;
+/** The speech gain stays inside this clamp. */
+export const HEAR_MAX_GAIN_DB = 12;
+/** The room bed is lowered to at most this gain before the speech follows. */
+export const HEAR_MIN_ROOM_GAIN_DB = -24;
+/** A matched clip longer than this refuses Hear and Insert; the cache is kept. */
+export const HEAR_MAX_CLIP_SECONDS = 10;
+/** A Hear record stays usable for 30 minutes and the current sequence revision. */
+export const HEAR_RECORD_TTL_MS = 30 * 60 * 1000;
+/** A rendered clip whose duration moves beyond this budget refuses publication. */
+export const HEAR_DURATION_TOLERANCE_SECONDS = 0.001;
+
+function sha256(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** True for a lowercase sha256. */
+function isHexHash(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
+}
+
+/** Seconds with six decimals; avoids locale and exponent formatting in argv. */
+function seconds(value: number): string {
+  return value.toFixed(6);
+}
+
+export type HearJobErrorCode =
+  | "speech-not-ready"
+  | "stale-transcript"
+  | "stale-revision"
+  | "limit-duration"
+  | "stale-hear"
+  | "hear-failed";
+
+export class HearJobError extends Error {
+  readonly code: HearJobErrorCode;
+  readonly status: number;
+
+  constructor(code: HearJobErrorCode, message: string, status: number) {
+    super(message);
+    this.name = "HearJobError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+/** The sha256 of the exact text that will be spoken. */
+export function textHashFor(text: string): string {
+  return sha256(text);
+}
+
+/** The sha256 of the resolved settings JSON. */
+export function settingsHashFor(settingsJson: string): string {
+  return sha256(settingsJson);
+}
+
+/** The user sentence when the provider clip runs longer than 10 s. */
+export function hearDurationSentence(durationSeconds: number): string {
+  return `This clip is ${durationSeconds.toFixed(1)} s. Shorten the text to 10 s or less.`;
+}
+
+/**
+ * The speech gain in dB: the surround level minus the clip level, clamped to
+ * ±12 dB. A non-finite clip measurement cannot base a gain, so it uses 0 dB.
+ * A non-finite surround level also uses 0 dB. The clamp never raises the clip
+ * above the surround level.
+ */
+export function clampSpeechGainDb(surroundLufs: number, clipLufs: number): number {
+  if (!Number.isFinite(clipLufs) || !Number.isFinite(surroundLufs)) return 0;
+  return Math.min(HEAR_MAX_GAIN_DB, Math.max(-HEAR_MAX_GAIN_DB, surroundLufs - clipLufs));
+}
+
+/**
+ * The surround level in dB: the mean of the available sides. A missing, NaN
+ * or negative-infinity side is unavailable and the other side is used. When
+ * both sides are unavailable the whole source is used. When that also fails
+ * the clip level is the surround level, so the gain is 0 dB.
+ */
+export function resolveSurroundLoudness(
+  beforeLufs: number | null,
+  afterLufs: number | null,
+  wholeLufs: number | null,
+  clipLufs: number,
+): number {
+  const sides = [beforeLufs, afterLufs].filter(
+    (level): level is number => level !== null && Number.isFinite(level),
+  );
+  if (sides.length > 0) {
+    return sides.reduce((sum, level) => sum + level, 0) / sides.length;
+  }
+  if (wholeLufs !== null && Number.isFinite(wholeLufs)) return wholeLufs;
+  return clipLufs;
+}
+
+/**
+ * The fade inside one clip: 20 ms each side; below 80 ms a quarter of the
+ * duration each side; below 40 ms no fade, so a very short clip keeps every
+ * sample.
+ */
+export function fadeForDuration(durationSeconds: number): {
+  fadeInSeconds: number;
+  fadeOutSeconds: number;
+} {
+  if (!(durationSeconds > 0)) return { fadeInSeconds: 0, fadeOutSeconds: 0 };
+  if (durationSeconds < 0.04) return { fadeInSeconds: 0, fadeOutSeconds: 0 };
+  if (durationSeconds < 0.08) {
+    return { fadeInSeconds: durationSeconds / 4, fadeOutSeconds: durationSeconds / 4 };
+  }
+  return { fadeInSeconds: HEAR_FADE_SECONDS, fadeOutSeconds: HEAR_FADE_SECONDS };
+}
+
+/** The argv that measures integrated loudness and true peak, on an optional segment. */
+export function buildLoudnessArgs(
+  inputPath: string,
+  startSeconds?: number,
+  durationSeconds?: number,
+): string[] {
+  const args = ["-hide_banner", "-nostats"];
+  if (startSeconds !== undefined) args.push("-ss", seconds(startSeconds));
+  if (durationSeconds !== undefined) args.push("-t", seconds(durationSeconds));
+  return [...args, "-i", inputPath, "-af", "ebur128=peak=true", "-f", "null", "-"];
+}
+
+/** The argv that decodes one segment to 48 kHz mono WAV. */
+export function buildExtractWavArgs(
+  inputPath: string,
+  startSeconds: number,
+  durationSeconds: number,
+  outputPath: string,
+): string[] {
+  return [
+    "-v",
+    "error",
+    "-y",
+    "-i",
+    inputPath,
+    "-ss",
+    seconds(startSeconds),
+    "-t",
+    seconds(durationSeconds),
+    "-ar",
+    String(HEAR_SAMPLE_RATE),
+    "-ac",
+    "1",
+    "-c:a",
+    "pcm_s16le",
+    outputPath,
+  ];
+}
+
+export type HearMixInput = {
+  clipPath: string;
+  /** Null means digital silence: no pause was found in the source. */
+  bedPath: string | null;
+  gainSpeechDb: number;
+  gainRoomDb: number;
+  fadeInSeconds: number;
+  fadeOutSeconds: number;
+  durationSeconds: number;
+  outputPath: string;
+};
+
+/**
+ * The argv that renders the matched clip: the gained provider speech with
+ * fades inside its own duration, mixed under the looped room bed. The bed is
+ * trimmed to the clip length and the mix never normalizes, so the duration
+ * and the gains survive the render. A null bed mixes digital silence.
+ */
+export function buildHearMixArgs(input: HearMixInput): string[] {
+  for (const [name, value] of [
+    ["gainSpeechDb", input.gainSpeechDb],
+    ["gainRoomDb", input.gainRoomDb],
+    ["fadeInSeconds", input.fadeInSeconds],
+    ["fadeOutSeconds", input.fadeOutSeconds],
+    ["durationSeconds", input.durationSeconds],
+  ] as const) {
+    if (!Number.isFinite(value)) {
+      throw new HearJobError("hear-failed", `The hear ${name} is not finite.`, 409);
+    }
+  }
+  if (!(input.durationSeconds > 0)) {
+    throw new HearJobError("hear-failed", "The hear clip has no duration.", 409);
+  }
+  const duration = seconds(input.durationSeconds);
+  // The fades sit on the finished mix, so the file's own first and last
+  // samples are exactly 0 when a fade applies (spec D13). The fade-out ends
+  // one sample before the clip end, which is where the last sample sits.
+  const fadeOutStart = Math.max(
+    0,
+    input.durationSeconds - input.fadeOutSeconds - 1 / HEAR_SAMPLE_RATE,
+  );
+  const fades =
+    input.fadeInSeconds > 0 || input.fadeOutSeconds > 0
+      ? `,afade=t=in:st=0:d=${seconds(input.fadeInSeconds)},afade=t=out:st=${seconds(
+          fadeOutStart,
+        )}:d=${seconds(input.fadeOutSeconds)}`
+      : "";
+  const args = ["-v", "error", "-y", "-i", input.clipPath];
+  let bed: string;
+  if (input.bedPath === null) {
+    bed = `anullsrc=r=${HEAR_SAMPLE_RATE}:cl=stereo:d=${duration}[b]`;
+  } else {
+    args.push("-i", input.bedPath);
+    bed =
+      `[1:a]aloop=loop=-1:size=2e9,atrim=0:${duration},asetpts=PTS-STARTPTS,` +
+      `volume=${input.gainRoomDb}dB[b]`;
+  }
+  const filter =
+    `[0:a]aformat=sample_rates=${HEAR_SAMPLE_RATE}:channel_layouts=stereo,` +
+    `volume=${input.gainSpeechDb}dB,asetpts=PTS-STARTPTS[s];` +
+    `${bed};` +
+    `[s][b]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,` +
+    `atrim=0:${duration}${fades},asetpts=PTS-STARTPTS[m]`;
+  return [
+    ...args,
+    "-filter_complex",
+    filter,
+    "-map",
+    "[m]",
+    "-ar",
+    String(HEAR_SAMPLE_RATE),
+    "-ac",
+    String(HEAR_CHANNELS),
+    "-c:a",
+    "pcm_s16le",
+    input.outputPath,
+  ];
+}
+
+/** One room-tone candidate window with its measured RMS. */
+export type RoomToneWindow = { startSeconds: number; rmsDbfs: number };
+
+/** A no-word, no-target span the search may take its bed from. */
+export type RoomToneExclusion = { start: number; end: number };
+
+/** dBFS of one 16-bit mono sample block; digital silence reads -Infinity. */
+function rmsDbfs(samples: Int16Array, from: number, to: number): number {
+  let sum = 0;
+  for (let index = from; index < to; index += 1) {
+    const sample = (samples[index] ?? 0) / 32768;
+    sum += sample * sample;
+  }
+  const mean = sum / Math.max(1, to - from);
+  if (!(mean > 0)) return Number.NEGATIVE_INFINITY;
+  return 10 * Math.log10(mean);
+}
+
+/**
+ * The RMS of every 0.5 s candidate window over decoded region samples,
+ * starting at `regionStartSeconds` with a 0.1 s hop. Windows that run past
+ * the samples are dropped.
+ */
+export function roomToneWindows(
+  samples: Int16Array,
+  sampleRate: number,
+  regionStartSeconds: number,
+): RoomToneWindow[] {
+  if (!(sampleRate > 0)) return [];
+  const windowSamples = Math.round(HEAR_ROOM_WINDOW_SECONDS * sampleRate);
+  const hopSamples = Math.max(1, Math.round(HEAR_ROOM_HOP_SECONDS * sampleRate));
+  const windows: RoomToneWindow[] = [];
+  for (let first = 0; first + windowSamples <= samples.length; first += hopSamples) {
+    windows.push({
+      startSeconds: regionStartSeconds + first / sampleRate,
+      rmsDbfs: rmsDbfs(samples, first, first + windowSamples),
+    });
+  }
+  return windows;
+}
+
+/**
+ * The quietest candidate window below -45 dBFS with no transcript word
+ * midpoint and no target overlap inside it. Backward windows come first, so
+ * an equal level prefers the earlier pause. Null means digital silence.
+ */
+export function selectRoomTone(
+  windows: readonly RoomToneWindow[],
+  words: readonly { start: number; end: number }[],
+  targets: readonly { inSeconds: number; outSeconds: number }[],
+): RoomToneWindow | null {
+  let picked: RoomToneWindow | null = null;
+  for (const window of windows) {
+    if (!(window.rmsDbfs < HEAR_ROOM_FLOOR_DBFS)) continue;
+    const end = window.startSeconds + HEAR_ROOM_WINDOW_SECONDS;
+    const hasWord = words.some((word) => {
+      const midpoint = (word.start + word.end) / 2;
+      return midpoint >= window.startSeconds && midpoint < end;
+    });
+    if (hasWord) continue;
+    const inTarget = targets.some(
+      (target) => window.startSeconds < target.outSeconds && end > target.inSeconds,
+    );
+    if (inTarget) continue;
+    if (picked === null || window.rmsDbfs < picked.rmsDbfs) picked = window;
+  }
+  return picked;
+}
+
+/** Reads the PCM payload of a WAV file, refusing any other format. */
+function readPcm16(
+  data: Uint8Array,
+  sampleRate: number,
+  channels: number,
+): { samples: Int16Array; frames: number } {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const ascii = (offset: number, length: number): string => {
+    let text = "";
+    for (let index = 0; index < length; index += 1) text += String.fromCharCode(data[offset + index] ?? 0);
+    return text;
+  };
+  if (data.length < 44 || ascii(0, 4) !== "RIFF" || ascii(8, 4) !== "WAVE") {
+    throw new HearJobError("hear-failed", "A hear WAV file is not a WAV file.", 409);
+  }
+  let offset = 12;
+  let audioFormat = 0;
+  let fileChannels = 0;
+  let fileRate = 0;
+  let bits = 0;
+  let start = -1;
+  let frames = 0;
+  while (offset + 8 <= data.length) {
+    const id = ascii(offset, 4);
+    const size = view.getUint32(offset + 4, true);
+    if (id === "fmt ") {
+      audioFormat = view.getUint16(offset + 8, true);
+      fileChannels = view.getUint16(offset + 10, true);
+      fileRate = view.getUint32(offset + 12, true);
+      bits = view.getUint16(offset + 22, true);
+    } else if (id === "data") {
+      start = offset + 8;
+      frames = Math.floor(size / ((bits || 16) / 8) / Math.max(1, fileChannels));
+    }
+    offset += 8 + size + (size % 2);
+  }
+  if (
+    audioFormat !== 1 ||
+    fileChannels !== channels ||
+    fileRate !== sampleRate ||
+    bits !== 16 ||
+    start < 0
+  ) {
+    throw new HearJobError("hear-failed", "A hear WAV file has the wrong format.", 409);
+  }
+  const samples = new Int16Array(frames * channels);
+  for (let index = 0; index < samples.length; index += 1) {
+    samples[index] = view.getInt16(start + index * 2, true);
+  }
+  return { samples, frames };
+}
+
+export type HearJobRequest = HearPreparation & {
+  root: string;
+  heardId: string;
+  /** The provider asset the Hear was prepared against; guards a swapped cache. */
+  providerAssetId: string;
+};
+
+export type HearJobDeps = {
+  registry: JobRegistry;
+  root: string;
+  store: SpeechStore;
+  providerId: "minimax" | "fake";
+  runner?: CommandRunner;
+  clock?: () => Date;
+};
+
+export type HearJobResult = {
+  heardId: string;
+  assetId: string;
+  providerAssetId: string;
+  durationSeconds: number;
+  words: SpeechWord[];
+};
+
+function hearFailure(error: unknown): HearJobError {
+  if (error instanceof HearJobError) return error;
+  if (error instanceof SpeechStoreError) {    return new HearJobError(
+      error.code === "speech-not-ready" || error.code === "stale-transcript" || error.code === "stale-revision" || error.code === "limit-duration"
+        ? error.code
+        : "hear-failed",
+      `${error.code}: ${error.message}`,
+      error.status,
+    );
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return new HearJobError("hear-failed", message, 409);
+}
+
+/** The media file a Hear reads: a project copy resolves inside the project. */
+function hearMediaPath(root: string, source: { mode: string; path: string }): string {
+  if (source.mode === "copy") return resolveInsideProject(root, source.path);
+  if (path.isAbsolute(source.path)) return source.path;
+  throw new HearJobError("hear-failed", "The source media path is not absolute.", 409);
+}
+
+function failJob(registry: JobRegistry, jobId: string, error: HearJobError): Promise<void> {
+  return registry.fail(jobId, `${error.code}: ${error.message}`).then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
+/** Runs one local Hear render. No provider call is made on this path. */
+export async function runHearJob(
+  deps: HearJobDeps,
+  input: { jobId: string; request: HearJobRequest },
+): Promise<void> {
+  const { registry, root, store, providerId } = deps;
+  const runner = deps.runner ?? runCommand;
+  const clock = deps.clock ?? (() => new Date());
+  const { jobId, request } = input;
+  const signal = registry.signalOf(jobId);
+  const tempFiles: string[] = [];
+  const temp = async (name: string): Promise<string> => {
+    const file = path.join(root, "cache", `hear-${request.heardId}-${name}-${randomUUID()}.wav`);
+    tempFiles.push(file);
+    return file;
+  };
+
+  try {
+    if (signal === undefined) throw new Error(`job ${jobId} has no abort signal`);
+    await registry.start(jobId);
+    const safeRoot = requireSpeechRoot(root);
+    if (path.resolve(safeRoot) !== path.resolve(root)) {
+      throw new HearJobError("hear-failed", "The project root leaves its directory.", 409);
+    }
+
+    const ready = store.readyHearPart(request.requestKey);
+    if (ready.durationSeconds > HEAR_MAX_CLIP_SECONDS) {
+      throw new HearJobError("limit-duration", hearDurationSentence(ready.durationSeconds), 422);
+    }
+    if (ready.assetId !== request.providerAssetId) {
+      throw new HearJobError(
+        "stale-hear",
+        "The speech request changed. Make a new Hear.",
+        409,
+      );
+    }
+
+    const db = ProjectDb.open(safeRoot);
+    let mediaPath: string;
+    let sourceDurationSeconds: number;
+    let transcriptWords: SourceWord[];
+    try {
+      const view = db.view();
+      if (view.sequenceId !== request.sequenceId || view.sourceId === null) {
+        throw new HearJobError("stale-hear", "The source changed. Make a new Hear.", 409);
+      }
+      if (view.revision !== request.revision) {
+        throw new HearJobError("stale-revision", "The sequence changed.", 409);
+      }
+      if (view.transcriptVersion !== request.transcriptVersion) {
+        throw new HearJobError("stale-transcript", "The transcript changed.", 409);
+      }
+      const source = db.source(view.sourceId);
+      const state = db.stateAt(view.sequenceId, view.revision);
+      const document = db.readSourceTranscriptView();
+      if (source === null || state === null || document === null) {
+        throw new HearJobError("stale-hear", "The source changed. Make a new Hear.", 409);
+      }
+      mediaPath = hearMediaPath(safeRoot, source);
+      sourceDurationSeconds = state.sourceDurationSeconds;
+      transcriptWords = document.words;
+    } finally {
+      db.close();
+    }
+
+    const sorted = [...request.targets].sort((a, b) => a.inSeconds - b.inSeconds);
+    const firstTarget = sorted[0];
+    const lastTarget = sorted[sorted.length - 1];
+    if (firstTarget === undefined || lastTarget === undefined) {
+      throw new HearJobError("hear-failed", "The Hear has no targets.", 409);
+    }
+    const providerPath = await temp("provider.wav");
+    await fs.writeFile(providerPath, ready.data);
+
+    await registry.progress(jobId, 0.2, "measuring loudness");
+    if (signal.aborted) {
+      await registry.cancel(jobId).catch(() => undefined);
+      return;
+    }
+    const beforeStart = Math.max(0, firstTarget.inSeconds - HEAR_SURROUND_SECONDS);
+    const beforeDuration = firstTarget.inSeconds - beforeStart;
+    const afterStart = lastTarget.outSeconds;
+    const afterDuration = Math.min(sourceDurationSeconds, lastTarget.outSeconds + HEAR_SURROUND_SECONDS) - afterStart;
+    const measure = async (start: number, duration: number): Promise<{ lufs: number | null; peak: number | null }> => {
+      if (!(duration > 0)) return { lufs: null, peak: null };
+      const summary = parseLoudnessSummary(
+        (await runner("ffmpeg", buildLoudnessArgs(mediaPath, start, duration))).stderr,
+      );
+      return { lufs: summary.integratedLufs, peak: summary.truePeakDbtp };
+    };
+    const before = await measure(beforeStart, beforeDuration);
+    const after = await measure(afterStart, afterDuration);
+    const whole = await measure(0, sourceDurationSeconds);
+    const clip = await measureProviderClip(runner, providerPath);
+    const surround = resolveSurroundLoudness(before.lufs, after.lufs, whole.lufs, clip.lufs);
+    let gainSpeechDb = clampSpeechGainDb(surround, clip.lufs);
+    if (clip.peak !== null && Number.isFinite(clip.peak)) {
+      while (clip.peak + gainSpeechDb > HEAR_TRUE_PEAK_CEILING_DBTP) {
+        gainSpeechDb -= 1;
+      }
+    }
+
+    await registry.progress(jobId, 0.4, "searching room tone");
+    if (signal.aborted) {
+      await registry.cancel(jobId).catch(() => undefined);
+      return;
+    }
+    const room = await findRoomTone(runner, temp, {
+      mediaPath,
+      firstTarget,
+      lastTarget,
+      sourceDurationSeconds,
+      words: transcriptWords,
+      targets: sorted,
+    });
+
+    await registry.progress(jobId, 0.6, "rendering the matched clip");
+    if (signal.aborted) {
+      await registry.cancel(jobId).catch(() => undefined);
+      return;
+    }
+    const { fadeInSeconds, fadeOutSeconds } = fadeForDuration(ready.durationSeconds);
+    const outputPath = await temp("matched.wav");
+    let gainRoomDb = 0;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      await runner(
+        "ffmpeg",
+        buildHearMixArgs({
+          clipPath: providerPath,
+          bedPath: room.bedPath,
+          gainSpeechDb,
+          gainRoomDb,
+          fadeInSeconds,
+          fadeOutSeconds,
+          durationSeconds: ready.durationSeconds,
+          outputPath,
+        }),
+      );
+      const summary = parseLoudnessSummary(
+        (await runner("ffmpeg", buildLoudnessArgs(outputPath))).stderr,
+      );
+      const peak = summary.truePeakDbtp;
+      if (peak === null || !Number.isFinite(peak) || peak <= HEAR_TRUE_PEAK_CEILING_DBTP) break;
+      if (room.bedPath !== null && gainRoomDb > HEAR_MIN_ROOM_GAIN_DB) {
+        gainRoomDb -= 1;
+      } else {
+        gainSpeechDb -= 1;
+      }
+      if (signal.aborted) {
+        await registry.cancel(jobId).catch(() => undefined);
+        return;
+      }
+    }
+
+    await registry.progress(jobId, 0.8, "verifying the matched clip");
+    const matched = new Uint8Array(await fs.readFile(outputPath));
+    const { samples, frames } = readPcm16(matched, HEAR_SAMPLE_RATE, HEAR_CHANNELS);
+    void samples;
+    const renderedSeconds = frames / HEAR_SAMPLE_RATE;
+    if (Math.abs(renderedSeconds - ready.durationSeconds) > HEAR_DURATION_TOLERANCE_SECONDS) {
+      throw new HearJobError(
+        "hear-failed",
+        "The matched clip changed duration during the render.",
+        409,
+      );
+    }
+
+    await registry.progress(jobId, 0.9, "publishing the matched clip");
+    if (signal.aborted) {
+      await registry.cancel(jobId).catch(() => undefined);
+      return;
+    }
+    if (!registry.beginPublish(jobId)) return;
+    try {
+      await publishHearResult(safeRoot, {
+        heardId: request.heardId,
+        providerId,
+        textHash: request.textHash,
+        assetBytes: matched,
+        providerAssetId: ready.assetId,
+        durationSeconds: renderedSeconds,
+        providerWords: ready.words,
+        preparation: request,
+        clock,
+      });
+    } finally {
+      registry.endPublish(jobId);
+    }
+
+    await registry.complete(jobId, {
+      heardId: request.heardId,
+      assetId: sha256(matched),
+      providerAssetId: ready.assetId,
+      durationSeconds: renderedSeconds,
+      words: ready.words,
+    } satisfies HearJobResult);
+  } catch (error) {
+    await failJob(registry, jobId, hearFailure(error));
+  } finally {
+    await Promise.all(tempFiles.map((file) => fs.unlink(file).catch(() => undefined)));
+  }
+}
+
+/** Measures the provider clip: its integrated loudness and true peak. */
+async function measureProviderClip(
+  runner: CommandRunner,
+  providerPath: string,
+): Promise<{ lufs: number; peak: number | null }> {
+  const summary = parseLoudnessSummary(
+    (await runner("ffmpeg", buildLoudnessArgs(providerPath))).stderr,
+  );
+  return {
+    lufs: summary.integratedLufs ?? Number.NaN,
+    peak: summary.truePeakDbtp,
+  };
+}
+
+type RoomToneFound = { bedPath: string | null };
+
+/**
+ * Finds the quietest 0.5 s pause outside the targets: backward from the first
+ * target first, then forward from the last. Windows with a transcript word or
+ * a target overlap never qualify. The bed is the window's own samples, so the
+ * room tone plays at the source level with 0 dB gain.
+ */
+async function findRoomTone(
+  runner: CommandRunner,
+  temp: (name: string) => Promise<string>,
+  input: {
+    mediaPath: string;
+    firstTarget: { inSeconds: number };
+    lastTarget: { outSeconds: number };
+    sourceDurationSeconds: number;
+    words: readonly SourceWord[];
+    targets: readonly { inSeconds: number; outSeconds: number }[];
+  },
+): Promise<RoomToneFound> {
+  const regions: { start: number; duration: number }[] = [];
+  const backwardStart = Math.max(0, input.firstTarget.inSeconds - HEAR_ROOM_SEARCH_SECONDS);
+  if (input.firstTarget.inSeconds - backwardStart > 0) {
+    regions.push({ start: backwardStart, duration: input.firstTarget.inSeconds - backwardStart });
+  }
+  const forwardEnd = Math.min(
+    input.sourceDurationSeconds,
+    input.lastTarget.outSeconds + HEAR_ROOM_SEARCH_SECONDS,
+  );
+  if (forwardEnd - input.lastTarget.outSeconds > 0) {
+    regions.push({ start: input.lastTarget.outSeconds, duration: forwardEnd - input.lastTarget.outSeconds });
+  }
+  const windows: RoomToneWindow[] = [];
+  for (const region of regions) {
+    const regionPath = await temp("region.wav");
+    await runner(
+      "ffmpeg",
+      buildExtractWavArgs(input.mediaPath, region.start, region.duration, regionPath),
+    );
+    const { samples } = readPcm16(
+      new Uint8Array(await fs.readFile(regionPath)),
+      HEAR_SAMPLE_RATE,
+      1,
+    );
+    for (const window of roomToneWindows(samples, HEAR_SAMPLE_RATE, region.start)) {
+      windows.push(window);
+    }
+  }
+  const picked = selectRoomTone(windows, input.words, input.targets);
+  if (picked === null) return { bedPath: null };
+  const owner = regions.find(
+    (region) =>
+      picked.startSeconds >= region.start &&
+      picked.startSeconds + HEAR_ROOM_WINDOW_SECONDS <= region.start + region.duration + 1e-9,
+  );
+  if (owner === undefined) return { bedPath: null };
+  const bedPath = await temp("bed.wav");
+  await runner(
+    "ffmpeg",
+    buildExtractBedArgs(input.mediaPath, picked.startSeconds, bedPath),
+  );
+  return { bedPath };
+}
+
+/** The argv that extracts one stereo 48 kHz bed window. */
+export function buildExtractBedArgs(
+  inputPath: string,
+  startSeconds: number,
+  outputPath: string,
+): string[] {
+  return [
+    "-v",
+    "error",
+    "-y",
+    "-i",
+    inputPath,
+    "-ss",
+    seconds(startSeconds),
+    "-t",
+    seconds(HEAR_ROOM_WINDOW_SECONDS),
+    "-ar",
+    String(HEAR_SAMPLE_RATE),
+    "-ac",
+    String(HEAR_CHANNELS),
+    "-c:a",
+    "pcm_s16le",
+    outputPath,
+  ];
+}
+
+export type HearPublication = {
+  heardId: string;
+  providerId: "minimax" | "fake";
+  textHash: string;
+  assetBytes: Uint8Array;
+  providerAssetId: string;
+  durationSeconds: number;
+  providerWords: { text: string; startSeconds: number; endSeconds: number }[];
+  preparation: HearPreparation;
+  clock: () => Date;
+};
+
+/** Writes the matched asset and one Hear record in a cache transaction. */
+async function publishHearResult(root: string, input: HearPublication): Promise<string> {
+  const assetId = sha256(input.assetBytes);
+  if (!isHexHash(assetId) || !isHexHash(input.providerAssetId)) {
+    throw new HearJobError("hear-failed", "The hear asset id is invalid.", 409);
+  }
+  const relative = speechAssetRelativePath(assetId);
+  const directory = path.resolve(root, SPEECH_ASSET_DIR);
+  const target = path.resolve(root, relative);
+  if (!target.startsWith(`${directory}${path.sep}`)) {
+    throw new HearJobError("hear-failed", "The hear asset path leaves the project.", 409);
+  }
+  await fs.mkdir(directory, { recursive: true });
+  const partial = path.join(directory, `.${assetId}.${randomUUID()}.part`);
+  const nowIso = input.clock().toISOString();
+  const expiresAt = new Date(input.clock().getTime() + HEAR_RECORD_TTL_MS).toISOString();
+  const words: SourceWord[] = input.providerWords.map((word, index) => ({
+    id: `heard:w${index + 1}`,
+    text: word.text,
+    start: word.startSeconds,
+    end: word.endSeconds,
+  }));
+  try {
+    const handle = await fs.open(partial, "w");
+    try {
+      await handle.writeFile(input.assetBytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(partial, target);
+  } catch (error) {
+    await fs.unlink(partial).catch(() => undefined);
+    throw error;
+  }
+  const db = openSpeechDatabase(root);
+  try {
+    inTransaction(db, () => {
+      const sequence = db
+        .prepare("SELECT revision, source_id FROM sequences WHERE id = ?")
+        .get(input.preparation.sequenceId) as
+        | { revision: number; source_id: string }
+        | undefined;
+      const transcript = db
+        .prepare(
+          "SELECT version FROM transcripts WHERE source_id = ? ORDER BY version DESC LIMIT 1",
+        )
+        .get(input.preparation.sourceId) as { version: number } | undefined;
+      if (
+        sequence === undefined ||
+        sequence.revision !== input.preparation.revision ||
+        sequence.source_id !== input.preparation.sourceId ||
+        transcript === undefined ||
+        transcript.version !== input.preparation.transcriptVersion
+      ) {
+        throw new HearJobError("stale-hear", "The sequence changed. Make a new Hear.", 409);
+      }
+      db.prepare(
+        `INSERT INTO speech_assets
+           (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+            channels, created_at)
+         VALUES (?, ?, 'matched', ?, 'audio/wav', ?, 48000, 2, ?)`,
+      ).run(
+        assetId,
+        input.providerId,
+        relative,
+        input.durationSeconds,
+        nowIso,
+      );
+      db.prepare(
+        `INSERT INTO hear_records
+           (heard_id, project_id, source_id, sequence_id, transcript_version, revision,
+            targets_json, card_json, text_hash, settings_hash, asset_id, provider_asset_id,
+            duration_seconds, words_json, cover_source_seconds, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        input.heardId,
+        input.preparation.projectId,
+        input.preparation.sourceId,
+        input.preparation.sequenceId,
+        input.preparation.transcriptVersion,
+        input.preparation.revision,
+        canonicalJson(input.preparation.targets),
+        input.preparation.cardJson,
+        input.textHash,
+        input.preparation.settingsHash,
+        assetId,
+        input.providerAssetId,
+        input.durationSeconds,
+        JSON.stringify(words),
+        input.preparation.coverSourceSeconds,
+        nowIso,
+        expiresAt,
+      );
+    });
+  } catch (error) {
+    if (error instanceof HearJobError && error.code === "stale-hear") throw error;
+    if (isUniqueViolation(error)) {
+      throw new HearJobError("stale-hear", "The Hear was already published.", 409);
+    }
+    throw error;
+  }
+  return assetId;
+}
+
+/** True for a SQLite unique-constraint failure on the Hear insert. */
+function isUniqueViolation(error: unknown): boolean {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? (error as { code?: unknown }).code
+      : undefined;
+  return code === "SQLITE_CONSTRAINT_PRIMARYKEY" || code === "SQLITE_CONSTRAINT_UNIQUE";
+}
+
+/** Creates one Hear job in the registry and returns its awaited run. */
+export async function startHearJob(
+  input: HearJobDeps & { request: HearJobRequest },
+): Promise<{ jobId: string; run: Promise<void> }> {
+  const { registry, root, store, providerId, runner, clock, request } = input;
+  const job = await registry.create("speech");
+  return {
+    jobId: job.id,
+    run: runHearJob(
+      {
+        registry,
+        root,
+        store,
+        providerId,
+        ...(runner === undefined ? {} : { runner }),
+        ...(clock === undefined ? {} : { clock }),
+      },
+      { jobId: job.id, request },
+    ),
+  };
+}

@@ -220,6 +220,47 @@ export type SpeechReadyPart = {
   data: Uint8Array;
 };
 
+/** One validated Hear request: no quote, provider call or job is created. */
+export type HearPreparation = {
+  projectId: string;
+  sourceId: string;
+  sequenceId: string;
+  revision: number;
+  transcriptVersion: number;
+  language: SpeechLanguage;
+  text: string;
+  voiceId: string;
+  model: string;
+  requestKey: string;
+  settingsJson: string;
+  settingsHash: string;
+  textHash: string;
+  targets: { itemId: string; inSeconds: number; outSeconds: number }[];
+  cardJson: string | null;
+  coverSourceSeconds: number;
+};
+
+/** One rendered Hear result: the matched asset and its binding fields. */
+export type HearRecord = {
+  heardId: string;
+  projectId: string;
+  sourceId: string;
+  sequenceId: string;
+  transcriptVersion: number;
+  revision: number;
+  targetsJson: string;
+  cardJson: string | null;
+  textHash: string;
+  settingsHash: string;
+  assetId: string;
+  providerAssetId: string;
+  durationSeconds: number;
+  wordsJson: string;
+  coverSourceSeconds: number;
+  createdAt: string;
+  expiresAt: string;
+};
+
 export type SpeechStoreConfig = {
   root: string;
   provider: SpeechProvider;
@@ -588,13 +629,17 @@ function parseScriptSnapshot(raw: string): { beatId: string; text: string }[] {
   return beats;
 }
 
-type NormalizedTarget = { inSeconds: number; outSeconds: number };
+type NormalizedTarget = { itemId: string; inSeconds: number; outSeconds: number };
 
 function invalidTarget(message: string): SpeechStoreError {
   return new SpeechStoreError("invalid-target", message, 422);
 }
 
-function validatePunchTargets(state: SequenceState, targets: unknown[], words: SourceWord[]): void {
+function validatePunchTargets(
+  state: SequenceState,
+  targets: unknown[],
+  words: SourceWord[],
+): NormalizedTarget[] {
   if (targets.length === 0) {
     throw invalidTarget("Choose at least one recorded passage to replace.");
   }
@@ -663,7 +708,7 @@ function validatePunchTargets(state: SequenceState, targets: unknown[], words: S
     }
 
     previous = { index, item, inSeconds, outSeconds };
-    normalized.push({ inSeconds, outSeconds });
+    normalized.push({ itemId: item.id, inSeconds, outSeconds });
     total += outSeconds - inSeconds;
   }
 
@@ -680,6 +725,7 @@ function validatePunchTargets(state: SequenceState, targets: unknown[], words: S
   if (!hasWord) {
     throw invalidTarget("The selected passage has no recorded word.");
   }
+  return normalized;
 }
 
 function previewContext(
@@ -1691,6 +1737,149 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           requestKeys: orderedKeys,
           parts,
           beatRows: plan.beatRows,
+        };
+      } finally {
+        db.close();
+      }
+    },
+
+    /**
+     * Validates one Hear request without quoting or synthesizing (spec D13).
+     * The transcript version is checked before target resolution, so a stale
+     * transcript refuses before any other Hear work. A card rides opaquely:
+     * its span is re-derived by the Fix action in V4-4.
+     */
+    prepareHear(input: {
+      language: SpeechLanguage;
+      text: string;
+      sequenceId: string;
+      expectedRevision: number;
+      transcriptVersion: number;
+      targets: unknown;
+      card?: unknown;
+      settings?: Partial<SpeechSettings>;
+    }): HearPreparation {
+      if (input.language !== "th" && input.language !== "en") {
+        throw new SpeechStoreError("language-required", "Choose Thai or English first.", 422);
+      }
+      const db = openSpeechDatabase(root);
+      try {
+        const project = readProjectSpeechContext(db);
+        if (project.voiceId === null) {
+          throw new SpeechStoreError("voice-missing", "Set the project voice first.", 422);
+        }
+        if (project.activeSourceId === null) {
+          throw new SpeechStoreError("context-mismatch", "The project has no active recording.", 409);
+        }
+        const transcript = readLatestTranscriptRow(db, project.activeSourceId);
+        if (transcript === null || transcript.version !== input.transcriptVersion) {
+          throw new SpeechStoreError("stale-transcript", "The transcript changed.", 409);
+        }
+        const resolved = resolveRequestOrThrow(
+          {
+            text: input.text,
+            voiceId: project.voiceId,
+            language: input.language,
+            settings: input.settings,
+          },
+          model,
+        );
+        if (countWords(resolved.text, input.language) > 25) {
+          throw new SpeechStoreError("limit-words", "A punch-in holds at most 25 words.", 422);
+        }
+        if (splitBeats(resolved.text, input.language).length > 1) {
+          throw new SpeechStoreError("limit-sentences", "A punch-in holds one sentence only.", 422);
+        }
+        const sequence = readSequenceRow(db, input.sequenceId);
+        if (sequence === null || sequence.source_id !== project.activeSourceId) {
+          throw new SpeechStoreError(
+            "context-mismatch",
+            "The sequence is not the active recording.",
+            409,
+          );
+        }
+        if (sequence.revision !== input.expectedRevision) {
+          throw new SpeechStoreError("stale-revision", "The sequence changed.", 409);
+        }
+        let state: SequenceState;
+        let words: SourceWord[];
+        try {
+          state = JSON.parse(sequence.state_json) as SequenceState;
+          words = JSON.parse(transcript.words_json) as SourceWord[];
+        } catch {
+          throw new SpeechStoreError("context-mismatch", "The sequence or transcript is invalid.", 409);
+        }
+        if (!Array.isArray(state.items) || !Array.isArray(words)) {
+          throw new SpeechStoreError("context-mismatch", "The sequence or transcript is invalid.", 409);
+        }
+        if (!Array.isArray(input.targets)) {
+          throw invalidTarget("Targets must be a list.");
+        }
+        const targets = validatePunchTargets(state, input.targets, words);
+        const settingsJson = canonicalJson(resolved.settings);
+        return {
+          projectId: project.id,
+          sourceId: project.activeSourceId,
+          sequenceId: input.sequenceId,
+          revision: input.expectedRevision,
+          transcriptVersion: input.transcriptVersion,
+          language: input.language,
+          text: resolved.text,
+          voiceId: project.voiceId,
+          model: resolved.settings.model,
+          requestKey: previewRequestKeyFor(providerId, resolved),
+          settingsJson,
+          settingsHash: sha256(settingsJson),
+          textHash: sha256(resolved.text),
+          targets,
+          cardJson: input.card === undefined ? null : canonicalJson(input.card),
+          coverSourceSeconds: targets[0]!.inSeconds,
+        };
+      } finally {
+        db.close();
+      }
+    },
+
+    /** Reads one ready part for a local Hear render. No quote or job is created. */
+    readyHearPart(requestKey: string): SpeechReadyPart {
+      const parts = this.readyPartsForBuild([requestKey]);
+      const part = parts[0];
+      if (part === undefined) {
+        throw new SpeechStoreError(
+          "speech-not-ready",
+          `The speech request ${requestKey} is not ready. Make a new quote.`,
+          409,
+        );
+      }
+      return part;
+    },
+
+    /** Reads one Hear record by its id, or null when no Hear wrote it. */
+    hearRecord(heardId: string): HearRecord | null {
+      const db = openSpeechDatabase(root);
+      try {
+        const row = db.prepare("SELECT * FROM hear_records WHERE heard_id = ?").get(heardId) as
+          | Record<string, unknown>
+          | undefined;
+        if (row === undefined) return null;
+        return {
+          heardId: String(row["heard_id"]),
+          projectId: String(row["project_id"]),
+          sourceId: String(row["source_id"]),
+          sequenceId: String(row["sequence_id"]),
+          transcriptVersion: Number(row["transcript_version"]),
+          revision: Number(row["revision"]),
+          targetsJson: String(row["targets_json"]),
+          cardJson: row["card_json"] === null ? null : String(row["card_json"]),
+          textHash: String(row["text_hash"]),
+          settingsHash: String(row["settings_hash"]),
+          assetId: String(row["asset_id"]),
+          providerAssetId: String(row["provider_asset_id"]),
+          durationSeconds: Number(row["duration_seconds"]),
+          wordsJson: String(row["words_json"]),
+          coverSourceSeconds: Number(row["cover_source_seconds"]),
+          createdAt: String(row["created_at"]),
+          expiresAt: String(row["expires_at"]),
         };
       } finally {
         db.close();

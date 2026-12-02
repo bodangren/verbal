@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { ProjectError } from "@verbal/core";
+import type { JobRegistry } from "@verbal/core";
 import {
   OLD_PROJECT_MESSAGE,
   ProjectDb,
@@ -6,10 +9,15 @@ import {
   type ApplyOutcome,
   type SequenceView,
 } from "@verbal/core/project-db";
-import type { Operation, PunchInOperation, Target } from "@verbal/sequence";
+import type { Operation, PunchInOperation, SourceWord, StoredPunchInOperation, Target } from "@verbal/sequence";
+import { canonicalJson } from "@verbal/storyboard/hash";
 import { validateRequest } from "@verbal/sequence";
 import { failure } from "./api-errors";
+import { hearDurationSentence, HEAR_MAX_CLIP_SECONDS, textHashFor } from "./hear-job";
 import type { ApiResponse } from "./jobs-api";
+import { getJobRegistry } from "./registry";
+import { resolveSpeechAssetPath } from "./speech-db";
+import { createSpeechRuntime } from "./speech-provider";
 import { withProjectLock } from "./project-lock";
 import { checkCardDecision } from "./review-cards";
 import { asRecord, requireAbsolutePath } from "./validation";
@@ -90,6 +98,167 @@ function cardLabel(kind: "Swap" | "Cut", beatId: string): string | null {
   return number === null ? null : `${kind} beat ${number}`;
 }
 
+/** A Hear refusal for an Insert: the route answers 409, or 422 for an over-long clip. */
+export type HearInsertRefusal = {
+  status: 409 | 422;
+  code: "heard-not-ready" | "heard-expired" | "heard-mismatch" | "limit-duration";
+  message: string;
+};
+
+function sha256File(file: string): string | null {
+  try {
+    return createHash("sha256").update(readFileSync(file)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fills a client punch-in with the server-owned facts of its Hear record
+ * (spec D9, D13). Client values stay dropped: only the row may fill them. A
+ * changed setting, a retranscription or a missing asset refuses with
+ * `heard-mismatch`; a changed revision or an expired row refuses with
+ * `heard-expired`; a running or failed Hear refuses with `heard-not-ready`.
+ */
+export async function fillPunchInFromHear(input: {
+  db: ProjectDb;
+  registry: JobRegistry;
+  root: string;
+  op: PunchInOperation;
+  opId: string;
+}): Promise<{ ok: true; op: StoredPunchInOperation } | { ok: false; refusal: HearInsertRefusal }> {
+  const { db, registry, root, op, opId } = input;
+  const notReady = (message: string): HearInsertRefusal => ({
+    status: 409,
+    code: "heard-not-ready",
+    message,
+  });
+  const heardId = (op as { heardId?: unknown }).heardId;
+  if (typeof heardId !== "string" || heardId === "") {
+    return { ok: false, refusal: notReady("The Hear is not ready. Make a new Hear.") };
+  }
+  const record = createSpeechRuntime(root).store.hearRecord(heardId);
+  if (record === null) {
+    const job = registry.get(heardId);
+    if (job !== undefined && (job.status === "queued" || job.status === "running")) {
+      return { ok: false, refusal: notReady("The Hear is still running.") };
+    }
+    if (job !== undefined) {
+      return { ok: false, refusal: notReady("The Hear failed. Make a new Hear.") };
+    }
+    return {
+      ok: false,
+      refusal: { status: 409, code: "heard-expired", message: "The Hear expired. Make a new Hear." },
+    };
+  }
+  if (Date.parse(record.expiresAt) <= Date.now()) {
+    return {
+      ok: false,
+      refusal: { status: 409, code: "heard-expired", message: "The Hear expired. Make a new Hear." },
+    };
+  }
+  const mismatch = (message: string): HearInsertRefusal => ({
+    status: 409,
+    code: "heard-mismatch",
+    message,
+  });
+  const project = db.project();
+  const activeSource = db.activeSource();
+  const view = db.view();
+  if (
+    record.projectId !== project.id ||
+    activeSource === null ||
+    record.sourceId !== activeSource.id ||
+    record.sequenceId !== view.sequenceId
+  ) {
+    return { ok: false, refusal: mismatch("The Hear belongs to another project or source.") };
+  }
+  if (record.revision !== view.revision) {
+    return {
+      ok: false,
+      refusal: { status: 409, code: "heard-expired", message: "The sequence changed since the Hear." },
+    };
+  }
+  if (
+    record.transcriptVersion !== op.transcriptVersion ||
+    record.transcriptVersion !== view.transcriptVersion
+  ) {
+    return { ok: false, refusal: mismatch("The transcript changed since the Hear.") };
+  }
+  if (canonicalJson(op.targets) !== record.targetsJson) {
+    return { ok: false, refusal: mismatch("The Hear targets changed. Make a new Hear.") };
+  }
+  const cardJson = op.card === undefined ? "null" : canonicalJson(op.card);
+  if (cardJson !== (record.cardJson ?? "null")) {
+    return { ok: false, refusal: mismatch("The Hear card changed. Make a new Hear.") };
+  }
+  if (textHashFor(op.text) !== record.textHash) {
+    return { ok: false, refusal: mismatch("The Hear text changed. Make a new Hear.") };
+  }
+  if (op.heardSettingsHash !== record.settingsHash) {
+    return { ok: false, refusal: mismatch("The Hear settings changed. Make a new Hear.") };
+  }
+  const asset = db.speechAsset(record.assetId);
+  const assetPath = asset === null ? null : resolveSpeechAssetPath(root, asset.path);
+  if (
+    asset === null ||
+    asset.kind !== "matched" ||
+    assetPath === null ||
+    !existsSync(assetPath) ||
+    sha256File(assetPath) !== record.assetId
+  ) {
+    return { ok: false, refusal: mismatch("The heard clip is missing. Make a new Hear.") };
+  }
+  // The client names the matched asset Hear returned (spec D9, D13).
+  if (op.assetId !== record.assetId) {
+    return { ok: false, refusal: mismatch("The heard clip asset changed. Make a new Hear.") };
+  }
+  if (record.durationSeconds > HEAR_MAX_CLIP_SECONDS) {
+    return {
+      ok: false,
+      refusal: {
+        status: 422,
+        code: "limit-duration",
+        message: hearDurationSentence(record.durationSeconds),
+      },
+    };
+  }
+  let heardWords: unknown;
+  try {
+    heardWords = JSON.parse(record.wordsJson) as unknown;
+  } catch {
+    return { ok: false, refusal: mismatch("The heard clip changed. Make a new Hear.") };
+  }
+  if (!Array.isArray(heardWords)) {
+    return { ok: false, refusal: mismatch("The heard clip changed. Make a new Hear.") };
+  }
+  const words: SourceWord[] = [];
+  for (const entry of heardWords) {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      typeof (entry as { text?: unknown }).text !== "string" ||
+      typeof (entry as { start?: unknown }).start !== "number" ||
+      typeof (entry as { end?: unknown }).end !== "number"
+    ) {
+      return { ok: false, refusal: mismatch("The heard clip changed. Make a new Hear.") };
+    }
+    const word = entry as { text: string; start: number; end: number };
+    words.push({ id: `${opId}:w${words.length + 1}`, text: word.text, start: word.start, end: word.end });
+  }
+  return {
+    ok: true,
+    op: {
+      ...withoutServerFacts(op),
+      assetId: record.assetId,
+      assetDurationSeconds: record.durationSeconds,
+      words,
+      coverSourceSeconds: record.coverSourceSeconds,
+      providerAssetId: record.providerAssetId,
+    },
+  };
+}
+
 /** A client punch-in without the asset facts only the server may set. */
 export function withoutServerFacts(op: PunchInOperation): PunchInOperation {
   const client: PunchInOperation = { ...op };
@@ -165,7 +334,13 @@ function applyResponse(outcome: ApplyOutcome, sourceWarning: string | null): Api
     return { status: 200, body };
   }
   if (outcome.status === 409) {
-    return { status: 409, body: { code: outcome.code, revision: outcome.revision } };
+    return {
+      status: 409,
+      body:
+        "revision" in outcome
+          ? { code: outcome.code, revision: outcome.revision }
+          : { code: outcome.code, message: outcome.message },
+    };
   }
   return { status: 422, body: { code: outcome.code, message: outcome.message } };
 }
@@ -208,13 +383,37 @@ export function createSequenceApi() {
           return { status: 422, body: { code: checked.code, message: checked.message } };
         }
         // The asset facts of a punch-in are server-owned (spec D9): a client
-        // value is dropped here and only the Hear record may fill them.
+        // value is dropped here and only the Hear record may fill them, in
+        // fillPunchInFromHear below. Until that fill, every punch-in refuses.
         if (checked.request.op.kind === "punchIn") {
           checked.request.op = withoutServerFacts(checked.request.op);
         }
         const { outcome, sourceWarning } = await withProjectLock(root, async () => {
           const db = ProjectDb.open(root);
           try {
+            if (checked.request.op.kind === "punchIn") {
+              const registry = await getJobRegistry();
+              const filled = await fillPunchInFromHear({
+                db,
+                registry,
+                root,
+                op: checked.request.op,
+                opId: checked.request.opId,
+              });
+              if (!filled.ok) {
+                const refusal = filled.refusal;
+                const heard: ApplyOutcome =
+                  refusal.status === 409
+                    ? {
+                        status: 409,
+                        code: refusal.code as "heard-not-ready" | "heard-expired" | "heard-mismatch",
+                        message: refusal.message,
+                      }
+                    : { status: 422, code: "limit-duration", message: refusal.message };
+                return { outcome: heard, sourceWarning: null };
+              }
+              checked.request.op = filled.op;
+            }
             const label = describeOperation(db.view(), checked.request.op);
             const op = checked.request.op;
             const card =

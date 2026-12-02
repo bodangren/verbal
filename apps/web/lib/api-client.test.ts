@@ -568,7 +568,20 @@ describe("sequence endpoints", () => {
   it("returns a stale revision as a value", async () => {
     fetchMock.mockResolvedValue(reply({ code: "stale-revision", revision: 4 }, 409));
     const result = await api.postSequenceOperation(operationBody);
-    expect(result).toEqual({ ok: false, status: 409, revision: 4 });
+    expect(result).toEqual({ ok: false, status: 409, code: "stale-revision", revision: 4 });
+  });
+
+  it("returns a heard refusal as a value", async () => {
+    fetchMock.mockResolvedValue(
+      reply({ code: "heard-mismatch", message: "The Hear text changed. Make a new Hear." }, 409),
+    );
+    const result = await api.postSequenceOperation(operationBody);
+    expect(result).toEqual({
+      ok: false,
+      status: 409,
+      code: "heard-mismatch",
+      message: "The Hear text changed. Make a new Hear.",
+    });
   });
 
   it("returns a refused operation as a value", async () => {

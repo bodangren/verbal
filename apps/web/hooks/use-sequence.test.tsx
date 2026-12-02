@@ -187,9 +187,9 @@ describe("useSequence", () => {
     await waitFor(() => expect(result.current.document).not.toBeNull());
 
     const fresh = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["c"]).next;
-    postMock.mockResolvedValueOnce({ ok: false, status: 409, revision: 1 });
+    postMock.mockResolvedValueOnce({ ok: false, status: 409, code: "stale-revision", revision: 1 });
     getMock.mockResolvedValueOnce({ ...fresh, revision: 1 });
-    postMock.mockResolvedValueOnce({ ok: false, status: 409, revision: 1 });
+    postMock.mockResolvedValueOnce({ ok: false, status: 409, code: "stale-revision", revision: 1 });
 
     act(() => result.current.removeRange(1, 1));
 
@@ -247,7 +247,7 @@ describe("useSequence", () => {
     const changed = viewFor(initial, ENGLISH.filter((word) => word.id !== "b"), 1);
     postMock.mockImplementationOnce(async () => {
       getMock.mockResolvedValueOnce(changed);
-      return { ok: false, status: 409, revision: 1 };
+      return { ok: false, status: 409, code: "stale-revision", revision: 1 };
     });
     postMock.mockResolvedValueOnce({ ok: true, view: changed });
 
@@ -479,7 +479,7 @@ describe("useSequence", () => {
     await waitFor(() => expect(result.current.document).not.toBeNull());
 
     getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 3, { label: 'cut "alpha"' }, null));
-    postMock.mockResolvedValueOnce({ ok: false, status: 409, revision: 3 });
+    postMock.mockResolvedValueOnce({ ok: false, status: 409, code: "stale-revision", revision: 3 });
 
     act(() => result.current.undo());
 
@@ -795,7 +795,7 @@ describe("useSequence", () => {
   it("does not retry an unbound card operation against a new revision", async () => {
     const initial = stateFor();
     getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
-    postMock.mockResolvedValueOnce({ ok: false, status: 409, revision: 1 });
+    postMock.mockResolvedValueOnce({ ok: false, status: 409, code: "stale-revision", revision: 1 });
     getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 1));
     const op = { kind: "cut" as const, targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 1 }] };
     const { result } = renderHook(() => useSequence("/p"));
@@ -833,7 +833,7 @@ describe("useSequence", () => {
   it("does not retry a bound card operation after a stale answer", async () => {
     const initial = stateFor();
     getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
-    postMock.mockResolvedValueOnce({ ok: false, status: 409, revision: 1 });
+    postMock.mockResolvedValueOnce({ ok: false, status: 409, code: "stale-revision", revision: 1 });
     getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 1));
     const onFail = vi.fn();
     const { result } = renderHook(() => useSequence("/p"));
