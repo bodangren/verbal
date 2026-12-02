@@ -275,8 +275,13 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - Evidence: `npm run check` exit 0 on `3b51be3` (2026-12-03), 3,519 tests pass (7 skipped); `npm run e2e` PASS; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en). Worker Red 27 + 10 in the fix round; orchestrator Red 1 (attempt play while the edit plays).
     - Readings kept: the rendered file replaces the spec's client schedule (orchestrator default, form open for Daniel); the skip-link path has 7 stops, because Play edit sits on it (PM-reversible); a retranscription gives a new key; audio-only sources refuse 400.
     - Open: no e2e fixture with a generated item yet (V4-6 adds it); concurrent identical starts join only inside one server process.
+- [~] Task V4-8: Punch in from a transcript selection (Story V3, first criterion)
+    - Gap found 2026-12-03 by the V4-6 worker: `PunchInPanel` opens only from a review card ("Fix with my voice"). The Edit view has no "Punch in" action for selected recorded words. The server already accepts a `punchIn` without `card`.
+    - Build: a "Punch in" action on a selection of recorded words opens the panel without a card (selected text, correct-text field, quote, Hear, Insert). The language comes from the transcript, or the panel asks Thai or English first. A selection over generated words refuses with the D9 sentence.
+    - Green dispatched 2026-12-03 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota second pick; same session that built `PunchInPanel`).
 - [~] Task V4-6: Phase V4 check and punch-in e2e
     - Green dispatched 2026-12-03 to `openai/gpt-6-luna#high` (ra-quota first pick), new worker session.
+    - Worker round 1 (no changes): a coverage table and one question. Orchestrator answer: the e2e uses the selection path from V4-8 for th and en with the fake ASR, with no database fixture. The card path stays covered by unit and component tests. While V4-8 runs, the worker adds the Thai animatic path and the Thai and English fake-ASR recording fixtures.
     - Full `npm run check`; `npm run e2e` Thai and English punch-in path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V4'.
 
