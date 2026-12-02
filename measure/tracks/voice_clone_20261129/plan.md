@@ -271,6 +271,7 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - Gap found 2026-12-03 in the V4-5 review: the Edit player plays the raw source file and has no compiled timeline. `buildPlaybackSchedule` has no caller, and nothing sets `missingGeneratedItemId`. The creator cannot hear a punch-in in context before export.
     - Orchestrator default (Daniel or the PM can reverse): playback is a rendered file. "Play edit" in the Edit pane renders the edited revision through the plain-export path (`plain-generated-export.ts`, the same `chooseCover` and generated-step renderer, D12 "There is no second cover policy") into a private cache file, as a job, and plays it in the existing player. A missing asset refuses with the D10 sentence. A revision change marks the file stale. The unused client schedule is removed.
     - Green dispatched 2026-12-03 to `opencode-go/muse-spark-1.3-contributor#high` (ra-quota pick), same worker session.
+    - Worker PASS 2026-12-03 (Red 27, 3,321 tests). The orchestrator review sent back 6 items: a missing or escaping matched file must give the 409 sentence, a `playback` job kind, the shared `pollJob` in place of a private poll loop, no source-time highlight, seek or waveform while the edit plays, a creator error sentence, and a limit on old play-edit files (newest 3 per sequence).
 - [ ] Task V4-6: Phase V4 check and punch-in e2e
     - Full `npm run check`; `npm run e2e` Thai and English punch-in path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V4'.
