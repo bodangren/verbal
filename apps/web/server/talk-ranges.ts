@@ -1,9 +1,10 @@
-import type { TimelineItem } from "@verbal/media";
+import type { TimelineItem, TimelineCover } from "@verbal/media";
 import {
   compileSequence,
   project,
   toTranscriptDocument,
   type CompiledItem,
+  type Generated,
   type ProjectedWord,
   type SequenceState,
   type SourceWord,
@@ -45,6 +46,13 @@ export type SceneSlicesInput = {
   /** Output frame rate. The whole timeline rounds once at this rate (spec D10). */
   fps?: number;
   /**
+   * Resolves one generated fragment's cover from the scene at the item's
+   * start (spec D12). Every fragment of one item names the same scene, so a
+   * scene boundary never changes the cover; a split piece keeps its own
+   * offset. Without a resolver the fragments keep the compiled text card.
+   */
+  resolveCover?: ResolveGeneratedCover;
+  /**
    * The source's VIDEO stream length, so a rounded start stays on a real video
    * frame (spec S6-13, S6-20). Defaults to the state's container duration.
    */
@@ -68,15 +76,33 @@ function itemMicroseconds(item: CompiledItem): number {
 /** The playable sequence time before each state item, in whole microseconds. */
 function itemOffsets(state: SequenceState): Map<string, number> {
   const offsets = new Map<string, number>();
+  const replacementByPunch = new Map<string, number>();
   let elapsed = 0;
   for (const item of state.items) {
     offsets.set(item.id, elapsed);
     if (item.kind === "clip") {
       elapsed += toMicroseconds(item.outSeconds) - toMicroseconds(item.inSeconds);
     } else if (item.kind === "generated") {
+      if (!replacementByPunch.has(item.punchInId)) {
+        replacementByPunch.set(item.punchInId, elapsed);
+      }
       elapsed += toMicroseconds(item.outSeconds) - toMicroseconds(item.inSeconds);
     } else if (item.kind === "gap") {
       elapsed += toMicroseconds(item.seconds);
+    }
+  }
+  // A removed range plays nothing, so it sits at the running total. But a
+  // range that a punch-in replaced sits after its replacement in state order
+  // while its words play at the replacement in the compiled timeline: anchor
+  // it at the generated item with the same punch id (spec D10). A plain cut
+  // range keeps the running total, and so does a replacement whose generated
+  // item is gone.
+  for (const item of state.items) {
+    if (item.kind === "removed" && item.punchInId !== undefined) {
+      const replacement = replacementByPunch.get(item.punchInId);
+      if (replacement !== undefined) {
+        offsets.set(item.id, replacement);
+      }
     }
   }
   return offsets;
@@ -122,6 +148,22 @@ export function wordPositions(
     positionUs: wordPosition(entry, state, offsets),
   }));
 }
+
+/** One generated fragment a cover resolves for, with its own slice offset. */
+export type GeneratedCoverRequest = {
+  itemId: string;
+  cover: "auto" | "keep-picture";
+  coverSourceSeconds: number;
+  punchedText: string;
+  /** The asset-local start of this fragment; split pieces add their slice offset. */
+  visualOffsetSeconds: number;
+};
+
+/** Resolves one generated fragment's cover from the scene at the item's start. */
+export type ResolveGeneratedCover = (
+  item: GeneratedCoverRequest,
+  sceneId: string | null,
+) => TimelineCover;
 
 /** One scene's slice of the timeline, as a frame range at the export rate. */
 type SceneBounds = { id: string; startUs: number; startFrame: number; endFrame: number };
@@ -243,6 +285,61 @@ function splitByMicroseconds(
 }
 
 /**
+ * Resolves the cover of every generated fragment from the scene at its
+ * item's start. The first slice that holds a fragment of the item owns the
+ * cover for all of its fragments, so a scene boundary never changes it,
+ * while each fragment keeps its own slice offset (spec D12).
+ */
+function withGeneratedCovers(
+  slices: SceneSlice[],
+  input: SceneSlicesInput,
+): SceneSlice[] {
+  const resolveCover = input.resolveCover;
+  if (resolveCover === undefined) {
+    return slices;
+  }
+  const itemScene = new Map<string, string | null>();
+  for (const slice of slices) {
+    for (const item of slice.items) {
+      if (item.kind === "generated" && !itemScene.has(item.itemId)) {
+        itemScene.set(item.itemId, slice.id);
+      }
+    }
+  }
+  const storedById = new Map<string, Generated>();
+  for (const entry of input.state.items) {
+    if (entry.kind === "generated") {
+      storedById.set(entry.id, entry);
+    }
+  }
+  return slices.map((slice) => ({
+    ...slice,
+    items: slice.items.map((item) => {
+      if (item.kind !== "generated") {
+        return item;
+      }
+      const stored = storedById.get(item.itemId);
+      if (stored === undefined) {
+        return item;
+      }
+      return {
+        ...item,
+        cover: resolveCover(
+          {
+            itemId: item.itemId,
+            cover: stored.cover,
+            coverSourceSeconds: stored.coverSourceSeconds,
+            punchedText: stored.text,
+            visualOffsetSeconds: item.visualOffsetSeconds,
+          },
+          itemScene.get(item.itemId) ?? null,
+        ),
+      };
+    }),
+  }));
+}
+
+/**
  * Splits the compiled timeline of one revision into one slice per scene.
  *
  * `compileSequence` runs once, so no scene infers media from word times and no
@@ -302,11 +399,14 @@ export function computeSceneSlices(input: SceneSlicesInput): SceneSlice[] {
         index + 1 < bounds.length ? Math.min(totalUs, bounds[index + 1]!.startUs) : totalUs;
     });
     const split = splitByMicroseconds(compiled, bounds);
-    return ordered.map((scene, index) => ({
-      id: scene.id,
-      startUs: bounds[index]?.startUs ?? scene.startUs,
-      items: split.get(scene.id) ?? [],
-    }));
+    return withGeneratedCovers(
+      ordered.map((scene, index) => ({
+        id: scene.id,
+        startUs: bounds[index]?.startUs ?? scene.startUs,
+        items: split.get(scene.id) ?? [],
+      })),
+      input,
+    );
   }
 
   const fps = input.fps;
@@ -334,9 +434,12 @@ export function computeSceneSlices(input: SceneSlicesInput): SceneSlice[] {
         : totalFrames;
   });
   const split = splitByFrames(entries, bounds, fps);
-  return ordered.map((scene, index) => ({
-    id: scene.id,
-    startUs: bounds[index]?.startUs ?? scene.startUs,
-    items: split.get(scene.id) ?? [],
-  }));
+  return withGeneratedCovers(
+    ordered.map((scene, index) => ({
+      id: scene.id,
+      startUs: bounds[index]?.startUs ?? scene.startUs,
+      items: split.get(scene.id) ?? [],
+    })),
+    input,
+  );
 }

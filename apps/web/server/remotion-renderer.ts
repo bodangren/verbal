@@ -63,6 +63,10 @@ export function rendererDependenciesInstalled(
   return exists(path.join(path.dirname(rendererPath), "node_modules", "@remotion", "bundler"));
 }
 
+/** Answers a render that needs slides when Remotion is not installed. */
+export const RENDERER_MISSING_MESSAGE =
+  "Cannot find package '@remotion/bundler': the slide renderer is not installed in tools/remotion";
+
 /** Production slide renderer: a Node child process running `render.mjs`. */
 export function createStoryboardRenderer(): SlideRenderer {
   return createProcessRenderer({

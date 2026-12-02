@@ -208,3 +208,57 @@ describe("runStoryboardExport", () => {
     expect(registry.get(job.id)?.status).toBe("done");
   });
 });
+
+describe("splitSliceRuns", () => {
+  const video = (startSeconds: number, endSeconds: number) => ({
+    kind: "video" as const,
+    startSeconds,
+    endSeconds,
+  });
+  const generated = (itemId: string) => ({
+    kind: "generated" as const,
+    itemId,
+    assetId: "asset-sha",
+    inSeconds: 0,
+    durationSeconds: 1,
+    cover: { kind: "text-card" as const, text: "fixed" },
+    visualOffsetSeconds: 0,
+  });
+
+  it("splits a slice at generated edges in slice order", async () => {
+    const { splitSliceRuns } = await import("./storyboard-export");
+    const runs = splitSliceRuns([
+      video(0, 1),
+      generated("g"),
+      video(1, 2),
+    ]);
+
+    expect(runs).toEqual([
+      { kind: "source", items: [video(0, 1)] },
+      { kind: "generated", item: generated("g") },
+      { kind: "source", items: [video(1, 2)] },
+    ]);
+  });
+
+  it("keeps touching source items in one run", async () => {
+    const { splitSliceRuns } = await import("./storyboard-export");
+    const runs = splitSliceRuns([
+      video(0, 1),
+      { kind: "silence" as const, durationSeconds: 0.5 },
+      video(1, 2),
+    ]);
+
+    expect(runs).toEqual([
+      {
+        kind: "source",
+        items: [video(0, 1), { kind: "silence", durationSeconds: 0.5 }, video(1, 2)],
+      },
+    ]);
+  });
+
+  it("returns one run for a slice without generated items", async () => {
+    const { splitSliceRuns } = await import("./storyboard-export");
+    expect(splitSliceRuns([])).toEqual([]);
+    expect(splitSliceRuns([video(0, 1)])).toEqual([{ kind: "source", items: [video(0, 1)] }]);
+  });
+});

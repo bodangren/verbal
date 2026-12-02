@@ -1,5 +1,6 @@
 import type { BrandKit } from "./brand";
 import { PREVIEW_CARD_LABEL, PREVIEW_CARD_SECONDS } from "./preview";
+import type { GeneratedStepMedia } from "./types";
 
 export type AssemblyStep =
   | { kind: "preview-card"; durationSeconds: number; text: string }
@@ -10,6 +11,13 @@ export type AssemblyStep =
       durationSeconds: number;
       text: string;
       subtitle?: string;
+    }
+  | {
+      kind: "generated";
+      /** Stable id for the work file; scene ids stay unique per plan. */
+      stepId: string;
+      durationSeconds: number;
+      media: GeneratedStepMedia;
     };
 
 export type AssemblyErrorCode = "empty-plan" | "invalid-plan";
@@ -29,6 +37,8 @@ export type AssemblySceneInput = {
   sceneId: string;
   startSeconds: number;
   endSeconds: number;
+  /** A generated replacement run: renders its matched audio under its cover. */
+  generated?: GeneratedStepMedia;
 };
 
 export type PlanAssemblyInput = {
@@ -88,6 +98,15 @@ export function planAssembly(input: PlanAssemblyInput): AssemblyStep[] {
         "invalid-plan",
         `scene ${scene.sceneId} has a non-positive duration`,
       );
+    }
+    if (scene.generated !== undefined) {
+      steps.push({
+        kind: "generated",
+        stepId: scene.sceneId,
+        durationSeconds: duration,
+        media: scene.generated,
+      });
+      continue;
     }
     steps.push({
       kind: "scene",

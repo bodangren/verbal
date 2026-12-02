@@ -1,0 +1,196 @@
+import path from "node:path";
+import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  buildConcatArgs,
+  buildConcatListContent,
+  createFileSlideCache,
+  createStepRenderer,
+  type AssemblyStep,
+  type GeneratedStepMedia,
+  type StepScene,
+} from "@verbal/compose";
+import { nodeFileSystem, type JobRegistry } from "@verbal/core";
+import { ExportError, publishAtomically, spawnProcess } from "@verbal/media";
+import type { TimelineItem } from "@verbal/media";
+import { runExportJob } from "./export-job";
+import { createStoryboardRenderer } from "./remotion-renderer";
+import { splitSliceRuns } from "./storyboard-export";
+
+/** The inputs one segment-based plain export renders and concatenates. */
+export type PlainGeneratedExportInput = {
+  projectRoot: string;
+  mediaPath: string;
+  outputPath: string;
+  presetId: string;
+  sequenceId: string;
+  revision: number;
+  /** The rounded timeline with resolved D12 covers. */
+  items: readonly TimelineItem[];
+  /** The resolved matched-audio file of every generated asset id. */
+  generated: Record<string, string>;
+  hasAudio: boolean;
+  geometry: { width: number; height: number; fps: number };
+  codecs: { videoCodec?: string; audioCodec?: string; videoArgs?: string[]; audioArgs?: string[] };
+  /** The probed video length first (spec D12: one cover policy). */
+  sourceDurationSeconds: number;
+  registry: JobRegistry;
+  jobId: string;
+};
+
+/** One plain-export segment plan: steps in order with their scenes. */
+export type PlainGeneratedPlan = {
+  steps: AssemblyStep[];
+  scenes: Map<string, StepScene>;
+};
+
+/**
+ * Splits a rounded timeline into plain-export steps (pure).
+ *
+ * Source pieces render through the source-range and silence builders;
+ * generated runs become generated steps with the matched audio and the same
+ * D12 cover as the storyboard export: the cover starts at the item's own
+ * offset for the item's own duration, with no source trim. A missing matched
+ * file refuses, as it does before the job.
+ */
+export function planPlainGeneratedSteps(
+  items: readonly TimelineItem[],
+  generated: Record<string, string>,
+  mediaPath: string,
+  sourceDurationSeconds: number,
+): PlainGeneratedPlan {
+  const steps: AssemblyStep[] = [];
+  const scenes = new Map<string, StepScene>();
+  let pieces = 0;
+  for (const run of splitSliceRuns(items)) {
+    if (run.kind === "generated") {
+      pieces += 1;
+      const stepId = `__plain-generated-${pieces}`;
+      const audioPath = generated[run.item.assetId];
+      if (audioPath === undefined) {
+        throw new ExportError(
+          "output-failed",
+          `The generated clip in ${run.item.itemId} is missing. Undo the punch-in.`,
+        );
+      }
+      const media: GeneratedStepMedia = {
+        cover: run.item.cover,
+        matchedAudioPath: audioPath,
+        inSeconds: run.item.inSeconds,
+      };
+      if (run.item.cover.kind === "source-video") {
+        media.sourcePath = mediaPath;
+        media.sourceDurationSeconds = sourceDurationSeconds;
+      }
+      scenes.set(stepId, { generated: media });
+      steps.push({ kind: "generated", stepId, durationSeconds: run.item.durationSeconds, media });
+      continue;
+    }
+    for (const item of run.items) {
+      pieces += 1;
+      const sceneId = `__plain-piece-${pieces}`;
+      if (item.kind === "silence") {
+        scenes.set(sceneId, { silence: true });
+        steps.push({ kind: "scene", sceneId, durationSeconds: item.durationSeconds });
+      } else if (item.kind === "video") {
+        scenes.set(sceneId, {
+          videoRange: {
+            input: mediaPath,
+            startSeconds: item.startSeconds,
+            durationSeconds: item.endSeconds - item.startSeconds,
+          },
+        });
+        steps.push({
+          kind: "scene",
+          sceneId,
+          durationSeconds: item.endSeconds - item.startSeconds,
+        });
+      } else {
+        throw new ExportError("output-failed", "a generated run needs its own step");
+      }
+    }
+  }
+  if (steps.length === 0) {
+    throw new ExportError("empty-cut-list", "cannot export an empty cut list");
+  }
+  return { steps, scenes };
+}
+
+/** Resolves every matched file to its real location before a subprocess reads it. */
+async function realpathsById(paths: Record<string, string>): Promise<Record<string, string>> {
+  const resolved: Record<string, string> = {};
+  for (const [assetId, value] of Object.entries(paths)) {
+    resolved[assetId] = await realpath(value);
+  }
+  return resolved;
+}
+
+/**
+ * Exports a timeline with generated items as segments (spec D10).
+ *
+ * The segments concatenate with a stream copy, so every step carries the
+ * same audio format. Progress reports per rendered step.
+ */
+export async function runPlainGeneratedExport(input: PlainGeneratedExportInput): Promise<void> {
+  const generated = await realpathsById(input.generated);
+  await runExportJob(input.registry, input.jobId, async (report, signal) => {
+    const { steps, scenes } = planPlainGeneratedSteps(
+      input.items,
+      generated,
+      input.mediaPath,
+      input.sourceDurationSeconds,
+    );
+
+    const cache = createFileSlideCache(
+      nodeFileSystem,
+      path.join(input.projectRoot, "cache", "slides"),
+    );
+    const renderStep = createStepRenderer({
+      renderer: createStoryboardRenderer(),
+      cache,
+      run: async (file, args, options) => {
+        await spawnProcess(file, args, { signal: options.signal });
+      },
+      workDirectory: path.join(input.projectRoot, "cache", "assembly", input.jobId),
+      geometry: input.geometry,
+      speaker: { input: input.mediaPath, hasAudio: input.hasAudio },
+      audio: {},
+      scenes,
+      codecs: input.codecs,
+      signal,
+    });
+
+    const workDirectory = path.join(input.projectRoot, "cache", "assembly", input.jobId);
+    await mkdir(workDirectory, { recursive: true });
+    try {
+      const files: string[] = [];
+      for (const [index, step] of steps.entries()) {
+        if (signal.aborted) {
+          throw new ExportError("cancelled", "export cancelled");
+        }
+        report(index / (steps.length + 1), `Rendering step ${index + 1} of ${steps.length}`);
+        files.push(await renderStep(step, index));
+      }
+      report(steps.length / (steps.length + 1), "Concatenating segments");
+      const listPath = path.join(workDirectory, "concat.txt");
+      await writeFile(listPath, buildConcatListContent(files));
+      await publishAtomically({
+        outputPath: input.outputPath,
+        jobId: input.jobId,
+        write: async (partialPath) => {
+          await spawnProcess("ffmpeg", buildConcatArgs(listPath, partialPath), { signal });
+        },
+        beforeRename: () => input.registry.beginPublish(input.jobId),
+      });
+    } finally {
+      await rm(workDirectory, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    report(1, "Export complete");
+    return {
+      outputPath: input.outputPath,
+      preset: input.presetId,
+      sequenceId: input.sequenceId,
+      revision: input.revision,
+    };
+  });
+}

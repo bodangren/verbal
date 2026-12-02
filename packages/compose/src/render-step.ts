@@ -3,11 +3,12 @@ import type { AssemblyStep } from "./assemble";
 import type { SlideCache } from "./cache";
 import type { CompositeAudio, CompositeCodecs, CompositeRequest } from "./composite";
 import { buildCompositeArgs } from "./composite";
+import { buildGeneratedStepArgs, type GeneratedCoverVideoInput } from "./slice-media";
 import { buildSilenceArgs, buildVideoRangeArgs } from "./video-range";
 import type { PreviewGeometry } from "./preview";
 import { renderSceneSlide } from "./slides";
 import { buildSliceMediaArgs, type SliceMediaItem } from "./slice-media";
-import type { SlideRenderer } from "./types";
+import type { GeneratedStepMedia, SlideRenderer } from "./types";
 
 /** Template and props for one scene, or an already-rendered asset. */
 export type StepScene = {
@@ -21,6 +22,8 @@ export type StepScene = {
   layout?: "speaker-inset" | "side-by-side" | "full-frame";
   /** Cut this source range full-frame with its own audio (talk scenes). */
   videoRange?: { input: string; startSeconds: number; durationSeconds: number };
+  /** A generated replacement run: its matched audio under its D12 cover. */
+  generated?: GeneratedStepMedia;
   /** Render a black frame with silent audio (inserted air). */
   silence?: boolean;
   /**
@@ -76,7 +79,7 @@ export class StepAdapterError extends Error {
 }
 
 function slideFor(
-  step: AssemblyStep,
+  step: Exclude<AssemblyStep, { kind: "generated" }>,
   scenes: ReadonlyMap<string, StepScene>,
 ): { sceneId: string; template: string; props: Record<string, unknown> } {
   if (step.kind === "brand") {
@@ -121,6 +124,112 @@ function speakerFor(
 }
 
 /**
+ * Renders one generated step: the matched audio under the D12 cover.
+ *
+ * A source-video cover seeks the muted source picture with the last frame
+ * frozen; a slide or text-card cover renders its frames first; an asset
+ * cover loops its file. The source audio is never mapped, so a generated
+ * run plays no source sound.
+ */
+async function renderGeneratedStep(
+  deps: RenderStepDeps,
+  step: Extract<AssemblyStep, { kind: "generated" }>,
+  index: number,
+): Promise<string> {
+  const outputPath = path.join(
+    deps.workDirectory,
+    `step-${String(index).padStart(3, "0")}.mp4`,
+  );
+  const media = step.media;
+  if (media.matchedAudioPath.trim() === "") {
+    throw new StepAdapterError(
+      "missing-scene",
+      `generated step ${step.stepId} needs its matched audio`,
+    );
+  }
+
+  let coverVideo: GeneratedCoverVideoInput;
+  const cover = media.cover;
+  if (cover.kind === "source-video") {
+    if (media.sourcePath === undefined || media.sourcePath.trim() === "") {
+      throw new StepAdapterError(
+        "missing-scene",
+        `generated step ${step.stepId} keeps the source picture but has no source video`,
+      );
+    }
+    coverVideo = { kind: "source", input: media.sourcePath, startSeconds: cover.sourceSeconds };
+  } else if (cover.kind === "slide" || cover.kind === "text-card") {
+    const slide =
+      cover.kind === "slide"
+        ? { template: cover.template, props: cover.props }
+        : { template: "title", props: { title: cover.text } };
+    const outcome = await renderSceneSlide(
+      { renderer: deps.renderer, cache: deps.cache },
+      {
+        sceneId: step.stepId,
+        template: slide.template,
+        props: slide.props,
+        durationSeconds: step.durationSeconds,
+        fps: deps.geometry.fps,
+        width: deps.geometry.width,
+        height: deps.geometry.height,
+      },
+      { signal: deps.signal },
+    );
+    if (outcome.status !== "rendered") {
+      throw new StepAdapterError(
+        "slide-failed",
+        `generated step ${step.stepId} failed to render: ${outcome.error}`,
+      );
+    }
+    coverVideo = {
+      kind: "frames",
+      pattern: path.join(outcome.directory, outcome.manifest.pattern),
+      frameRate: outcome.manifest.fps,
+    };
+  } else {
+    if (media.coverAssetPath === undefined || media.coverAssetPath.trim() === "") {
+      throw new StepAdapterError(
+        "missing-scene",
+        `generated step ${step.stepId} needs its scene asset ${cover.assetId}`,
+      );
+    }
+    coverVideo = { kind: "loop", input: media.coverAssetPath, media: cover.assetKind };
+  }
+
+  await deps.run(
+    "ffmpeg",
+    buildGeneratedStepArgs({
+      coverVideo,
+      audioInput: media.matchedAudioPath,
+      inSeconds: media.inSeconds,
+      durationSeconds: step.durationSeconds,
+      outputPath,
+      width: deps.geometry.width,
+      height: deps.geometry.height,
+      fps: deps.geometry.fps,
+      ...(media.sourceDurationSeconds === undefined
+        ? {}
+        : { sourceDurationSeconds: media.sourceDurationSeconds }),
+      ...(media.sourceFps === undefined ? {} : { sourceFps: media.sourceFps }),
+      ...(deps.audio.loudnessLufs === undefined
+        ? {}
+        : { loudnessLufs: deps.audio.loudnessLufs }),
+      ...(deps.codecs?.videoCodec === undefined
+        ? {}
+        : { videoCodec: deps.codecs.videoCodec }),
+      ...(deps.codecs?.audioCodec === undefined
+        ? {}
+        : { audioCodec: deps.codecs.audioCodec }),
+      ...(deps.codecs?.videoArgs === undefined ? {} : { videoArgs: deps.codecs.videoArgs }),
+      ...(deps.codecs?.audioArgs === undefined ? {} : { audioArgs: deps.codecs.audioArgs }),
+    }),
+    { signal: deps.signal },
+  );
+  return outputPath;
+}
+
+/**
  * Builds the concrete step renderer used by assembly.
  *
  * Brand steps render a Remotion title full-frame; storyboard scenes render
@@ -135,6 +244,10 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
     );
 
     const scene = step.kind === "scene" ? deps.scenes.get(step.sceneId) : undefined;
+
+    if (step.kind === "generated") {
+      return renderGeneratedStep(deps, step, index);
+    }
 
     if (step.kind === "scene" && scene === undefined) {
       throw new StepAdapterError("missing-scene", `unknown scene: ${step.sceneId}`);

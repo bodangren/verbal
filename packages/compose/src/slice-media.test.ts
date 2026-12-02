@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { buildSliceMediaArgs, SliceMediaError } from "./slice-media";
+import {
+  buildGeneratedStepArgs,
+  buildSliceMediaArgs,
+  GeneratedStepError,
+  SliceMediaError,
+} from "./slice-media";
 
 function filterOf(args: string[]): string {
   return args[args.indexOf("-filter_complex") + 1] ?? "";
@@ -95,5 +100,107 @@ describe("buildSliceMediaArgs", () => {
         items: [{ kind: "video", startSeconds: 2, endSeconds: 2 }],
       }),
     ).toThrow(/finite, non-empty range/);
+  });
+});
+
+describe("buildGeneratedStepArgs", () => {
+  const base = {
+    audioInput: "/media/matched.wav",
+    inSeconds: 0.4,
+    durationSeconds: 1.2,
+    outputPath: "/work/generated-000.mp4",
+    width: 320,
+    height: 180,
+    fps: 10,
+  };
+
+  it("plays the matched audio range with a frozen muted source picture", () => {
+    const args = buildGeneratedStepArgs({
+      ...base,
+      coverVideo: { kind: "source", input: "/media/source.mp4", startSeconds: 2 },
+      sourceDurationSeconds: 10,
+    });
+
+    const filter = filterOf(args);
+    expect(filter).toContain("[1:a]atrim=start=0.400000:end=1.600000,asetpts=PTS-STARTPTS[aout]");
+    expect(filter).toContain("[0:v]trim=start=2.000000:end=3.200000");
+    expect(filter).not.toContain("[0:a]");
+    expect(args).toContain("/media/source.mp4");
+    expect(args).toContain("/media/matched.wav");
+    expect(args[args.length - 1]).toBe("/work/generated-000.mp4");
+  });
+
+  it("pulls a past-end cover start back onto the last source frame", () => {
+    const args = buildGeneratedStepArgs({
+      ...base,
+      durationSeconds: 0.3,
+      coverVideo: { kind: "source", input: "/media/source.mp4", startSeconds: 10 },
+      sourceDurationSeconds: 10,
+    });
+
+    expect(filterOf(args)).toContain("[0:v]trim=start=9.900000:");
+  });
+
+  it("loops an image asset and a video asset for the run", () => {
+    const image = buildGeneratedStepArgs({
+      ...base,
+      coverVideo: { kind: "loop", input: "/media/cover.png", media: "image" },
+    });
+    expect(image).toContain("-loop");
+    expect(filterOf(image)).toContain("trim=start=0.000000:end=1.200000");
+
+    const video = buildGeneratedStepArgs({
+      ...base,
+      coverVideo: { kind: "loop", input: "/media/cover.mp4", media: "video" },
+    });
+    expect(video).toContain("-stream_loop");
+    expect(filterOf(video)).toContain("trim=start=0.000000:end=1.200000");
+  });
+
+  it("plays rendered slide frames for the run", () => {
+    const args = buildGeneratedStepArgs({
+      ...base,
+      coverVideo: { kind: "frames", pattern: "/cache/slides/frame-%04d.png", frameRate: 10 },
+    });
+
+    expect(args).toContain("-framerate");
+    expect(args).toContain("/cache/slides/frame-%04d.png");
+    expect(filterOf(args)).toContain("[1:a]atrim=start=0.400000:end=1.600000");
+  });
+
+  it("normalises loudness only when the caller asks", () => {
+    const plain = filterOf(
+      buildGeneratedStepArgs({
+        ...base,
+        coverVideo: { kind: "loop", input: "/media/cover.png", media: "image" },
+      }),
+    );
+    expect(plain).not.toContain("loudnorm");
+
+    const loud = filterOf(
+      buildGeneratedStepArgs({
+        ...base,
+        coverVideo: { kind: "loop", input: "/media/cover.png", media: "image" },
+        loudnessLufs: -16,
+      }),
+    );
+    expect(loud).toContain("loudnorm=I=-16");
+  });
+
+  it("refuses an empty matched asset and a non-positive duration", () => {
+    expect(() =>
+      buildGeneratedStepArgs({
+        ...base,
+        audioInput: " ",
+        coverVideo: { kind: "loop", input: "/media/cover.png", media: "image" },
+      }),
+    ).toThrow(GeneratedStepError);
+    expect(() =>
+      buildGeneratedStepArgs({
+        ...base,
+        durationSeconds: 0,
+        coverVideo: { kind: "loop", input: "/media/cover.png", media: "image" },
+      }),
+    ).toThrow(GeneratedStepError);
   });
 });

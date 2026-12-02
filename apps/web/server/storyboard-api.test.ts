@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, type FileSystem } from "@verbal/core";
 import { hashScriptSnapshot, LINKED_SOURCE_CHANGED_MESSAGE, ProjectDb } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
+import { openSpeechDatabase } from "./speech-db";
 import type { SlideManifest, SlideRenderer } from "@verbal/compose";
 import { splitBeats } from "@verbal/takes";
 import {
@@ -26,7 +27,12 @@ import {
 } from "@verbal/storyboard";
 
 import { ExportError, type MediaInfo } from "@verbal/media";
-import { createStoryboardApi, startStoryboardExport, storyboardVersion } from "./storyboard-api";
+import {
+  createStoryboardApi,
+  sliceAudioItems,
+  startStoryboardExport,
+  storyboardVersion,
+} from "./storyboard-api";
 import {
   makeTestProject,
   sampleWords,
@@ -2640,6 +2646,394 @@ describe("storyboard export API", () => {
       expect(run).not.toHaveBeenCalled();
     });
   });
+
+describe("storyboard export with a generated run", () => {
+  const TALK_BOARD = {
+    schemaVersion: 1,
+    scenes: [
+      {
+        id: "talk",
+        anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
+        visual: "talk",
+        layer: "full-frame",
+      },
+    ],
+  };
+
+  /** Inserts a matched speech row and punches in directly with the stored facts. */
+  async function punchForExport(
+    project: TestProject,
+    options: {
+      cover: "auto" | "keep-picture";
+      start?: number;
+      end?: number;
+      assetId?: string;
+      withRow?: boolean;
+      duration?: number;
+    },
+  ): Promise<{ assetId: string; itemId: string; wordIds: string[] }> {
+    const start = options.start ?? 0.2;
+    const end = options.end ?? 0.7;
+    const duration = options.duration ?? 1.2;
+    const assetId = options.assetId ?? "m".repeat(64);
+    if (options.withRow !== false) {
+      await mkdir(path.join(project.root, "assets", "speech"), { recursive: true });
+      await writeFile(path.join(project.root, "assets", "speech", `${assetId}.wav`), "matched-bytes");
+      const raw = openSpeechDatabase(project.root);
+      try {
+        raw
+          .prepare(
+            `INSERT INTO speech_assets
+               (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+                channels, created_at)
+             VALUES (?, 'fake', 'matched', ?, 'audio/wav', ?, 48000, 2, ?)`,
+          )
+          .run(assetId, `assets/speech/${assetId}.wav`, duration, new Date().toISOString());
+      } finally {
+        raw.close();
+      }
+    }
+    const db = project.open();
+    try {
+      const view = db.view();
+      const clip = view.items.find((item) => item.kind === "clip");
+      if (clip === undefined || clip.kind !== "clip") throw new Error("no clip");
+      const opId = randomUUID();
+      const outcome = db.applyOperation(
+        {
+          opId,
+          sequenceId: view.sequenceId!,
+          expectedRevision: view.revision,
+          op: {
+            kind: "punchIn",
+            targets: [{ itemId: clip.id, inSeconds: start, outSeconds: end }],
+            assetId,
+            heardId: "heard-1",
+            transcriptVersion: 1,
+            heardSettingsHash: "hash",
+            text: "fixed words",
+            cover: options.cover,
+            assetDurationSeconds: duration,
+            words: [
+              { id: "w0", text: "fixed", start: 0, end: duration / 2 },
+              { id: "w1", text: "words", start: duration / 2, end: duration },
+            ],
+            coverSourceSeconds: start,
+            providerAssetId: "p".repeat(64),
+          },
+        },
+        'punch in "fixed words"',
+      );
+      expect(outcome.status).toBe(200);
+      const after = db.view();
+      const generated = after.items.find((item) => item.kind === "generated");
+      if (generated === undefined || generated.kind !== "generated") {
+        throw new Error("no generated item");
+      }
+      return { assetId, itemId: generated.id, wordIds: generated.words.map((word) => word.id) };
+    } finally {
+      db.close();
+    }
+  }
+
+  async function waitForJob(registry: JobRegistry, jobId: string) {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const status = registry.get(jobId)?.status;
+      if (status === "done" || status === "failed") {
+        return status;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return registry.get(jobId)?.status;
+  }
+
+  function ffmpegCalls(run: ReturnType<typeof vi.fn>): string[][] {
+    return (run.mock.calls as unknown as [string, string[]][])
+      .filter(([file]) => file === "ffmpeg")
+      .map(([, args]) => args);
+  }
+
+  it("renders a keep-picture run with the matched audio and no source sound", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: TALK_BOARD,
+    });
+    const { assetId } = await punchForExport(project, { cover: "keep-picture" });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+    );
+
+    expect(response.status).toBe(202);
+    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    const calls = ffmpegCalls(run);
+    const generated = calls.filter((args) => args.includes(`${root}/assets/speech/${assetId}.wav`));
+    expect(generated).toHaveLength(1);
+    const filter = generated[0]![generated[0]!.indexOf("-filter_complex") + 1]!;
+    expect(filter).toContain("[1:a]atrim=start=0.000000:end=1.200000");
+    expect(filter).toContain("[0:v]trim=start=0.200000");
+    expect(filter).not.toContain("[0:a]");
+    expect(calls.some((args) => args.join(" ").includes("color=c=black"))).toBe(false);
+  });
+
+  it("resolves an auto cover from the slide scene with clamped cues", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "s1",
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
+            visual: "slide",
+            layer: "full-frame",
+            template: "title",
+            props: { title: "Hello", card: { cueWordId: "w1" } },
+          },
+        ],
+      },
+    });
+    await punchForExport(project, { cover: "auto" });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+    );
+
+    expect(response.status).toBe(202);
+    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    const rendered = (renderer.render as ReturnType<typeof vi.fn>).mock.calls.map(
+      ([request]) => request as { template: string; durationSeconds: number; props: Record<string, unknown> },
+    );
+    const covers = rendered.filter((request) => Math.abs(request.durationSeconds - 1.2) < 1e-9);
+    expect(covers.length).toBeGreaterThan(0);
+    for (const cover of covers) {
+      expect(cover.template).toBe("title");
+      expect(cover.props).toMatchObject({ card: { cueSeconds: 0 } });
+    }
+  });
+
+  it("keeps one cover across a scene boundary with coherent offsets", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: TALK_BOARD,
+    });
+    const punched = await punchForExport(project, { cover: "auto", duration: 2 });
+    await saveStoryboard(root, {
+      schemaVersion: 1,
+      scenes: [
+        {
+          id: "s1",
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: punched.wordIds[0], endWordId: punched.wordIds[0] },
+          visual: "slide",
+          layer: "full-frame",
+          template: "title",
+          props: { title: "One" },
+        },
+        {
+          id: "s2",
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: punched.wordIds[1], endWordId: punched.wordIds[1] },
+          visual: "slide",
+          layer: "full-frame",
+          template: "bullets",
+          props: { title: "Two" },
+        },
+      ],
+    });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+    );
+
+    expect(response.status).toBe(202);
+    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    const rendered = (renderer.render as ReturnType<typeof vi.fn>).mock.calls.map(
+      ([request]) => request as { template: string; durationSeconds: number },
+    );
+    const calls = (run.mock.calls as unknown[]).filter(
+      (call) => (call as unknown[])[0] === "ffmpeg",
+    ) as [string, string[]][];
+    // Both fragments share the item-start scene's slide cover: one title
+    // render (the second fragment reuses the cached frames) and two steps
+    // with coherent matched-audio offsets.
+    expect(
+      rendered.filter(
+        (request) => request.template === "title" && Math.abs(request.durationSeconds - 1) < 1e-9,
+      ),
+    ).toHaveLength(1);
+    expect(
+      rendered.filter(
+        (request) => request.template === "title" && Math.abs(request.durationSeconds - 0.2) < 1e-9,
+      ),
+    ).toHaveLength(1);
+    const steps = calls
+      .map(([, args]) => args)
+      .filter((args) => args.includes(`${root}/assets/speech/${punched.assetId}.wav`));
+    expect(steps).toHaveLength(2);
+    const filters = steps.map((args) => args[args.indexOf("-filter_complex") + 1] ?? "");
+    expect(filters[0]).toContain("[1:a]atrim=start=0.000000:end=1.000000");
+    expect(filters[1]).toContain("[1:a]atrim=start=1.000000:end=2.000000");
+    for (const args of steps) {
+      expect(args).toContain("-framerate");
+    }
+    expect(rendered.some((request) => request.template === "bullets")).toBe(true);
+  });
+
+  it("covers a generated item at the sequence start from the first scene", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "s1",
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
+            visual: "slide",
+            layer: "full-frame",
+            template: "title",
+            props: { title: "Hello" },
+          },
+        ],
+      },
+    });
+    const { assetId } = await punchForExport(project, { cover: "auto", start: 0, end: 0.6 });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+    );
+
+    expect(response.status).toBe(202);
+    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    const calls = ffmpegCalls(run);
+    const generated = calls.filter(
+      (args) => args.includes("-framerate") && args.includes(`${root}/assets/speech/${assetId}.wav`),
+    );
+    expect(generated.length).toBeGreaterThan(0);
+  });
+
+  it("refuses a missing matched asset before the job with one sentence", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: TALK_BOARD,
+    });
+    const { itemId } = await punchForExport(project, {
+      cover: "keep-picture",
+      assetId: "n".repeat(64),
+      withRow: false,
+    });
+    const create = vi.spyOn(registry, "create");
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+    );
+
+    expect(response.status).toBe(409);
+    expect(response.body).toEqual({
+      code: "asset-missing",
+      error: `The generated clip in ${itemId} is missing. Undo the punch-in.`,
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("falls to a text card with a warning when the scene asset is missing", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "g1",
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
+            visual: "generated-image",
+            layer: "full-frame",
+            assetId: ASSET_ID,
+          },
+        ],
+      },
+    });
+    await punchForExport(project, { cover: "auto" });
+    const missing = async (value: string) => {
+      if (value.includes("assets/generated")) {
+        throw Object.assign(new Error("missing"), { code: "ENOENT" });
+      }
+      return value;
+    };
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, realpath: missing },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+    );
+
+    expect(response.status).toBe(202);
+    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    const rendered = (renderer.render as ReturnType<typeof vi.fn>).mock.calls.map(
+      ([request]) => request as { template: string; props: Record<string, unknown> },
+    );
+    expect(rendered.some((request) => request.template === "title")).toBe(true);
+    const manifest = JSON.parse(fs.files.get(out(root, "final.mp4.provenance.json")) ?? "{}") as {
+      coverWarnings?: string[];
+    };
+    expect(manifest.coverWarnings?.some((warning) => warning.includes(ASSET_ID))).toBe(true);
+  });
+
+  it("plays a scene with a missing picture as talk with a warning and no punch-in", async () => {
+    const { fs, root, registry, renderer, run } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "g1",
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
+            visual: "generated-image",
+            layer: "full-frame",
+            assetId: ASSET_ID,
+          },
+        ],
+      },
+    });
+    const missing = async (value: string) => {
+      if (value.includes("assets/generated")) {
+        throw Object.assign(new Error("missing"), { code: "ENOENT" });
+      }
+      return value;
+    };
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, realpath: missing },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+    );
+
+    expect(response.status).toBe(202);
+    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    const calls = (run.mock.calls as unknown as [string, string[]][]).filter(
+      ([file]) => file === "ffmpeg",
+    );
+    expect(calls.some(([, args]) => args.includes("-ss"))).toBe(true);
+    expect(
+      calls.some(([, args]) => args.some((arg) => arg.includes(ASSET_ID))),
+    ).toBe(false);
+    const manifest = JSON.parse(fs.files.get(out(root, "final.mp4.provenance.json")) ?? "{}") as {
+      coverWarnings?: string[];
+    };
+    const matches = (manifest.coverWarnings ?? []).filter(
+      (warning) => warning.includes("g1") && warning.includes(ASSET_ID),
+    );
+    expect(matches).toHaveLength(1);
+  });
+});
+
 });
 
 describe("storyboard export atomic publication", () => {
@@ -2820,5 +3214,35 @@ describe("storyboard export atomic publication", () => {
     expect(renamed.indexOf(out(root, "final.mp4.provenance.json"))).toBeGreaterThan(
       renamed.indexOf(out(root, "final.mp4")),
     );
+  });
+});
+
+describe("sliceAudioItems", () => {
+  it("passes source items through for the slice audio", () => {
+    expect(
+      sliceAudioItems([
+        { kind: "video", startSeconds: 0, endSeconds: 1 },
+        { kind: "silence", durationSeconds: 0.5 },
+      ]),
+    ).toEqual([
+      { kind: "video", startSeconds: 0, endSeconds: 1 },
+      { kind: "silence", durationSeconds: 0.5 },
+    ]);
+  });
+
+  it("refuses a generated run, which needs its own matched-audio step", () => {
+    expect(() =>
+      sliceAudioItems([
+        {
+          kind: "generated",
+          itemId: "g",
+          assetId: "asset-sha",
+          inSeconds: 0,
+          durationSeconds: 1,
+          cover: { kind: "text-card", text: "fixed" },
+          visualOffsetSeconds: 0,
+        },
+      ]),
+    ).toThrow(/its own step/);
   });
 });

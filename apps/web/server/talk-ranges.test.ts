@@ -479,3 +479,168 @@ describe("computeSceneSlices with a generated item", () => {
     }
   });
 });
+
+describe("computeSceneSlices with a generated cover", () => {
+  const keepState = stateWith(
+    [
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
+      {
+        kind: "generated",
+        id: "g",
+        assetId: "asset-sha",
+        assetDurationSeconds: 1,
+        inSeconds: 0,
+        outSeconds: 1,
+        punchInId: "op-1",
+        words: [{ id: "op-1:w1", text: "fixed", start: 0.1, end: 0.5 }],
+        text: "fixed",
+        cover: "keep-picture",
+        coverSourceSeconds: 1,
+      },
+      { kind: "clip", id: "c1", inSeconds: 1, outSeconds: 3 },
+    ],
+    3,
+  );
+  const anchors = [
+    { id: "s1", startWordId: "w0" },
+    { id: "s2", startWordId: "op-1:w1" },
+  ];
+
+  it("resolves every piece from the scene at the item start", () => {
+    const seen: { itemId: string; offset: number; sceneId: string | null }[] = [];
+    const slices = computeSceneSlices({
+      state: keepState,
+      words: WORDS,
+      scenes: anchors,
+      fps: 30,
+      resolveCover: (item, sceneId) => {
+        seen.push({ itemId: item.itemId, offset: item.visualOffsetSeconds, sceneId });
+        return { kind: "text-card", text: `scene-${sceneId ?? "none"}` };
+      },
+    });
+
+    const pieces = slices.flatMap((slice) =>
+      slice.items.filter((item) => item.kind === "generated"),
+    );
+    expect(pieces.length).toBeGreaterThan(1);
+    for (const piece of pieces) {
+      expect(piece.kind).toBe("generated");
+      if (piece.kind !== "generated") continue;
+      expect(piece.cover).toEqual({ kind: "text-card", text: "scene-s1" });
+    }
+    expect(seen.length).toBe(pieces.length);
+    expect(new Set(seen.map((entry) => entry.sceneId))).toEqual(new Set(["s1"]));
+  });
+
+  it("keeps keep-picture offsets coherent across a scene edge", () => {
+    const slices = computeSceneSlices({
+      state: keepState,
+      words: WORDS,
+      scenes: anchors,
+      fps: 30,
+      resolveCover: (item) => ({
+        kind: "source-video",
+        sourceSeconds: 1 + item.visualOffsetSeconds,
+        mute: true,
+        freezeLastFrame: true,
+      }),
+    });
+
+    const pieces = slices.flatMap((slice) =>
+      slice.items.filter((item) => item.kind === "generated"),
+    );
+    expect(pieces.length).toBeGreaterThan(1);
+    for (const piece of pieces) {
+      expect(piece.kind).toBe("generated");
+      if (piece.kind !== "generated") continue;
+      expect(piece.cover).toEqual({
+        kind: "source-video",
+        sourceSeconds: 1 + piece.visualOffsetSeconds,
+        mute: true,
+        freezeLastFrame: true,
+      });
+    }
+  });
+
+  it("keeps the default text card without a cover resolver", () => {
+    const slices = computeSceneSlices({ state: keepState, words: WORDS, scenes: anchors, fps: 30 });
+    const pieces = slices.flatMap((slice) =>
+      slice.items.filter((item) => item.kind === "generated"),
+    );
+    for (const piece of pieces) {
+      expect(piece.kind).toBe("generated");
+      if (piece.kind !== "generated") continue;
+      expect(piece.cover).toEqual({ kind: "text-card", text: "fixed" });
+    }
+  });
+});
+
+describe("computeSceneSlices with a replaced removed range", () => {
+  const WORDS: SourceWord[] = [
+    { id: "we", text: "early", start: 0, end: 0.1 },
+    { id: "wa", text: "gone", start: 1.1, end: 1.9 },
+    { id: "wb", text: "fixed", start: 3.1, end: 3.4 },
+    { id: "wc", text: "later", start: 4.1, end: 4.4 },
+  ];
+  const punched = stateWith(
+    [
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
+      { kind: "removed", id: "rcut", inSeconds: 1, outSeconds: 2 },
+      { kind: "clip", id: "c1", inSeconds: 2, outSeconds: 3 },
+      {
+        kind: "generated",
+        id: "g",
+        assetId: "asset-sha",
+        assetDurationSeconds: 2,
+        inSeconds: 0,
+        outSeconds: 2,
+        punchInId: "op-1",
+        words: [{ id: "op-1:w1", text: "fixed", start: 0.1, end: 0.5 }],
+        text: "fixed",
+        cover: "auto",
+        coverSourceSeconds: 0,
+      },
+      { kind: "removed", id: "rpunch", inSeconds: 3, outSeconds: 3.5, punchInId: "op-1" },
+      { kind: "clip", id: "c2a", inSeconds: 3.5, outSeconds: 4 },
+      { kind: "removed", id: "rcut2", inSeconds: 4, outSeconds: 4.5 },
+      { kind: "clip", id: "c2b", inSeconds: 4.5, outSeconds: 5 },
+    ],
+    5,
+  );
+
+  function secondStartOf(startWordId: string): number {
+    const slices = computeSceneSlices({
+      state: punched,
+      words: WORDS,
+      scenes: [
+        { id: "s1", startWordId: "we" },
+        { id: "s2", startWordId: startWordId },
+      ],
+    });
+    expect(slices).toHaveLength(2);
+    return slices[1]!.startUs;
+  }
+
+  it("places a scene anchored on a removed word before the generated item", () => {
+    // The cut range sits at 1 s of sequence time; the later punch changes nothing.
+    expect(secondStartOf("wa")).toBe(1_000_000);
+  });
+
+  it("places a scene anchored on a removed word after the generated item", () => {
+    // c0 (1 s) + c1 (1 s) + generated (2 s) + c2a (0.5 s) play before the cut range.
+    expect(secondStartOf("wc")).toBe(4_500_000);
+  });
+
+  it("places a scene anchored on a removed word inside the replaced span", () => {
+    // The removed span plays nothing; its replacement starts at 2 s.
+    expect(secondStartOf("wb")).toBe(2_000_000);
+  });
+
+  it("positions a removed word inside the replaced span at the replacement", async () => {
+    const { wordPositions } = await import("./talk-ranges");
+    const { project: projectView } = await import("@verbal/sequence");
+    const positions = wordPositions(punched, projectView(punched, WORDS));
+    const replaced = positions.find((position) => position.entry.wordId === "wb");
+    expect(replaced?.positionUs).toBe(2_000_000);
+  });
+});

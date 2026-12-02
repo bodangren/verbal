@@ -2,6 +2,37 @@ import type { JobRegistry } from "@verbal/core";
 import type { AssemblyStep } from "@verbal/compose";
 import { publishAtomically } from "@verbal/media";
 import { runExportJob } from "./export-job";
+import type { TalkItem } from "./talk-ranges";
+
+/** One run of a scene slice after splitting at generated edges. */
+export type SliceRun =
+  | { kind: "source"; items: TalkItem[] }
+  | { kind: "generated"; item: Extract<TalkItem, { kind: "generated" }> };
+
+/**
+ * Splits one scene slice at generated edges (spec D10).
+ *
+ * A source run keeps the scene visual; a generated run becomes its own step
+ * with the matched audio and the same D12 cover. Runs come back in slice
+ * order, so the assembly follows the sequence. Touching source items stay in
+ * one run.
+ */
+export function splitSliceRuns(items: readonly TalkItem[]): SliceRun[] {
+  const runs: SliceRun[] = [];
+  for (const item of items) {
+    if (item.kind === "generated") {
+      runs.push({ kind: "generated", item });
+      continue;
+    }
+    const last = runs[runs.length - 1];
+    if (last !== undefined && last.kind === "source") {
+      last.items.push(item);
+    } else {
+      runs.push({ kind: "source", items: [item] });
+    }
+  }
+  return runs;
+}
 
 export type StoryboardExportAssemble = (
   plan: readonly AssemblyStep[],

@@ -452,3 +452,109 @@ describe("createStepRenderer", () => {
     expect(run).toHaveBeenCalledWith("ffmpeg", expect.any(Array), { signal: controller.signal });
   });
 });
+
+describe("createStepRenderer with a generated step", () => {
+  const media = {
+    matchedAudioPath: "/media/matched.wav",
+    inSeconds: 0.4,
+  };
+
+  function generatedStep(overrides: Record<string, unknown> = {}) {
+    return {
+      kind: "generated" as const,
+      stepId: "gen-0",
+      durationSeconds: 1.2,
+      media: {
+        ...media,
+        cover: {
+          kind: "source-video" as const,
+          sourceSeconds: 2,
+          mute: true as const,
+          freezeLastFrame: true as const,
+        },
+        sourcePath: "/media/source.mp4",
+        sourceDurationSeconds: 10,
+        ...overrides,
+      },
+    };
+  }
+
+  it("plays the matched audio over the muted frozen source picture", async () => {
+    const { deps, run } = makeDeps();
+    const render = createStepRenderer(deps);
+
+    const file = await render(generatedStep(), 0);
+
+    expect(file).toBe("/tmp/work/step-000.mp4");
+    const args = argsOf(run);
+    expect(args).toContain("/media/source.mp4");
+    expect(args).toContain("/media/matched.wav");
+    const filter = filterOf(run);
+    expect(filter).toContain("[1:a]atrim=start=0.400000:end=1.600000");
+    expect(filter).toContain("[0:v]trim=start=2.000000");
+    expect(filter).not.toContain("[0:a]");
+  });
+
+  it("refuses a keep-picture step without the source video", async () => {
+    const { deps, run } = makeDeps();
+    const render = createStepRenderer(deps);
+
+    await expect(render(generatedStep({ sourcePath: undefined }), 0)).rejects.toMatchObject({
+      code: "missing-scene",
+    });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("renders a text card through the title slide", async () => {
+    const { deps, renderer, run } = makeDeps();
+    const render = createStepRenderer(deps);
+
+    await render(
+      generatedStep({ cover: { kind: "text-card", text: "fixed words" }, sourcePath: undefined }),
+      0,
+    );
+
+    expect(renderer.render).toHaveBeenCalledWith(
+      expect.objectContaining({ template: "title", props: { title: "fixed words" } }),
+      expect.anything(),
+    );
+    const args = argsOf(run);
+    expect(args).toContain("/media/matched.wav");
+    expect(args).toContain("-framerate");
+  });
+
+  it("loops a video scene asset for the run", async () => {
+    const { deps, run } = makeDeps();
+    const render = createStepRenderer(deps);
+
+    await render(
+      generatedStep({
+        cover: { kind: "asset", assetId: "asset-2", assetKind: "video" },
+        sourcePath: undefined,
+        coverAssetPath: "/media/cover.mp4",
+      }),
+      0,
+    );
+
+    const args = argsOf(run);
+    expect(args).toContain("-stream_loop");
+    expect(args).toContain("/media/cover.mp4");
+    expect(filterOf(run)).toContain("[1:a]atrim=start=0.400000:end=1.600000");
+  });
+
+  it("refuses an asset cover without its file", async () => {
+    const { deps, run } = makeDeps();
+    const render = createStepRenderer(deps);
+
+    await expect(
+      render(
+        generatedStep({
+          cover: { kind: "asset", assetId: "asset-2", assetKind: "image" },
+          sourcePath: undefined,
+        }),
+        0,
+      ),
+    ).rejects.toMatchObject({ code: "missing-scene" });
+    expect(run).not.toHaveBeenCalled();
+  });
+});

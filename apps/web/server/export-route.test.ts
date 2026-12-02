@@ -1,18 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
-import { statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { Operation, SourceWord } from "@verbal/sequence";
+import { openSpeechDatabase } from "./speech-db";
 import { LINKED_SOURCE_CHANGED_MESSAGE, type SourceRow } from "@verbal/core/project-db";
 import { makeTestProject, type TestProject } from "./test-project";
 
-const { runExport, create, probeMedia, realpath } = vi.hoisted(() => ({
+const { runExport, create, probeMedia, realpath, spawnProcess } = vi.hoisted(() => ({
   runExport: vi.fn(),
   create: vi.fn(),
   probeMedia: vi.fn(),
   realpath: vi.fn(async (path: string) => path),
+  spawnProcess: vi.fn(),
 }));
 
 /** The value the route's work function returned for the last job. */
@@ -24,6 +26,7 @@ vi.mock("@verbal/media", async (importOriginal) => {
     ...actual,
     probeMedia,
     runCommand: vi.fn(),
+    spawnProcess,
     resolveExportDestination: async (
       source: string,
       destination: string,
@@ -51,11 +54,16 @@ vi.mock("@verbal/media", async (importOriginal) => {
   };
 });
 vi.mock("@verbal/media/presets", () => ({
-  resolvePreset: () => ({ id: "default", codecs: {} }),
+  resolvePreset: () => ({ id: "default", codecs: { videoCodec: "libx264", audioCodec: "aac" } }),
   withPresetExtension: (path: string) => path,
 }));
-vi.mock("node:fs/promises", () => ({ realpath }));
-vi.mock("./registry", () => ({ getJobRegistry: async () => ({ create }) }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, realpath };
+});
+vi.mock("./registry", () => ({
+  getJobRegistry: async () => ({ create, beginPublish: async () => undefined }),
+}));
 vi.mock("./export-job", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./export-job")>();
   return {
@@ -76,6 +84,25 @@ vi.mock("./api-errors", () => ({
     status: error.message.startsWith("cannot check the export destination") ? 502 : 400,
     body: { error: error.message },
   }),
+}));
+
+const { rendererMock } = vi.hoisted(() => ({
+  rendererMock: {
+    render: vi.fn(async () => ({
+      frames: 10,
+      fps: 10,
+      width: 320,
+      height: 180,
+      hasAlpha: true,
+      pattern: "element-%02d.png",
+    })),
+  },
+}));
+
+vi.mock("./remotion-renderer", () => ({
+  createStoryboardRenderer: () => rendererMock,
+  rendererDependenciesInstalled: () => true,
+  resolveRendererPath: () => "/renderer",
 }));
 
 import handler from "../pages/api/export";
@@ -734,6 +761,270 @@ describe("POST /api/export with a generated item", () => {
         error: expect.stringContaining("is missing. Undo the punch-in."),
       });
       expect(create).not.toHaveBeenCalled();
+    } finally {
+      project.cleanup();
+    }
+  });
+});
+
+describe("POST /api/export with a generated cover", () => {
+  /** Inserts a matched speech row and punches in directly with the stored facts. */
+  function punchForExport(
+    project: TestProject,
+    options: {
+      cover: "auto" | "keep-picture";
+      assetSeconds?: number;
+      coverSourceSeconds?: number;
+    } = { cover: "keep-picture" },
+  ): { assetId: string } {
+    const duration = options.assetSeconds ?? 1;
+    const coverSourceSeconds = options.coverSourceSeconds ?? 1;
+    const assetId = "m".repeat(64);
+    mkdirSync(path.join(project.root, "assets", "speech"), { recursive: true });
+    writeFileSync(path.join(project.root, "assets", "speech", `${assetId}.wav`), "matched-bytes");
+    const raw = openSpeechDatabase(project.root);
+    try {
+      raw
+        .prepare(
+          `INSERT INTO speech_assets
+             (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+              channels, created_at)
+           VALUES (?, 'fake', 'matched', ?, 'audio/wav', ?, 48000, 2, ?)`,
+        )
+        .run(assetId, `assets/speech/${assetId}.wav`, duration, new Date().toISOString());
+    } finally {
+      raw.close();
+    }
+    const clipId = viewOf(project);
+    if (clipId === undefined) throw new Error("no clip");
+    edit(project, {
+      kind: "punchIn",
+      targets: [{ itemId: clipId, inSeconds: 1, outSeconds: 2 }],
+      assetId,
+      heardId: "heard-1",
+      transcriptVersion: 1,
+      heardSettingsHash: "hash",
+      text: "fixed",
+      cover: options.cover,
+      assetDurationSeconds: duration,
+      words: [{ id: "x", text: "fixed", start: 0.1, end: duration - 0.1 }],
+      coverSourceSeconds,
+      providerAssetId: "p".repeat(64),
+    });
+    return { assetId };
+  }
+
+  function spawnCalls(): string[][] {
+    return (spawnProcess.mock.calls as unknown as [string, string[]][]).map(([, args]) => args);
+  }
+
+  /** Emulates ffmpeg by writing every output file it names. */
+  function emulateFfmpeg(): void {
+    spawnProcess.mockImplementation(async (_file: string, args: string[]) => {
+      const { writeFile } = await import("node:fs/promises");
+      const output = args[args.length - 1];
+      if (output !== undefined) {
+        await writeFile(output, "x");
+      }
+    });
+  }
+
+  it("renders a keep-picture run with the matched audio and no source sound", async () => {
+    const project = projectWithWords(WORDS);
+    try {
+      const { assetId } = punchForExport(project, { cover: "keep-picture" });
+      probeMedia.mockResolvedValue({
+        durationSeconds: 10,
+        streams: [
+          { kind: "video", width: 1280, height: 720, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "job-keep" });
+      emulateFfmpeg();
+
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+
+      expect(res.statusCode).toBe(202);
+      expect(runExport).not.toHaveBeenCalled();
+      const generated = spawnCalls().filter((args) =>
+        args.includes(`${project.root}/assets/speech/${assetId}.wav`),
+      );
+      expect(generated).toHaveLength(1);
+      const filter = generated[0]![generated[0]!.indexOf("-filter_complex") + 1]!;
+      expect(filter).toContain("[1:a]atrim=start=0.000000:end=1.000000");
+      expect(filter).toContain("[0:v]trim=start=1.000000");
+      expect(filter).not.toContain("[0:a]");
+      expect(
+        spawnCalls().some((args) => args.includes("-f") && args.includes("concat")),
+      ).toBe(true);
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("renders an auto cover through the title slide", async () => {
+    const project = projectWithWords(WORDS);
+    try {
+      const { assetId } = punchForExport(project, { cover: "auto" });
+      probeMedia.mockResolvedValue({
+        durationSeconds: 10,
+        streams: [
+          { kind: "video", width: 1280, height: 720, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "job-auto" });
+      emulateFfmpeg();
+
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+
+      expect(res.statusCode).toBe(202);
+      expect(rendererMock.render).toHaveBeenCalledWith(
+        expect.objectContaining({ template: "title", props: { title: "fixed" } }),
+        expect.anything(),
+      );
+      const generated = spawnCalls().filter((args) =>
+        args.includes(`${project.root}/assets/speech/${assetId}.wav`),
+      );
+      expect(generated).toHaveLength(1);
+      expect(generated[0]).toContain("-framerate");
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("refuses an output path that resolves to a matched audio file", async () => {
+    const project = projectWithWords(WORDS);
+    try {
+      const { assetId } = punchForExport(project, { cover: "keep-picture" });
+      probeMedia.mockResolvedValue({
+        durationSeconds: 10,
+        streams: [
+          { kind: "video", width: 1280, height: 720, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "job-alias" });
+
+      const res = response();
+      await handler(
+        request(
+          bodyOf(project, {
+            outputPath: path.join(project.root, "assets", "speech", `${assetId}.wav`),
+          }),
+        ),
+        res,
+      );
+
+      expect(res.statusCode).toBe(400);
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("renders a 0.3 s clip with its planned frame count", async () => {
+    const project = projectWithWords(WORDS);
+    try {
+      punchForExport(project, { cover: "keep-picture", assetSeconds: 0.3 });
+      probeMedia.mockResolvedValue({
+        durationSeconds: 10,
+        streams: [
+          { kind: "video", width: 1280, height: 720, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "job-short" });
+      emulateFfmpeg();
+
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+
+      expect(res.statusCode).toBe(202);
+      const generated = spawnCalls().filter((args) =>
+        args.some((arg) => arg.includes("assets/speech")),
+      );
+      expect(generated).toHaveLength(1);
+      const frames = generated[0]![generated[0]!.indexOf("-frames:v") + 1];
+      expect(frames).toBe("9");
+    } finally {
+      project.cleanup();
+    }
+  });
+});
+
+describe("POST /api/export cover clamp", () => {
+  it("clamps the keep-picture cover to the probed video length, not the state length", async () => {
+    const project = projectWithWords(WORDS);
+    try {
+      const { assetId } = ((): { assetId: string } => {
+        const duration = 1;
+        const id = "m".repeat(64);
+        mkdirSync(path.join(project.root, "assets", "speech"), { recursive: true });
+        writeFileSync(path.join(project.root, "assets", "speech", `${id}.wav`), "matched-bytes");
+        const raw = openSpeechDatabase(project.root);
+        try {
+          raw
+            .prepare(
+              `INSERT INTO speech_assets
+                 (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+                  channels, created_at)
+               VALUES (?, 'fake', 'matched', ?, 'audio/wav', ?, 48000, 2, ?)`,
+            )
+            .run(id, `assets/speech/${id}.wav`, duration, new Date().toISOString());
+        } finally {
+          raw.close();
+        }
+        const clipId = viewOf(project);
+        if (clipId === undefined) throw new Error("no clip");
+        edit(project, {
+          kind: "punchIn",
+          targets: [{ itemId: clipId, inSeconds: 1, outSeconds: 2 }],
+          assetId: id,
+          heardId: "heard-1",
+          transcriptVersion: 1,
+          heardSettingsHash: "hash",
+          text: "fixed",
+          cover: "keep-picture",
+          assetDurationSeconds: duration,
+          words: [{ id: "x", text: "fixed", start: 0.1, end: duration - 0.1 }],
+          coverSourceSeconds: 8,
+          providerAssetId: "p".repeat(64),
+        });
+        return { assetId: id };
+      })();
+      probeMedia.mockResolvedValue({
+        durationSeconds: 10,
+        streams: [
+          { kind: "video", width: 1280, height: 720, frameRate: 30, durationSeconds: 6 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "job-clamp" });
+      const { writeFile } = await import("node:fs/promises");
+      spawnProcess.mockImplementation(async (_file: string, args: string[]) => {
+        const output = args[args.length - 1];
+        if (output !== undefined) {
+          await writeFile(output, "x");
+        }
+      });
+
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+
+      expect(res.statusCode).toBe(202);
+      const generated = (spawnProcess.mock.calls as unknown as [string, string[]][])
+        .map(([, args]) => args)
+        .filter((args) => args.includes(`${project.root}/assets/speech/${assetId}.wav`));
+      expect(generated).toHaveLength(1);
+      const filter = generated[0]![generated[0]!.indexOf("-filter_complex") + 1]!;
+      // The cover clamps to the probed 6 s (not the state 10 s), then the
+      // last-frame rule pulls the start onto the last frame at 30 fps.
+      expect(filter).toContain("[0:v]trim=start=5.966666");
+      expect(filter).not.toContain("start=8.000000");
     } finally {
       project.cleanup();
     }

@@ -56,6 +56,7 @@ import {
   type PreviewOutputStep,
   type PreviewTier,
   type FfmpegRun,
+  type GeneratedStepMedia,
   type SlideRenderer,
   type StepScene,
   type SliceMediaItem,
@@ -90,10 +91,19 @@ import type { ApiResponse } from "./jobs-api";
 import { ensureAnimaticCacheDir, readAnimaticSidecar, resolveAnimaticFile, writeAnimaticSidecar } from "./media-file";
 import { requireCurrentProject } from "./project-guard";
 import { withProjectLock } from "./project-lock";
-import { rendererDependenciesInstalled, resolveRendererPath } from "./remotion-renderer";
-import { runStoryboardExport } from "./storyboard-export";
+import {
+  RENDERER_MISSING_MESSAGE,
+  rendererDependenciesInstalled,
+  resolveRendererPath,
+} from "./remotion-renderer";
+import { runStoryboardExport, splitSliceRuns } from "./storyboard-export";
 import { resolvePropCuesWithReport, type DroppedPropCue } from "./prop-cues";
-import { computeSceneSlices, wordPositions, type TalkItem } from "./talk-ranges";
+import { chooseCover, type CoverScene } from "./cover";
+import {
+  computeSceneSlices,
+  wordPositions,
+  type TalkItem,
+} from "./talk-ranges";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
 function isNotFound(error: unknown): boolean {
@@ -209,8 +219,10 @@ export function planPreviewOutput(input: {
       push({ kind: "preview-card", id: "preview", label: PREVIEW_CARD_LABEL }, step.durationSeconds);
     } else if (step.kind === "brand") {
       push({ kind: "brand", id: step.role, role: step.role }, step.durationSeconds);
-    } else {
+    } else if (step.kind === "scene") {
       push({ kind: "scene", id: step.sceneId }, step.durationSeconds);
+    } else {
+      push({ kind: "scene", id: step.stepId }, step.durationSeconds);
     }
   }
 
@@ -898,18 +910,114 @@ function cueProps(
   return { document: { ...resolved.document, scenes }, dropped };
 }
 
-/** The playable seconds of one slice. */
+/** The slice audio for assembly: source runs only, so no source audio ever plays over a generated run. */
+export function sliceAudioItems(items: readonly TalkItem[]): SliceMediaItem[] {
+  return items.map((item) => {
+    if (item.kind === "generated") {
+      throw new StoryboardError(
+        "invalid-document",
+        "a generated run needs its own step with the matched audio",
+      );
+    }
+    return item;
+  });
+}
+
+/** The matched audio of every generated item, resolved before the job. */
+type MatchedAudio = {
+  /** The first item whose asset is missing, or null. */
+  missing: string | null;
+  /** The resolved matched file of every found asset id. */
+  paths: Map<string, string>;
+};
+
 /**
- * The slice audio for assembly: a generated run keeps its duration as
- * silence until V4-5 replaces it with the matched-audio step, so no source
- * audio ever plays over it.
+ * Resolves the matched-audio file of every generated item in the state.
+ *
+ * A missing row or file names the first item that needs it, so the export
+ * refuses before the job with one sentence (spec D10). An escaping path
+ * propagates, as for every other input.
  */
-function sliceAudioItems(items: readonly TalkItem[]): SliceMediaItem[] {
-  return items.map((item) =>
-    item.kind === "generated"
-      ? { kind: "silence" as const, durationSeconds: item.durationSeconds }
-      : item,
-  );
+async function resolveMatchedAudio(
+  root: string,
+  state: SequenceState,
+  realpath: RealpathFn | undefined,
+): Promise<MatchedAudio> {
+  const wanted = new Map<string, string>();
+  for (const item of state.items) {
+    if (item.kind === "generated" && !wanted.has(item.assetId)) {
+      wanted.set(item.assetId, item.id);
+    }
+  }
+  const paths = new Map<string, string>();
+  if (wanted.size === 0) {
+    return { missing: null, paths };
+  }
+  const db = ProjectDb.open(root);
+  try {
+    for (const [assetId, itemId] of wanted) {
+      const row = db.speechAsset(assetId);
+      if (row === null) {
+        return { missing: itemId, paths };
+      }
+      try {
+        paths.set(assetId, await resolveContainedFile(root, row.path, realpath));
+      } catch (error) {
+        if (error instanceof ProjectError && error.code === "not-found") {
+          return { missing: itemId, paths };
+        }
+        throw error;
+      }
+    }
+    return { missing: null, paths };
+  } finally {
+    db.close();
+  }
+}
+
+/** One scene's D12 cover input with its resolved asset file, when it exists. */
+type SceneCoverInput = CoverScene & { assetPath?: string };
+
+/**
+ * Resolves every scene's cover input and its asset file.
+ *
+ * A scene whose asset file is gone keeps its asset id but no path, so the
+ * cover falls back to a text card with a warning (spec D12). An escaping
+ * asset id propagates, as before.
+ */
+async function resolveSceneCovers(
+  root: string,
+  scenes: readonly Scene[],
+  realpath: RealpathFn | undefined,
+): Promise<Map<string, SceneCoverInput>> {
+  const covers = new Map<string, SceneCoverInput>();
+  for (const scene of scenes) {
+    const cover: SceneCoverInput = {
+      visual: scene.visual,
+      ...(scene.disabled === undefined ? {} : { disabled: scene.disabled }),
+      ...(scene.template === undefined ? {} : { template: scene.template }),
+      ...(scene.props === undefined ? {} : { props: scene.props }),
+      ...(scene.assetId === undefined ? {} : { assetId: scene.assetId }),
+    };
+    if (
+      (scene.visual === "generated-image" || scene.visual === "generated-video") &&
+      scene.assetId !== undefined
+    ) {
+      try {
+        cover.assetPath = await resolveContainedFile(
+          root,
+          `assets/generated/${scene.assetId}`,
+          realpath,
+        );
+      } catch (error) {
+        if (!(error instanceof ProjectError && error.code === "not-found")) {
+          throw error;
+        }
+      }
+    }
+    covers.set(scene.id, cover);
+  }
+  return covers;
 }
 
 function sliceDurationSeconds(  items: readonly {
@@ -1449,12 +1557,17 @@ export async function startStoryboardExport(
     const hasAudio = streams.hasAudio;
 
     const scenes = new Map<string, StepScene>();
-    const resolved: { sceneId: string; startSeconds: number; endSeconds: number }[] = [];
+    const resolved: {
+      sceneId: string;
+      startSeconds: number;
+      endSeconds: number;
+      generated?: GeneratedStepMedia;
+    }[] = [];
     let talkPieces = 0;
     // The requested revision compiles once; the scenes only cut that timeline.
     // Slices come back in sequence order, so the assembly follows the sequence,
     // not the document order (spec S6-12, S6-14).
-    const slices = computeSceneSlices({
+    const plainSlices = computeSceneSlices({
       state,
       words,
       scenes: anchored.anchors,
@@ -1464,126 +1577,262 @@ export async function startStoryboardExport(
         : { sourceVideoDurationSeconds: streams.videoDurationSeconds }),
       ...(streams.fps === undefined ? {} : { sourceFps: streams.fps }),
     });
-    const cued = cueProps(anchored, state, words, slices, context);
+    const cued = cueProps(anchored, state, words, plainSlices, context);
+
+    // A generated run plays its matched audio under its D12 cover. A missing
+    // matched asset refuses before the job with one sentence (spec D10).
+    const matched = await resolveMatchedAudio(root, state, deps.realpath);
+    if (matched.missing !== null) {
+      return {
+        status: 409,
+        body: {
+          code: "asset-missing",
+          error: `The generated clip in ${matched.missing} is missing. Undo the punch-in.`,
+        },
+      };
+    }
+
+    const sceneCovers = await resolveSceneCovers(root, cued.document.scenes, deps.realpath);
+    const coverWarnings: string[] = [];
+    // A preview has synthetic audio and no camera picture, so a keep-picture
+    // cover falls back to a text card there.
+    const coverSourceDurationSeconds = preview
+      ? 0
+      : (streams.videoDurationSeconds ?? loaded.source.durationSeconds);
+    const slices = computeSceneSlices({
+      state,
+      words,
+      scenes: anchored.anchors,
+      fps: geometry.fps,
+      ...(streams.videoDurationSeconds === undefined
+        ? {}
+        : { sourceVideoDurationSeconds: streams.videoDurationSeconds }),
+      ...(streams.fps === undefined ? {} : { sourceFps: streams.fps }),
+      resolveCover: (item, sceneId) => {
+        const scene = sceneId === null ? null : sceneCovers.get(sceneId) ?? null;
+        const result = chooseCover({
+          cover: item.cover,
+          coverSourceSeconds: item.coverSourceSeconds,
+          visualOffsetSeconds: item.visualOffsetSeconds,
+          sourceDurationSeconds: coverSourceDurationSeconds,
+          scene,
+          hasSceneAsset: scene?.assetPath !== undefined,
+          punchedText: item.punchedText,
+        });
+        if (result.warning !== null) {
+          coverWarnings.push(result.warning);
+        }
+        return result.cover;
+      },
+    });
+    for (const [sceneId, cover] of sceneCovers) {
+      if (cover.assetPath !== undefined) {
+        otherInputs.push(cover.assetPath);
+        continue;
+      }
+      if (
+        (cover.visual === "generated-image" || cover.visual === "generated-video") &&
+        cover.assetId !== undefined
+      ) {
+        coverWarnings.push(
+          `Scene ${sceneId} plays as talk because its picture ${cover.assetId} is missing.`,
+        );
+      }
+    }
+    for (const audioPath of matched.paths.values()) {
+      otherInputs.push(audioPath);
+    }
+
+    const sceneAssetById = new Map<string, string>();
+    for (const cover of sceneCovers.values()) {
+      if (cover.assetId !== undefined && cover.assetPath !== undefined) {
+        sceneAssetById.set(cover.assetId, cover.assetPath);
+      }
+    }
+
+    /** Records one generated run as its own step with the matched audio. */
+    let generatedPieces = 0;
+    const addGeneratedStep = (item: Extract<TalkItem, { kind: "generated" }>): void => {
+      generatedPieces += 1;
+      const sceneId = `${RESERVED_SCENE_ID_PREFIX}generated-${generatedPieces}`;
+      const audioPath = matched.paths.get(item.assetId);
+      if (audioPath === undefined) {
+        throw new ExportError(
+          "output-failed",
+          `The generated clip in ${item.itemId} is missing. Undo the punch-in.`,
+        );
+      }
+      const media: GeneratedStepMedia = {
+        cover: item.cover,
+        matchedAudioPath: audioPath,
+        inSeconds: item.inSeconds,
+      };
+      if (item.cover.kind === "source-video") {
+        media.sourcePath = mediaPath;
+        media.sourceDurationSeconds = coverSourceDurationSeconds;
+        if (streams.fps !== undefined) {
+          media.sourceFps = streams.fps;
+        }
+      } else if (item.cover.kind === "asset") {
+        const coverPath = sceneAssetById.get(item.cover.assetId);
+        if (coverPath === undefined) {
+          throw new ExportError(
+            "output-failed",
+            `The scene picture ${item.cover.assetId} is missing.`,
+          );
+        }
+        media.coverAssetPath = coverPath;
+      }
+      scenes.set(sceneId, { generated: media });
+      resolved.push({ sceneId, startSeconds: 0, endSeconds: item.durationSeconds, generated: media });
+    };
+
+    let splitPieces = 0;
+    const splitSceneId = (): string => {
+      splitPieces += 1;
+      return `${RESERVED_SCENE_ID_PREFIX}piece-${splitPieces}`;
+    };
 
     for (const slice of slices) {
       const scene = cued.document.scenes.find((candidate) => candidate.id === slice.id);
       if (scene === undefined || slice.items.length === 0) {
         continue;
       }
-      const sliceSeconds = sliceDurationSeconds(slice.items);
-      const visual = effectiveVisual(scene);
-      const sliceMedia = {
-        input: mediaPath,
-        // V4-5 replaces each generated run with its matched-audio step. Until
-        // then a generated run keeps its duration as silence: no source audio
-        // ever plays over it.
-        items: sliceAudioItems(slice.items),
-        hasAudio,
-        ...(preview ? { hasVideo: false } : {}),
-      };
+      // A scene whose picture file is gone plays as talk; the generated cover
+      // already fell back to a text card with a warning (spec D12).
+      const missingPicture =
+        (scene.visual === "generated-image" || scene.visual === "generated-video") &&
+        sceneCovers.get(scene.id)?.assetPath === undefined;
+      const visual = missingPicture ? "talk" : effectiveVisual(scene);
 
       // In a preview there is no camera picture. Talk and disabled scenes show
       // a camera card, and every scene fills the frame over the synthetic audio.
       if (preview) {
-        if (visual === "talk") {
-          scenes.set(scene.id, {
-            template: "title",
-            // The cued scene carries a resolved word anchor; the beat text comes from the saved one.
-            props: {
-              title: cameraText(
-                storyboard.scenes.find((candidate) => candidate.id === scene.id) ?? scene,
-                context,
-              ),
-            },
-            layout: "full-frame",
-            sliceMedia,
-          });
-        } else if (
-          (visual === "generated-image" || visual === "generated-video") &&
-          scene.assetId !== undefined
-        ) {
-          const assetPath = await resolveContainedFile(
-            root,
-            `assets/generated/${scene.assetId}`,
-            deps.realpath,
-          );
-          scenes.set(scene.id, {
-            assetPath,
-            assetKind: visual === "generated-video" ? "video" : "image",
-            layout: "full-frame",
-            sliceMedia,
-          });
-          otherInputs.push(assetPath);
-        } else {
-          scenes.set(scene.id, {
-            template: scene.template,
-            props: scene.props ?? {},
-            layout: "full-frame",
-            sliceMedia,
+        for (const run of splitSliceRuns(slice.items)) {
+          if (run.kind === "generated") {
+            addGeneratedStep(run.item);
+            continue;
+          }
+          const runMedia = {
+            input: mediaPath,
+            items: sliceAudioItems(run.items),
+            hasAudio,
+            hasVideo: false,
+          };
+          const sceneId = slice.items.length === 1 ? scene.id : splitSceneId();
+          if (visual === "talk") {
+            scenes.set(sceneId, {
+              template: "title",
+              // The cued scene carries a resolved word anchor; the beat text comes from the saved one.
+              props: {
+                title: cameraText(
+                  storyboard.scenes.find((candidate) => candidate.id === scene.id) ?? scene,
+                  context,
+                ),
+              },
+              layout: "full-frame",
+              sliceMedia: runMedia,
+            });
+          } else if (
+            (visual === "generated-image" || visual === "generated-video") &&
+            scene.assetId !== undefined
+          ) {
+            const assetPath = sceneCovers.get(scene.id)?.assetPath;
+            if (assetPath === undefined) {
+              throw new ExportError(
+                "output-failed",
+                `The scene picture ${scene.assetId} is missing.`,
+              );
+            }
+            scenes.set(sceneId, {
+              assetPath,
+              assetKind: visual === "generated-video" ? "video" : "image",
+              layout: "full-frame",
+              sliceMedia: runMedia,
+            });
+          } else {
+            scenes.set(sceneId, {
+              template: scene.template,
+              props: scene.props ?? {},
+              layout: "full-frame",
+              sliceMedia: runMedia,
+            });
+          }
+          resolved.push({
+            sceneId,
+            startSeconds: 0,
+            endSeconds: sliceDurationSeconds(run.items),
           });
         }
-        resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });
         continue;
       }
 
       // A talk scene is the source video itself: cut the slice's ranges and
       // let the assembly concatenate them with the rendered slides.
       if (visual === "talk") {
-        slice.items.forEach((item) => {
-          talkPieces += 1;
-          const sceneId =
-            slice.items.length === 1
-              ? scene.id
-              : `${RESERVED_SCENE_ID_PREFIX}talk-piece-${talkPieces}`;
-          if (item.kind === "silence") {
-            scenes.set(sceneId, { silence: true });
+        for (const run of splitSliceRuns(slice.items)) {
+          if (run.kind === "generated") {
+            addGeneratedStep(run.item);
+            continue;
+          }
+          run.items.forEach((item) => {
+            talkPieces += 1;
+            const sceneId =
+              slice.items.length === 1
+                ? scene.id
+                : `${RESERVED_SCENE_ID_PREFIX}talk-piece-${talkPieces}`;
+            if (item.kind === "silence") {
+              scenes.set(sceneId, { silence: true });
+              resolved.push({
+                sceneId,
+                startSeconds: 0,
+                endSeconds: item.durationSeconds,
+              });
+              return;
+            }
+            if (item.kind === "generated") {
+              throw new ExportError("output-failed", "a generated run needs its own step");
+            }
+            scenes.set(sceneId, {
+              videoRange: {
+                input: mediaPath,
+                startSeconds: item.startSeconds,
+                durationSeconds: item.endSeconds - item.startSeconds,
+              },
+            });
             resolved.push({
               sceneId,
-              startSeconds: 0,
-              endSeconds: item.durationSeconds,
-            });
-            return;
-          }
-          if (item.kind === "generated") {
-            // V4-5 replaces this with the generated step (matched audio and
-            // the D12 cover). Until then the run keeps its duration as black
-            // video and plays no source audio over it.
-            scenes.set(sceneId, { silence: true });
-            resolved.push({
-              sceneId,
-              startSeconds: 0,
-              endSeconds: item.durationSeconds,
-            });
-            return;
-          }
-          scenes.set(sceneId, {
-            videoRange: {
-              input: mediaPath,
               startSeconds: item.startSeconds,
-              durationSeconds: item.endSeconds - item.startSeconds,
-            },
+              endSeconds: item.endSeconds,
+            });
           });
-          resolved.push({
-            sceneId,
-            startSeconds: item.startSeconds,
-            endSeconds: item.endSeconds,
-          });
-        });
+        }
         continue;
       }
 
-      // A slide or generated scene shows its visual for the slice's duration
-      // over the slice's audio, so no speech plays twice (spec S6-14).
+      // A slide or generated scene shows its visual for the run's duration
+      // over the run's audio, so no speech plays twice (spec S6-14). A
+      // generated run becomes its own step with the matched audio (spec D10).
       if (visual === "slide" && scene.template !== undefined) {
-        scenes.set(scene.id, {
-          template: scene.template,
-          // Items that name a cue word or beat token reveal on that word (`cueSeconds`).
-          props: scene.props ?? {},
-          layout: scene.layer,
-          sliceMedia: { input: mediaPath, items: sliceAudioItems(slice.items), hasAudio },
-        });
-        resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });
+        for (const run of splitSliceRuns(slice.items)) {
+          if (run.kind === "generated") {
+            addGeneratedStep(run.item);
+            continue;
+          }
+          const sceneId = slice.items.length === 1 ? scene.id : splitSceneId();
+          scenes.set(sceneId, {
+            template: scene.template,
+            // Items that name a cue word or beat token reveal on that word (`cueSeconds`).
+            props: scene.props ?? {},
+            layout: scene.layer,
+            sliceMedia: { input: mediaPath, items: sliceAudioItems(run.items), hasAudio },
+          });
+          resolved.push({
+            sceneId,
+            startSeconds: 0,
+            endSeconds: sliceDurationSeconds(run.items),
+          });
+        }
         continue;
       }
 
@@ -1591,19 +1840,31 @@ export async function startStoryboardExport(
         (visual === "generated-image" || visual === "generated-video") &&
         scene.assetId !== undefined
       ) {
-        const assetPath = await resolveContainedFile(
-          root,
-          `assets/generated/${scene.assetId}`,
-          deps.realpath,
-        );
-        scenes.set(scene.id, {
-          assetPath,
-          assetKind: visual === "generated-video" ? "video" : "image",
-          layout: scene.layer,
-          sliceMedia: { input: mediaPath, items: sliceAudioItems(slice.items), hasAudio },
-        });
-        otherInputs.push(assetPath);
-        resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });
+        const assetPath = sceneCovers.get(scene.id)?.assetPath;
+        if (assetPath === undefined) {
+          throw new ExportError(
+            "output-failed",
+            `The scene picture ${scene.assetId} is missing.`,
+          );
+        }
+        for (const run of splitSliceRuns(slice.items)) {
+          if (run.kind === "generated") {
+            addGeneratedStep(run.item);
+            continue;
+          }
+          const sceneId = slice.items.length === 1 ? scene.id : splitSceneId();
+          scenes.set(sceneId, {
+            assetPath,
+            assetKind: visual === "generated-video" ? "video" : "image",
+            layout: scene.layer,
+            sliceMedia: { input: mediaPath, items: sliceAudioItems(run.items), hasAudio },
+          });
+          resolved.push({
+            sceneId,
+            startSeconds: 0,
+            endSeconds: sliceDurationSeconds(run.items),
+          });
+        }
       }
     }
 
@@ -1634,6 +1895,11 @@ export async function startStoryboardExport(
       if (step.kind === "brand" || step.kind === "preview-card") {
         return true;
       }
+      // A generated step with a source-video or asset cover plays its files
+      // directly; a slide or text-card cover renders frames first.
+      if (step.kind === "generated") {
+        return step.media.cover.kind === "slide" || step.media.cover.kind === "text-card";
+      }
       const scene = scenes.get(step.sceneId);
       return scene?.silence !== true && scene?.videoRange === undefined;
     });
@@ -1645,8 +1911,7 @@ export async function startStoryboardExport(
       return {
         status: 503,
         body: {
-          error:
-            "Cannot find package '@remotion/bundler': the slide renderer is not installed in tools/remotion",
+          error: RENDERER_MISSING_MESSAGE,
         },
       };
     }
@@ -1761,6 +2026,7 @@ export async function startStoryboardExport(
               : {}),
           }),
           droppedCues: cued.dropped,
+          ...(coverWarnings.length === 0 ? {} : { coverWarnings: [...new Set(coverWarnings)] }),
         };
         const manifestPath = `${out}.provenance.json`;
         await writeFileAtomic(deps.fs, manifestPath, serializeProvenance(manifest));

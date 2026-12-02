@@ -6,6 +6,7 @@ export * from "./assets";
 export * from "./brand";
 export * from "./cache";
 export * from "./composite";
+export * from "./filtergraph";
 export * from "./preview";
 export * from "./provenance";
 export * from "./render-step";

@@ -3,14 +3,26 @@ import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { ProjectError, resolveInsideProject } from "@verbal/core";
 import { ProjectDb, checkLinkedSource, type SourceRow } from "@verbal/core/project-db";
-import { probeMedia, resolveExportDestination, runCommand, runExport } from "@verbal/media";
+import {
+  probeMedia,
+  resolveExportDestination,
+  runCommand,
+  runExport,
+} from "@verbal/media";
 import type { TimelineItem } from "@verbal/media";
 import { resolvePreset, withPresetExtension } from "@verbal/media/presets";
 import { compileSequence, type CompiledItem, type SequenceState } from "@verbal/sequence";
 import { failure } from "../../server/api-errors";
+import { chooseCover } from "../../server/cover";
 import { frameRoundItems, runExportJob } from "../../server/export-job";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../server/http";
+import { runPlainGeneratedExport } from "../../server/plain-generated-export";
 import { getJobRegistry } from "../../server/registry";
+import {
+  RENDERER_MISSING_MESSAGE,
+  rendererDependenciesInstalled,
+  resolveRendererPath,
+} from "../../server/remotion-renderer";
 import { resolveSpeechAssetPath } from "../../server/speech-db";
 import { asRecord, requireAbsolutePath, requireString } from "../../server/validation";
 
@@ -105,10 +117,16 @@ export default async function handler(
       source.mode === "copy" ? resolveInsideProject(projectRoot, source.path) : source.path;
     try {
       await resolveExportDestination(mediaPath, outputPath, realpath);
+      for (const audioPath of Object.values(generated.paths)) {
+        await resolveExportDestination(audioPath, outputPath, realpath, {
+          aliasMessage: "outputPath must not be a generated clip",
+        });
+      }
     } catch (error) {
       if (
         error instanceof Error &&
         (error.message === "outputPath must not be the source video" ||
+          error.message === "outputPath must not be a generated clip" ||
           error.message.startsWith("cannot check the export destination"))
       ) {
         sendJson(response, { status: 400, body: { error: error.message } });
@@ -117,9 +135,41 @@ export default async function handler(
       throw error;
     }
 
+    const info = await probeMedia(runCommand, mediaPath);
+    const hasAudio = info.streams.some((stream) => stream.kind === "audio");
+    const videoStream = info.streams.find((stream) => stream.kind === "video");
+    const videoWidth = videoStream?.displayWidth ?? videoStream?.width;
+    const videoHeight = videoStream?.displayHeight ?? videoStream?.height;
+    const video =
+      videoWidth !== undefined &&
+      videoHeight !== undefined &&
+      videoStream?.frameRate !== undefined
+        ? {
+            width: videoWidth,
+            height: videoHeight,
+            fps: videoStream.frameRate,
+          }
+        : undefined;
+
     // The state of the requested revision is immutable, so this read pins the
     // export even when an edit lands while the job runs (spec D9a).
-    const compiled = compileSequence(state);
+    // Plain export has no storyboard, so the scene is absent: keep-picture
+    // plays the muted source video and anything else is a text card (spec D12).
+    // The cover clamps to the probed video length first, as the storyboard
+    // export does: there is no second cover policy.
+    const coverDurationSeconds = videoStream?.durationSeconds ?? state.sourceDurationSeconds;
+    const compiled = compileSequence(state, {
+      coverFor: (item) =>
+        chooseCover({
+          cover: item.cover,
+          coverSourceSeconds: item.coverSourceSeconds,
+          visualOffsetSeconds: item.inSeconds,
+          sourceDurationSeconds: coverDurationSeconds,
+          scene: null,
+          hasSceneAsset: false,
+          punchedText: item.text,
+        }).cover,
+    });
 
     // A generated piece plays its matched asset. A missing asset refuses
     // before the job with one sentence (spec D10).
@@ -147,21 +197,6 @@ export default async function handler(
         : item,
     );
 
-    const info = await probeMedia(runCommand, mediaPath);
-    const hasAudio = info.streams.some((stream) => stream.kind === "audio");
-    const videoStream = info.streams.find((stream) => stream.kind === "video");
-    const videoWidth = videoStream?.displayWidth ?? videoStream?.width;
-    const videoHeight = videoStream?.displayHeight ?? videoStream?.height;
-    const video =
-      videoWidth !== undefined &&
-      videoHeight !== undefined &&
-      videoStream?.frameRate !== undefined
-        ? {
-            width: videoWidth,
-            height: videoHeight,
-            fps: videoStream.frameRate,
-          }
-        : undefined;
     const items =
       videoStream?.frameRate === undefined
         ? timeline
@@ -180,6 +215,44 @@ export default async function handler(
 
     const registry = await getJobRegistry();
     const job = await registry.create("export");
+
+    // A generated run becomes its own step with the matched audio and the
+    // same D12 cover as the storyboard export (spec D10). Without generated
+    // items, without a video preset, or without probed geometry, the export
+    // keeps the legacy single pass.
+    const hasGenerated = compiled.some((item) => item.kind === "generated");
+    if (hasGenerated && preset.codecs?.videoCodec !== undefined && video !== undefined) {
+      const textCard = compiled.some(
+        (item) => item.kind === "generated" && item.cover.kind === "text-card",
+      );
+      if (textCard && !rendererDependenciesInstalled(resolveRendererPath(), existsSync)) {
+        sendJson(response, {
+          status: 503,
+          body: {
+            error: RENDERER_MISSING_MESSAGE,
+          },
+        });
+        return;
+      }
+      await runPlainGeneratedExport({
+        projectRoot,
+        mediaPath,
+        outputPath,
+        presetId: preset.id,
+        sequenceId,
+        revision,
+        items,
+        generated: generated.paths,
+        hasAudio,
+        geometry: video,
+        codecs: preset.codecs,
+        sourceDurationSeconds: coverDurationSeconds,
+        registry,
+        jobId: job.id,
+      });
+      sendJson(response, { status: 202, body: job });
+      return;
+    }
 
     void runExportJob(registry, job.id, async (report, signal) => {
       await runExport({
