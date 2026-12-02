@@ -56,6 +56,7 @@ function projection(indexes: number[], removed: number[] = []) {
     state: (removedSet.has(index) ? "removed" : "kept") as "kept" | "removed",
     itemId: removedSet.has(index) ? "rm" : "clip",
     paragraphStart: index === 0,
+    origin: "source" as const,
   }));
 }
 
@@ -232,7 +233,7 @@ describe("resolveBeatAnchor: D7 resolution table", () => {
       replacedWordKeys: new Set(["w0@removed-1"]),
       projection: [
         ...projection([1, 2]),
-        { ...projection([0])[0]!, key: "w0@removed-1", state: "removed" as const, itemId: "removed-1" },
+        { ...projection([0])[0]!, key: "w0@removed-1", state: "removed" as const, itemId: "removed-1", origin: "source" as const },
       ],
     });
     const result = resolveBeatAnchor(beatAnchor({ startTokenIndex: 0, endTokenIndex: 2 }), ctx);

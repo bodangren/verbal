@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { TranscriptDocument } from "@verbal/core/browser";
 import { useActiveWord, type PlaybackScheduler } from "../hooks/use-playback-sync";
+import { missingGeneratedMessage } from "../hooks/use-playback-sync";
 import { timeFromClick } from "./waveform-seek";
 import { TranscriptEditor } from "./TranscriptEditor";
 
@@ -8,6 +9,8 @@ export type PlaybackScreenProps = {
   /** Null before transcription: the take can still be played and scrubbed. */
   transcript: TranscriptDocument | null;
   mediaUrl: string;
+  /** The item id whose matched asset is missing; shows the one refusal sentence. */
+  missingGeneratedItemId?: string | null;
   /** Accessible name of the transcript region inside the screen. */
   transcriptLabel?: string;
   /** Waveform strip for the media, when one could be rendered. */
@@ -48,6 +51,7 @@ export function formatPlaybackTime(seconds: number): string {
 export function PlaybackScreen({
   transcript,
   mediaUrl,
+  missingGeneratedItemId = null,
   transcriptLabel,
   waveformUrl,
   showTranscript = true,
@@ -152,6 +156,12 @@ export function PlaybackScreen({
           </span>
         )}
       </div>
+
+      {missingGeneratedItemId !== null && (
+        <p className="status" role="alert">
+          {missingGeneratedMessage(missingGeneratedItemId)}
+        </p>
+      )}
 
       {loadFailed && (
         <p className="status" role="alert">

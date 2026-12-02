@@ -58,6 +58,7 @@ import {
   type FfmpegRun,
   type SlideRenderer,
   type StepScene,
+  type SliceMediaItem,
 } from "@verbal/compose";
 import {
   ExportError,
@@ -92,7 +93,7 @@ import { withProjectLock } from "./project-lock";
 import { rendererDependenciesInstalled, resolveRendererPath } from "./remotion-renderer";
 import { runStoryboardExport } from "./storyboard-export";
 import { resolvePropCuesWithReport, type DroppedPropCue } from "./prop-cues";
-import { computeSceneSlices, wordPositions } from "./talk-ranges";
+import { computeSceneSlices, wordPositions, type TalkItem } from "./talk-ranges";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
 function isNotFound(error: unknown): boolean {
@@ -898,8 +899,20 @@ function cueProps(
 }
 
 /** The playable seconds of one slice. */
-function sliceDurationSeconds(
-  items: readonly {
+/**
+ * The slice audio for assembly: a generated run keeps its duration as
+ * silence until V4-5 replaces it with the matched-audio step, so no source
+ * audio ever plays over it.
+ */
+function sliceAudioItems(items: readonly TalkItem[]): SliceMediaItem[] {
+  return items.map((item) =>
+    item.kind === "generated"
+      ? { kind: "silence" as const, durationSeconds: item.durationSeconds }
+      : item,
+  );
+}
+
+function sliceDurationSeconds(  items: readonly {
     kind: string;
     startSeconds?: number;
     endSeconds?: number;
@@ -1462,7 +1475,10 @@ export async function startStoryboardExport(
       const visual = effectiveVisual(scene);
       const sliceMedia = {
         input: mediaPath,
-        items: slice.items,
+        // V4-5 replaces each generated run with its matched-audio step. Until
+        // then a generated run keeps its duration as silence: no source audio
+        // ever plays over it.
+        items: sliceAudioItems(slice.items),
         hasAudio,
         ...(preview ? { hasVideo: false } : {}),
       };
@@ -1529,6 +1545,18 @@ export async function startStoryboardExport(
             });
             return;
           }
+          if (item.kind === "generated") {
+            // V4-5 replaces this with the generated step (matched audio and
+            // the D12 cover). Until then the run keeps its duration as black
+            // video and plays no source audio over it.
+            scenes.set(sceneId, { silence: true });
+            resolved.push({
+              sceneId,
+              startSeconds: 0,
+              endSeconds: item.durationSeconds,
+            });
+            return;
+          }
           scenes.set(sceneId, {
             videoRange: {
               input: mediaPath,
@@ -1553,7 +1581,7 @@ export async function startStoryboardExport(
           // Items that name a cue word or beat token reveal on that word (`cueSeconds`).
           props: scene.props ?? {},
           layout: scene.layer,
-          sliceMedia: { input: mediaPath, items: slice.items, hasAudio },
+          sliceMedia: { input: mediaPath, items: sliceAudioItems(slice.items), hasAudio },
         });
         resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });
         continue;
@@ -1572,7 +1600,7 @@ export async function startStoryboardExport(
           assetPath,
           assetKind: visual === "generated-video" ? "video" : "image",
           layout: scene.layer,
-          sliceMedia: { input: mediaPath, items: slice.items, hasAudio },
+          sliceMedia: { input: mediaPath, items: sliceAudioItems(slice.items), hasAudio },
         });
         otherInputs.push(assetPath);
         resolved.push({ sceneId: scene.id, startSeconds: 0, endSeconds: sliceSeconds });

@@ -697,3 +697,45 @@ describe("POST /api/export timeline", () => {
     }
   });
 });
+
+describe("POST /api/export with a generated item", () => {
+  it("refuses before the job when the matched asset is missing", async () => {
+    const project = projectWithWords(WORDS);
+    try {
+      const clipId = viewOf(project);
+      if (clipId === undefined) throw new Error("no clip");
+      edit(project, {
+        kind: "punchIn",
+        targets: [{ itemId: clipId, inSeconds: 1, outSeconds: 2 }],
+        assetId: "missing-asset",
+        heardId: "heard-1",
+        transcriptVersion: 1,
+        heardSettingsHash: "hash",
+        text: "fixed",
+        cover: "auto",
+        assetDurationSeconds: 1,
+        words: [{ id: "x", text: "fixed", start: 0.1, end: 0.5 }],
+        coverSourceSeconds: 1,
+        providerAssetId: "provider-sha",
+      });
+      probeMedia.mockResolvedValue({
+        streams: [
+          { kind: "video", width: 1280, height: 720, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+
+      expect(res.statusCode).toBe(409);
+      expect(res.body).toEqual({
+        code: "asset-missing",
+        error: expect.stringContaining("is missing. Undo the punch-in."),
+      });
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      project.cleanup();
+    }
+  });
+});

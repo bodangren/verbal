@@ -1,12 +1,20 @@
 import {
   MAX_GAP_SECONDS,
   type CardIdentity,
+  type Generated,
   type Operation,
   type OperationRequest,
   type Point,
+  type PunchInOperation,
   type Refusal,
+  type SequenceState,
+  type SourceWord,
+  type StoredPunchInOperation,
   type Target,
 } from "./types";
+
+/** The longest replaced source span one punch-in may cover (spec D9). */
+export const MAX_PUNCH_IN_SECONDS = 30;
 
 /** An `opId` is a UUID: 8-4-4-4-12 hexadecimal digits, in any case. */
 const OP_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -189,6 +197,9 @@ export function validateOperation(value: unknown): { ok: true; op: Operation } |
       if (typeof value.on !== "boolean") return refuse("on must be a boolean");
       return { ok: true, op: { kind: "setParagraphBreak", atSeconds: atSeconds.value, on: value.on } };
     }
+    case "punchIn": {
+      return validatePunchIn(value);
+    }
     case "undo":
       return { ok: true, op: { kind: "undo" } };
     case "redo":
@@ -198,14 +209,241 @@ export function validateOperation(value: unknown): { ok: true; op: Operation } |
   }
 }
 
+function sourceWord(value: unknown, field: string): Checked<SourceWord> {
+  if (!isRecord(value)) return refuse(`${field} must be an object`);
+  const id = value.id;
+  if (!isText(id)) return refuse(`${field}.id must be a non-empty string`);
+  const text = value.text;
+  if (typeof text !== "string" || text === "") return refuse(`${field}.text must be a non-empty string`);
+  const start = finiteNumber(value.start, `${field}.start`);
+  if (!start.ok) return start;
+  const end = finiteNumber(value.end, `${field}.end`);
+  if (!end.ok) return end;
+  if (end.value < start.value) return refuse(`${field}.end must not be before ${field}.start`);
+  return { ok: true, value: { id, text, start: start.value, end: end.value } };
+}
+
+function punchInCover(value: unknown): Checked<"auto" | "keep-picture"> {
+  return value === "auto" || value === "keep-picture"
+    ? { ok: true, value }
+    : refuse("cover must be auto or keep-picture");
+}
+
+/**
+ * Checks the structure of one punch-in operation and returns a clean copy.
+ * Server-owned facts (`assetDurationSeconds`, `words`, `coverSourceSeconds`,
+ * `providerAssetId`) pass through when present; the sequence route ignores a
+ * client-sent value and fills them from the Hear record (spec D9).
+ */
+function validatePunchIn(value: Record<string, unknown>): { ok: true; op: PunchInOperation } | Refusal {
+  const list = targets(value.targets);
+  if (!list.ok) return list;
+  const assetId = value.assetId;
+  if (!isText(assetId)) return refuse("assetId must be a non-empty string");
+  const heardId = value.heardId;
+  if (!isText(heardId)) return refuse("heardId must be a non-empty string");
+  const transcriptVersion = value.transcriptVersion;
+  if (
+    typeof transcriptVersion !== "number" ||
+    !Number.isInteger(transcriptVersion) ||
+    transcriptVersion < 1
+  ) {
+    return refuse("transcriptVersion must be a positive integer");
+  }
+  const heardSettingsHash = value.heardSettingsHash;
+  if (!isText(heardSettingsHash)) return refuse("heardSettingsHash must be a non-empty string");
+  const text = value.text;
+  if (typeof text !== "string" || text.trim() === "") {
+    return refuse("text must be a non-empty string");
+  }
+  const cover = punchInCover(value.cover);
+  if (!cover.ok) return cover;
+  const identity = card(value.card);
+  if (!identity.ok) return identity;
+  const op: PunchInOperation = {
+    kind: "punchIn",
+    targets: list.value,
+    assetId,
+    heardId,
+    transcriptVersion,
+    heardSettingsHash,
+    text,
+    cover: cover.value,
+    ...(identity.value === undefined ? {} : { card: identity.value }),
+  };
+  if (value.assetDurationSeconds !== undefined) {
+    const duration = finiteNumber(value.assetDurationSeconds, "assetDurationSeconds");
+    if (!duration.ok) return duration;
+    op.assetDurationSeconds = duration.value;
+  }
+  if (value.words !== undefined) {
+    if (!Array.isArray(value.words)) return refuse("words must be an array");
+    const words: SourceWord[] = [];
+    for (const [index, entry] of value.words.entries()) {
+      const word = sourceWord(entry, `words[${index}]`);
+      if (!word.ok) return word;
+      words.push(word.value);
+    }
+    op.words = words;
+  }
+  if (value.coverSourceSeconds !== undefined) {
+    const coverSource = finiteNumber(value.coverSourceSeconds, "coverSourceSeconds");
+    if (!coverSource.ok) return coverSource;
+    op.coverSourceSeconds = coverSource.value;
+  }
+  if (value.providerAssetId !== undefined) {
+    if (!isText(value.providerAssetId)) return refuse("providerAssetId must be a non-empty string");
+    op.providerAssetId = value.providerAssetId;
+  }
+  const hasServerFields =
+    op.assetDurationSeconds !== undefined ||
+    op.words !== undefined ||
+    op.coverSourceSeconds !== undefined ||
+    op.providerAssetId !== undefined;
+  const hasAllServerFields =
+    op.assetDurationSeconds !== undefined &&
+    op.words !== undefined &&
+    op.coverSourceSeconds !== undefined &&
+    op.providerAssetId !== undefined;
+  if (hasServerFields && !hasAllServerFields) {
+    return refuse("a stored punchIn needs assetDurationSeconds, words, coverSourceSeconds and providerAssetId");
+  }
+  if (hasAllServerFields) {
+    const stored: StoredPunchInOperation = {
+      ...op,
+      assetDurationSeconds: op.assetDurationSeconds as number,
+      words: op.words as SourceWord[],
+      coverSourceSeconds: op.coverSourceSeconds as number,
+      providerAssetId: op.providerAssetId as string,
+    };
+    return { ok: true, op: stored };
+  }
+  return { ok: true, op };
+}
+
+/** Whole microseconds of a seconds value. */
+function validateMicroseconds(value: number): number {
+  return Math.round(value * 1_000_000);
+}
+
+/**
+ * Checks one stored sequence state against the coverage invariant (spec D9):
+ * clips and removed ranges cover `[0, sourceDurationSeconds]` exactly once,
+ * and every generated item carries a valid asset range with asset-local words.
+ * @param state The stored state to check.
+ * @returns Null when the state is valid, else the refusal sentence.
+ */
+export function validateState(state: SequenceState): string | null {
+  if (!Number.isFinite(state.sourceDurationSeconds) || state.sourceDurationSeconds <= 0) {
+    return "The source duration must be a positive number.";
+  }
+  const endUs = validateMicroseconds(state.sourceDurationSeconds);
+  let cursor = 0;
+  for (const item of state.items) {
+    if (item.kind === "clip" || item.kind === "removed") {
+      if (!Number.isFinite(item.inSeconds) || !Number.isFinite(item.outSeconds)) {
+        return `Item ${item.id} has a non-finite range.`;
+      }
+      const from = validateMicroseconds(item.inSeconds);
+      const to = validateMicroseconds(item.outSeconds);
+      if (from < 0 || to > endUs || from >= to) {
+        return `Item ${item.id} is outside the source.`;
+      }
+      if (from !== cursor) {
+        return "Clips and removed ranges must cover the source exactly once.";
+      }
+      cursor = to;
+      continue;
+    }
+    if (item.kind === "gap") {
+      if (!Number.isFinite(item.seconds) || item.seconds <= 0 || item.seconds > MAX_GAP_SECONDS) {
+        return `Gap ${item.id} must hold between 0 and ${MAX_GAP_SECONDS} seconds.`;
+      }
+      continue;
+    }
+    const failure = validateGenerated(item);
+    if (failure !== null) return failure;
+  }
+  if (cursor !== endUs) {
+    return "Clips and removed ranges must cover the source exactly once.";
+  }
+  const breaks = [...state.paragraphBreaks].sort((a, b) => a - b);
+  for (const [index, breakTime] of breaks.entries()) {
+    if (!Number.isFinite(breakTime) || breakTime < 0 || breakTime > state.sourceDurationSeconds) {
+      return "A paragraph break is outside the source.";
+    }
+    if (index > 0 && validateMicroseconds(breakTime) === validateMicroseconds(breaks[index - 1] as number)) {
+      return "A paragraph break is repeated.";
+    }
+  }
+  return null;
+}
+
+/** Checks one generated item: the asset range and every asset-local word. */
+function validateGenerated(item: Generated): string | null {
+  if (item.assetId.trim() === "") return `Generated item ${item.id} needs an asset.`;
+  if (!Number.isFinite(item.assetDurationSeconds) || item.assetDurationSeconds <= 0) {
+    return `Generated item ${item.id} needs a positive asset duration.`;
+  }
+  if (!Number.isFinite(item.inSeconds) || !Number.isFinite(item.outSeconds)) {
+    return `Generated item ${item.id} has a non-finite range.`;
+  }
+  const durationUs = validateMicroseconds(item.assetDurationSeconds);
+  const from = validateMicroseconds(item.inSeconds);
+  const to = validateMicroseconds(item.outSeconds);
+  if (from < 0 || to > durationUs || from >= to) {
+    return `Generated item ${item.id} is outside its asset.`;
+  }
+  if (item.cover !== "auto" && item.cover !== "keep-picture") {
+    return `Generated item ${item.id} has an unknown cover.`;
+  }
+  if (!Number.isFinite(item.coverSourceSeconds) || item.coverSourceSeconds < 0) {
+    return `Generated item ${item.id} needs a cover source time.`;
+  }
+  for (const word of item.words) {
+    if (!Number.isFinite(word.start) || !Number.isFinite(word.end)) {
+      return `Generated item ${item.id} has a word with a non-finite time.`;
+    }
+    const start = validateMicroseconds(word.start);
+    const end = validateMicroseconds(word.end);
+    if (start < 0 || end > durationUs || end < start) {
+      return `Generated item ${item.id} has a word outside its asset.`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Checks restore and swap.restore targets against replaced ranges (spec D9).
+ * One pure function runs for both operations: any removed target that carries
+ * a `punchInId` is refused while a generated item with that `punchInId`
+ * remains in the state.
+ * @param state The input state.
+ * @param targets The restore targets to check.
+ * @returns Null when every target is eligible, else the refusal sentence.
+ */
+export function restoreEligibility(state: SequenceState, targets: readonly Target[]): string | null {
+  const remaining = new Set(
+    state.items.filter((item) => item.kind === "generated").map((item) => item.punchInId),
+  );
+  if (remaining.size === 0) return null;
+  for (const target of targets) {
+    const item = state.items.find((candidate) => candidate.id === target.itemId);
+    if (item === undefined || item.kind !== "removed") continue;
+    if (item.punchInId !== undefined && remaining.has(item.punchInId)) {
+      return "This range is replaced by a generated clip. Undo the punch-in to restore it.";
+    }
+  }
+  return null;
+}
+
 /**
  * Checks the structure of one request body and returns a clean copy of it.
  * Extra keys are dropped at every level. The check uses no sequence state.
  * @param value The parsed JSON body of a request.
  * @returns The clean request, or a refusal that names the bad field.
  */
-export function validateRequest(value: unknown): { ok: true; request: OperationRequest } | Refusal {
-  if (!isRecord(value)) return refuse("request must be an object");
+export function validateRequest(value: unknown): { ok: true; request: OperationRequest } | Refusal {  if (!isRecord(value)) return refuse("request must be an object");
   const opId = value.opId;
   if (typeof opId !== "string" || !OP_ID_PATTERN.test(opId)) {
     return refuse("opId must be a UUID");

@@ -153,9 +153,11 @@ function mergeItemRanges(ranges: ItemRange[]): ItemRange[] {
  * Resolves selected kept keys of the view into cut targets (spec
  * "Selection"). Each selected key becomes one target: the source range from
  * the boundary before its word to the boundary after it, clamped to each clip
- * that holds its occurrence; only empty results are dropped. Refuses with a
- * clear message when no target remains. Targets come in sequence order. A cut
- * and a restore of the same words use the same source range.
+ * that holds its occurrence; only empty results are dropped. A selected
+ * generated word becomes an asset-local range of its generated item, so Hear
+ * and Cut can select it. Refuses with a clear message when no target remains.
+ * Targets come in sequence order. A cut and a restore of the same words use
+ * the same source range.
  */
 export function resolveCut(
   state: SequenceState,
@@ -180,7 +182,19 @@ export function resolveCut(
       return refusal("Restore removed words instead of cutting them.");
     }
     const item = state.items.find((candidate) => candidate.id === entry.itemId);
-    if (!item || item.kind !== "clip") {
+    if (!item) {
+      return refusal("That clip is not in the sequence.");
+    }
+    if (item.kind === "generated") {
+      const clamped = clampToItem(
+        item,
+        Math.max(item.inSeconds, entry.start),
+        Math.min(item.outSeconds, entry.end),
+      );
+      if (clamped && clamped.from < clamped.to) ranges.push(clamped);
+      continue;
+    }
+    if (item.kind !== "clip") {
       return refusal("That clip is not in the sequence.");
     }
     const sourceIndex = indexOfWord.get(entry.wordId);
@@ -195,7 +209,7 @@ export function resolveCut(
 
   const targets: Target[] = [];
   for (const item of state.items) {
-    if (item.kind !== "clip") continue;
+    if (item.kind !== "clip" && item.kind !== "generated") continue;
     for (const range of mergeItemRanges(ranges.filter((candidate) => candidate.itemId === item.id))) {
       targets.push({ itemId: range.itemId, inSeconds: range.from, outSeconds: range.to });
     }
@@ -206,6 +220,30 @@ export function resolveCut(
 }
 
 type Occurrence = { itemId: string; viewIndex: number; sourceIndex: number };
+
+/**
+ * A generated clip moves only as a whole: when every selected key is a kept
+ * word of one generated item, resolve to that whole item. A mixed selection
+ * falls through to the normal path, which refuses it.
+ */
+function wholeGeneratedTarget(
+  state: SequenceState,
+  projection: readonly ProjectedWord[],
+  keys: readonly string[],
+): Target[] | Refusal | null {
+  const byKey = new Map(projection.map((entry) => [entry.key, entry]));
+  let itemId: string | null = null;
+  for (const key of keys) {
+    const entry = byKey.get(key);
+    if (!entry || entry.state !== "kept" || entry.itemId === null) return null;
+    const item = state.items.find((candidate) => candidate.id === entry.itemId);
+    if (!item || item.kind !== "generated") return null;
+    if (itemId === null) itemId = item.id;
+    else if (itemId !== item.id) return refusal("Move a generated clip as a whole.");
+  }
+  if (itemId === null) return null;
+  return [{ itemId }];
+}
 
 /**
  * Resolves selected kept keys of the view into move targets (spec
@@ -227,6 +265,8 @@ export function resolveMove(
 ): Target[] | Refusal {
   if (!isNormalized(words)) return refusal(NOT_NORMALISED);
   if (keys.length === 0) return refusal("Select at least one kept word.");
+  const wholeGenerated = wholeGeneratedTarget(state, projection, keys);
+  if (wholeGenerated !== null) return wholeGenerated;
   const sorted = sortedWords(words);
   const indexOfWord = sourceIndexById(sorted);
   const byKey = new Map(projection.map((entry) => [entry.key, entry]));
@@ -418,7 +458,14 @@ export function gapPointAfterWord(
 
   const index = state.items.findIndex((item) => item.id === entry.itemId);
   const item = state.items[index];
-  if (item === undefined || item.kind !== "clip") {
+  if (item === undefined) {
+    return refusal(`The clip ${entry.itemId} is not in the transcript view.`);
+  }
+  if (item.kind === "generated") {
+    const next = state.items[index + 1];
+    return { ok: true, point: next === undefined ? null : { itemId: next.id } };
+  }
+  if (item.kind !== "clip") {
     return refusal(`The clip ${entry.itemId} is not in the sequence.`);
   }
 

@@ -117,3 +117,38 @@ describe("useActiveWord", () => {
     expect(scheduler.pending).toBe(0);
   });
 });
+
+describe("buildPlaybackSchedule", () => {
+  it("schedules generated pieces with their cover offset and stops at a missing asset", async () => {
+    const { buildPlaybackSchedule, missingGeneratedMessage } = await import("./use-playback-sync");
+    const schedule = buildPlaybackSchedule(
+      [
+        { kind: "video", startSeconds: 0, endSeconds: 1 },
+        {
+          kind: "generated",
+          itemId: "op-1:2",
+          assetId: "asset-sha",
+          inSeconds: 0.25,
+          durationSeconds: 0.75,
+          visualOffsetSeconds: 0.25,
+          cover: { kind: "text-card", text: "fixed" },
+        },
+      ],
+      (assetId) => `/api/media/speech/${assetId}?root=r`,
+    );
+    expect(schedule).toEqual([
+      {
+        itemId: "op-1:2",
+        assetId: "asset-sha",
+        startSeconds: 1,
+        durationSeconds: 0.75,
+        url: "/api/media/speech/asset-sha?root=r",
+        visualOffsetSeconds: 0.25,
+        cover: { kind: "text-card", text: "fixed" },
+      },
+    ]);
+    expect(missingGeneratedMessage("op-1:2")).toBe(
+      "The generated clip in op-1:2 is missing. Undo the punch-in.",
+    );
+  });
+});

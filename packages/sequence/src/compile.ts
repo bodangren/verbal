@@ -1,8 +1,11 @@
 import { roundSeconds } from "./time";
-import type { CompiledItem, SequenceState } from "./types";
+import type { CompiledCover, CompiledGenerated, CompiledItem, Generated, SequenceState } from "./types";
 
 /** One second holds this many integer microseconds (spec D10). */
 export const SEQUENCE_MICROSECONDS = 1_000_000;
+
+/** Resolves the picture of one generated item (spec D12, supplied by the server). */
+export type CoverFor = (item: Generated) => CompiledCover;
 
 /** Rounds seconds to whole microseconds, so sums lose no precision. */
 function toMicroseconds(value: number): number {
@@ -11,16 +14,37 @@ function toMicroseconds(value: number): number {
 
 /** Length of a compiled item in whole microseconds. */
 function itemMicroseconds(item: CompiledItem): number {
-  return item.kind === "video"
-    ? toMicroseconds(item.endSeconds) - toMicroseconds(item.startSeconds)
-    : toMicroseconds(item.durationSeconds);
+  if (item.kind === "video") {
+    return toMicroseconds(item.endSeconds) - toMicroseconds(item.startSeconds);
+  }
+  return toMicroseconds(item.durationSeconds);
+}
+
+/** One generated piece of the compiled timeline, with its resolved cover. */
+function generatedItem(item: Generated, coverFor?: CoverFor): CompiledGenerated {
+  const durationSeconds =
+    (toMicroseconds(item.outSeconds) - toMicroseconds(item.inSeconds)) / SEQUENCE_MICROSECONDS;
+  return {
+    kind: "generated",
+    itemId: item.id,
+    assetId: item.assetId,
+    inSeconds: item.inSeconds,
+    durationSeconds,
+    visualOffsetSeconds: item.inSeconds,
+    cover: coverFor ? coverFor(item) : { kind: "text-card", text: item.text },
+  };
 }
 
 /**
  * Compiles a sequence state into the ordered export timeline.
  *
  * Each clip becomes a video item with its source range; each gap becomes a
- * silence item; each removed range compiles to nothing. The output infers
+ * silence item; each generated item becomes a generated piece with its
+ * resolved cover; each removed range compiles to nothing. The output infers
+ * nothing from word times. Two consecutive video items merge when the second
+ * starts where the first ends, even across a skipped removed range, when the
+ * two clips' source ranges touch. Consecutive silences merge into one. A
+ * generated piece never merges. All compares and sums run in whole
  * nothing from word times. Two consecutive video items merge when the second
  * starts where the first ends, even across a skipped removed range, when the
  * two clips' source ranges touch. Consecutive silences merge into one. All
@@ -28,11 +52,18 @@ function itemMicroseconds(item: CompiledItem): number {
  * values never touch. Only zero-length items (zero after rounding) drop out;
  * a 1 µs clip is valid.
  */
-export function compileSequence(state: SequenceState): CompiledItem[] {
+export function compileSequence(state: SequenceState, options?: { coverFor?: CoverFor }): CompiledItem[] {
   const items: CompiledItem[] = [];
   let lastEndUs = 0;
   for (const entry of state.items) {
     if (entry.kind === "removed") {
+      continue;
+    }
+    if (entry.kind === "generated") {
+      const piece = generatedItem(entry, options?.coverFor);
+      if (toMicroseconds(piece.durationSeconds) < 1) continue;
+      items.push(piece);
+      lastEndUs = -1;
       continue;
     }
     if (entry.kind === "clip") {

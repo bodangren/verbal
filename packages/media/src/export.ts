@@ -18,8 +18,31 @@ export type TimelineSilence = {
   durationSeconds: number;
 };
 
+/** The resolved picture of one generated piece (spec D9, same union as `CompiledCover`). */
+export type TimelineCover =
+  | { kind: "source-video"; sourceSeconds: number; mute: true; freezeLastFrame: true }
+  | { kind: "slide"; template: string; props: Record<string, unknown> }
+  | { kind: "asset"; assetId: string; assetKind: "image" | "video" }
+  | { kind: "text-card"; text: string };
+
+/**
+ * One punch-in replacement in the export timeline. The audio comes from the
+ * matched asset file; the picture is black video until the V4-5 cover renderer
+ * draws the resolved cover. `inSeconds` is the asset-local play start.
+ */
+export type TimelineGenerated = {
+  kind: "generated";
+  itemId: string;
+  assetId: string;
+  inSeconds: number;
+  durationSeconds: number;
+  cover: TimelineCover;
+  /** Asset-local start of this piece; split pieces add their slice offset. */
+  visualOffsetSeconds: number;
+};
+
 /** One piece of the ordered export timeline. */
-export type TimelineItem = TimelineVideo | TimelineSilence;
+export type TimelineItem = TimelineVideo | TimelineSilence | TimelineGenerated;
 
 export type ExportErrorCode =
   | "empty-cut-list"
@@ -68,6 +91,8 @@ export type BuildExportArgsInput = {
   /** Ordered source pieces and inserted silences. */
   items?: readonly TimelineItem[];
   hasAudio: boolean;
+  /** The matched audio file of each generated asset id, by asset id. */
+  generatedInputs?: Readonly<Record<string, string>>;
   codecs?: Partial<ExportCodecOptions>;
   /** Source video size and rate; needed to size black silence segments. */
   video?: ExportVideoGeometry;
@@ -136,6 +161,21 @@ export function buildExportArgs(input: BuildExportArgsInput): string[] {
       ) {
         throw new ExportError("invalid-option", "every video range must be finite and non-empty");
       }
+    } else if (item.kind === "generated") {
+      if (
+        !Number.isFinite(item.inSeconds) ||
+        !Number.isFinite(item.durationSeconds) ||
+        item.inSeconds < 0 ||
+        item.durationSeconds <= 0
+      ) {
+        throw new ExportError("invalid-option", "every generated piece must be finite and non-empty");
+      }
+      if (input.generatedInputs?.[item.assetId] === undefined) {
+        throw new ExportError(
+          "invalid-option",
+          `The generated clip in ${item.itemId} is missing. Undo the punch-in.`,
+        );
+      }
     } else if (!Number.isFinite(item.durationSeconds) || item.durationSeconds <= 0) {
       throw new ExportError("invalid-option", "every silence must have a positive duration");
     }
@@ -153,7 +193,7 @@ export function buildExportArgs(input: BuildExportArgsInput): string[] {
     );
   }
 
-  const hasSilence = items.some((item) => item.kind === "silence");
+  const hasSilence = items.some((item) => item.kind === "silence" || item.kind === "generated");
   const geometry = input.video;
   if (hasSilence && wantsVideo) {
     if (
@@ -171,6 +211,16 @@ export function buildExportArgs(input: BuildExportArgsInput): string[] {
       );
     }
   }
+
+  const generatedAssets: string[] = [];
+  for (const item of items) {
+    if (item.kind === "generated" && !generatedAssets.includes(item.assetId)) {
+      generatedAssets.push(item.assetId);
+    }
+  }
+  const generatedIndex = new Map(generatedAssets.map((assetId, ordinal) => [assetId, ordinal + 1]));
+  /** The lavfi silent input follows the main input and every generated asset input. */
+  const silentInputIndex = 1 + generatedAssets.length;
 
   // A silence piece is generated at the requested geometry while the source
   // frames are read at the same geometry (autorotated by ffmpeg). Normalise
@@ -206,9 +256,14 @@ export function buildExportArgs(input: BuildExportArgsInput): string[] {
           );
         } else {
           filters.push(
-            `[1:a]atrim=start=0.000000:end=${seconds(item.endSeconds - item.startSeconds)},asetpts=PTS-STARTPTS[a${index}]`,
+            `[${silentInputIndex}:a]atrim=start=0.000000:end=${seconds(item.endSeconds - item.startSeconds)},asetpts=PTS-STARTPTS[a${index}]`,
           );
         }
+      } else if (item.kind === "generated") {
+        const assetInput = generatedIndex.get(item.assetId) ?? 0;
+        filters.push(
+          `[${assetInput}:a]atrim=start=${floorSeconds(item.inSeconds)}:end=${ceilSeconds(item.inSeconds + item.durationSeconds)},asetpts=PTS-STARTPTS[a${index}]`,
+        );
       } else {
         filters.push(`anullsrc=r=48000:cl=stereo:d=${seconds(item.durationSeconds)}[a${index}]`);
       }
@@ -231,6 +286,9 @@ export function buildExportArgs(input: BuildExportArgsInput): string[] {
   );
 
   const args = ["-y", "-i", input.inputPath];
+  for (const assetId of generatedAssets) {
+    args.push("-i", input.generatedInputs?.[assetId] ?? "");
+  }
 
   const needsSilentInput =
     wantsAudio && !input.hasAudio && items.some((item) => item.kind === "video");
@@ -517,7 +575,6 @@ export async function runExport(input: RunExportInput): Promise<void> {
       total + (item.kind === "video" ? item.endSeconds - item.startSeconds : item.durationSeconds),
     0,
   );
-
   const onProgress = input.onProgress ?? (() => undefined);
   const feed = createProgressParser(expectedSeconds, onProgress);
   const spawner = input.spawner ?? spawnProcess;

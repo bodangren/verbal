@@ -18,11 +18,11 @@ export type CleanupApiDeps = {
   detect: (transcript: TranscriptDocument) => CleanupProposal[];
 };
 
-/** Reads the adapter view from the project store. */
-export function readProjectTranscriptView(root: string): TranscriptDocument | null {
+/** Reads the recorded-source transcript, without generated words, for Cleanup. */
+export function readProjectSourceTranscriptView(root: string): TranscriptDocument | null {
   const db = ProjectDb.open(root);
   try {
-    return db.readTranscriptView();
+    return db.readSourceTranscriptView();
   } finally {
     db.close();
   }
@@ -36,7 +36,7 @@ export function readProjectTranscriptView(root: string): TranscriptDocument | nu
  */
 export function createCleanupApi(overrides: Partial<CleanupApiDeps> = {}) {
   const deps: CleanupApiDeps = {
-    readTranscriptView: readProjectTranscriptView,
+    readTranscriptView: readProjectSourceTranscriptView,
     detect: (transcript) => detectProposals(transcript),
     ...overrides,
   };

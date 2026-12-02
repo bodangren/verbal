@@ -1,14 +1,17 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { ProjectError, resolveInsideProject } from "@verbal/core";
 import { ProjectDb, checkLinkedSource, type SourceRow } from "@verbal/core/project-db";
 import { probeMedia, resolveExportDestination, runCommand, runExport } from "@verbal/media";
+import type { TimelineItem } from "@verbal/media";
 import { resolvePreset, withPresetExtension } from "@verbal/media/presets";
-import { compileSequence, type SequenceState } from "@verbal/sequence";
+import { compileSequence, type CompiledItem, type SequenceState } from "@verbal/sequence";
 import { failure } from "../../server/api-errors";
 import { frameRoundItems, runExportJob } from "../../server/export-job";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../server/http";
 import { getJobRegistry } from "../../server/registry";
+import { resolveSpeechAssetPath } from "../../server/speech-db";
 import { asRecord, requireAbsolutePath, requireString } from "../../server/validation";
 
 /** Reads the revision of one request; every export names a whole revision at or above zero. */
@@ -21,6 +24,26 @@ function requireRevision(value: unknown): number {
 
 function unknownRevision(message: string): { status: 422; body: { code: string; error: string } } {
   return { status: 422, body: { code: "unknown-revision", error: message } };
+}
+
+/** Resolves every matched asset of the compiled timeline to its file. */
+function resolveGeneratedInputs(
+  projectRoot: string,
+  db: ProjectDb,
+  compiled: readonly CompiledItem[],
+): { missing: string | null; paths: Record<string, string> } {
+  const paths: Record<string, string> = {};
+  for (const item of compiled) {
+    if (item.kind !== "generated" || paths[item.assetId] !== undefined) continue;
+    const row = db.speechAsset(item.assetId);
+    const resolved =
+      row === null ? null : resolveSpeechAssetPath(projectRoot, row.path);
+    if (resolved === null || !existsSync(resolved)) {
+      return { missing: item.itemId, paths };
+    }
+    paths[item.assetId] = resolved;
+  }
+  return { missing: null, paths };
 }
 
 export default async function handler(
@@ -47,9 +70,14 @@ export default async function handler(
     const db = ProjectDb.open(projectRoot);
     let source: SourceRow | null;
     let state: SequenceState | null;
+    let generated: { missing: string | null; paths: Record<string, string> };
     try {
       source = db.activeSource();
       state = db.stateAt(sequenceId, revision);
+      generated =
+        source === null || state === null || state.sourceId !== source.id
+          ? { missing: null, paths: {} }
+          : resolveGeneratedInputs(projectRoot, db, compileSequence(state));
     } finally {
       db.close();
     }
@@ -93,6 +121,32 @@ export default async function handler(
     // export even when an edit lands while the job runs (spec D9a).
     const compiled = compileSequence(state);
 
+    // A generated piece plays its matched asset. A missing asset refuses
+    // before the job with one sentence (spec D10).
+    if (generated.missing !== null) {
+      sendJson(response, {
+        status: 409,
+        body: {
+          code: "asset-missing",
+          error: `The generated clip in ${generated.missing} is missing. Undo the punch-in.`,
+        },
+      });
+      return;
+    }
+    const timeline: TimelineItem[] = compiled.map((item) =>
+      item.kind === "generated"
+        ? {
+            kind: "generated" as const,
+            itemId: item.itemId,
+            assetId: item.assetId,
+            inSeconds: item.inSeconds,
+            durationSeconds: item.durationSeconds,
+            cover: item.cover,
+            visualOffsetSeconds: item.visualOffsetSeconds,
+          }
+        : item,
+    );
+
     const info = await probeMedia(runCommand, mediaPath);
     const hasAudio = info.streams.some((stream) => stream.kind === "audio");
     const videoStream = info.streams.find((stream) => stream.kind === "video");
@@ -110,8 +164,8 @@ export default async function handler(
         : undefined;
     const items =
       videoStream?.frameRate === undefined
-        ? compiled
-        : frameRoundItems(compiled, videoStream.frameRate, {
+        ? timeline
+        : frameRoundItems(timeline, videoStream.frameRate, {
             durationSeconds: videoStream.durationSeconds ?? state.sourceDurationSeconds,
             fps: videoStream.frameRate,
           });
@@ -133,6 +187,7 @@ export default async function handler(
         outputPath,
         jobId: job.id,
         items,
+        generatedInputs: generated.paths,
         hasAudio,
         codecs: preset.codecs,
         video,

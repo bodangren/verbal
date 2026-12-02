@@ -244,3 +244,35 @@ describe("requiresReanchor", () => {
     expect(requiresReanchor(moved, legacyFingerprint(moved))).toBe(true);
   });
 });
+
+describe("freezeSequence with a generated item", () => {
+  it("freezes generated audio, anchors its words, and leaves legacy eligibility off", () => {
+    const state = stateWith([
+      clip("c0", 0, 1),
+      {
+        kind: "generated",
+        id: "g",
+        assetId: "asset-sha",
+        assetDurationSeconds: 1.2,
+        inSeconds: 0,
+        outSeconds: 1.2,
+        punchInId: "op-1",
+        words: [{ id: "op-1:w1", text: "fixed", start: 0.1, end: 0.5 }],
+        text: "fixed",
+        cover: "auto",
+        coverSourceSeconds: 0,
+      },
+      { kind: "removed", id: "r", inSeconds: 1, outSeconds: 2, punchInId: "op-1" },
+      clip("c1", 2, 3),
+    ]);
+    const frozen = freeze(state);
+    expect(frozen.masterDurationSeconds).toBeCloseTo(3.2, 6);
+    expect(frozen.cutList.kept).toEqual([
+      { start: 0, end: 1 },
+      { start: 2, end: 3 },
+    ]);
+    expect(frozen.anchorWords).toContainEqual({ id: "op-1:w1@g", start: 1.1, end: 1.5 });
+    expect(frozen.legacyEligible).toBe(false);
+    expect(frozen.removedWordIds).not.toContain("op-1:w1");
+  });
+});

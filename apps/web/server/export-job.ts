@@ -74,6 +74,14 @@ export function frameRoundTimeline(
     const frames = bound.endFrame - bound.startFrame;
     if (frames < 1) return;
     const durationSeconds = frames / fps;
+    if (item.kind === "generated") {
+      rounded.push({
+        item: { ...item, durationSeconds },
+        startFrame: bound.startFrame,
+        endFrame: bound.endFrame,
+      });
+      return;
+    }
     const startSeconds =
       item.kind === "video"
         ? sourceFrameStart(item.startSeconds, source, fps)

@@ -465,6 +465,20 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
         if (row !== undefined && row["media_type"] === "audio/wav") {
           storedPath = String(row["path"]);
         }
+        if (storedPath === null) {
+          const matched = db
+            .prepare(
+              `SELECT a.path AS path, a.media_type AS media_type
+               FROM speech_assets a
+               JOIN hear_records h ON h.asset_id = a.asset_id
+               WHERE a.asset_id = ? AND a.kind = 'matched' AND h.project_id = ?
+               LIMIT 1`,
+            )
+            .get(assetId, project.id) as Record<string, unknown> | undefined;
+          if (matched !== undefined && matched["media_type"] === "audio/wav") {
+            storedPath = String(matched["path"]);
+          }
+        }
       } finally {
         db.close();
       }

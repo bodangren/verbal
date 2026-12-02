@@ -210,3 +210,18 @@ describe("PlaybackScreen", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 });
+
+describe("PlaybackScreen with a missing generated asset", () => {
+  it("shows the one refusal sentence", () => {
+    render(
+      <PlaybackScreen
+        transcript={transcript}
+        mediaUrl="/media/clip.mp4"
+        missingGeneratedItemId="op-1:2"
+      />,
+    );
+    expect(
+      screen.getByText("The generated clip in op-1:2 is missing. Undo the punch-in."),
+    ).toBeTruthy();
+  });
+});

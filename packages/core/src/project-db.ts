@@ -25,6 +25,7 @@ import {
   type SequenceItem,
   type SequenceState,
   type SourceWord,
+  type StoredPunchInOperation,
 } from "@verbal/sequence";
 import { ProjectError } from "./errors";
 import { projectPaths } from "./project";
@@ -280,6 +281,15 @@ export type ReviewDecisionRow = {
 /** One Keep decision a caller stores. */
 export type NewKeepDecision = Omit<ReviewDecisionRow, "choice" | "decidedAt">;
 
+/** One stored speech byte asset: a provider result or a matched punch-in clip. */
+export type SpeechAssetRow = {
+  assetId: string;
+  provider: string;
+  kind: string;
+  path: string;
+  mediaType: string;
+  durationSeconds: number;
+};
 /** The Edit view of the active sequence (spec "HTTP contract"). */
 export type SequenceView = {
   sequenceId: string | null;
@@ -299,7 +309,7 @@ export type ApplyOutcome =
   | { status: 409; code: "stale-revision"; revision: number }
   | {
       status: 422;
-      code: "invalid-operation" | "nothing-to-undo" | "nothing-to-redo" | "no-source";
+      code: "invalid-operation" | "nothing-to-undo" | "nothing-to-redo" | "no-source" | "limit-duration";
       message: string;
     };
 
@@ -1801,6 +1811,20 @@ export class ProjectDb {
     return row ? mapSourceRow(row) : null;
   }
 
+  /** Reads one speech byte asset by id, or null when no row names it. */
+  speechAsset(assetId: string): SpeechAssetRow | null {
+    const row = this.statement("SELECT * FROM speech_assets WHERE asset_id = ?").get(assetId);
+    if (!row) return null;
+    return {
+      assetId: readText(row, "asset_id"),
+      provider: readText(row, "provider"),
+      kind: readText(row, "kind"),
+      path: readText(row, "path"),
+      mediaType: readText(row, "media_type"),
+      durationSeconds: readNumber(row, "duration_seconds"),
+    };
+  }
+
   /** Reads the active source, or null. */
   activeSource(): SourceRow | null {
     const activeId = this.project().activeSourceId;
@@ -2586,6 +2610,41 @@ export class ProjectDb {
       }
 
       const op = request.op;
+      if (op.kind === "punchIn") {
+        const stored = op as StoredPunchInOperation;
+        if (
+          stored.assetDurationSeconds === undefined ||
+          stored.words === undefined ||
+          stored.coverSourceSeconds === undefined ||
+          stored.providerAssetId === undefined
+        ) {
+          this.db.exec("COMMIT");
+          return {
+            status: 422,
+            code: "invalid-operation",
+            message: "The punch-in needs its heard clip before it can be inserted.",
+          };
+        }
+        const transcript = this.latestTranscript(source.id);
+        const hasWord =
+          transcript !== null &&
+          transcript.words.some((word) =>
+            op.targets.some(
+              (target) =>
+                "inSeconds" in target &&
+                (word.start + word.end) / 2 >= target.inSeconds &&
+                (word.start + word.end) / 2 < target.outSeconds,
+            ),
+          );
+        if (!hasWord) {
+          this.db.exec("COMMIT");
+          return {
+            status: 422,
+            code: "invalid-operation",
+            message: "The punch-in needs at least one word.",
+          };
+        }
+      }
       let targetSeq: number | null = null;
       let storedLabel: string | null = label;
       let state: SequenceState;
@@ -2640,7 +2699,7 @@ export class ProjectDb {
           this.db.exec("COMMIT");
           return { status: 422, code: result.code, message: result.message };
         }
-        if ((op.kind === "cut" || op.kind === "swap") && op.card !== undefined) {
+        if ((op.kind === "cut" || op.kind === "swap" || op.kind === "punchIn") && op.card !== undefined) {
           this.deleteKeepDecision(
             op.card.takeId,
             op.card.scriptRevision,
@@ -2890,6 +2949,26 @@ export class ProjectDb {
 
     const state = parseState(sequence.state_json);
     return toTranscriptDocument(state, project(state, transcript.words)).document;
+  }
+
+  /**
+   * Reads the transcript of the recorded source only: generated words are
+   * left out, so Cleanup never proposes a filler cut on synthetic speech.
+   * Null when the project has no transcript.
+   */
+  readSourceTranscriptView(): TranscriptDocument | null {
+    const source = this.activeSource();
+    if (!source) return null;
+    const sequence = this.sequenceForSource(source.id);
+    if (!sequence) return null;
+    const transcript = this.latestTranscript(source.id);
+    if (!transcript) return null;
+
+    const state = parseState(sequence.state_json);
+    const projection = project(state, transcript.words).filter(
+      (entry) => entry.origin === undefined || entry.origin === "source",
+    );
+    return toTranscriptDocument(state, projection).document;
   }
 
   /** Stores the freeze of one sequence revision for an export. */

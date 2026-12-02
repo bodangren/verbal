@@ -120,7 +120,7 @@ function expectValid(state: SequenceState): void {
       expect(item.inSeconds).toBeGreaterThanOrEqual(0);
       expect(item.outSeconds).toBeLessThanOrEqual(SOURCE);
       if (item.kind === "clip") total += item.outSeconds - item.inSeconds;
-    } else {
+    } else if (item.kind === "gap") {
       expect(item.seconds).toBeGreaterThan(0);
       total += item.seconds;
     }

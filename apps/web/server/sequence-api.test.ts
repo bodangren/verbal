@@ -197,6 +197,35 @@ function addLinkedSource(project: TestProject): { file: string } {
 }
 
 describe("POST /api/sequence/ops", () => {
+  it("drops client-sent punch-in asset facts and refuses until a heard clip exists", async () => {
+    const view = await currentView();
+    const forged = {
+      kind: "punchIn",
+      targets: [{ itemId: clipIdOf(view), inSeconds: 0, outSeconds: 0.95 }],
+      assetId: "any-asset",
+      heardId: "heard-1",
+      transcriptVersion: 1,
+      heardSettingsHash: "hash",
+      text: "forged words",
+      cover: "auto",
+      assetDurationSeconds: 1,
+      words: [{ id: "g0", text: "forged", start: 0, end: 0.5 }],
+      coverSourceSeconds: 0,
+      providerAssetId: "provider-asset",
+    } as unknown as Operation;
+
+    const result = await api.post(opBody({ op: forged }));
+
+    expect(result.status).toBe(422);
+    expect(result.body).toMatchObject({
+      code: "invalid-operation",
+      message: "The punch-in needs its heard clip before it can be inserted.",
+    });
+    const after = await currentView();
+    expect(after.revision).toBe(view.revision);
+    expect(after.items.some((item) => item.kind === "generated")).toBe(false);
+  });
+
   it("applies a cut and returns the new view", async () => {
     const view = await currentView();
     const result = await api.post(
@@ -755,6 +784,24 @@ describe("describeOperation", () => {
   it("labels a cut with no words in its targets as the verb alone", () => {
     withView(["alpha"], (view) => {
       expect(describeOperation(view, { kind: "cut", targets: [{ itemId: "gap_1" }] })).toBe("cut");
+    });
+  });
+});
+
+describe("describeOperation with a punch-in", () => {
+  it("labels the corrected text", () => {
+    withView(["alpha", "beta", "gamma"], (view, clipId) => {
+      const label = describeOperation(view, {
+        kind: "punchIn",
+        targets: [{ itemId: clipId, inSeconds: 0, outSeconds: 0.95 }],
+        assetId: "asset-sha",
+        heardId: "heard-1",
+        transcriptVersion: 1,
+        heardSettingsHash: "hash",
+        text: "fixed words here",
+        cover: "auto",
+      });
+      expect(label).toBe('punch in "fixed words here"');
     });
   });
 });

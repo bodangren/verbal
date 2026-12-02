@@ -490,6 +490,51 @@ describe("speech asset route", () => {
     const post = await fetch(url(project.root, assetId), { method: "POST" });
     expect(post.status).toBe(405);
   });
+
+  it("serves a matched punch-in asset bound to the project by its Hear record", async () => {
+    const matchedBytes = Buffer.from("matched speech bytes");
+    const matchedId = createHash("sha256").update(matchedBytes).digest("hex");
+    const relative = path.posix.join("assets", "speech", `${matchedId}.wav`);
+    const file = path.join(project.root, relative);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, matchedBytes);
+    const db = project.open();
+    const projectId = db.project().id;
+    db.close();
+    const raw = new DatabaseSync(path.join(project.root, "project.db"));
+    try {
+      raw
+        .prepare(
+          `INSERT INTO speech_assets
+             (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+              channels, created_at)
+           VALUES (?, 'fake', 'matched', ?, 'audio/wav', 0.5, 48000, 2, ?)`,
+        )
+        .run(matchedId, relative, new Date().toISOString());
+      raw
+        .prepare(
+          `INSERT INTO hear_records
+             (heard_id, project_id, source_id, sequence_id, transcript_version, revision,
+              targets_json, text_hash, settings_hash, asset_id, provider_asset_id,
+              duration_seconds, words_json, cover_source_seconds, created_at, expires_at)
+           VALUES ('heard-1', ?, 'src-1', 'seq-1', 1, 1, '[]', 'text', 'settings', ?,
+                   ?, 0.5, '[]', 0, ?, ?)`,
+        )
+        .run(
+          projectId,
+          matchedId,
+          assetId,
+          new Date().toISOString(),
+          new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        );
+    } finally {
+      raw.close();
+    }
+    const response = await fetch(url(project.root, matchedId));
+    expect(response.status).toBe(200);
+    expect(Buffer.from(await response.arrayBuffer()).equals(matchedBytes)).toBe(true);
+    expect((await fetch(url(otherProject.root, matchedId))).status).toBe(404);
+  });
 });
 
 describe("animatic route", () => {

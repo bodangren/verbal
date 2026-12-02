@@ -1,5 +1,55 @@
 import { useEffect, useRef, useState } from "react";
 import { wordIndexAtTime, type TranscriptWord } from "@verbal/core/browser";
+import type { CompiledCover, CompiledItem } from "@verbal/sequence";
+
+/** One generated piece on the playback timeline (spec D10). */
+export type PlaybackGeneratedTrack = {
+  itemId: string;
+  assetId: string;
+  /** Sequence seconds where the piece starts. */
+  startSeconds: number;
+  durationSeconds: number;
+  /** The asset URL that plays it. */
+  url: string;
+  visualOffsetSeconds: number;
+  /** The same resolved cover the export draws. */
+  cover: CompiledCover;
+};
+
+/** The sentence when a generated asset is missing (spec D10). */
+export function missingGeneratedMessage(itemId: string): string {
+  return `The generated clip in ${itemId} is missing. Undo the punch-in.`;
+}
+
+/**
+ * Schedules the compiled generated pieces for playback (spec D10): each
+ * matched asset from its speech URL at its compiled position with its
+ * `visualOffsetSeconds`. The caller rebuilds it on a revision change.
+ */
+export function buildPlaybackSchedule(
+  compiled: readonly CompiledItem[],
+  assetUrl: (assetId: string) => string,
+): PlaybackGeneratedTrack[] {
+  const tracks: PlaybackGeneratedTrack[] = [];
+  let elapsed = 0;
+  for (const item of compiled) {
+    const duration =
+      item.kind === "video" ? item.endSeconds - item.startSeconds : item.durationSeconds;
+    if (item.kind === "generated") {
+      tracks.push({
+        itemId: item.itemId,
+        assetId: item.assetId,
+        startSeconds: elapsed,
+        durationSeconds: item.durationSeconds,
+        url: assetUrl(item.assetId),
+        visualOffsetSeconds: item.visualOffsetSeconds,
+        cover: item.cover,
+      });
+    }
+    elapsed += duration;
+  }
+  return tracks;
+}
 
 /** Scheduling seam, so tests can drive the polling loop deterministically. */
 export type PlaybackScheduler = {

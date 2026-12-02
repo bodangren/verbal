@@ -414,3 +414,68 @@ describe("computeSceneSlices", () => {
     );
   });
 });
+
+describe("computeSceneSlices with a generated item", () => {
+  const generatedState = stateWith(
+    [
+      { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
+      {
+        kind: "generated",
+        id: "g",
+        assetId: "asset-sha",
+        assetDurationSeconds: 1,
+        inSeconds: 0,
+        outSeconds: 1,
+        punchInId: "op-1",
+        words: [{ id: "op-1:w1", text: "fixed", start: 0.1, end: 0.5 }],
+        text: "fixed",
+        cover: "auto",
+        coverSourceSeconds: 0,
+      },
+      { kind: "clip", id: "c1", inSeconds: 1, outSeconds: 3 },
+    ],
+    3,
+  );
+
+  it("keeps the generated run whole and holds its cover across a scene edge", () => {
+    const slices = computeSceneSlices({
+      state: generatedState,
+      words: WORDS,
+      scenes: [
+        { id: "s1", startWordId: "w0" },
+        { id: "s2", startWordId: "op-1:w1" },
+      ],
+      fps: 30,
+    });
+    expect(slices).toHaveLength(2);
+    const second = slices[1]!;
+    const generated = second.items.filter((item) => item.kind === "generated");
+    expect(generated).toHaveLength(1);
+    expect(generated[0]).toEqual(expect.objectContaining({
+      assetId: "asset-sha",
+      cover: { kind: "text-card", text: "fixed" },
+    }));
+  });
+
+  it("splits a generated piece at scene edges with coherent offsets", () => {
+    const slices = computeSceneSlices({
+      state: generatedState,
+      words: WORDS,
+      scenes: [
+        { id: "s1", startWordId: "w0" },
+        { id: "s2", startWordId: "op-1:w1" },
+      ],
+      fps: 30,
+    });
+    const pieces = slices.flatMap((slice) =>
+      slice.items.filter((item) => item.kind === "generated"),
+    );
+    expect(pieces.length).toBeGreaterThan(1);
+    for (const piece of pieces) {
+      expect(piece.kind).toBe("generated");
+      if (piece.kind !== "generated") continue;
+      expect(piece.visualOffsetSeconds).toBeCloseTo(piece.inSeconds, 9);
+      expect(piece.cover).toEqual({ kind: "text-card", text: "fixed" });
+    }
+  });
+});

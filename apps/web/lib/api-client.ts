@@ -103,7 +103,8 @@ type OperationRefusalCode =
   | "invalid-operation"
   | "nothing-to-undo"
   | "nothing-to-redo"
-  | "no-source";
+  | "no-source"
+  | "limit-duration";
 
 /**
  * The result of one operation request. A 409, a 422 and any other server

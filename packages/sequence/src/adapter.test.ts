@@ -27,6 +27,7 @@ const kept = (
   state: "kept",
   itemId,
   paragraphStart,
+  origin: "source",
 });
 
 const removedWord = (source: SourceWord, removedId: string): ProjectedWord => ({
@@ -38,6 +39,7 @@ const removedWord = (source: SourceWord, removedId: string): ProjectedWord => ({
   state: "removed",
   itemId: removedId,
   paragraphStart: false,
+  origin: "source",
 });
 
 const clip = (id: string, inSeconds: number, outSeconds: number): Clip => ({

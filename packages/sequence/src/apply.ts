@@ -1,16 +1,20 @@
 import { roundSeconds } from "./time";
 import { MAX_GAP_SECONDS } from "./types";
+import { restoreEligibility, MAX_PUNCH_IN_SECONDS } from "./validate";
 import type {
   ApplyResult,
   Clip,
   EditOperation,
+  Generated,
   InsertGapOperation,
   MoveOperation,
   Point,
+  PunchInOperation,
   Removed,
   SequenceItem,
   SequenceState,
   SetParagraphBreakOperation,
+  StoredPunchInOperation,
   SwapOperation,
   Target,
 } from "./types";
@@ -32,11 +36,12 @@ type MoveNode = Node & { origin: number; selected: boolean };
 
 const isClip = (item: SequenceItem): item is Clip => item.kind === "clip";
 const isRemoved = (item: SequenceItem): item is Removed => item.kind === "removed";
+const isGenerated = (item: SequenceItem): item is Generated => item.kind === "generated";
 const isRanged = (item: SequenceItem): item is Clip | Removed => isClip(item) || isRemoved(item);
 const refuse = (message: string): ApplyResult => ({ ok: false, code: "invalid-operation", message });
 const toNodes = (items: SequenceItem[]): Node[] => items.map(item => ({ item: { ...item }, fresh: false }));
-const rangeSpan = (item: Clip | Removed): Span => [toMicro(item.inSeconds), toMicro(item.outSeconds)];
-const inside = (item: Clip | Removed, at: number): boolean => {
+const rangeSpan = (item: Clip | Removed | Generated): Span => [toMicro(item.inSeconds), toMicro(item.outSeconds)];
+const inside = (item: Clip | Removed | Generated, at: number): boolean => {
   const [from, to] = rangeSpan(item);
   return from < at && at < to;
 };
@@ -128,7 +133,7 @@ function groupTargets(
     if ("inSeconds" in target) {
       if (!rangeKinds.has(item.kind)) return `Item ${item.id} cannot take a source range.`;
       if (!Number.isFinite(target.inSeconds) || !Number.isFinite(target.outSeconds)) return `The range of item ${item.id} is not a number.`;
-      const ranged = item as Clip | Removed;
+      const ranged = item as Clip | Removed | Generated;
       const [itemFrom, itemTo] = rangeSpan(ranged);
       const from = toMicro(target.inSeconds);
       const to = toMicro(target.outSeconds);
@@ -144,11 +149,11 @@ function groupTargets(
   return groups;
 }
 
-const CUT_RANGES: ReadonlySet<SequenceItem["kind"]> = new Set(["clip"]);
-const CUT_WHOLE: ReadonlySet<SequenceItem["kind"]> = new Set(["gap"]);
+const CUT_RANGES: ReadonlySet<SequenceItem["kind"]> = new Set(["clip", "generated"]);
+const CUT_WHOLE: ReadonlySet<SequenceItem["kind"]> = new Set(["gap", "generated"]);
 const RESTORE_KINDS: ReadonlySet<SequenceItem["kind"]> = new Set(["removed"]);
 const MOVE_RANGES: ReadonlySet<SequenceItem["kind"]> = new Set(["clip", "removed"]);
-const MOVE_WHOLE: ReadonlySet<SequenceItem["kind"]> = new Set(["gap", "removed"]);
+const MOVE_WHOLE: ReadonlySet<SequenceItem["kind"]> = new Set(["gap", "removed", "generated"]);
 
 function cutOp(state: SequenceState, targets: Target[], opId: string): ApplyResult {
   const groups = groupTargets(state.items, targets, CUT_RANGES, CUT_WHOLE);
@@ -161,6 +166,10 @@ function cutOp(state: SequenceState, targets: Target[], opId: string): ApplyResu
       continue;
     }
     if (item.kind === "gap") continue;
+    if (isGenerated(item)) {
+      cutGenerated(nodes, item, spans);
+      continue;
+    }
     if (!isClip(item)) return refuse(`A cut cannot target removed range ${item.id}.`);
     const [itemFrom, itemTo] = rangeSpan(item);
     let cursor = itemFrom;
@@ -183,7 +192,50 @@ function cutOp(state: SequenceState, targets: Target[], opId: string): ApplyResu
   return result(state, normalize(nodes, opId));
 }
 
+/**
+ * Removes a generated range without a source marker (spec D10): the item
+ * splits into up to two generated items with adjusted `in`/`out`; words stay
+ * asset-local. A whole generated item is deleted; its `punchInId` markers
+ * stay removed until Restore.
+ */
+function cutGenerated(nodes: Node[], item: Generated, spans: Span[]): void {
+  const [itemFrom, itemTo] = rangeSpan(item);
+  const finite = mergeSpans(
+    spans.map(([start, end]) => [
+      start === -Infinity ? itemFrom : start,
+      end === Infinity ? itemTo : end,
+    ] as Span),
+  );
+  let cursor = itemFrom;
+  let first = true;
+  for (const [start, end] of finite) {
+    if (start > cursor) {
+      nodes.push({
+        item: { ...item, words: [...item.words], inSeconds: toSeconds(cursor), outSeconds: toSeconds(start) },
+        fresh: !first,
+      });
+      first = false;
+    }
+    cursor = Math.max(cursor, end);
+    first = false;
+  }
+  if (cursor < itemTo) {
+    nodes.push({
+      item: { ...item, words: [...item.words], inSeconds: toSeconds(cursor), outSeconds: toSeconds(itemTo) },
+      fresh: true,
+    });
+  }
+}
+
 function restoreOp(state: SequenceState, targets: Target[], opId: string): ApplyResult {
+  for (const target of targets) {
+    const item = state.items.find((candidate) => candidate.id === target.itemId);
+    if (item !== undefined && isGenerated(item)) {
+      return refuse("A restore cannot target a generated clip.");
+    }
+  }
+  const blocked = restoreEligibility(state, targets);
+  if (blocked !== null) return refuse(blocked);
   const groups = groupTargets(state.items, targets, RESTORE_KINDS, RESTORE_KINDS);
   if (typeof groups === "string") return refuse(groups);
   const nodes: Node[] = [];
@@ -284,6 +336,14 @@ function swapOp(state: SequenceState, op: SwapOperation, opId: string): ApplyRes
   if (op.restore.length === 0 && op.cut.length === 0) {
     return refuse("A swap needs at least one restore or cut target.");
   }
+  for (const target of [...op.restore, ...op.cut]) {
+    const item = state.items.find((candidate) => candidate.id === target.itemId);
+    if (item !== undefined && isGenerated(item)) {
+      return refuse("A Swap changes recorded attempts only.");
+    }
+  }
+  const blocked = restoreEligibility(state, op.restore);
+  if (blocked !== null) return refuse(blocked);
   const restoreGroups =
     op.restore.length === 0
       ? new Map<string, Span[]>()
@@ -344,6 +404,12 @@ function insertGapOp(state: SequenceState, op: InsertGapOperation, opId: string)
 
 function moveOp(state: SequenceState, op: MoveOperation, opId: string): ApplyResult {
   const { items } = state;
+  for (const target of op.targets) {
+    const item = items.find((candidate) => candidate.id === target.itemId);
+    if (item !== undefined && isGenerated(item) && "inSeconds" in target) {
+      return refuse("Move a generated clip as a whole.");
+    }
+  }
   const grouped = groupTargets(items, op.targets, MOVE_RANGES, MOVE_WHOLE);
   if (typeof grouped === "string") return refuse(grouped);
   const groups = new Map<string, Span>();
@@ -380,6 +446,9 @@ function moveOp(state: SequenceState, op: MoveOperation, opId: string): ApplyRes
     const pointIndex = items.findIndex(item => item.id === to.itemId);
     const pointItem = items[pointIndex];
     if (!pointItem) return refuse("The move point does not exist.");
+    if (isGenerated(pointItem)) {
+      if ("atSeconds" in to) return refuse("A move point cannot sit inside a generated clip.");
+    }
     const span = groups.get(pointItem.id);
     if (!("atSeconds" in to)) {
       if (span && (!isRanged(pointItem) || span[0] === rangeSpan(pointItem)[0])) return refuse("The move point is inside the targets.");
@@ -441,12 +510,155 @@ function paragraphOp(state: SequenceState, op: SetParagraphBreakOperation, opId:
   if (!Number.isFinite(op.atSeconds)) return refuse("The paragraph time is outside the source.");
   const at = toMicro(op.atSeconds);
   if (at < 0 || at > toMicro(state.sourceDurationSeconds)) return refuse("The paragraph time is outside the source.");
+  for (const item of state.items) {
+    if (item.kind === "removed" && item.punchInId !== undefined && inside(item, at)) {
+      return refuse("A paragraph break cannot split a generated replacement.");
+    }
+  }
   const index = state.paragraphBreaks.findIndex(time => toMicro(time) === at);
   if (op.on === (index >= 0)) return refuse("The paragraph break already has that state.");
   const paragraphBreaks = op.on
     ? [...state.paragraphBreaks, toSeconds(at)].sort((a, b) => a - b)
     : state.paragraphBreaks.filter((_, position) => position !== index);
   return { ok: true, state: { ...state, items: normalize(toNodes(state.items), opId), paragraphBreaks } };
+}
+
+/**
+ * Applies one punch-in: validates the targets against one input state, splits
+ * every clip at the target edges, turns each target range into a `removed`
+ * marker with `punchInId = opId`, and inserts one `generated` item immediately
+ * before the first removed marker (spec D9). Needs the stored operation with
+ * the server-owned asset facts; a client op without them is refused.
+ */
+function punchInOp(state: SequenceState, op: PunchInOperation, opId: string): ApplyResult {
+  const stored = op as StoredPunchInOperation;
+  if (
+    stored.assetDurationSeconds === undefined ||
+    stored.words === undefined ||
+    stored.coverSourceSeconds === undefined ||
+    stored.providerAssetId === undefined
+  ) {
+    return refuse("The punch-in needs its heard clip before it can be inserted.");
+  }
+  if (op.targets.length === 0) return refuse("The target list is empty.");
+  for (const target of op.targets) {
+    if (!("inSeconds" in target)) {
+      return refuse("A punch-in needs source ranges.");
+    }
+  }
+  const indexById = new Map(state.items.map((item, index) => [item.id, index]));
+  type OrderedTarget = { item: Clip; itemIndex: number; from: number; to: number };
+  const ordered: OrderedTarget[] = [];
+  for (const target of op.targets) {
+    const item = state.items.find((candidate) => candidate.id === target.itemId);
+    if (item === undefined) return refuse(`Item ${target.itemId} does not exist.`);
+    if (!isClip(item)) {
+      if (isGenerated(item)) {
+        return refuse("Punch in recorded speech only. Undo the earlier punch-in instead.");
+      }
+      return refuse(`Item ${item.id} cannot be punched in.`);
+    }
+    if (!("inSeconds" in target)) return refuse("A punch-in needs source ranges.");
+    if (!Number.isFinite(target.inSeconds) || !Number.isFinite(target.outSeconds)) {
+      return refuse(`The range of item ${item.id} is not a number.`);
+    }
+    const [itemFrom, itemTo] = rangeSpan(item);
+    const from = toMicro(target.inSeconds);
+    const to = toMicro(target.outSeconds);
+    if (from >= to || from < itemFrom || to > itemTo) {
+      return refuse(`The range is empty or outside item ${item.id}.`);
+    }
+    ordered.push({ item, itemIndex: indexById.get(item.id) ?? -1, from, to });
+  }
+  ordered.sort((a, b) => a.itemIndex - b.itemIndex || a.from - b.from);
+  for (let k = 1; k < ordered.length; k += 1) {
+    const previous = ordered[k - 1]!;
+    const current = ordered[k]!;
+    if (current.itemIndex === previous.itemIndex) {
+      if (current.from < previous.to) return refuse("Targets overlap.");
+      if (current.from > previous.to) {
+        return refuse("A punch-in replaces one passage.");
+      }
+    }
+  }
+  let totalUs = 0;
+  for (const target of ordered) totalUs += target.to - target.from;
+  if (totalUs > toMicro(MAX_PUNCH_IN_SECONDS)) {
+    return { ok: false, code: "limit-duration", message: "A punch-in replaces at most 30 s." };
+  }
+  for (let k = 1; k < ordered.length; k += 1) {
+    const previous = ordered[k - 1]!;
+    const current = ordered[k]!;
+    if (current.itemIndex === previous.itemIndex) continue;
+    const [, previousTo] = rangeSpan(previous.item);
+    const [currentFrom] = rangeSpan(current.item);
+    if (previous.to !== previousTo || current.from !== currentFrom) {
+      return refuse("A punch-in replaces one passage.");
+    }
+    for (let index = previous.itemIndex + 1; index < current.itemIndex; index += 1) {
+      const between = state.items[index]!;
+      if (between.kind !== "removed") {
+        return refuse("A punch-in replaces one passage.");
+      }
+    }
+  }
+
+  const targetsByItem = new Map<string, Span[]>();
+  for (const target of ordered) {
+    const spans = targetsByItem.get(target.item.id) ?? [];
+    spans.push([target.from, target.to]);
+    targetsByItem.set(target.item.id, spans);
+  }
+  const nodes: Node[] = [];
+  for (const item of state.items) {
+    const spans = targetsByItem.get(item.id);
+    if (!spans || !isClip(item)) {
+      nodes.push({ item: { ...item }, fresh: false });
+      continue;
+    }
+    const [itemFrom, itemTo] = rangeSpan(item);
+    let cursor = itemFrom;
+    let stepFirst = true;
+    const pushKept = (from: number, to: number): void => {
+      nodes.push({
+        item: { ...item, inSeconds: toSeconds(from), outSeconds: toSeconds(to) },
+        fresh: !stepFirst,
+      });
+      stepFirst = false;
+    };
+    const pushRemoved = (from: number, to: number): void => {
+      nodes.push({
+        item: { kind: "removed", id: item.id, inSeconds: toSeconds(from), outSeconds: toSeconds(to), punchInId: opId },
+        fresh: !stepFirst,
+      });
+      stepFirst = false;
+    };
+    for (const [start, end] of [...spans].sort((a, b) => a[0] - b[0])) {
+      if (start > cursor) pushKept(cursor, start);
+      pushRemoved(start, end);
+      cursor = end;
+    }
+    if (cursor < itemTo) pushKept(cursor, itemTo);
+  }
+  const insertAt = nodes.findIndex(
+    (node) => node.item.kind === "removed" && node.item.punchInId === opId,
+  );
+  const words = stored.words.map((word, index) => ({ ...word, id: `${opId}:w${index + 1}` }));
+  const generated: Generated = {
+    kind: "generated",
+    id: "",
+    assetId: stored.assetId,
+    assetDurationSeconds: stored.assetDurationSeconds,
+    inSeconds: 0,
+    outSeconds: stored.assetDurationSeconds,
+    punchInId: opId,
+    words,
+    text: stored.text,
+    cover: stored.cover,
+    coverSourceSeconds: stored.coverSourceSeconds,
+  };
+  nodes.splice(insertAt < 0 ? nodes.length : insertAt, 0, { item: generated, fresh: true });
+  return result(state, normalize(nodes, opId));
 }
 
 /**
@@ -468,5 +680,7 @@ export function apply(state: SequenceState, op: EditOperation, opId: string): Ap
       return insertGapOp(state, op, opId);
     case "setParagraphBreak":
       return paragraphOp(state, op, opId);
+    case "punchIn":
+      return punchInOp(state, op, opId);
   }
 }

@@ -93,9 +93,9 @@ type ClipAnchor = {
 /**
  * Maps each clip to the sequence time where it starts.
  *
- * Only clips and gaps add sequence time; a removed marker plays nothing and
- * adds none. The offsets run in whole microseconds, so they equal the
- * cumulative length of the compiled items before the clip.
+ * Only clips, generated items and gaps add sequence time; a removed marker
+ * plays nothing and adds none. The offsets run in whole microseconds, so they
+ * equal the cumulative length of the compiled items before the item.
  */
 function clipOffsets(state: SequenceState): Map<ItemId, ClipAnchor> {
   const anchors = new Map<ItemId, ClipAnchor>();
@@ -116,21 +116,56 @@ function clipOffsets(state: SequenceState): Map<ItemId, ClipAnchor> {
   return anchors;
 }
 
+/** The sequence start of each generated item, in whole microseconds. */
+function generatedOffsets(state: SequenceState): Map<ItemId, number> {
+  const offsets = new Map<ItemId, number>();
+  let offsetUs = 0;
+  for (const item of state.items) {
+    if (item.kind === "generated") {
+      offsets.set(item.id, offsetUs);
+    }
+    if (item.kind === "clip") {
+      offsetUs += toMicroseconds(item.outSeconds) - toMicroseconds(item.inSeconds);
+    } else if (item.kind === "generated") {
+      offsetUs += toMicroseconds(item.outSeconds) - toMicroseconds(item.inSeconds);
+    } else if (item.kind === "gap") {
+      offsetUs += toMicroseconds(item.seconds);
+    }
+  }
+  return offsets;
+}
+
 /**
  * Maps each kept word occurrence to sequence time by its view key.
  *
  * A word kept in two clips gives two anchors with two keys. The time is the
  * clip's sequence start plus the word offset inside the clip, clamped to the
- * clip. Removed words play no part.
+ * clip. A generated word anchors to the generated item's sequence start plus
+ * its asset-local offset inside the item. Removed words play no part.
  */
 function mapTimelineAnchors(
   projection: readonly ProjectedWord[],
   clips: ReadonlyMap<ItemId, ClipAnchor>,
+  state: SequenceState,
+  generatedAt: ReadonlyMap<ItemId, number>,
 ): AnchorEntry[] {
   const anchors: AnchorEntry[] = [];
 
   for (const entry of projection) {
     if (entry.state !== "kept" || entry.itemId === null) {
+      continue;
+    }
+    const generated = state.items.find((item) => item.id === entry.itemId);
+    if (generated !== undefined && generated.kind === "generated") {
+      const baseUs = generatedAt.get(generated.id) ?? 0;
+      const length = generated.outSeconds - generated.inSeconds;
+      const fromStart = Math.min(length, Math.max(0, entry.start - generated.inSeconds));
+      const fromEnd = Math.min(length, Math.max(0, entry.end - generated.inSeconds));
+      anchors.push({
+        id: entry.key,
+        start: round(baseUs / MICROSECONDS + fromStart),
+        end: round(baseUs / MICROSECONDS + fromEnd),
+      });
       continue;
     }
     const at = clips.get(entry.itemId);
@@ -216,11 +251,13 @@ export function freezeSequence(input: FreezeSequenceInput): FrozenMaster {
     keptDurationSeconds,
   };
 
-  const anchorWords = mapTimelineAnchors(projection, clipOffsets(state));
+  const anchorWords = mapTimelineAnchors(projection, clipOffsets(state), state, generatedOffsets(state));
   const removedWordIds = removedWordIdsOf(projection);
 
   const legacyEligible =
-    !items.some((item) => item.kind === "silence") && clipsInSourceOrder(state);
+    !items.some((item) => item.kind === "silence") &&
+    !items.some((item) => item.kind === "generated") &&
+    clipsInSourceOrder(state);
 
   const fingerprint = createHash("sha256")
     .update(canonicalJson({ v: FINGERPRINT_VERSION, items, anchors: anchorWords }))

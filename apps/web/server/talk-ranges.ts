@@ -59,9 +59,10 @@ function toMicroseconds(value: number): number {
 
 /** Length of one compiled item in whole microseconds. */
 function itemMicroseconds(item: CompiledItem): number {
-  return item.kind === "video"
-    ? toMicroseconds(item.endSeconds) - toMicroseconds(item.startSeconds)
-    : toMicroseconds(item.durationSeconds);
+  if (item.kind === "video") {
+    return toMicroseconds(item.endSeconds) - toMicroseconds(item.startSeconds);
+  }
+  return toMicroseconds(item.durationSeconds);
 }
 
 /** The playable sequence time before each state item, in whole microseconds. */
@@ -71,6 +72,8 @@ function itemOffsets(state: SequenceState): Map<string, number> {
   for (const item of state.items) {
     offsets.set(item.id, elapsed);
     if (item.kind === "clip") {
+      elapsed += toMicroseconds(item.outSeconds) - toMicroseconds(item.inSeconds);
+    } else if (item.kind === "generated") {
       elapsed += toMicroseconds(item.outSeconds) - toMicroseconds(item.inSeconds);
     } else if (item.kind === "gap") {
       elapsed += toMicroseconds(item.seconds);
@@ -90,7 +93,13 @@ function wordPosition(
     return base;
   }
   const item = state.items.find((candidate) => candidate.id === entry.itemId);
-  if (item === undefined || item.kind !== "clip") {
+  if (item === undefined) {
+    return base;
+  }
+  if (item.kind === "generated") {
+    return base + Math.max(0, toMicroseconds(entry.start) - toMicroseconds(item.inSeconds));
+  }
+  if (item.kind !== "clip") {
     return base;
   }
   return base + Math.max(0, toMicroseconds(entry.start) - toMicroseconds(item.inSeconds));
@@ -132,6 +141,23 @@ function videoFragment(
   };
 }
 
+/** Slices one generated piece at a scene edge; the cover stays whole (spec D10). */
+function generatedFragment(
+  item: Extract<CompiledItem, { kind: "generated" }>,
+  offsetSeconds: number,
+  durationSeconds: number,
+): TalkItem {
+  return {
+    kind: "generated",
+    itemId: item.itemId,
+    assetId: item.assetId,
+    inSeconds: item.inSeconds + offsetSeconds,
+    durationSeconds,
+    cover: item.cover,
+    visualOffsetSeconds: item.visualOffsetSeconds + offsetSeconds,
+  };
+}
+
 /**
  * Cuts one rounded timeline into scenes on frame boundaries (spec S6-01).
  *
@@ -164,7 +190,9 @@ function splitByFrames(
       items.push(
         entry.item.kind === "video"
           ? videoFragment(entry.item, offsetSeconds, durationSeconds)
-          : { kind: "silence", durationSeconds },
+          : entry.item.kind === "generated"
+            ? generatedFragment(entry.item, offsetSeconds, durationSeconds)
+            : { kind: "silence", durationSeconds },
       );
     }
   }
@@ -205,7 +233,9 @@ function splitByMicroseconds(
       sceneItems.push(
         item.kind === "video"
           ? videoFragment(item, offsetSeconds, durationSeconds)
-          : { kind: "silence", durationSeconds },
+          : item.kind === "generated"
+            ? generatedFragment(item, offsetSeconds, durationSeconds)
+            : { kind: "silence", durationSeconds },
       );
     }
   }

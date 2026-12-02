@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createTranscript } from "@verbal/core";
+import { createTranscript, validateTranscript } from "@verbal/core";
 import { searchTranscript } from "./search";
 
 const transcript = createTranscript([
@@ -98,5 +98,20 @@ describe("Thai searchTranscript", () => {
     const edited = { ...thai, removedWordIds: ["w1"] };
 
     expect(searchTranscript(edited, "สวัสดีครับ")).toEqual([]);
+  });
+});
+
+describe("searchTranscript with a generated word", () => {
+  it("finds a generated word like any kept word", () => {
+    const transcript = validateTranscript({
+      schemaVersion: 1,
+      words: [
+        { id: "w0", text: "recorded", start: 0, end: 0.5 },
+        { id: "op-1:w1", text: "fixed", start: 0.1, end: 0.5 },
+      ],
+      segments: [{ id: "s0", wordIds: ["w0", "op-1:w1"] }],
+      removedWordIds: [],
+    });
+    expect(searchTranscript(transcript, "fixed")).toEqual([{ fromIndex: 1, toIndex: 1 }]);
   });
 });

@@ -113,6 +113,73 @@ describe("validateOperation accepts each kind", () => {
     });
   });
 
+  it("accepts a client punchIn and drops a client-sent server field set unless complete", () => {
+    const client = {
+      kind: "punchIn",
+      targets: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
+      assetId: "asset-sha",
+      heardId: "heard-1",
+      transcriptVersion: 2,
+      heardSettingsHash: "hash",
+      text: "fixed words",
+      cover: "keep-picture",
+    };
+    expect(validateOperation(client)).toEqual({ ok: true, op: client });
+    expect(
+      validateOperation({ ...client, assetDurationSeconds: 1.2 }),
+    ).toEqual({
+      ok: false,
+      code: "invalid-operation",
+      message: expect.stringContaining("stored punchIn"),
+    });
+  });
+
+  it("accepts a stored punchIn with every server-owned fact", () => {
+    const op = {
+      kind: "punchIn",
+      targets: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
+      assetId: "asset-sha",
+      heardId: "heard-1",
+      transcriptVersion: 2,
+      heardSettingsHash: "hash",
+      text: "fixed words",
+      cover: "auto",
+      assetDurationSeconds: 1.2,
+      words: [{ id: "w1", text: "fixed", start: 0.1, end: 0.5 }],
+      coverSourceSeconds: 1,
+      providerAssetId: "provider-sha",
+    };
+    expect(validateOperation(op)).toEqual({ ok: true, op });
+  });
+
+  it("refuses a punchIn with a bad cover, bad transcript version or empty text", () => {
+    const base = {
+      kind: "punchIn",
+      targets: [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }],
+      assetId: "asset-sha",
+      heardId: "heard-1",
+      transcriptVersion: 1,
+      heardSettingsHash: "hash",
+      text: "fixed",
+      cover: "auto",
+    };
+    expect(validateOperation({ ...base, cover: "blur" })).toEqual({
+      ok: false,
+      code: "invalid-operation",
+      message: expect.stringContaining("cover"),
+    });
+    expect(validateOperation({ ...base, transcriptVersion: 0 })).toEqual({
+      ok: false,
+      code: "invalid-operation",
+      message: expect.stringContaining("transcriptVersion"),
+    });
+    expect(validateOperation({ ...base, targets: [] })).toEqual({
+      ok: false,
+      code: "invalid-operation",
+      message: expect.stringContaining("must not be empty"),
+    });
+  });
+
   it("accepts a card with the chosen alternative attempt", () => {
     const card = {
       takeId: "take-1",

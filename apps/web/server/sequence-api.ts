@@ -6,7 +6,7 @@ import {
   type ApplyOutcome,
   type SequenceView,
 } from "@verbal/core/project-db";
-import type { Operation, Target } from "@verbal/sequence";
+import type { Operation, PunchInOperation, Target } from "@verbal/sequence";
 import { validateRequest } from "@verbal/sequence";
 import { failure } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
@@ -90,11 +90,21 @@ function cardLabel(kind: "Swap" | "Cut", beatId: string): string | null {
   return number === null ? null : `${kind} beat ${number}`;
 }
 
+/** A client punch-in without the asset facts only the server may set. */
+export function withoutServerFacts(op: PunchInOperation): PunchInOperation {
+  const client: PunchInOperation = { ...op };
+  delete client.assetDurationSeconds;
+  delete client.words;
+  delete client.coverSourceSeconds;
+  delete client.providerAssetId;
+  return client;
+}
+
 /**
  * Builds the short label stored with one operation for the Undo and Redo
  * names (spec "Operation contracts"). A cut and a move name the words in
- * their targets; a restore names the removed words its targets cover. Undo
- * and redo entries carry no label.
+ * their targets; a restore names the removed words its targets cover; a
+ * punch-in names its corrected text. Undo and redo entries carry no label.
  */
 export function describeOperation(view: SequenceView, op: Operation): string | null {
   switch (op.kind) {
@@ -119,6 +129,8 @@ export function describeOperation(view: SequenceView, op: Operation): string | n
         "move",
         op.targets.flatMap((target) => targetWords(view, target)),
       );
+    case "punchIn":
+      return `punch in "${quotedWords(op.text.split(/\s+/).filter((word) => word !== ""))}"`;
     case "restore":
       return editLabel("restore", restoreWords(view, op.targets));
     case "insertGap":
@@ -195,13 +207,19 @@ export function createSequenceApi() {
         if (!checked.ok) {
           return { status: 422, body: { code: checked.code, message: checked.message } };
         }
+        // The asset facts of a punch-in are server-owned (spec D9): a client
+        // value is dropped here and only the Hear record may fill them.
+        if (checked.request.op.kind === "punchIn") {
+          checked.request.op = withoutServerFacts(checked.request.op);
+        }
         const { outcome, sourceWarning } = await withProjectLock(root, async () => {
           const db = ProjectDb.open(root);
           try {
             const label = describeOperation(db.view(), checked.request.op);
             const op = checked.request.op;
             const card =
-              (op.kind === "cut" || op.kind === "swap") && op.card !== undefined
+              (op.kind === "cut" || op.kind === "swap" || op.kind === "punchIn") &&
+              op.card !== undefined
                 ? op.card
                 : null;
             const cardOp =
@@ -214,7 +232,7 @@ export function createSequenceApi() {
               checked.request,
               label,
               undefined,
-              card === null || cardOp === null
+              card === null
                 ? undefined
                 : (transaction) => {
                     const result = checkCardDecision(transaction, {
@@ -224,7 +242,7 @@ export function createSequenceApi() {
                       sequenceId: checked.request.sequenceId,
                       requireActiveSource: false,
                       attemptIndex: card.attemptIndex,
-                      op: cardOp,
+                      ...(cardOp === null ? {} : { op: cardOp }),
                     });
                     return result.ok ? null : result.message;
                   },

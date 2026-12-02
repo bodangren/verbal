@@ -7,13 +7,16 @@ function micro(seconds: number): number {
 }
 
 /**
- * Projects the transcript view of a sequence state (spec D7).
+ * Projects the transcript view of a sequence state (spec D7, D9).
  *
  * Kept words follow the clip order, each clip in source time. A word whose
  * midpoint lies in `[in, out)` of a clip is a kept occurrence with the key
  * `<wordId>@<clipId>`. A word whose midpoint lies inside a removed range
  * shows struck through at that removed range's position in the view, with the
- * key `<wordId>@<removedId>`, in source order within the range. A word in two
+ * key `<wordId>@<removedId>`, in source order within the range. A generated
+ * item appends its words at its position: only a word whose midpoint lies in
+ * `[inSeconds, outSeconds)` appears, with the key `<wordId>@<itemId>` and
+ * `origin: "generated"`; asset-local times are kept. A word in two
  * occurrences shows twice. The first word of the view and, for each paragraph
  * break, the first view occurrence of the kept word with the smallest start
  * at or after the break start a paragraph. The input array is not changed.
@@ -28,6 +31,10 @@ export function project(
   const view: ProjectedWord[] = [];
 
   for (const item of state.items) {
+    if (item.kind === "generated") {
+      appendGenerated(view, item);
+      continue;
+    }
     if (item.kind !== "clip" && item.kind !== "removed") continue;
     // Membership in whole microseconds, doubled so a half-microsecond midpoint
     // stays exact: a word belongs to [in, out) when 2·in <= start + end < 2·out.
@@ -45,6 +52,7 @@ export function project(
         state: item.kind === "clip" ? "kept" : "removed",
         itemId: item.id,
         paragraphStart: false,
+        origin: "source",
       });
       if (item.kind === "clip") {
         keptIds.add(word.id);
@@ -81,6 +89,28 @@ export function project(
 
   markParagraphs(result, state.paragraphBreaks, keptInSource);
   return result;
+}
+
+/** Appends the generated words of one item, in asset order, at its position. */
+function appendGenerated(view: ProjectedWord[], item: { id: string; inSeconds: number; outSeconds: number; words: SourceWord[] }): void {
+  const inDoubled = 2 * micro(item.inSeconds);
+  const outDoubled = 2 * micro(item.outSeconds);
+  const ordered = [...item.words].sort((a, b) => a.start - b.start || a.end - b.end);
+  for (const word of ordered) {
+    const midpointDoubled = micro(word.start) + micro(word.end);
+    if (midpointDoubled < inDoubled || midpointDoubled >= outDoubled) continue;
+    view.push({
+      key: `${word.id}@${item.id}`,
+      wordId: word.id,
+      text: word.text,
+      start: roundSeconds(word.start),
+      end: roundSeconds(word.end),
+      state: "kept",
+      itemId: item.id,
+      paragraphStart: false,
+      origin: "generated",
+    });
+  }
 }
 
 /** The kept words of `sorted`, each id once, in source order. */
@@ -128,20 +158,28 @@ function removedEntry(word: SourceWord): ProjectedWord {
     state: "removed",
     itemId: null,
     paragraphStart: false,
+    origin: "source",
   };
+}
+
+/** True for a source word occurrence: legacy entries without an origin count as source. */
+function isSource(entry: ProjectedWord): boolean {
+  return entry.origin === undefined || entry.origin === "source";
 }
 
 /**
  * Marks the first word of the view. For each break it marks the first view
  * occurrence of the kept word with the smallest start at or after the break,
  * taken in source order, so a move does not move the mark to another word.
+ * Generated words are never paragraph starts: the mark stays on the source
+ * word before the item, or on the first source word of the view.
  */
 function markParagraphs(
   view: ProjectedWord[],
   paragraphBreaks: readonly number[],
   keptInSource: readonly SourceWord[],
 ): void {
-  const first = view[0];
+  const first = view.find(isSource);
   if (first) first.paragraphStart = true;
   for (const breakTime of paragraphBreaks) {
     const word = keptInSource.find((candidate) => candidate.start >= breakTime);

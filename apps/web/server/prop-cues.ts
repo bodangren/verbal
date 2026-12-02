@@ -25,6 +25,10 @@ export function cueSecondsInSlice(items: readonly TimelineItem[], sourceSeconds:
       played += item.durationSeconds;
       continue;
     }
+    if (item.kind === "generated") {
+      played += item.durationSeconds;
+      continue;
+    }
     if (sourceSeconds >= item.startSeconds && sourceSeconds < item.endSeconds) {
       return played + (sourceSeconds - item.startSeconds);
     }

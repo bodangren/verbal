@@ -490,3 +490,45 @@ describe("resolveExportDestination", () => {
     ).rejects.toThrow("cannot check the export destination: EACCES");
   });
 });
+
+describe("buildExportArgs with a generated piece", () => {
+  const generated = {
+    kind: "generated" as const,
+    itemId: "op-1:2",
+    assetId: "asset-sha",
+    inSeconds: 0.25,
+    durationSeconds: 0.75,
+    cover: { kind: "text-card" as const, text: "fixed" },
+    visualOffsetSeconds: 0.25,
+  };
+
+  it("reads the matched asset at its own input and keeps the cover offset in the item", () => {
+    const args = buildExportArgs({
+      inputPath: "/media/in.mp4",
+      outputPath: "/media/out.mp4",
+      items: [
+        { kind: "video", startSeconds: 0, endSeconds: 1 },
+        generated,
+      ],
+      generatedInputs: { "asset-sha": "/media/speech/asset-sha.wav" },
+      hasAudio: true,
+      video: { width: 1280, height: 720, fps: 30 },
+    });
+    expect(args).toContain("/media/speech/asset-sha.wav");
+    const filter = args[args.indexOf("-filter_complex") + 1] ?? "";
+    expect(filter).toContain("[1:a]atrim=start=0.250000:end=1.000000");
+    expect(filter).toContain("concat=n=2:v=1:a=1[vout][aout]");
+  });
+
+  it("refuses before the job when the matched file is missing", () => {
+    expect(() =>
+      buildExportArgs({
+        inputPath: "/media/in.mp4",
+        outputPath: "/media/out.mp4",
+        items: [generated],
+        hasAudio: true,
+        video: { width: 1280, height: 720, fps: 30 },
+      }),
+    ).toThrow("The generated clip in op-1:2 is missing. Undo the punch-in.");
+  });
+});
