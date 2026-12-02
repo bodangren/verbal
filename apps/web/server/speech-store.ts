@@ -142,6 +142,10 @@ export type SpeechQuoteResult = {
   priceUsd: number;
   currency: "USD";
   pricingRevision: number;
+  /** The model the batch is priced and sent with. */
+  model: string;
+  /** The project voice the batch speaks with. */
+  voiceId: string;
   voiceConsentAt: string | null;
   expiresAt: string | null;
   cached: boolean;
@@ -985,6 +989,8 @@ function quoteResult(
   quoteId: string | null,
   parts: SpeechQuotePart[],
   pricingRevision: number,
+  model: string,
+  voiceId: string,
   voiceConsentAt: string | null,
   expiresAt: string | null,
   cached: boolean,
@@ -1002,6 +1008,8 @@ function quoteResult(
     priceUsd: priceCents / 100,
     currency: "USD",
     pricingRevision,
+    model,
+    voiceId,
     voiceConsentAt,
     expiresAt,
     cached,
@@ -1356,6 +1364,8 @@ export function createSpeechStore(config: SpeechStoreConfig) {
               null,
               parts,
               pricing.revision,
+              prepared.model,
+              prepared.voiceId,
               project.voiceConsentAt,
               null,
               true,
@@ -1476,6 +1486,8 @@ export function createSpeechStore(config: SpeechStoreConfig) {
             quoteId,
             parts,
             pricing.revision,
+            prepared.model,
+            prepared.voiceId,
             project.voiceConsentAt,
             expiresAt,
             false,
@@ -2536,6 +2548,26 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           });
         }
         return { assets, charged };
+      } finally {
+        db.close();
+      }
+    },
+
+    /**
+     * The recorded cost of one job in cents, summed over the usage the
+     * provider reported for its sends. Unknown usage counts as zero; a job
+     * that sent nothing reports zero.
+     */
+    recordedJobCents(jobId: string): number {
+      const db = openSpeechDatabase(root);
+      try {
+        const rows = db
+          .prepare("SELECT cost_usd FROM speech_requests WHERE job_id = ?")
+          .all(jobId) as { cost_usd: unknown }[];
+        return rows.reduce(
+          (sum, row) => sum + (typeof row.cost_usd === "number" ? Math.round(row.cost_usd * 100) : 0),
+          0,
+        );
       } finally {
         db.close();
       }

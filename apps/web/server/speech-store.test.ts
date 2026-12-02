@@ -247,6 +247,8 @@ describe("speech quote", () => {
 
     expect(quote.quoteId).not.toBeNull();
     expect(quote.cached).toBe(false);
+    expect(quote.model).toBe(MODEL);
+    expect(quote.voiceId).toBe("voice-1");
     expect(quote.parts).toHaveLength(2);
     expect(quote.parts[0]).toMatchObject({ characters: 6, priceCents: 0, cached: false });
     expect(quote.priceCents).toBe(0);
@@ -422,6 +424,28 @@ describe("speech quote", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe("speech recorded cost", () => {
+  it("sums the recorded usage of one job in cents", async () => {
+    const { project, store } = setup(minimax);
+    setSpeechPricing(project.root, {
+      model: MODEL,
+      usdPerCharacter: 0.5,
+      firstUseFeeUsd: 0.01,
+      approvedBy: "owner",
+    });
+    approveSpeechLanguage(project.root, {
+      language: "en",
+      model: MODEL,
+      probeId: "probe-en",
+      approvedBy: "owner",
+    });
+    await publishFake(store, project, "Hello.");
+
+    expect(store.recordedJobCents("job-1")).toBe(300);
+    expect(store.recordedJobCents("job-unknown")).toBe(0);
   });
 });
 

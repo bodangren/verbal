@@ -266,12 +266,25 @@ export type MediaContext = {
   storyboardVersion?: string;
 };
 
+/** The creator's brand kit for a preview, an animatic, or an export. */
+export type StoryboardBrand = {
+  title: { text: string; subtitle?: string };
+  outro: { text: string; subtitle?: string };
+  contact: { name: string };
+  lowerThird: { name: string };
+  loudnessLufs: number;
+  music?: { assetPath: string; volume?: number };
+};
+
 export function previewStoryboard(
   body: {
     root: string;
     tier: PreviewTier;
     version: number;
     geometry: PreviewGeometry;
+    /** The creator's brand kit; the project name and no outro when absent. */
+    brand?: StoryboardBrand;
+    includeBrand?: boolean;
   },
   context?: MediaContext,
 ): Promise<PreviewPlan> {
@@ -574,6 +587,10 @@ export type SpeechQuoteView = {
   priceUsd: number;
   currency: "USD";
   pricingRevision: number;
+  /** The model the batch is priced and sent with. */
+  model: string;
+  /** The project voice the batch speaks with. */
+  voiceId: string;
   voiceConsentAt: string | null;
   expiresAt: string | null;
   cached: boolean;
@@ -660,6 +677,40 @@ export type PreviewBuildRequest = {
 /** Starts the local preview build for one quoted batch. No provider call runs here. */
 export function buildPreview(input: PreviewBuildRequest): Promise<{ jobId: string }> {
   return postJson<{ jobId: string }>("/api/preview/build", input);
+}
+
+/** The recorded cost of one speech job in cents, from the provider usage. */
+export function getRecordedSpeechCost(
+  root: string,
+  jobId: string,
+): Promise<{ recordedPriceCents: number }> {
+  return request<{ recordedPriceCents: number }>(
+    `/api/speech/recorded?root=${encodeURIComponent(root)}&jobId=${encodeURIComponent(jobId)}`,
+  );
+}
+
+/** The body of POST /api/storyboard/animatic. The render is always web-h264. */
+export type AnimaticRequest = {
+  root: string;
+  context: MediaContext;
+  brand?: StoryboardBrand;
+  includeBrand?: boolean;
+  geometry?: PreviewGeometry;
+};
+
+/** Starts the cached animatic render, or answers ready when it is cached. */
+export function requestAnimatic(
+  input: AnimaticRequest,
+): Promise<{ ready: true; animaticId: string } | { jobId: string; animaticId: string }> {
+  return postJson<{ ready: true; animaticId: string } | { jobId: string; animaticId: string }>(
+    "/api/storyboard/animatic",
+    input,
+  );
+}
+
+/** The project-scoped URL of one rendered animatic. */
+export function animaticUrl(root: string, animaticId: string): string {
+  return `/api/media/animatic?root=${encodeURIComponent(root)}&id=${encodeURIComponent(animaticId)}`;
 }
 
 /** The project-scoped URL of one stored speech asset. */

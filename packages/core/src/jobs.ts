@@ -11,7 +11,8 @@ export type JobKind =
   | "generate-video"
   | "look"
   | "speech"
-  | "preview";
+  | "preview"
+  | "animatic";
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 

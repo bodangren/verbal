@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  notifyPreviewBuild,
   notifyPreviewReady,
+  subscribePreviewBuild,
   subscribePreviewReady,
 } from "./preview-ready";
 
@@ -27,5 +29,29 @@ describe("preview ready signal", () => {
 
   it("ignores a root with no listeners", () => {
     expect(() => notifyPreviewReady("/quiet")).not.toThrow();
+  });
+});
+
+describe("preview build signal", () => {
+  it("runs the build watchers of one root with the job id", () => {
+    const heard: Array<{ root: string; jobId: string }> = [];
+    const stopA = subscribePreviewBuild("/a", (jobId) => {
+      heard.push({ root: "a", jobId });
+    });
+    const stopB = subscribePreviewBuild("/b", (jobId) => {
+      heard.push({ root: "b", jobId });
+    });
+
+    notifyPreviewBuild("/a", "job-1");
+    notifyPreviewBuild("/b", "job-2");
+    expect(heard).toEqual([
+      { root: "a", jobId: "job-1" },
+      { root: "b", jobId: "job-2" },
+    ]);
+
+    stopA();
+    stopB();
+    notifyPreviewBuild("/a", "job-3");
+    expect(heard).toHaveLength(2);
   });
 });

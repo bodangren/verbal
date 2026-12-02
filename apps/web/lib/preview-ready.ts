@@ -23,3 +23,34 @@ export function subscribePreviewReady(root: string, listener: PreviewReadyListen
     scoped.delete(listener);
   };
 }
+
+type PreviewBuildListener = (jobId: string) => void;
+
+const buildListeners = new Map<string, Set<PreviewBuildListener>>();
+
+/** Runs every build watcher subscribed for `root` with the new build job id. */
+export function notifyPreviewBuild(root: string, jobId: string): void {
+  for (const listener of [...(buildListeners.get(root) ?? [])]) {
+    listener(jobId);
+  }
+}
+
+/**
+ * Watches preview builds of one project across workspaces. The preview panel
+ * unmounts when the creator leaves Edit, but Deliver stays mounted and
+ * refetches the pointer when a tracked build finishes. The reply unsubscribes.
+ */
+export function subscribePreviewBuild(
+  root: string,
+  listener: PreviewBuildListener,
+): () => void {
+  let scoped = buildListeners.get(root);
+  if (scoped === undefined) {
+    scoped = new Set();
+    buildListeners.set(root, scoped);
+  }
+  scoped.add(listener);
+  return () => {
+    scoped.delete(listener);
+  };
+}

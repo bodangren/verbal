@@ -99,7 +99,12 @@ export function PreviewVoicePanel({ root, projectLanguage }: PreviewVoicePanelPr
           language={state.language}
           state={state.quote.state}
           beats={state.quote.beats?.length ?? state.quote.parts.length}
+          characters={state.quote.characters}
           priceCents={state.quote.priceCents}
+          model={state.quote.model}
+          voiceId={state.quote.voiceId}
+          pricingRevision={state.quote.pricingRevision}
+          expiresAt={state.quote.expiresAt}
           cachedParts={state.quote.parts.filter((part) => part.cached).length}
           partCount={state.quote.parts.length}
           busy={busy}
@@ -114,12 +119,14 @@ export function PreviewVoicePanel({ root, projectLanguage }: PreviewVoicePanelPr
         <div className="export-busy">
           <span className="export-busy__label">Building the preview…</span>
           <progress aria-label="Preview build progress" max={100} />
+          <p className="muted">{`Confirmed ${formatPrice(state.confirmedPriceCents)}`}</p>
         </div>
       )}
 
       {state.stage === "ready" && (
         <>
           <p className="muted">Preview (synthetic voice) is ready.</p>
+          <p className="muted">{`Confirmed ${formatPrice(state.confirmedPriceCents)} · Recorded ${formatPrice(state.recordedPriceCents)}`}</p>
           <div className="toolbar">
             <button type="button" className="button button--ghost" onClick={reset}>
               Preview again
@@ -162,7 +169,12 @@ type QuoteViewProps = {
   language: PreviewSpeechLanguage;
   state: "quoted" | "all-cached";
   beats: number;
+  characters: number;
   priceCents: number;
+  model: string;
+  voiceId: string;
+  pricingRevision: number;
+  expiresAt: string | null;
   cachedParts: number;
   partCount: number;
   busy: boolean;
@@ -175,7 +187,12 @@ function QuoteView({
   language,
   state,
   beats,
+  characters,
   priceCents,
+  model,
+  voiceId,
+  pricingRevision,
+  expiresAt,
   cachedParts,
   partCount,
   busy,
@@ -188,8 +205,13 @@ function QuoteView({
     <article ref={ref} className="preview-quote" role="region" aria-label="Preview quote" tabIndex={-1}>
       <p className="muted">
         {LANGUAGE_LABEL[language]} · {beats} {beats === 1 ? "beat" : "beats"} ·{" "}
-        {allCached ? "No charge." : formatPrice(priceCents)}
+        Estimated {allCached ? "No charge." : formatPrice(priceCents)}
       </p>
+      <p className="muted">
+        {characters} {characters === 1 ? "character" : "characters"} · model {model} · voice{" "}
+        {voiceId} · pricing revision {pricingRevision}
+      </p>
+      <p className="muted">{expiresAt === null ? "No expiry." : `Expires ${expiresAt}.`}</p>
       {cachedParts > 0 && (
         <p className="muted">
           {cachedParts} of {partCount} parts are cached and cost nothing.

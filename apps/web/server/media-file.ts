@@ -146,6 +146,42 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
   };
 
   return {
+    /**
+     * Resolves one rendered animatic of this project.
+     *
+     * The id must be a sha256 and the file must be the exact cache file that
+     * id names; any other value, a missing file, or a path that escapes the
+     * animatic cache refuses with an unknown animatic. No other path is ever
+     * read.
+     */
+    async resolveAnimatic(root: string, animaticId: string): Promise<MediaFile> {
+      const unknown = (): ProjectError => new ProjectError("not-found", "unknown animatic");
+      if (!/^[0-9a-f]{64}$/.test(animaticId)) {
+        throw unknown();
+      }
+
+      await openProject(deps.fs, root);
+      const base = path.resolve(root, "cache", "animatic");
+      const filePath = path.resolve(base, `${animaticId}.mp4`);
+      if (!filePath.startsWith(`${base}${path.sep}`)) {
+        throw unknown();
+      }
+
+      let size: number;
+      try {
+        size = await deps.statSize(filePath);
+      } catch (error) {
+        if (isNotFound(error)) {
+          throw unknown();
+        }
+        throw error;
+      }
+      if (size === 0) {
+        throw unknown();
+      }
+      return { path: filePath, size };
+    },
+
     /** Resolves the project's media to an absolute path and its size. */
     async resolve(root: string): Promise<MediaFile> {
       const project = await openProject(deps.fs, root);

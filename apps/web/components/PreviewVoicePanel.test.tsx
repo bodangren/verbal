@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   confirmSpeech: vi.fn(),
   buildPreview: vi.fn(),
   getJob: vi.fn(),
+  getRecordedSpeechCost: vi.fn(),
 }));
 
 vi.mock("../lib/api-client", () => api);
@@ -53,6 +54,8 @@ function quote(overrides: Partial<SpeechQuoteView> = {}): SpeechQuoteView {
     liveEnabled: false,
     liveNotice: "Live speech is off. The owner must enable it.",
     breakdown: null,
+    model: "speech-2.8-hd",
+    voiceId: "walkthrough-voice",
     scriptRevision: "rev-1",
     beats: [
       { beatId: "b0", text: "Hello." },
@@ -95,6 +98,7 @@ beforeEach(() => {
   api.getJob.mockImplementation(async (id: string) =>
     id === "preview-1" ? doneJob(id, "preview") : doneJob(id, "speech"),
   );
+  api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: 0 });
 });
 
 describe("PreviewVoicePanel", () => {
@@ -285,6 +289,50 @@ describe("PreviewVoicePanel", () => {
     expect(heard).toEqual(["ready"]);
     stop();
     stopOther();
+  });
+
+  it("labels the quote estimate and lists its characters, model, voice, revision, and expiry", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    renderPanel("th");
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview with my voice" }));
+    const quoteRegion = await screen.findByRole("region", { name: "Preview quote" });
+
+    expect(quoteRegion.textContent).toContain("Estimated");
+    expect(quoteRegion.textContent).toContain("12 characters");
+    expect(quoteRegion.textContent).toContain("speech-2.8-hd");
+    expect(quoteRegion.textContent).toContain("walkthrough-voice");
+    expect(quoteRegion.textContent).toContain("3");
+    expect(quoteRegion.textContent).toContain("2026-11-30T00:15:00.000Z");
+  });
+
+  it("shows the confirmed amount while building and both amounts when ready", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: 5 });
+    let resolveBuild!: (value: { jobId: string }) => void;
+    api.buildPreview.mockReturnValue(
+      new Promise<{ jobId: string }>((resolve) => {
+        resolveBuild = resolve;
+      }),
+    );
+    renderPanel("th");
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview with my voice" }));
+    await screen.findByRole("region", { name: "Preview quote" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm $0.60" }));
+
+    await screen.findByText("Building the preview…");
+    expect(screen.getByText(/Confirmed \$0\.60/)).toBeTruthy();
+
+    await waitFor(() => resolveBuild({ jobId: "preview-1" }));
+    expect(await screen.findByText("Preview (synthetic voice) is ready.")).toBeTruthy();
+    expect(screen.getByText(/Confirmed \$0\.60/)).toBeTruthy();
+    expect(screen.getByText(/Recorded \$0\.05/)).toBeTruthy();
   });
 });
 

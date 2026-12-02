@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -10,6 +10,7 @@ import {
   writeFileAtomic,
   ProjectError,
   type FileSystem,
+  type JobKind,
   type JobRegistry,
   type RealpathFn,
   type TranscriptDocument,
@@ -82,6 +83,7 @@ import {
   type AnchorUnresolvedReason,
   type ResolvedStoryboard,
 } from "./anchor-resolve";
+import { canonicalJson } from "@verbal/storyboard/hash";
 import { failure, messageOf } from "./api-errors";
 import type { ApiResponse } from "./jobs-api";
 import { requireCurrentProject } from "./project-guard";
@@ -1006,6 +1008,12 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
           typeof body.version === "number" && Number.isInteger(body.version) ? body.version : 1;
         const includeBrand = body.includeBrand !== false;
         const geometry = parseGeometry(body.geometry);
+        let brand: BrandKit;
+        try {
+          brand = body.brand === undefined ? defaultPreviewBrand(root) : validateBrandKit(body.brand);
+        } catch (error) {
+          return { status: 400, body: { error: messageOf(error) } };
+        }
         const contextValue = parseMediaContext(body.context);
         if (contextValue !== undefined && contextValue.storyboardVersion === undefined) {
           return {
@@ -1099,7 +1107,7 @@ export function createStoryboardApi(overrides: Partial<StoryboardApiDeps> = {}) 
                   ? [{ sceneId: slice.id, startSeconds: 0, endSeconds: duration }]
                   : [];
               }),
-              brand: defaultPreviewBrand(root),
+              brand,
               includeBrand,
               preview: true,
               fps: geometry.fps,
@@ -1241,6 +1249,11 @@ async function checkDestination(
   }
 }
 
+export type StartStoryboardExportOptions = {
+  /** The registry kind of the created job. Defaults to "export". */
+  jobKind?: JobKind;
+};
+
 /**
  * Starts a storyboard export as a job.
  *
@@ -1251,11 +1264,13 @@ async function checkDestination(
 export async function startStoryboardExport(
   deps: StartStoryboardExportDeps,
   input: unknown,
+  options: StartStoryboardExportOptions = {},
 ): Promise<ApiResponse> {
   try {
     const body = asRecord(input);
     const root = requireAbsolutePath(body.root, "root");
     const requestedOutput = requireAbsolutePath(body.outputPath, "outputPath");
+    const keepOutputName = body.keepOutputName === true;
     const preset = resolvePreset(typeof body.preset === "string" ? body.preset : undefined);
     if (preset.id === "podcast-audio") {
       return { status: 400, body: { error: "storyboard export needs a video preset" } };
@@ -1282,8 +1297,9 @@ export async function startStoryboardExport(
     }
     const preview = mediaContext?.kind === "preview";
     // A preview must never write a name that a recording export could claim.
+    // The animatic keeps its hashed name so a render is reusable by its inputs.
     const outputPath = withPresetExtension(
-      preview ? previewOutputPath(requestedOutput, mediaContext!.sourceId) : requestedOutput,
+      preview && !keepOutputName ? previewOutputPath(requestedOutput, mediaContext!.sourceId) : requestedOutput,
       preset,
     );
     // Every storyboard export names the revision that the Edit view shows (spec D9a).
@@ -1564,7 +1580,7 @@ export async function startStoryboardExport(
 
     const cache = createFileSlideCache(deps.fs, path.join(root, "cache", "slides"));
 
-    const job = await deps.registry.create("export");
+    const job = await deps.registry.create(options.jobKind ?? "export");
     const signal = deps.registry.signalOf(job.id);
     const workDirectory = path.join(root, "cache", "assembly", job.id);
     const removeDirectory =
@@ -1682,6 +1698,152 @@ export async function startStoryboardExport(
     });
 
     return { status: 202, body: job };
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+/** The directory inside a project that holds rendered animatics. */
+const ANIMATIC_DIR = "animatic";
+
+/** The cache file of one animatic render, named by the hash of its inputs. */
+export function animaticFileFor(root: string, animaticId: string): string {
+  return path.join(root, "cache", ANIMATIC_DIR, `${animaticId}.mp4`);
+}
+
+/** The exact inputs one animatic render reads. A repeat render is a cache hit. */
+export type AnimaticInputs = {
+  previewIdentity: string;
+  brand: BrandKit;
+  includeBrand: boolean;
+  geometry: PreviewGeometry;
+  storyboardVersion: string;
+  /** The preview sequence and its revision: an edit to the sequence renders anew. */
+  sequenceId: string;
+  revision: number;
+};
+
+/**
+ * Hashes the exact inputs one animatic render reads, so the same plan, brand
+ * and geometry reuse one cached file and any change renders a new one.
+ */
+export function animaticIdFor(input: AnimaticInputs): string {
+  return createHash("sha256").update(`animatic-v1\n${canonicalJson(input)}`).digest("hex");
+}
+
+/**
+ * Renders the synthetic-voice preview through the export pipeline into the
+ * project cache and plays it back from there.
+ *
+ * The animatic reads the same preview context, brand, includeBrand flag and
+ * geometry as the export, so its frames are the export's frames. A repeat
+ * request for unchanged inputs answers ready without starting a job; any
+ * failure is the export pipeline's failure, reported the same way.
+ */
+export async function startAnimaticRender(
+  deps: StartStoryboardExportDeps,
+  input: unknown,
+): Promise<ApiResponse> {
+  try {
+    const body = asRecord(input);
+    const root = requireAbsolutePath(body.root, "root");
+    const mediaContext = parseMediaContext(body.context);
+    if (mediaContext === undefined || mediaContext.kind !== "preview") {
+      return {
+        status: 422,
+        body: {
+          code: "animatic-preview-required",
+          error: "the animatic renders the synthetic-voice preview only",
+        },
+      };
+    }
+    if (mediaContext.storyboardVersion === undefined) {
+      return {
+        status: 422,
+        body: {
+          code: "storyboard-version-required",
+          error: "a context must carry the storyboardVersion it read",
+        },
+      };
+    }
+    let brand: BrandKit;
+    try {
+      brand = body.brand === undefined ? defaultPreviewBrand(root) : validateBrandKit(body.brand);
+    } catch (error) {
+      return { status: 400, body: { error: messageOf(error) } };
+    }
+    if (body.includeBrand !== undefined && typeof body.includeBrand !== "boolean") {
+      return { status: 400, body: { error: "includeBrand must be a boolean" } };
+    }
+    const includeBrand = body.includeBrand !== false;
+    const geometry = parseGeometry(body.geometry);
+    const media = readMediaContext(
+      root,
+      mediaContext,
+      deps.readProject ?? readProjectSequence,
+    );
+    if (media.refused !== undefined) {
+      return media.refused;
+    }
+    if (!media.loaded.snapshot.ok) {
+      return media.loaded.snapshot.response;
+    }
+    const pointer = media.loaded.pointer;
+    if (pointer == null) {
+      return noPreview(root);
+    }
+    const storyboard = await readStoryboardSnapshot(deps.fs, root);
+    const stale = staleStoryboardVersionIfChanged(media.context, storyboard);
+    if (stale !== undefined) {
+      return stale;
+    }
+    const animaticId = animaticIdFor({
+      previewIdentity: pointer.previewIdentity,
+      brand,
+      includeBrand,
+      geometry,
+      storyboardVersion: mediaContext.storyboardVersion,
+      sequenceId: mediaContext.sequenceId,
+      revision: mediaContext.revision,
+    });
+    const outPath = animaticFileFor(root, animaticId);
+    try {
+      const cached = statSync(outPath);
+      if (cached.isFile() && cached.size > 0) {
+        return { status: 200, body: { ready: true as const, animaticId } };
+      }
+    } catch {
+      // A missing cache file renders below.
+    }
+    // The concat writes a partial sibling next to the destination, so the
+    // cache directory must exist before the job starts.
+    await deps.fs.mkdir(path.dirname(outPath));
+    const started = await startStoryboardExport(
+      deps,
+      {
+        root,
+        outputPath: outPath,
+        keepOutputName: true,
+        // The animatic is a fixed web-h264 preview render, whatever the
+        // export preset is; the frames are what the preview and export share.
+        preset: "web-h264",
+        includeBrand,
+        brand,
+        geometry,
+        context: body.context,
+        sequenceId: mediaContext.sequenceId,
+        revision: mediaContext.revision,
+      },
+      { jobKind: "animatic" },
+    );
+    if (started.status !== 202) {
+      return started;
+    }
+    const startedJob = started.body as { id?: unknown };
+    if (typeof startedJob.id !== "string") {
+      throw new Error("the animatic job did not start");
+    }
+    return { status: 202, body: { jobId: startedJob.id, animaticId } };
   } catch (error) {
     return failure(error);
   }

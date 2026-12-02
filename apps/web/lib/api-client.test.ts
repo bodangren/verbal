@@ -250,6 +250,45 @@ describe("POST and PUT endpoints", () => {
     });
   });
 
+  it("sends the creator brand with the preview request", async () => {
+    const brand = {
+      title: { text: "My Title" },
+      outro: { text: "See you" },
+      contact: { name: "" },
+      lowerThird: { name: "" },
+      loudnessLufs: -16,
+    };
+    await api.previewStoryboard(
+      { root: "/p", tier: "fast", version: 1, geometry: { fps: 30, width: 1280, height: 720 }, brand, includeBrand: false },
+      { kind: "preview", sourceId: "s", sequenceId: "q", revision: 0, transcriptVersion: 1, scriptRevision: "r", storyboardVersion: "v" },
+    );
+    expect(JSON.parse(String(lastCall().body))).toMatchObject({ brand, includeBrand: false });
+  });
+
+  it("requests the animatic render and reads its media url", async () => {
+    fetchMock.mockResolvedValue(reply({ jobId: "anim-1", animaticId: "a".repeat(64) }));
+    const started = await api.requestAnimatic({
+      root: "/p",
+      context: { kind: "preview", sourceId: "s", sequenceId: "q", revision: 0, transcriptVersion: 1, scriptRevision: "r", storyboardVersion: "v" },
+      includeBrand: true,
+    });
+    expect(lastCall()).toMatchObject({ url: "/api/storyboard/animatic", method: "POST" });
+    expect(started).toEqual({ jobId: "anim-1", animaticId: "a".repeat(64) });
+
+    expect(api.animaticUrl("/p", "a".repeat(64))).toBe(
+      `/api/media/animatic?root=%2Fp&id=${"a".repeat(64)}`,
+    );
+  });
+
+  it("reads the recorded cost of a speech job", async () => {
+    fetchMock.mockResolvedValue(reply({ recordedPriceCents: 5 }));
+    expect(await api.getRecordedSpeechCost("/p", "speech-1")).toEqual({ recordedPriceCents: 5 });
+    expect(lastCall()).toMatchObject({
+      url: "/api/speech/recorded?root=%2Fp&jobId=speech-1",
+      method: "GET",
+    });
+  });
+
   it("quotes, confirms and builds a synthetic-voice preview", async () => {
     fetchMock.mockResolvedValue(
       reply({ quoteId: "quote-1", state: "quoted", priceCents: 60 }),

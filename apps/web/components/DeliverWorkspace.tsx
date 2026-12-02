@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
 import type { PreviewPlan, PreviewTier } from "@verbal/compose";
 import {
@@ -16,8 +16,9 @@ import {
 } from "@verbal/media/presets";
 import type { PaneId } from "../hooks/use-studio";
 import { errorCopyFor, type ErrorCopy } from "../lib/error-copy";
-import { subscribePreviewReady } from "../lib/preview-ready";
+import { subscribePreviewBuild, subscribePreviewReady } from "../lib/preview-ready";
 import {
+  animaticUrl,
   checkPrunableAssets as checkPrunableAssetsApi,
   deletePrunableAssets as deletePrunableAssetsApi,
   estimateImage as estimateImageApi,
@@ -29,10 +30,12 @@ import {
   getStoryboard,
   previewStoryboard,
   PreviewUnresolvedError,
+  requestAnimatic,
   saveStoryboard as saveStoryboardApi,
   StoryboardConflictError,
   type MediaContext,
   type PreviewPointer,
+  type StoryboardBrand,
   type StoryboardSnapshot,
 } from "../lib/api-client";
 import { useJob, useJobActions } from "../hooks/use-job";
@@ -145,6 +148,25 @@ export function DeliverWorkspace({
   /** The source the preview and the export read. */
   const [previewChoice, setPreviewChoice] = useState<PreviewSourceChoice>("recording");
   const [pointer, setPointer] = useState<PreviewPointer | null>(null);
+  /** Set once the choice auto-switches to a fresh pointer; a manual pick wins after that. */
+  const autoPreviewRef = useRef(false);
+
+  // A project without a transcript has no recording to preview, so a fresh
+  // pointer selects the synthetic preview. A manual pick is never overridden.
+  useEffect(() => {
+    if (pointer === null || transcript !== null) {
+      autoPreviewRef.current = false;
+      return;
+    }
+    if (!autoPreviewRef.current) {
+      autoPreviewRef.current = true;
+      setPreviewChoice("preview");
+    }
+  }, [pointer, transcript]);
+  /** The rendered animatic id of the shown preview, or null when none played yet. */
+  const [animaticId, setAnimaticId] = useState<string | null>(null);
+  const [animaticBusy, setAnimaticBusy] = useState(false);
+  const [animaticJobId, setAnimaticJobId] = useState<string | null>(null);
   /** Unresolved scenes of the last preview read, by scene id to reason. */
   const [unresolved, setUnresolved] = useState<Readonly<Record<string, string>> | null>(null);
   const [previewChoiceError, setPreviewChoiceError] = useState<ErrorCopy | null>(null);
@@ -183,7 +205,7 @@ export function DeliverWorkspace({
   }, [root]);
 
   /** Loads the published preview pointer, or clears it when there is none. */
-  async function loadPointer(targetRoot: string): Promise<void> {
+  const loadPointer = useCallback(async (targetRoot: string): Promise<void> => {
     try {
       const next = await getPreviewPointer(targetRoot);
       if (isStaleRoot(targetRoot)) {
@@ -196,7 +218,7 @@ export function DeliverWorkspace({
       }
       setPointer(null);
     }
-  }
+  }, []);
 
   // Refetch the pointer when Deliver opens, when the project changes, and when
   // a preview build finishes. A failed read clears the choice, never an error.
@@ -227,12 +249,57 @@ export function DeliverWorkspace({
     };
   }, [active, root]);
 
-  // Load the storyboard for the open project, and restore the fast preview so
-  // Deliver is not empty after a reload. The fast tier never starts a render.
+  // Watches preview builds across workspaces: the panel unmounts when the
+  // creator leaves Edit, but Deliver stays mounted and refetches the pointer
+  // when a tracked build finishes. Failures stay with the panel.
+  const pollJobRef = useRef(pollJob);
+  pollJobRef.current = pollJob;
   useEffect(() => {
     if (root === "") {
       return;
     }
+    return subscribePreviewBuild(root, (jobId) => {
+      const targetRoot = root;
+      void (async () => {
+        try {
+          const finished = await pollJobRef.current(jobId);
+          if (finished.status !== "done" || isStaleRoot(targetRoot)) {
+            return;
+          }
+          await loadPointer(targetRoot);
+        } catch {
+          // The preview panel owns the failure copy.
+        }
+      })();
+    });
+  }, [root, loadPointer]);
+
+  // A new preview pointer renders a new animatic; the old player is stale.
+  const pointerIdentity = pointer?.previewIdentity ?? "";
+  useEffect(() => {
+    queueMicrotask(() => setAnimaticId(null));
+  }, [pointerIdentity]);
+
+  // Load the storyboard for the open project, and restore the fast preview so
+  // Deliver is not empty after a reload. The fast tier never starts a render.
+  // A new root drops the old plan and preview choice before anything below
+  // reads them for a request. Without a transcript there is no recording to
+  // restore; the synthetic preview renders on demand through the preview
+  // choice instead.
+  const loadedRootRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (root === "") {
+      return;
+    }
+    if (loadedRootRef.current === root && plan !== null) {
+      return;
+    }
+    loadedRootRef.current = root;
+    setPlan(null);
+    setPlanChoice(null);
+    setUnresolved(null);
+    setPreviewChoice("recording");
+    setAnimaticId(null);
 
     let cancelled = false;
     void (async () => {
@@ -240,28 +307,29 @@ export function DeliverWorkspace({
       setConflict(null);
       try {
         const snapshot = await getStoryboard(root);
-        if (cancelled) {
+        if (cancelled || isStaleRoot(root)) {
           return;
         }
         setStoryboardText(JSON.stringify(snapshot.document, null, 2));
         setStoryboardVersion(snapshot.version);
-        setPlan(null);
-        if (snapshot.document.scenes.length > 0) {
-          setTier("fast");
-          try {
-            const next = await previewStoryboard({
-              root,
-              tier: "fast",
-              version: 1,
-              geometry: GEOMETRY,
-            });
-            if (!cancelled) {
-              setPlan(next);
-              setPlanChoice("recording");
-            }
-          } catch {
-            // The Render Preview button stays as the way to try again.
+        if (snapshot.document.scenes.length === 0 || transcript === null) {
+          return;
+        }
+        setTier("fast");
+        try {
+          const next = await previewStoryboard({
+            root,
+            tier: "fast",
+            version: 1,
+            geometry: GEOMETRY,
+          });
+          if (cancelled || isStaleRoot(root)) {
+            return;
           }
+          setPlan(next);
+          setPlanChoice("recording");
+        } catch {
+          // The Render Preview button stays as the way to try again.
         }
       } catch {
         // The storyboard is optional; Deliver shows its empty state.
@@ -271,7 +339,7 @@ export function DeliverWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [root]);
+  }, [root, transcript, plan]);
 
   // A new project resets the title card to the project name, keeping the other
   // card fields. Reopening the same project keeps any edited title.
@@ -371,6 +439,17 @@ export function DeliverWorkspace({
     });
   }
 
+  /** The creator's brand kit, shared by the plan, the animatic, and the export. */
+  function exportBrand(): StoryboardBrand {
+    return {
+      title: { text: includeBrand ? brand.title : project?.name ?? "Export" },
+      outro: { text: brand.outro },
+      contact: { name: brand.contact },
+      lowerThird: { name: brand.contact },
+      loudnessLufs: brand.loudness,
+    };
+  }
+
   function preview(nextTier: PreviewTier, choice: PreviewSourceChoice = previewChoice) {
     return guard(async () => {
       const targetRoot = root;
@@ -400,6 +479,8 @@ export function DeliverWorkspace({
               tier: nextTier,
               version: (plan?.version ?? 0) + 1,
               geometry: GEOMETRY,
+              brand: exportBrand(),
+              includeBrand,
             },
             context,
           );
@@ -451,7 +532,70 @@ export function DeliverWorkspace({
   /** Switches the preview and the export between the recording and the preview. */
   function choosePreviewSource(choice: PreviewSourceChoice) {
     setPreviewChoice(choice);
+    setAnimaticId(null);
     void preview(tier, choice);
+  }
+
+  /** Renders the synthetic preview into a cached animatic and plays it. */
+  function playAnimatic() {
+    return guard(async () => {
+      const targetRoot = root;
+      setPreviewChoiceError(null);
+      const context = previewExportContext();
+      if (context === undefined) {
+        setPreviewChoiceError({
+          message: "The preview is still loading. Try again in a moment.",
+          detail: "",
+        });
+        return;
+      }
+      setAnimaticId(null);
+      setAnimaticJobId(null);
+      setAnimaticBusy(true);
+      try {
+        const res = await requestAnimatic({
+          root: targetRoot,
+          context,
+          brand: exportBrand(),
+          includeBrand,
+          geometry: GEOMETRY,
+        });
+        if (isStaleRoot(targetRoot)) {
+          return;
+        }
+        // The player mounts only once the file is on disk: a <video> element
+        // never retries a src that 404s while the job was still running.
+        if ("jobId" in res) {
+          setAnimaticJobId(res.jobId);
+          const finished = await pollJob(res.jobId);
+          if (isStaleRoot(targetRoot)) {
+            return;
+          }
+          if (finished.status === "failed") {
+            setPreviewChoiceError({
+              message: "The animatic could not be rendered. Try again.",
+              detail: finished.error ?? "",
+            });
+            return;
+          }
+        }
+        setAnimaticId(res.animaticId);
+      } catch (cause) {
+        if (isStaleRoot(targetRoot)) {
+          return;
+        }
+        setAnimaticId(null);
+        setPreviewChoiceError({
+          message: "The animatic could not be rendered. Try again.",
+          detail: cause instanceof Error ? cause.message : String(cause),
+        });
+      } finally {
+        if (!isStaleRoot(targetRoot)) {
+          setAnimaticBusy(false);
+          setAnimaticJobId(null);
+        }
+      }
+    });
   }
 
   /** Builds the first storyboard from the transcript, then previews it. */
@@ -574,13 +718,7 @@ export function DeliverWorkspace({
           outputPath,
           preset: presetId,
           includeBrand,
-          brand: {
-            title: { text: includeBrand ? brand.title : project?.name ?? "Export" },
-            outro: { text: brand.outro },
-            contact: { name: brand.contact },
-            lowerThird: { name: brand.contact },
-            loudnessLufs: brand.loudness,
-          },
+          brand: exportBrand(),
           geometry: GEOMETRY,
         },
         context,
@@ -717,7 +855,7 @@ export function DeliverWorkspace({
             />
           )}
 
-          {pointer !== null && project !== null && transcript !== null && (
+          {pointer !== null && project !== null && (
             <div className="preview__tiers" role="group" aria-label="Preview source">
               <button
                 type="button"
@@ -777,7 +915,7 @@ export function DeliverWorkspace({
               body="Open a project in Ingest to build its storyboard."
               action={{ label: "Go to Ingest", onClick: onGoToIngest }}
             />
-          ) : transcript === null ? (
+          ) : transcript === null && previewChoice !== "preview" ? (
             <EmptyState
               title="No Transcript Yet"
               body="Transcribe the take here to build a storyboard."
@@ -799,7 +937,7 @@ export function DeliverWorkspace({
                   : "Render a preview to see the storyboard scenes."
               }
               action={
-                storyboardEmpty
+                storyboardEmpty && transcript !== null
                   ? { label: "Create Storyboard", onClick: () => void createStoryboard() }
                   : { label: "Render Preview", onClick: () => void preview("full") }
               }
@@ -813,6 +951,14 @@ export function DeliverWorkspace({
                 synthetic={planChoice === "preview"}
                 output={plan.output}
                 unresolved={unresolved ?? undefined}
+                onPlayAnimatic={planChoice === "preview" ? playAnimatic : null}
+                animaticBusy={animaticBusy}
+                animaticProgress={
+                  animaticJobId !== null && job !== null && job.id === animaticJobId
+                    ? Math.round(job.progress * 100)
+                    : null
+                }
+                animaticUrl={animaticId === null ? null : animaticUrl(root, animaticId)}
               />
             </div>
           )}

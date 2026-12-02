@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   confirmSpeech: vi.fn(),
   buildPreview: vi.fn(),
   getJob: vi.fn(),
+  getRecordedSpeechCost: vi.fn(),
 }));
 
 vi.mock("../lib/api-client", () => api);
@@ -59,6 +60,8 @@ function quote(overrides: Partial<SpeechQuoteView> = {}): SpeechQuoteView {
     liveEnabled: false,
     liveNotice: "Live speech is off. The owner must enable it.",
     breakdown: null,
+    model: "speech-2.8-hd",
+    voiceId: "walkthrough-voice",
     scriptRevision: "rev-1",
     beats: [{ beatId: "b0", text: "Hello." }],
     ...overrides,
@@ -77,6 +80,7 @@ beforeEach(() => {
       result: { sourceId: "src-1", sequenceId: "seq-1", transcriptVersion: 2 },
     }),
   );
+  api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: 0 });
 });
 
 describe("usePreview", () => {
@@ -346,5 +350,63 @@ describe("usePreview", () => {
     });
 
     expect(result.current.state.stage).toBe("idle");
+  });
+
+  it("carries the confirmed and recorded amounts from confirm to ready", async () => {
+    api.quotePreview.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({
+      jobId: "speech-1",
+      requestKeys: ["key-1"],
+      confirmedPriceCents: 60,
+    });
+    api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: 5 });
+    api.buildPreview.mockResolvedValue({ jobId: "preview-1" });
+    const { result } = renderHook(
+      () => usePreview({ root: "/p", projectLanguage: "th" }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.start();
+    });
+    await waitFor(() => expect(result.current.state.stage).toBe("quote"));
+
+    await act(async () => {
+      await result.current.confirm();
+    });
+
+    await waitFor(() => expect(result.current.state.stage).toBe("ready"));
+    expect(api.getRecordedSpeechCost).toHaveBeenCalledWith("/p", "speech-1");
+    expect(result.current.state).toMatchObject({
+      stage: "ready",
+      confirmedPriceCents: 60,
+      recordedPriceCents: 5,
+    });
+  });
+
+  it("ignores a delayed quote response after a project switch", async () => {
+    let resolveQuote!: (value: SpeechQuoteView) => void;
+    api.quotePreview.mockReturnValue(
+      new Promise<SpeechQuoteView>((resolve) => {
+        resolveQuote = resolve;
+      }),
+    );
+    const { result, rerender } = renderHook(
+      ({ root }: { root: string }) => usePreview({ root, projectLanguage: "th" }),
+      { wrapper, initialProps: { root: "/p1" } },
+    );
+
+    const started = act(async () => {
+      await result.current.start();
+    });
+    rerender({ root: "/p2" });
+    await act(async () => {
+      resolveQuote(quote());
+      await started;
+    });
+
+    expect(result.current.state.stage).toBe("idle");
+    expect(api.quotePreview).toHaveBeenCalledTimes(1);
+    expect(api.quotePreview).toHaveBeenCalledWith({ root: "/p1", language: "th" });
   });
 });

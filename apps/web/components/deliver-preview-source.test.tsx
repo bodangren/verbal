@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
   exportStoryboard: vi.fn(),
   getPreviewPointer: vi.fn(),
   getJob: vi.fn(),
+  requestAnimatic: vi.fn(),
 }));
 
 vi.mock("../lib/api-client", async (importOriginal) => {
@@ -106,15 +107,23 @@ function exportPanel(): HTMLElement {
   return screen.getByRole("region", { name: "Export" });
 }
 
-function renderDeliver() {
+function renderDeliver(
+  overrides: {
+    transcript?: TranscriptDocument | null;
+    sequenceId?: string | null;
+    revision?: number | null;
+  } = {},
+) {
+  const { transcript = { words: [], removedWordIds: [] } as unknown as TranscriptDocument } =
+    overrides;
   return render(
     <DeliverWorkspace
       active
       root="/p"
       project={{ id: "p1", name: "Demo" } as ProjectDocument}
-      transcript={{ words: [], removedWordIds: [] } as unknown as TranscriptDocument}
-      sequenceId="seq-1"
-      revision={3}
+      transcript={transcript}
+      sequenceId={overrides.sequenceId === undefined ? "seq-1" : overrides.sequenceId}
+      revision={overrides.revision === undefined ? 3 : overrides.revision}
       sourceWarning={null}
       paneError={null}
       onDismissPaneError={vi.fn()}
@@ -331,5 +340,173 @@ describe("Deliver preview source", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(api.getPreviewPointer).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the preview choice without a transcript when a pointer exists", async () => {
+    renderDeliver({ transcript: null, sequenceId: null, revision: null });
+
+    const group = await screen.findByRole("group", { name: "Preview source" });
+    expect(group).toBeTruthy();
+    expect(screen.queryByText("No Transcript Yet")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Preview (synthetic voice)" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+  });
+
+  it("previews and exports from the pointer with no transcript and no Edit sequence", async () => {
+    renderDeliver({ transcript: null, sequenceId: null, revision: null });
+    await screen.findByRole("group", { name: "Preview source" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+    await waitFor(() =>
+      expect(api.previewStoryboard).toHaveBeenCalledWith(
+        expect.objectContaining({ root: "/p" }),
+        expect.objectContaining({ kind: "preview", sequenceId: POINTER.sequenceId }),
+      ),
+    );
+    expect(screen.getByText("Camera: Hello.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Export Video" }));
+    await waitFor(() => expect(api.exportStoryboard).toHaveBeenCalledTimes(1));
+    const [body, context] = api.exportStoryboard.mock.calls[0] as [
+      { sequenceId: string; revision: number },
+      { kind: string } | undefined,
+    ];
+    expect(body.sequenceId).toBe(POINTER.sequenceId);
+    expect(body.revision).toBe(POINTER.revision);
+    expect(context).toMatchObject({ kind: "preview", sequenceId: POINTER.sequenceId });
+  });
+
+  it("sends the creator brand with the preview request", async () => {
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "My Title" } });
+    fireEvent.change(screen.getByLabelText("Outro"), { target: { value: "See you" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+
+    await waitFor(() => expect(api.previewStoryboard).toHaveBeenCalled());
+    const requestBody = api.previewStoryboard.mock.calls.at(-1)?.[0] as {
+      brand?: { title?: { text?: string }; outro?: { text?: string } };
+      includeBrand?: boolean;
+    };
+    expect(requestBody.brand).toMatchObject({
+      title: { text: "My Title" },
+      outro: { text: "See you" },
+    });
+    expect(requestBody.includeBrand).toBe(true);
+  });
+
+  it("sends includeBrand false when the brand cards are off", async () => {
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+
+    fireEvent.click(screen.getByLabelText("Add Title And Outro Cards"));
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+
+    await waitFor(() => expect(api.previewStoryboard).toHaveBeenCalled());
+    const requestBody = api.previewStoryboard.mock.calls.at(-1)?.[0] as {
+      includeBrand?: boolean;
+    };
+    expect(requestBody.includeBrand).toBe(false);
+  });
+
+  it("plays the rendered animatic in the preview area", async () => {
+    api.requestAnimatic.mockResolvedValue({
+      jobId: "anim-1",
+      animaticId: "a".repeat(64),
+    });
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+    await screen.findByText("Camera: Hello.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
+
+    await waitFor(() => expect(api.requestAnimatic).toHaveBeenCalledTimes(1));
+    const request = api.requestAnimatic.mock.calls[0]?.[0] as {
+      root: string;
+      context: { kind: string };
+      brand: { title: { text: string } };
+      includeBrand: boolean;
+      preset: string;
+    };
+    expect(request.root).toBe("/p");
+    expect(request.context.kind).toBe("preview");
+    expect(request.brand.title.text).toBe("Demo");
+    expect(request.includeBrand).toBe(true);
+
+    const video = await screen.findByLabelText("Animatic preview");
+    expect(video.tagName).toBe("VIDEO");
+    expect(video.getAttribute("src")).toContain("/api/media/animatic");
+    expect(video.getAttribute("src")).toContain("a".repeat(64));
+  });
+
+  it("shows the cached animatic without starting a job", async () => {
+    api.requestAnimatic.mockResolvedValue({
+      ready: true,
+      animaticId: "b".repeat(64),
+    });
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+    await screen.findByText("Camera: Hello.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
+
+    const video = await screen.findByLabelText("Animatic preview");
+    expect(video.getAttribute("src")).toContain("b".repeat(64));
+    expect(api.getJob).not.toHaveBeenCalledWith("anim-1");
+  });
+
+  it("refetches the pointer when a tracked build finishes in Deliver", async () => {
+    const { notifyPreviewBuild } = await import("../lib/preview-ready");
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+    expect(api.getPreviewPointer).toHaveBeenCalledTimes(1);
+
+    notifyPreviewBuild("/p", "preview-9");
+
+    await waitFor(() => expect(api.getPreviewPointer).toHaveBeenCalledTimes(2));
+  });
+
+  it("reloads the storyboard when the project changes even with a stale plan", async () => {
+    const view = renderDeliver();
+    await screen.findByText("Plays 53.40s");
+    api.getStoryboard.mockResolvedValue({
+      document: { schemaVersion: 1, scenes: [SCENE] },
+      version: "e".repeat(64),
+    });
+
+    view.rerender(
+      <JobProvider>
+        <DeliverWorkspace
+          active
+          root="/other"
+          project={{ id: "p2", name: "Other" } as ProjectDocument}
+          transcript={null}
+          sequenceId={null}
+          revision={null}
+          sourceWarning={null}
+          paneError={null}
+          onDismissPaneError={vi.fn()}
+          guard={async (run: () => Promise<void>) => {
+            await run();
+          }}
+          setMessage={vi.fn()}
+          setError={vi.fn()}
+          onGoToIngest={vi.fn()}
+          onTranscribe={vi.fn()}
+        />
+      </JobProvider>,
+    );
+
+    await waitFor(() => expect(api.getStoryboard).toHaveBeenCalledWith("/other"));
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+    await waitFor(() => expect(api.previewStoryboard).toHaveBeenCalled());
+    const context = api.previewStoryboard.mock.calls.at(-1)?.[1] as
+      | { storyboardVersion?: string }
+      | undefined;
+    expect(context?.storyboardVersion).toBe("e".repeat(64));
   });
 });

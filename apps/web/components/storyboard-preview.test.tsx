@@ -197,4 +197,42 @@ describe("StoryboardPreview synthetic voice", () => {
       screen.queryByText("This scene uses recording words. Anchor it to the script to preview it."),
     ).toBeNull();
   });
+
+  it("plays the rendered animatic when its url is ready", () => {
+    renderSynthetic({
+      onPlayAnimatic: () => undefined,
+      animaticUrl: "/api/media/animatic?root=%2Fp&id=abc",
+    });
+
+    const video = document.querySelector("video");
+    expect(video).not.toBeNull();
+    expect(video?.getAttribute("src")).toBe("/api/media/animatic?root=%2Fp&id=abc");
+    expect(video?.hasAttribute("controls")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Play animatic" })).toBeNull();
+  });
+
+  it("offers Play animatic when no render is ready yet", () => {
+    const onPlayAnimatic = vi.fn();
+    renderSynthetic({ onPlayAnimatic });
+
+    const button = screen.getByRole("button", { name: "Play animatic" });
+    expect(button).toBeTruthy();
+    fireEvent.click(button);
+    expect(onPlayAnimatic).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("video")).toBeNull();
+  });
+
+  it("disables Play animatic while the render runs", () => {
+    renderSynthetic({ onPlayAnimatic: () => undefined, animaticBusy: true });
+
+    const button = screen.getByRole("button", { name: "Rendering animatic…" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+  });
+
+  it("shows no player or button without an animatic action", () => {
+    renderSynthetic();
+
+    expect(screen.queryByRole("button", { name: "Play animatic" })).toBeNull();
+    expect(document.querySelector("video")).toBeNull();
+  });
 });

@@ -1,11 +1,13 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ProjectLanguage } from "@verbal/core/project-db";
 import {
   buildPreview,
   confirmSpeech,
+  getRecordedSpeechCost,
   quotePreview,
   type SpeechQuoteView,
 } from "../lib/api-client";
+import { notifyPreviewBuild } from "../lib/preview-ready";
 import { useJobActions } from "./use-job";
 
 /** The spoken language of one preview quote. Auto never reaches the server. */
@@ -24,8 +26,14 @@ export type PreviewFlowState =
   | { stage: "quoting" }
   | { stage: "quote"; quote: SpeechQuoteView; language: PreviewSpeechLanguage }
   | { stage: "confirming" }
-  | { stage: "building" }
-  | { stage: "ready"; preview: PreviewReady; language: PreviewSpeechLanguage }
+  | { stage: "building"; confirmedPriceCents: number; recordedPriceCents: number }
+  | {
+      stage: "ready";
+      preview: PreviewReady;
+      language: PreviewSpeechLanguage;
+      confirmedPriceCents: number;
+      recordedPriceCents: number;
+    }
   | { stage: "error"; message: string; detail: string };
 
 export type PreviewFlowError = { message: string; detail: string };
@@ -138,42 +146,56 @@ function readyPreview(result: unknown): PreviewReady {
  *
  * Each step waits for the creator; the quote is shown before any confirm, and
  * only the confirm button starts the paid confirm. Job waits go through the
- * shared poller, never through a timer in a component.
+ * shared poller, never through a timer in a component. The flow is keyed by
+ * the project root: a root change drops every in-flight reply and resets.
  */
 export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePreview {
   const { pollJob } = useJobActions();
   const [state, setState] = useState<PreviewFlowState>({ stage: "idle" });
   const runRef = useRef(0);
+  const rootRef = useRef(root);
   const quoteRef = useRef<{ quote: SpeechQuoteView; language: PreviewSpeechLanguage } | null>(null);
 
-  /** Drops a reply for an older project once another project is open. */
-  function isStaleRun(run: number): boolean {
-    return runRef.current !== run;
+  // A new project starts a new flow; a delayed reply for the old root is stale.
+  useEffect(() => {
+    if (rootRef.current === root) {
+      return;
+    }
+    rootRef.current = root;
+    runRef.current += 1;
+    quoteRef.current = null;
+    setState({ stage: "idle" });
+  }, [root]);
+
+  /** Drops a reply for an older run or an older project. */
+  function isStaleRun(run: number, runRoot: string): boolean {
+    return runRef.current !== run || rootRef.current !== runRoot;
   }
 
   const requestQuote = useCallback(
-    async (language: PreviewSpeechLanguage, run: number): Promise<void> => {
+    async (language: PreviewSpeechLanguage, run: number, runRoot: string): Promise<void> => {
       quoteRef.current = null;
       setState({ stage: "quoting" });
       try {
-        const quoted = await quotePreview({ root, language });
-        if (isStaleRun(run)) return;
+        const quoted = await quotePreview({ root: runRoot, language });
+        if (isStaleRun(run, runRoot)) return;
         quoteRef.current = { quote: quoted, language };
         setState({ stage: "quote", quote: quoted, language });
       } catch (cause) {
-        if (isStaleRun(run)) return;
+        if (isStaleRun(run, runRoot)) return;
         setState({ stage: "error", ...previewErrorCopy(cause) });
       }
     },
-    [root],
+    [],
   );
 
   const start = useCallback(async (): Promise<void> => {
     const run = runRef.current + 1;
     runRef.current = run;
     quoteRef.current = null;
+    const runRoot = rootRef.current;
     if (projectLanguage === "th" || projectLanguage === "en") {
-      await requestQuote(projectLanguage, run);
+      await requestQuote(projectLanguage, run, runRoot);
       return;
     }
     setState({ stage: "choosing-language" });
@@ -183,18 +205,23 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
     async (language: PreviewSpeechLanguage): Promise<void> => {
       const run = runRef.current + 1;
       runRef.current = run;
-      await requestQuote(language, run);
+      await requestQuote(language, run, rootRef.current);
     },
     [requestQuote],
   );
 
   const startBuild = useCallback(
-    async (
-      quoted: SpeechQuoteView,
-      language: PreviewSpeechLanguage,
-      quoteId: string | "all-cached",
-      run: number,
-    ): Promise<void> => {
+    async (input: {
+      quoted: SpeechQuoteView;
+      language: PreviewSpeechLanguage;
+      quoteId: string | "all-cached";
+      run: number;
+      runRoot: string;
+      confirmedPriceCents: number;
+      recordedPriceCents: number;
+    }): Promise<void> => {
+      const { quoted, language, quoteId, run, runRoot, confirmedPriceCents, recordedPriceCents } =
+        input;
       if (quoted.scriptRevision === null || quoted.beats === null) {
         setState({
           stage: "error",
@@ -202,17 +229,20 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
         });
         return;
       }
-      setState({ stage: "building" });
+      setState({ stage: "building", confirmedPriceCents, recordedPriceCents });
       try {
         const { jobId } = await buildPreview({
-          root,
+          root: runRoot,
           quoteId,
           language,
           scriptRevision: quoted.scriptRevision,
           beats: quoted.beats,
         });
+        // Deliver watches this channel so a build that finishes in another
+        // workspace still refetches the pointer.
+        notifyPreviewBuild(runRoot, jobId);
         const finished = await pollJob(jobId);
-        if (isStaleRun(run)) return;
+        if (isStaleRun(run, runRoot)) return;
         if (finished.status === "failed") {
           setState({
             stage: "error",
@@ -220,21 +250,36 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
           });
           return;
         }
-        setState({ stage: "ready", preview: readyPreview(finished.result), language });
+        setState({
+          stage: "ready",
+          preview: readyPreview(finished.result),
+          language,
+          confirmedPriceCents,
+          recordedPriceCents,
+        });
       } catch (cause) {
-        if (isStaleRun(run)) return;
+        if (isStaleRun(run, runRoot)) return;
         setState({ stage: "error", ...previewErrorCopy(cause) });
       }
     },
-    [pollJob, root],
+    [pollJob],
   );
 
   const confirm = useCallback(async (): Promise<void> => {
     const run = runRef.current;
+    const runRoot = rootRef.current;
     const quoted = quoteRef.current;
     if (quoted === null) return;
     if (quoted.quote.state === "all-cached") {
-      await startBuild(quoted.quote, quoted.language, "all-cached", run);
+      await startBuild({
+        quoted: quoted.quote,
+        language: quoted.language,
+        quoteId: "all-cached",
+        run,
+        runRoot,
+        confirmedPriceCents: 0,
+        recordedPriceCents: 0,
+      });
       return;
     }
     if (quoted.quote.quoteId === null) {
@@ -248,17 +293,25 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
     setState({ stage: "confirming" });
     try {
       const confirmed = await confirmSpeech(
-        root,
+        runRoot,
         quoteId,
         crypto.randomUUID(),
       );
-      if (isStaleRun(run)) return;
+      if (isStaleRun(run, runRoot)) return;
       if ("ready" in confirmed) {
-        await startBuild(quoted.quote, quoted.language, quoteId, run);
+        await startBuild({
+          quoted: quoted.quote,
+          language: quoted.language,
+          quoteId,
+          run,
+          runRoot,
+          confirmedPriceCents: 0,
+          recordedPriceCents: 0,
+        });
         return;
       }
       const finished = await pollJob(confirmed.jobId);
-      if (isStaleRun(run)) return;
+      if (isStaleRun(run, runRoot)) return;
       if (finished.status === "failed") {
         setState({
           stage: "error",
@@ -266,19 +319,30 @@ export function usePreview({ root, projectLanguage }: UsePreviewOptions): UsePre
         });
         return;
       }
-      await startBuild(quoted.quote, quoted.language, quoteId, run);
+      const recorded = await getRecordedSpeechCost(runRoot, confirmed.jobId).catch(() => null);
+      if (isStaleRun(run, runRoot)) return;
+      await startBuild({
+        quoted: quoted.quote,
+        language: quoted.language,
+        quoteId,
+        run,
+        runRoot,
+        confirmedPriceCents: confirmed.confirmedPriceCents,
+        recordedPriceCents: recorded === null ? 0 : recorded.recordedPriceCents,
+      });
     } catch (cause) {
-      if (isStaleRun(run)) return;
+      if (isStaleRun(run, runRoot)) return;
       setState({ stage: "error", ...previewErrorCopy(cause) });
     }
-  }, [pollJob, root, startBuild]);
+  }, [pollJob, startBuild]);
 
   const retry = useCallback(async (): Promise<void> => {
     const run = runRef.current + 1;
     runRef.current = run;
     quoteRef.current = null;
+    const runRoot = rootRef.current;
     if (projectLanguage === "th" || projectLanguage === "en") {
-      await requestQuote(projectLanguage, run);
+      await requestQuote(projectLanguage, run, runRoot);
       return;
     }
     setState({ stage: "choosing-language" });

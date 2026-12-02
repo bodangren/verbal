@@ -37,6 +37,14 @@ export type StoryboardPreviewProps = {
   output?: PreviewOutput;
   /** Unresolved scenes by id, with the resolver reason of each one. */
   unresolved?: Readonly<Record<string, string>>;
+  /** Starts the cached animatic render; absent means the player is unavailable. */
+  onPlayAnimatic?: (() => void) | null;
+  /** True while the animatic render runs. */
+  animaticBusy?: boolean;
+  /** Job progress of the running animatic render, or null when unknown. */
+  animaticProgress?: number | null;
+  /** The playable animatic URL once a render is ready. */
+  animaticUrl?: string | null;
 };
 
 /**
@@ -55,6 +63,10 @@ export function StoryboardPreview({
   synthetic = false,
   output,
   unresolved,
+  onPlayAnimatic = null,
+  animaticBusy = false,
+  animaticProgress = null,
+  animaticUrl = null,
 }: StoryboardPreviewProps) {
   const cards = (output ?? plan.output)?.steps.filter((step) => step.kind === "preview-card") ?? [];
   return (
@@ -93,6 +105,39 @@ export function StoryboardPreview({
             </li>
           ))}
         </ol>
+      )}
+
+      {onPlayAnimatic !== null && (
+        <div className="preview__animatic">
+          {animaticUrl === null ? (
+            <>
+              <button
+                type="button"
+                className="button button--primary"
+                disabled={animaticBusy}
+                onClick={onPlayAnimatic}
+              >
+                {animaticBusy ? "Rendering animatic…" : "Play animatic"}
+              </button>
+              {animaticBusy && animaticProgress !== null && (
+                <div className="export-busy">
+                  <span className="export-busy__label">
+                    Rendering animatic · {animaticProgress}%
+                  </span>
+                  <progress aria-label="Animatic render progress" value={animaticProgress} max={100} />
+                </div>
+              )}
+              {animaticBusy && animaticProgress === null && (
+                <div className="export-busy">
+                  <span className="export-busy__label">Rendering animatic…</span>
+                  <progress aria-label="Animatic render progress" max={100} />
+                </div>
+              )}
+            </>
+          ) : (
+            <video className="preview__video" controls preload="metadata" src={animaticUrl} aria-label="Animatic preview" />
+          )}
+        </div>
       )}
 
       <ol className="preview__scenes">

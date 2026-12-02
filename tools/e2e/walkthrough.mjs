@@ -283,7 +283,8 @@ try {
   });
   page.on("requestfailed", (request) => {
     if (!request.url().includes("favicon")) {
-      errors.push(`request failed: ${request.url()}`);
+      const body = request.postData() ?? "";
+      errors.push(`request failed: ${request.url()} ${request.failure()?.errorText ?? ""} ${body.slice(0, 200)}`);
     }
   });
 
@@ -818,7 +819,9 @@ try {
 
   // Voice preview with the fake speech provider: the quote shows before any
   // confirm, the synthetic preview plays the script, and the export carries
-  // the preview label. No MiniMax key is ever read.
+  // the preview label. No MiniMax key is ever read. The project has no
+  // recording: everything the preview needs comes from the script, the
+  // voice, and the published pointer.
   const voiceRoot = path.join(home, "voice");
   await mkdir(voiceRoot, { recursive: true });
   await api("POST", "/api/projects", { root: voiceRoot, name: "Voice Preview" });
@@ -826,22 +829,19 @@ try {
   await api("PATCH", "/api/projects", { root: voiceRoot, language: "auto" });
 
   let confirmRequests = 0;
+  const previewBodies = [];
   page.on("request", (request) => {
     if (request.url().includes("/api/speech/confirm")) {
       confirmRequests += 1;
+    }
+    if (request.url().endsWith("/api/storyboard/preview") && request.method() === "POST") {
+      previewBodies.push(request.postData() ?? "<no body>");
     }
   });
 
   // The voice is the creator's own: set it in Ingest settings with the
   // consent sentence, the same control a creator uses. The fixtures land
-  // first through the API so the project opens with media and a transcript.
-  await api("POST", "/api/media/import", {
-    projectRoot: voiceRoot,
-    sourcePath: clipPath,
-    mode: "copy",
-  });
-  const voiceTranscribe = await api("POST", "/api/transcribe", { projectRoot: voiceRoot });
-  await waitForJob(voiceTranscribe.id);
+  // first through the API so the project opens with its script and board.
   const savedScript = await api("PUT", "/api/script", {
     root: voiceRoot,
     script: "Hello world. This is a preview.",
@@ -902,11 +902,14 @@ try {
   const quoteRegion = page.getByRole("region", { name: "Preview quote" });
   await quoteRegion.waitFor();
   assert(confirmRequests === 0, "the quote must be shown before any confirm request");
-  console.log("voice: quote shown before any confirm");
+  await quoteRegion.getByText(/Estimated/).waitFor();
+  console.log("voice: quote shown before any confirm, estimate labeled");
   await quoteRegion.getByRole("button", { name: /^Confirm \$/ }).click();
+  await page.getByText(/Confirmed/).waitFor({ timeout: 180000 });
   await page.getByText("Preview (synthetic voice) is ready.").waitFor({ timeout: 180000 });
+  await page.getByText(/Recorded/).waitFor();
   assert(confirmRequests === 1, `expected one confirm request, got ${confirmRequests}`);
-  console.log("voice: confirmed once and built to ready");
+  console.log("voice: confirmed once and built to ready, recorded amount shown");
 
   await page.getByRole("button", { name: "Export", exact: true }).click();
   const pointerCheck = await api(
@@ -924,7 +927,21 @@ try {
     .getByRole("button", { name: "Preview (synthetic voice)", exact: true })
     .click();
   const previewRegion = page.getByRole("region", { name: "Storyboard preview" });
-  await previewRegion.getByText("Preview (synthetic voice)").first().waitFor();
+  await previewRegion.getByText("Preview (synthetic voice)").first().waitFor({ timeout: 30000 }).catch(async () => {
+    const voiceStoryboardNow = await api(
+      "GET",
+      `/api/storyboard?root=${encodeURIComponent(voiceRoot)}`,
+    );
+    await page.getByText("Advanced: Storyboard Document").click();
+    const loadedText = await page.getByLabel("Storyboard JSON").inputValue();
+    console.error(`voice: preview posts count=${previewBodies.length}`);
+    for (const [index, body] of previewBodies.entries()) {
+      console.error(`voice: preview post ${index}: ${String(body).slice(0, 300)}`);
+    }
+    console.error(`voice: file version=${voiceStoryboardNow.version}`);
+    console.error(`voice: loaded doc=${loadedText.slice(0, 600)}`);
+    throw new Error("the synthetic preview label never appeared");
+  });
   const previewCards = previewRegion.getByRole("list", { name: "Preview cards" });
   await previewCards.waitFor();
   const firstCard = await previewCards.getByRole("listitem").first().textContent();
@@ -935,6 +952,61 @@ try {
   await previewRegion.getByText("Camera: Hello world.").waitFor();
   allowPreviewRefusal = false;
   console.log("voice: synthetic preview chosen, card first, talk scene shows the camera line");
+
+  await previewRegion.getByRole("button", { name: "Play animatic" }).click();
+  let animaticReady = false;
+  for (let attempt = 0; attempt < 150; attempt += 1) {
+    if ((await previewRegion.locator("video").count()) > 0) {
+      animaticReady = true;
+      break;
+    }
+    if ((await page.getByText("The animatic could not be rendered.").count()) > 0) {
+      const detail = await page.locator(".pane-alert__detail").first().textContent().catch(() => "");
+      assert(false, `the animatic should render, got a failure panel: ${detail ?? ""}`);
+    }
+    await page.waitForTimeout(2000);
+  }
+  assert(animaticReady, "the animatic player should appear once the cached render is ready");
+  const animaticVideo = previewRegion.locator("video");
+  await page.waitForFunction(
+    () => {
+      const video = document.querySelector(".preview video");
+      return (
+        video instanceof HTMLVideoElement && video.readyState >= 2 && video.duration > 2
+      );
+    },
+    undefined,
+    { timeout: 120000 },
+  );
+  const animaticDuration = await animaticVideo.evaluate((media) => ({
+    readyState: media.readyState,
+    duration: media.duration,
+  }));
+  assert(
+    animaticDuration.readyState >= 2 && animaticDuration.duration > 2,
+    `the animatic should load past 2 s, got readyState ${animaticDuration.readyState} and ${animaticDuration.duration} s`,
+  );
+  const animaticSrc = (await animaticVideo.getAttribute("src")) ?? "";
+  const animaticId = new URL(animaticSrc, "http://localhost").searchParams.get("id") ?? "";
+  assert(/^[0-9a-f]{64}$/.test(animaticId), `the animatic url should carry its id, got ${animaticSrc}`);
+  const animaticProbe = execFileSync(
+    "ffprobe",
+    [
+      "-v",
+      "error",
+      "-show_entries",
+      "format=duration",
+      "-of",
+      "csv=p=0",
+      path.join(voiceRoot, "cache", "animatic", `${animaticId}.mp4`),
+    ],
+    { encoding: "utf8" },
+  ).trim();
+  assert(
+    Number(animaticProbe) > 2,
+    `the rendered animatic should run past 2 s, got ${animaticProbe} s`,
+  );
+  console.log(`voice: animatic plays at ${animaticDuration.duration.toFixed(1)} s, file runs ${animaticProbe} s`);
 
   await page.getByRole("button", { name: "Export Video" }).click();
   // The job reports through the panel: finished names the file, a failure

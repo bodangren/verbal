@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import handler from "../pages/api/media/file";
 import speechHandler from "../pages/api/media/speech/[assetId]";
+import animaticHandler from "../pages/api/media/animatic";
 import {
   createMediaFileApi,
   mimeTypeFor,
@@ -402,6 +403,75 @@ describe("speech asset route", () => {
     expect(relative.status).toBe(400);
 
     const post = await fetch(url(project.root, assetId), { method: "POST" });
+    expect(post.status).toBe(405);
+  });
+});
+
+describe("animatic route", () => {
+  const BYTES = Buffer.from("fake animatic bytes");
+  const animaticId = "c".repeat(64);
+  let server: ReturnType<typeof createServer>;
+  let base = "";
+  let project: TestProject;
+
+  beforeAll(async () => {
+    project = makeTestProject();
+    const dir = path.join(project.root, "cache", "animatic");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, `${animaticId}.mp4`), BYTES);
+
+    server = createServer((request, response) => {
+      void animaticHandler(request, response);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as AddressInfo;
+    base = `http://127.0.0.1:${address.port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    project.cleanup();
+  });
+
+  function url(root: string, id: string): string {
+    return `${base}/api/media/animatic?root=${encodeURIComponent(root)}&id=${encodeURIComponent(id)}`;
+  }
+
+  function urlNoId(root: string): string {
+    return `${base}/api/media/animatic?root=${encodeURIComponent(root)}`;
+  }
+
+  it("serves the cached animatic with its range", async () => {
+    const response = await fetch(url(project.root, animaticId));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("video/mp4");
+    expect(Buffer.from(await response.arrayBuffer()).equals(BYTES)).toBe(true);
+
+    const range = await fetch(url(project.root, animaticId), {
+      headers: { Range: "bytes=0-4" },
+    });
+    expect(range.status).toBe(206);
+    expect(Buffer.from(await range.arrayBuffer()).equals(BYTES.subarray(0, 5))).toBe(true);
+  });
+
+    it("refuses an invalid id, an unknown id, and a path traversal", async () => {
+      expect(await (await fetch(url(project.root, "not-a-hash"))).json()).toMatchObject({
+        code: "unknown-animatic",
+      });
+      const unknown = await fetch(url(project.root, "a".repeat(64)));
+      expect(unknown.status).toBe(404);
+      expect(await unknown.json()).toMatchObject({ code: "unknown-animatic" });
+      const traversal = await fetch(url(project.root, "../../project.json"));
+      expect(traversal.status).toBe(404);
+      expect(await traversal.json()).toMatchObject({ code: "unknown-animatic" });
+    });
+
+  it("rejects a relative root, a missing id, and a non-read method", async () => {
+    expect((await fetch(urlNoId(project.root))).status).toBe(400);
+    const relative = await fetch(url("relative/path", animaticId));
+    expect(relative.status).toBe(400);
+
+    const post = await fetch(url(project.root, animaticId), { method: "POST" });
     expect(post.status).toBe(405);
   });
 });
