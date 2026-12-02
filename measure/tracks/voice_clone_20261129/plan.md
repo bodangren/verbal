@@ -144,7 +144,7 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
 ---
 
-## Phase V3: Preview source, animatic and export [checkpoint: PENDING]
+## Phase V3: Preview source, animatic and export [checkpoint: cdd75ef]
 _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
 
 - [x] Task V3-1: Batch preview quote, per-beat cache and partial failure `5411c5c`
