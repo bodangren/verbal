@@ -16,6 +16,7 @@ import {
 } from "@verbal/media/presets";
 import type { PaneId } from "../hooks/use-studio";
 import { errorCopyFor, type ErrorCopy } from "../lib/error-copy";
+import { subscribePreviewReady } from "../lib/preview-ready";
 import {
   checkPrunableAssets as checkPrunableAssetsApi,
   deletePrunableAssets as deletePrunableAssetsApi,
@@ -24,14 +25,18 @@ import {
   exportStoryboard as exportStoryboardApi,
   generateImage as generateImageApi,
   generateVideo as generateVideoApi,
+  getPreviewPointer,
   getStoryboard,
   previewStoryboard,
+  PreviewUnresolvedError,
   saveStoryboard as saveStoryboardApi,
   StoryboardConflictError,
+  type MediaContext,
+  type PreviewPointer,
   type StoryboardSnapshot,
 } from "../lib/api-client";
 import { useJob, useJobActions } from "../hooks/use-job";
-import { StoryboardPreview } from "./StoryboardPreview";
+import { StoryboardPreview, previewUnresolvedMessage } from "./StoryboardPreview";
 import { ExportControls } from "./ExportControls";
 import { PatchReview } from "./PatchReview";
 import { EmptyState } from "./EmptyState";
@@ -70,6 +75,42 @@ export type DeliverWorkspaceProps = {
   onTranscribe: () => void;
 };
 
+/** Which media the preview and the export read: the recording or the preview. */
+export type PreviewSourceChoice = "recording" | "preview";
+
+/**
+ * Maps a preview read failure to one sentence with a next step.
+ *
+ * The raw text stays in `detail` for the error panel.
+ */
+export function previewReadErrorCopy(cause: unknown): ErrorCopy {
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  const text = detail.toLowerCase();
+
+  if (text.includes("no preview has been published")) {
+    return {
+      message: "There is no preview yet. Make one with your voice first.",
+      detail,
+    };
+  }
+  if (text.includes("does not name the published preview")) {
+    return { message: "The preview is out of date. Make a new preview.", detail };
+  }
+  if (text.includes("storyboard changed")) {
+    return { message: "The storyboard changed. Reload it, then preview again.", detail };
+  }
+  if (text.includes("unknown revision") || text.includes("does not exist")) {
+    return { message: "The preview revision is unknown. Make a new preview.", detail };
+  }
+  if (
+    (text.includes("preview source") || text.includes("preview sequence")) &&
+    text.includes("missing")
+  ) {
+    return { message: "The preview source is missing. Make a new preview.", detail };
+  }
+  return errorCopyFor(cause);
+}
+
 /**
  * The Export workspace: the storyboard preview, the advanced editors, and the
  * export panel. It owns every piece of storyboard and export state, so the
@@ -99,6 +140,14 @@ export function DeliverWorkspace({
   const [conflict, setConflict] = useState<StoryboardSnapshot | null>(null);
   const [tier, setTier] = useState<PreviewTier>("fast");
   const [plan, setPlan] = useState<PreviewPlan | null>(null);
+  /** Which source the shown plan was read with. */
+  const [planChoice, setPlanChoice] = useState<PreviewSourceChoice | null>(null);
+  /** The source the preview and the export read. */
+  const [previewChoice, setPreviewChoice] = useState<PreviewSourceChoice>("recording");
+  const [pointer, setPointer] = useState<PreviewPointer | null>(null);
+  /** Unresolved scenes of the last preview read, by scene id to reason. */
+  const [unresolved, setUnresolved] = useState<Readonly<Record<string, string>> | null>(null);
+  const [previewChoiceError, setPreviewChoiceError] = useState<ErrorCopy | null>(null);
   const [patchText, setPatchText] = useState("");
   const [patches, setPatches] = useState<StoryboardPatch[]>([]);
   const [accepted, setAccepted] = useState<boolean[]>([]);
@@ -133,6 +182,51 @@ export function DeliverWorkspace({
     rootRef.current = root;
   }, [root]);
 
+  /** Loads the published preview pointer, or clears it when there is none. */
+  async function loadPointer(targetRoot: string): Promise<void> {
+    try {
+      const next = await getPreviewPointer(targetRoot);
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
+      setPointer(next);
+    } catch {
+      if (isStaleRoot(targetRoot)) {
+        return;
+      }
+      setPointer(null);
+    }
+  }
+
+  // Refetch the pointer when Deliver opens, when the project changes, and when
+  // a preview build finishes. A failed read clears the choice, never an error.
+  useEffect(() => {
+    if (!active || root === "") {
+      return;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      void (async () => {
+        try {
+          const next = await getPreviewPointer(root);
+          if (!cancelled) {
+            setPointer(next);
+          }
+        } catch {
+          if (!cancelled) {
+            setPointer(null);
+          }
+        }
+      })();
+    };
+    refresh();
+    const unsubscribe = subscribePreviewReady(root, refresh);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [active, root]);
+
   // Load the storyboard for the open project, and restore the fast preview so
   // Deliver is not empty after a reload. The fast tier never starts a render.
   useEffect(() => {
@@ -163,6 +257,7 @@ export function DeliverWorkspace({
             });
             if (!cancelled) {
               setPlan(next);
+              setPlanChoice("recording");
             }
           } catch {
             // The Render Preview button stays as the way to try again.
@@ -276,10 +371,68 @@ export function DeliverWorkspace({
     });
   }
 
-  function preview(nextTier: PreviewTier) {
+  function preview(nextTier: PreviewTier, choice: PreviewSourceChoice = previewChoice) {
     return guard(async () => {
       const targetRoot = root;
       setTier(nextTier);
+      setPreviewChoiceError(null);
+      if (choice === "preview") {
+        if (pointer === null || storyboardVersion === null) {
+          setPreviewChoiceError({
+            message: "The preview is still loading. Try again in a moment.",
+            detail: "",
+          });
+          return;
+        }
+        const context: MediaContext = {
+          kind: "preview",
+          sourceId: pointer.sourceId,
+          sequenceId: pointer.sequenceId,
+          revision: pointer.revision,
+          transcriptVersion: pointer.transcriptVersion,
+          scriptRevision: pointer.scriptRevision,
+          storyboardVersion,
+        };
+        try {
+          const next = await previewStoryboard(
+            {
+              root: targetRoot,
+              tier: nextTier,
+              version: (plan?.version ?? 0) + 1,
+              geometry: GEOMETRY,
+            },
+            context,
+          );
+          if (isStaleRoot(targetRoot)) {
+            return;
+          }
+          setPlan(next);
+          setPlanChoice("preview");
+          setUnresolved(null);
+        } catch (cause) {
+          if (isStaleRoot(targetRoot)) {
+            return;
+          }
+          if (cause instanceof PreviewUnresolvedError) {
+            // The old plan stays on screen, marked with the unresolved scenes.
+            setUnresolved(cause.reasons);
+            setPreviewChoiceError({
+              message: "Some scenes cannot be previewed with the synthetic voice.",
+              detail: cause.message,
+            });
+            return;
+          }
+          const copy = previewReadErrorCopy(cause);
+          setPreviewChoiceError(copy);
+          if (copy.message.startsWith("There is no preview yet")) {
+            setPointer(null);
+          }
+          if (copy.message.startsWith("The preview is out of date")) {
+            void loadPointer(targetRoot);
+          }
+        }
+        return;
+      }
       const next = await previewStoryboard({
         root: targetRoot,
         tier: nextTier,
@@ -290,7 +443,15 @@ export function DeliverWorkspace({
         return;
       }
       setPlan(next);
+      setPlanChoice("recording");
+      setUnresolved(null);
     });
+  }
+
+  /** Switches the preview and the export between the recording and the preview. */
+  function choosePreviewSource(choice: PreviewSourceChoice) {
+    setPreviewChoice(choice);
+    void preview(tier, choice);
   }
 
   /** Builds the first storyboard from the transcript, then previews it. */
@@ -361,12 +522,43 @@ export function DeliverWorkspace({
     });
   }
 
+  /** The preview context of the chosen source, or undefined for a recording export. */
+  function previewExportContext(): MediaContext | undefined {
+    if (previewChoice !== "preview" || pointer === null || storyboardVersion === null) {
+      return undefined;
+    }
+    return {
+      kind: "preview",
+      sourceId: pointer.sourceId,
+      sequenceId: pointer.sequenceId,
+      revision: pointer.revision,
+      transcriptVersion: pointer.transcriptVersion,
+      scriptRevision: pointer.scriptRevision,
+      storyboardVersion,
+    };
+  }
+
+  /** True while the export must read the preview instead of the recording. */
+  const previewExport = previewChoice === "preview" && pointer !== null;
+  const previewExportBlocked = previewChoice === "preview" && previewExportContext() === undefined;
+
   function exportStoryboard() {
     return guard(async () => {
       const targetRoot = root;
       setRequestError(null);
       setMessage(null);
-      if (sequenceId === null || revision === null) {
+      const context = previewExportContext();
+      if (previewChoice === "preview" && context === undefined) {
+        setRequestError({
+          message: "The preview is still loading. Try again in a moment.",
+          detail: "",
+        });
+        setMessage("Export failed");
+        return;
+      }
+      const exportSequenceId = context?.sequenceId ?? sequenceId;
+      const exportRevision = context?.revision ?? revision;
+      if (exportSequenceId === null || exportRevision === null) {
         setRequestError({
           message: "Open a transcript before exporting",
           detail: "The export needs the sequence that the Edit view shows.",
@@ -374,22 +566,25 @@ export function DeliverWorkspace({
         setMessage("Export failed");
         return;
       }
-      const record = await exportStoryboardApi({
-        root: targetRoot,
-        sequenceId,
-        revision,
-        outputPath,
-        preset: presetId,
-        includeBrand,
-        brand: {
-          title: { text: includeBrand ? brand.title : project?.name ?? "Export" },
-          outro: { text: brand.outro },
-          contact: { name: brand.contact },
-          lowerThird: { name: brand.contact },
-          loudnessLufs: brand.loudness,
+      const record = await exportStoryboardApi(
+        {
+          root: targetRoot,
+          sequenceId: exportSequenceId,
+          revision: exportRevision,
+          outputPath,
+          preset: presetId,
+          includeBrand,
+          brand: {
+            title: { text: includeBrand ? brand.title : project?.name ?? "Export" },
+            outro: { text: brand.outro },
+            contact: { name: brand.contact },
+            lowerThird: { name: brand.contact },
+            loudnessLufs: brand.loudness,
+          },
+          geometry: GEOMETRY,
         },
-        geometry: GEOMETRY,
-      }).catch((cause: unknown) => {
+        context,
+      ).catch((cause: unknown) => {
         setRequestError(errorCopyFor(cause));
         setMessage("Export failed");
         return null;
@@ -522,6 +717,60 @@ export function DeliverWorkspace({
             />
           )}
 
+          {pointer !== null && project !== null && transcript !== null && (
+            <div className="preview__tiers" role="group" aria-label="Preview source">
+              <button
+                type="button"
+                className="preview__tier"
+                aria-pressed={previewChoice === "recording"}
+                onClick={() => choosePreviewSource("recording")}
+              >
+                Recording
+              </button>
+              <button
+                type="button"
+                className="preview__tier"
+                aria-pressed={previewChoice === "preview"}
+                onClick={() => choosePreviewSource("preview")}
+              >
+                Preview (synthetic voice)
+              </button>
+            </div>
+          )}
+
+          {previewChoiceError !== null && (
+            <PaneAlert
+              message={previewChoiceError.message}
+              detail={previewChoiceError.detail}
+              onDismiss={() => setPreviewChoiceError(null)}
+            />
+          )}
+
+          {unresolved !== null && (
+            <div className="pane-alert" role="alert">
+              <p className="pane-alert__message">
+                Some scenes name unresolved anchors. Resolve each scene before the preview.
+              </p>
+              <ul className="pane-alert__detail">
+                {Object.entries(unresolved).map(([sceneId, reason]) => (
+                  <li key={sceneId}>
+                    <span>{sceneId}: </span>
+                    <span>{previewUnresolvedMessage(reason)}</span>
+                  </li>
+                ))}
+              </ul>
+              <div className="toolbar">
+                <button
+                  type="button"
+                  className="button button--ghost"
+                  onClick={() => setUnresolved(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {project === null ? (
             <EmptyState
               title="No Project Open"
@@ -557,7 +806,14 @@ export function DeliverWorkspace({
             />
           ) : (
             <div className="card card--flush">
-              <StoryboardPreview plan={plan} tier={tier} onTierChange={preview} />
+              <StoryboardPreview
+                plan={plan}
+                tier={tier}
+                onTierChange={preview}
+                synthetic={planChoice === "preview"}
+                output={plan.output}
+                unresolved={unresolved ?? undefined}
+              />
             </div>
           )}
 
@@ -817,22 +1073,27 @@ export function DeliverWorkspace({
               </label>
             </>
           )}
+          {previewExport && (
+            <p className="muted">Preview (synthetic voice)</p>
+          )}
           <ExportControls
             disabled={
               project === null ||
               storyboardEmpty ||
-              sequenceId === null ||
-              revision === null ||
+              previewExportBlocked ||
+              (!previewExport && (sequenceId === null || revision === null)) ||
               (includeBrand && brand.title.trim() === "")
             }
             reason={
               storyboardEmpty
                 ? "Create a storyboard first."
-                : sequenceId === null || revision === null
-                  ? "Open a transcript before exporting."
-                  : includeBrand && brand.title.trim() === ""
-                    ? "Enter a title for the title card."
-                    : null
+                : previewExportBlocked
+                  ? "The preview is still loading. Try again in a moment."
+                  : !previewExport && (sequenceId === null || revision === null)
+                    ? "Open a transcript before exporting."
+                    : includeBrand && brand.title.trim() === ""
+                      ? "Enter a title for the title card."
+                      : null
             }
             job={exportJob}
             requestError={requestError}

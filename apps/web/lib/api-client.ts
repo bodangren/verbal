@@ -275,10 +275,49 @@ export function previewStoryboard(
   },
   context?: MediaContext,
 ): Promise<PreviewPlan> {
-  return postJson<PreviewPlan>("/api/storyboard/preview", {
+  return previewStoryboardRequest({
     ...body,
     ...(context === undefined ? {} : { context }),
   });
+}
+
+/** A refused preview whose scenes stay unresolved, by scene id to reason. */
+export class PreviewUnresolvedError extends Error {
+  readonly sceneIds: string[];
+  readonly reasons: Record<string, string>;
+
+  constructor(sceneIds: string[], reasons: Record<string, string>) {
+    super(`unresolved scenes: ${sceneIds.join(", ")}`);
+    this.name = "PreviewUnresolvedError";
+    this.sceneIds = sceneIds;
+    this.reasons = reasons;
+  }
+}
+
+async function previewStoryboardRequest(body: unknown): Promise<PreviewPlan> {
+  const response = await fetch("/api/storyboard/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data: unknown = await response.json().catch(() => ({}));
+  const record = bodyRecord(data);
+  if (response.status === 422 && record.code === "unresolved-anchor") {
+    const sceneIds = Array.isArray(record.sceneIds)
+      ? record.sceneIds.filter((id): id is string => typeof id === "string")
+      : [];
+    const reasons =
+      typeof record.reasons === "object" && record.reasons !== null
+        ? (record.reasons as Record<string, string>)
+        : {};
+    throw new PreviewUnresolvedError(sceneIds, reasons);
+  }
+  if (!response.ok) {
+    throw new Error(
+      typeof record.error === "string" ? record.error : `HTTP ${response.status}`,
+    );
+  }
+  return data as PreviewPlan;
 }
 
 export function checkPrunableAssets(root: string): Promise<{ plan: { prune: string[] } }> {
@@ -518,6 +557,13 @@ export type SpeechQuotePartView = {
   durationSeconds: number | null;
 };
 
+/** One quoted beat, echoed so the client can start the preview build. */
+export type PreviewQuoteBeat = {
+  beatId: string;
+  text: string;
+  settings?: Record<string, unknown>;
+};
+
 /** The owner-approved price of one exact speech batch. */
 export type SpeechQuoteView = {
   quoteId: string | null;
@@ -534,6 +580,10 @@ export type SpeechQuoteView = {
   liveEnabled: boolean;
   liveNotice: string | null;
   breakdown: unknown;
+  /** The exact snapshot the quote priced; null for a punch-in quote. */
+  scriptRevision: string | null;
+  /** The exact beats the quote priced; null for a punch-in quote. */
+  beats: PreviewQuoteBeat[] | null;
 };
 
 /** A confirmed speech job, or the all-ready path with no paid work. */
@@ -596,9 +646,41 @@ export function confirmSpeech(
   });
 }
 
+/** The body of POST /api/preview/build. The beats repeat the quoted snapshot. */
+export type PreviewBuildRequest = {
+  root: string;
+  /** The confirmed quote id, or "all-cached" when the quote needed no payment. */
+  quoteId: string | "all-cached";
+  language: "th" | "en";
+  scriptRevision: string;
+  beats: PreviewQuoteBeat[];
+  settings?: Record<string, unknown>;
+};
+
+/** Starts the local preview build for one quoted batch. No provider call runs here. */
+export function buildPreview(input: PreviewBuildRequest): Promise<{ jobId: string }> {
+  return postJson<{ jobId: string }>("/api/preview/build", input);
+}
+
 /** The project-scoped URL of one stored speech asset. */
 export function speechAssetUrl(root: string, assetId: string): string {
   return `/api/media/speech/${encodeURIComponent(assetId)}?root=${encodeURIComponent(root)}`;
+}
+
+/** The published preview pointer with the head revision of its sequence. */
+export type PreviewPointer = {
+  sourceId: string;
+  sequenceId: string;
+  revision: number;
+  transcriptVersion: number;
+  scriptRevision: string;
+  previewIdentity: string;
+  createdAt: string;
+};
+
+/** Reads the project's published preview pointer. Rejects when none exists. */
+export function getPreviewPointer(root: string): Promise<PreviewPointer> {
+  return request<PreviewPointer>(`/api/preview/pointer?root=${encodeURIComponent(root)}`);
 }
 
 /** Lists folders, and media files when `includeFiles` is set, for a browser or picker. */

@@ -8,6 +8,7 @@ import {
   type SetStateAction,
 } from "react";
 import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
+import type { ProjectLanguage } from "@verbal/core/project-db";
 import { searchTranscript } from "@verbal/core/browser";
 import { resolveAccepted, type Acceptance, type CleanupProposal } from "@verbal/cleanup";
 import type { SequenceController, WordKey } from "../hooks/use-sequence";
@@ -17,6 +18,7 @@ import { freezeMaster as freezeMasterApi, getCleanup } from "../lib/api-client";
 import { useJob } from "../hooks/use-job";
 import { useReviewCards } from "../hooks/use-review-cards";
 import { ReviewCards } from "./ReviewCards";
+import { PreviewVoicePanel } from "./PreviewVoicePanel";
 import { PlaybackScreen } from "./PlaybackScreen";
 import { TranscriptEditor, type WordSelection } from "./TranscriptEditor";
 import { CleanupReview } from "./CleanupReview";
@@ -134,6 +136,8 @@ export type EditWorkspaceProps = {
   root: string;
   project: ProjectDocument | null;
   transcript: TranscriptDocument | null;
+  /** The stored spoken language, which fills the preview voice language. */
+  projectLanguage?: ProjectLanguage | null;
   /** The word selection, owned by the page so a transcript reload clears it. */
   selection: WordSelection | null;
   setSelection: Dispatch<SetStateAction<WordSelection | null>>;
@@ -187,6 +191,7 @@ export function EditWorkspace({
   root,
   project,
   transcript,
+  projectLanguage = null,
   selection,
   setSelection,
   editing,
@@ -845,6 +850,10 @@ export function EditWorkspace({
             onCut={(card, targets) => void guard(async () => { await reviewCards.cut(card, targets); })}
             onPlay={playRange}
           />
+        </section>
+        <section className="inspector__section" aria-label="Preview voice">
+          <h3>Preview Voice</h3>
+          <PreviewVoicePanel root={root} projectLanguage={projectLanguage} />
         </section>
         <section className="inspector__section" aria-label="Cleanup">
           <h3>Cleanup</h3>

@@ -89,3 +89,112 @@ describe("StoryboardPreview", () => {
     expect(rows[1]?.getAttribute("data-source")).toBe("talk");
   });
 });
+
+describe("StoryboardPreview synthetic voice", () => {
+  const SYNTHETIC_PLAN: PreviewPlan = {
+    tier: "fast",
+    version: 3,
+    storyboardHash: "abc",
+    scenes: [
+      {
+        sceneId: "s1",
+        visual: "slide",
+        startSeconds: 0,
+        endSeconds: 1,
+        source: "placeholder",
+        placeholderText: "Camera: Hello.",
+      },
+      {
+        sceneId: "s2",
+        visual: "slide",
+        startSeconds: 1,
+        endSeconds: 2,
+        source: "render",
+        previewLayout: "full-frame",
+      },
+    ],
+    output: {
+      steps: [
+        {
+          kind: "preview-card",
+          id: "preview",
+          label: "PREVIEW — synthetic voice",
+          startSeconds: 0,
+          endSeconds: 2,
+          startFrame: 0,
+          endFrame: 60,
+        },
+        {
+          kind: "scene",
+          id: "s1",
+          startSeconds: 2,
+          endSeconds: 3,
+          startFrame: 60,
+          endFrame: 90,
+        },
+      ],
+      totalFrames: 90,
+      fps: 30,
+    },
+  };
+
+  function renderSynthetic(
+    overrides: Partial<Parameters<typeof StoryboardPreview>[0]> = {},
+  ) {
+    return render(
+      <StoryboardPreview
+        plan={SYNTHETIC_PLAN}
+        tier="fast"
+        onTierChange={() => undefined}
+        synthetic
+        {...overrides}
+      />,
+    );
+  }
+
+  it("labels a synthetic preview and keeps the label off a recording", () => {
+    renderSynthetic();
+    expect(screen.getByText("Preview (synthetic voice)")).toBeTruthy();
+
+    cleanup();
+    render(<StoryboardPreview plan={PLAN} tier="fast" onTierChange={() => undefined} />);
+    expect(screen.queryByText("Preview (synthetic voice)")).toBeNull();
+  });
+
+  it("renders the preview card step first with its label and length", () => {
+    renderSynthetic();
+
+    const card = screen.getByText("PREVIEW — synthetic voice");
+    expect(card.closest("li")?.textContent).toContain("2.00s");
+  });
+
+  it("shows the camera placeholder text for talk and disabled scenes", () => {
+    renderSynthetic();
+
+    expect(screen.getByText("Camera: Hello.")).toBeTruthy();
+  });
+
+  it("marks a full-frame scene without a camera picture", () => {
+    renderSynthetic();
+
+    const layout = screen.getByText("Full frame");
+    expect(layout.closest("li")?.textContent).toContain("s2");
+  });
+
+  it("tells the creator to anchor a recording-words scene to the script", () => {
+    renderSynthetic({ unresolved: { s1: "recording-words" } });
+
+    expect(
+      screen.getByText("This scene uses recording words. Anchor it to the script to preview it."),
+    ).toBeTruthy();
+  });
+
+  it("names any other unresolved reason without the recording-words sentence", () => {
+    renderSynthetic({ unresolved: { s2: "stale-script" } });
+
+    expect(screen.getByText(/stale-script/)).toBeTruthy();
+    expect(
+      screen.queryByText("This scene uses recording words. Anchor it to the script to preview it."),
+    ).toBeNull();
+  });
+});

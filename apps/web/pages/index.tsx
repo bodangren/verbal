@@ -682,6 +682,7 @@ function HomePage() {
             root={root}
             project={project}
             transcript={transcript}
+            projectLanguage={projectLanguage.language}
             selection={selection}
             setSelection={setSelection}
             editing={editing}

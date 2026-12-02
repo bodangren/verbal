@@ -319,6 +319,30 @@ describe("speech quote", () => {
     }
   });
 
+  it("echoes the quoted script revision and beats for a preview build", () => {
+    const { project, store } = setup(fake);
+    saveEditor(project, ["Hello.", "World."]);
+
+    const result = store.quoteFromEditor({ language: "en" });
+
+    expect(result.scriptRevision).toBe(
+      hashScriptSnapshot(scriptSnapshot("Hello.\nWorld.").snapshotJson),
+    );
+    expect(result.beats).toEqual([
+      { beatId: "b0", text: "Hello." },
+      { beatId: "b1", text: "World." },
+    ]);
+  });
+
+  it("leaves the build echo empty for a punch-in quote", () => {
+    const { store, sequenceId } = setup(fake, { media: true });
+
+    const quote = store.quote(punch(sequenceId!, "Hello."));
+
+    expect(quote.scriptRevision).toBeNull();
+    expect(quote.beats).toBeNull();
+  });
+
   it("enforces the live gate in order", () => {
     const noLive = setup(minimax, { consent: true });
     noLive.store = createSpeechStore({

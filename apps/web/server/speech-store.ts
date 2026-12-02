@@ -126,6 +126,13 @@ export type SpeechQuotePart = {
   durationSeconds: number | null;
 };
 
+/** One quoted beat, echoed so the client can start the preview build. */
+export type SpeechQuoteBeat = {
+  beatId: string;
+  text: string;
+  settings?: Partial<SpeechSettings>;
+};
+
 export type SpeechQuoteResult = {
   quoteId: string | null;
   state: "quoted" | "all-cached";
@@ -139,6 +146,10 @@ export type SpeechQuoteResult = {
   expiresAt: string | null;
   cached: boolean;
   liveEnabled: boolean;
+  /** The exact snapshot the quote priced; null for a punch-in quote. */
+  scriptRevision: string | null;
+  /** The exact beats the quote priced; null for a punch-in quote. */
+  beats: SpeechQuoteBeat[] | null;
   liveNotice: string | null;
   breakdown: unknown;
 };
@@ -997,6 +1008,8 @@ function quoteResult(
     liveEnabled,
     liveNotice: liveEnabled ? null : "Live speech is off. The owner must enable it.",
     breakdown,
+    scriptRevision: null,
+    beats: null,
   };
 }
 
@@ -1525,20 +1538,22 @@ export function createSpeechStore(config: SpeechStoreConfig) {
           }
         });
       }
-      return this.quote({
+      const beats: SpeechQuoteBeat[] = snapshot.map((beat, index) => {
+        const supplied = input.beats?.[index];
+        return {
+          beatId: beat.beatId,
+          text: beat.text,
+          ...(supplied?.settings === undefined ? {} : { settings: supplied.settings }),
+        };
+      });
+      const result = this.quote({
         purpose: "preview",
         language: input.language,
         scriptRevision,
-        beats: snapshot.map((beat, index) => {
-          const supplied = input.beats?.[index];
-          return {
-            beatId: beat.beatId,
-            text: beat.text,
-            ...(supplied?.settings === undefined ? {} : { settings: supplied.settings }),
-          };
-        }),
+        beats,
         ...(input.settings === undefined ? {} : { settings: input.settings }),
       });
+      return { ...result, scriptRevision, beats };
     },
 
     previewBuildContext(input: {

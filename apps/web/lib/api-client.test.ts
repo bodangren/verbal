@@ -225,8 +225,79 @@ describe("POST and PUT endpoints", () => {
     });
   });
 
-  it("checks and deletes prunable assets", async () => {
-    await api.checkPrunableAssets("/p");
+  it("quotes, confirms and builds a synthetic-voice preview", async () => {
+    fetchMock.mockResolvedValue(
+      reply({ quoteId: "quote-1", state: "quoted", priceCents: 60 }),
+    );
+    await api.quotePreview({ root: "/p", language: "th" });
+    expect(lastCall()).toMatchObject({ url: "/api/preview/quote", method: "POST" });
+    expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p", language: "th" });
+
+    fetchMock.mockResolvedValue(reply({ jobId: "speech-1", requestKeys: ["k"], confirmedPriceCents: 60 }));
+    const confirmed = await api.confirmSpeech("/p", "quote-1", "confirm-1");
+    expect(lastCall()).toMatchObject({ url: "/api/speech/confirm", method: "POST" });
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      root: "/p",
+      quoteId: "quote-1",
+      confirmationId: "confirm-1",
+    });
+    expect(confirmed).toEqual({ jobId: "speech-1", requestKeys: ["k"], confirmedPriceCents: 60 });
+
+    fetchMock.mockResolvedValue(reply({ jobId: "preview-1" }, 202));
+    const built = await api.buildPreview({
+      root: "/p",
+      quoteId: "quote-1",
+      language: "th",
+      scriptRevision: "rev-1",
+      beats: [{ beatId: "b0", text: "Hello." }],
+    });
+    expect(lastCall()).toMatchObject({ url: "/api/preview/build", method: "POST" });
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      root: "/p",
+      quoteId: "quote-1",
+      language: "th",
+      scriptRevision: "rev-1",
+      beats: [{ beatId: "b0", text: "Hello." }],
+    });
+    expect(built).toEqual({ jobId: "preview-1" });
+
+    await api.previewStoryboard(
+      { root: "/p", tier: "fast", version: 2, geometry: { fps: 30, width: 1280, height: 720 } },
+      {
+        kind: "preview",
+        sourceId: "src-1",
+        sequenceId: "seq-1",
+        revision: 1,
+        transcriptVersion: 2,
+        scriptRevision: "rev-1",
+        storyboardVersion: "v".repeat(64),
+      },
+    );
+    expect(lastCall()).toMatchObject({ url: "/api/storyboard/preview", method: "POST" });
+    const previewBody = JSON.parse(String(lastCall().body)) as { context?: { kind?: string } };
+    expect(previewBody.context?.kind).toBe("preview");
+  });
+
+  it("reads the published preview pointer", async () => {
+    const pointer = {
+      sourceId: "src_1",
+      sequenceId: "seq_1",
+      revision: 1,
+      transcriptVersion: 2,
+      scriptRevision: "rev-1",
+      previewIdentity: "a".repeat(64),
+      createdAt: "2026-11-30T00:00:00.000Z",
+    };
+    fetchMock.mockResolvedValue(reply(pointer));
+
+    expect(await api.getPreviewPointer("/p/x")).toEqual(pointer);
+    expect(lastCall()).toMatchObject({
+      url: "/api/preview/pointer?root=%2Fp%2Fx",
+      method: "GET",
+    });
+  });
+
+  it("checks and deletes prunable assets", async () => {    await api.checkPrunableAssets("/p");
     expect(lastCall()).toMatchObject({ url: "/api/storyboard/prune", method: "POST" });
     expect(JSON.parse(String(lastCall().body))).toEqual({ root: "/p" });
 

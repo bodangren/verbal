@@ -1,0 +1,335 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
+import type { ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { JobProvider } from "../hooks/use-job";
+import { notifyPreviewReady } from "../lib/preview-ready";
+import { DeliverWorkspace } from "./DeliverWorkspace";
+import type { PreviewPlan } from "@verbal/compose";
+
+const api = vi.hoisted(() => ({
+  getStoryboard: vi.fn(),
+  previewStoryboard: vi.fn(),
+  exportStoryboard: vi.fn(),
+  getPreviewPointer: vi.fn(),
+  getJob: vi.fn(),
+}));
+
+vi.mock("../lib/api-client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/api-client")>();
+  return { ...actual, ...api };
+});
+
+afterEach(cleanup);
+
+const SCENE = {
+  id: "t1",
+  anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w2" },
+  visual: "talk",
+  layer: "full-frame",
+};
+
+const RECORDING_PLAN: PreviewPlan = {
+  tier: "fast",
+  version: 1,
+  storyboardHash: "abc",
+  scenes: [
+    {
+      sceneId: "t1",
+      visual: "talk",
+      startSeconds: 0,
+      endSeconds: 58,
+      playSeconds: 53.4,
+      source: "talk",
+    },
+  ],
+};
+
+const SYNTHETIC_PLAN: PreviewPlan = {
+  tier: "fast",
+  version: 2,
+  storyboardHash: "abc",
+  scenes: [
+    {
+      sceneId: "s1",
+      visual: "slide",
+      startSeconds: 0,
+      endSeconds: 1,
+      source: "placeholder",
+      placeholderText: "Camera: Hello.",
+    },
+  ],
+  output: {
+    steps: [
+      {
+        kind: "preview-card",
+        id: "preview",
+        label: "PREVIEW — synthetic voice",
+        startSeconds: 0,
+        endSeconds: 2,
+        startFrame: 0,
+        endFrame: 60,
+      },
+      {
+        kind: "scene",
+        id: "s1",
+        startSeconds: 2,
+        endSeconds: 3,
+        startFrame: 60,
+        endFrame: 90,
+      },
+    ],
+    totalFrames: 90,
+    fps: 30,
+  },
+};
+
+const POINTER = {
+  sourceId: "src_aaa",
+  sequenceId: "seq_aaa",
+  revision: 1,
+  transcriptVersion: 2,
+  scriptRevision: "rev-1",
+  previewIdentity: "a".repeat(64),
+  createdAt: "2026-11-30T00:00:00.000Z",
+};
+
+const VERSION = "v".repeat(64);
+
+function wrapper({ children }: { children: ReactNode }) {
+  return <JobProvider>{children}</JobProvider>;
+}
+
+/** The export panel in the inspector, which owns the export label. */
+function exportPanel(): HTMLElement {
+  return screen.getByRole("region", { name: "Export" });
+}
+
+function renderDeliver() {
+  return render(
+    <DeliverWorkspace
+      active
+      root="/p"
+      project={{ id: "p1", name: "Demo" } as ProjectDocument}
+      transcript={{ words: [], removedWordIds: [] } as unknown as TranscriptDocument}
+      sequenceId="seq-1"
+      revision={3}
+      sourceWarning={null}
+      paneError={null}
+      onDismissPaneError={vi.fn()}
+      guard={async (run: () => Promise<void>) => {
+        await run();
+      }}
+      setMessage={vi.fn()}
+      setError={vi.fn()}
+      onGoToIngest={vi.fn()}
+      onTranscribe={vi.fn()}
+    />,
+    { wrapper },
+  );
+}
+
+function exportJobRecord() {
+  return {
+    id: "job-1",
+    kind: "export",
+    status: "queued",
+    createdAt: "2026-11-30T00:00:00.000Z",
+    updatedAt: "2026-11-30T00:00:00.000Z",
+    progress: 0,
+    message: null,
+    result: null,
+    error: null,
+  };
+}
+
+function doneExportJob() {
+  return { ...exportJobRecord(), status: "done", progress: 1 };
+}
+
+beforeEach(() => {
+  for (const fn of Object.values(api)) fn.mockReset();
+  api.getStoryboard.mockResolvedValue({
+    document: { schemaVersion: 1, scenes: [SCENE] },
+    version: VERSION,
+  });
+  api.previewStoryboard.mockImplementation(
+    async (
+      _body: unknown,
+      context?: { kind?: string },
+    ) => (context?.kind === "preview" ? SYNTHETIC_PLAN : RECORDING_PLAN),
+  );
+  api.getPreviewPointer.mockResolvedValue(POINTER);
+  api.exportStoryboard.mockResolvedValue(exportJobRecord());
+  api.getJob.mockResolvedValue(doneExportJob());
+});
+
+describe("Deliver preview source", () => {
+  it("shows no preview choice when no pointer was published", async () => {
+    api.getPreviewPointer.mockRejectedValue(new Error("no preview has been published at /p"));
+    renderDeliver();
+
+    await waitFor(() => expect(screen.getByText("Plays 53.40s")).toBeTruthy());
+    expect(screen.queryByRole("group", { name: "Preview source" })).toBeNull();
+    expect(screen.queryByText("Preview (synthetic voice)")).toBeNull();
+  });
+
+  it("offers the recording and the synthetic preview when a pointer exists", async () => {
+    renderDeliver();
+
+    const group = await screen.findByRole("group", { name: "Preview source" });
+    expect(group).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Recording" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Preview (synthetic voice)" })).toBeTruthy();
+  });
+
+  it("choosing the preview sends the full context and renders the label and the card", async () => {
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+
+    await waitFor(() =>
+      expect(api.previewStoryboard).toHaveBeenCalledWith(
+        expect.objectContaining({ root: "/p" }),
+        {
+          kind: "preview",
+          sourceId: POINTER.sourceId,
+          sequenceId: POINTER.sequenceId,
+          revision: POINTER.revision,
+          transcriptVersion: POINTER.transcriptVersion,
+          scriptRevision: POINTER.scriptRevision,
+          storyboardVersion: VERSION,
+        },
+      ),
+    );
+    expect(screen.getAllByText("Preview (synthetic voice)").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("PREVIEW — synthetic voice")).toBeTruthy();
+    expect(screen.getByText("Camera: Hello.")).toBeTruthy();
+  });
+
+  it("maps a stale preview to a new-preview step", async () => {
+    api.previewStoryboard.mockImplementation(async (_body: unknown, context?: { kind?: string }) => {
+      if (context?.kind === "preview") {
+        throw new Error("the context does not name the published preview");
+      }
+      return RECORDING_PLAN;
+    });
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+
+    expect(await screen.findByText("The preview is out of date. Make a new preview.")).toBeTruthy();
+  });
+
+  it("maps a missing preview to a make-one step and drops the choice", async () => {
+    api.previewStoryboard.mockImplementation(async (_body: unknown, context?: { kind?: string }) => {
+      if (context?.kind === "preview") {
+        throw new Error("no preview has been published at /p");
+      }
+      return RECORDING_PLAN;
+    });
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+
+    expect(
+      await screen.findByText("There is no preview yet. Make one with your voice first."),
+    ).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Preview source" })).toBeNull(),
+    );
+  });
+
+  it("shows the anchor sentence when a scene still uses recording words", async () => {
+    const { PreviewUnresolvedError } = await import("../lib/api-client");
+    api.previewStoryboard.mockImplementation(async (_body: unknown, context?: { kind?: string }) => {
+      if (context?.kind === "preview") {
+        throw new PreviewUnresolvedError(["s1"], { s1: "recording-words" });
+      }
+      return RECORDING_PLAN;
+    });
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+
+    expect(
+      await screen.findByText(
+        "This scene uses recording words. Anchor it to the script to preview it.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("exports from the preview with its context and label", async () => {
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+    await screen.findByText("Camera: Hello.");
+
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Demo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Export Video" }));
+
+    await waitFor(() => expect(api.exportStoryboard).toHaveBeenCalledTimes(1));
+    const [body, context] = api.exportStoryboard.mock.calls[0] as [
+      { sequenceId: string; revision: number },
+      { kind: string } | undefined,
+    ];
+    expect(body.sequenceId).toBe(POINTER.sequenceId);
+    expect(body.revision).toBe(POINTER.revision);
+    expect(context).toMatchObject({
+      kind: "preview",
+      sourceId: POINTER.sourceId,
+      sequenceId: POINTER.sequenceId,
+      revision: POINTER.revision,
+      transcriptVersion: POINTER.transcriptVersion,
+      scriptRevision: POINTER.scriptRevision,
+      storyboardVersion: VERSION,
+    });
+    expect(
+      within(exportPanel()).getByText("Preview (synthetic voice)"),
+    ).toBeTruthy();
+  });
+
+  it("exports from the recording with no context when the recording is chosen", async () => {
+    renderDeliver();
+    await waitFor(() => expect(screen.getByText("Plays 53.40s")).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Demo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Export Video" }));
+
+    await waitFor(() => expect(api.exportStoryboard).toHaveBeenCalledTimes(1));
+    const [body, context] = api.exportStoryboard.mock.calls[0] as [
+      { sequenceId: string; revision: number },
+      undefined,
+    ];
+    expect(body.sequenceId).toBe("seq-1");
+    expect(body.revision).toBe(3);
+    expect(context).toBeUndefined();
+    expect(within(exportPanel()).queryByText("Preview (synthetic voice)")).toBeNull();
+  });
+
+  it("refetches the pointer when a preview build finishes", async () => {
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+    expect(api.getPreviewPointer).toHaveBeenCalledTimes(1);
+
+    notifyPreviewReady("/p");
+
+    await waitFor(() => expect(api.getPreviewPointer).toHaveBeenCalledTimes(2));
+  });
+
+  it("ignores a ready notice for another project", async () => {
+    renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+    expect(api.getPreviewPointer).toHaveBeenCalledTimes(1);
+
+    notifyPreviewReady("/other");
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(api.getPreviewPointer).toHaveBeenCalledTimes(1);
+  });
+});
