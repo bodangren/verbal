@@ -201,7 +201,10 @@ _Story ref: spec.md#story-v2-preview-the-planned-video-before-recording_
     - Decision (orchestrator, 2026-12-02): Sol flags the two-round remediation limit. AGENTS.md says never wait for the PM and names a third review round as the orchestrator's call, so round 3 fixes and a round 4 review go ahead. Reported to the PM in the turn report.
     - [x] Fix round 3 findings (server A07, B01, C01; UI A03, A04, A05 in two workers). `f92dd13`. Red: server 4, UI 8.
     - Evidence: gate on `f92dd13` (2026-12-02): `npm run check` exit 0, 3,284 tests pass (7 skipped); `npm run e2e` PASS (voice path, animatic 6.7 s, preview export 48 kHz stereo with the label, no console errors); `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en).
-    - [~] Sol V3 review round 4 (single reviewer), base `91722a4`.
+    - [x] Sol V3 review round 4 on `7269e20`: REJECT. Audit `~/.cache/verbal-v3-review-r4.md`. Closed: A03, A04, A07, B01, C01. Open: A05 the pointer subscription keeps its first generation, so a build finishing after Deliver reopens is dropped. New: D01 concurrent identical animatic jobs share one file; a failed verification can remove another job's valid output.
+    - [x] Fix round 4 findings (orchestrator, Opus) `dcc81d4`. A05: per-read pointer generation; a done build always rereads the pointer for the open project. D01: identical requests join the running job; private render file, renamed over the cache file only after the plan check. Red: 3 tests failed before the fix (A05 1, D01 2).
+    - Evidence: gate on `dcc81d4` (2026-12-02): `npm run check` exit 0, 3,287 tests pass (7 skipped); `npm run e2e` PASS (animatic 6.7 s, preview export 48 kHz stereo with the label, no console errors); `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en).
+    - [~] Sol V3 review round 5 (single reviewer), base `91722a4`.
     - Full `npm run check`; `npm run e2e` preview path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V3'.
 
