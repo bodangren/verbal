@@ -37,7 +37,7 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
 
 - [~] **Track: Voice Clone Preview and Punch-In** [created: 2026-11-29]
   *Focus: Before recording, an animatic of the planned video in the creator's cloned voice (slides and templates on their cues, camera placeholders); after recording, punch-in fixes of words and short phrases with an automatic cutaway (Daniel, 2026-11-29).*
-  *Status: In progress. Phases V1, V2 and V3 complete (V3 checkpoint `cdd75ef`): speech provider, quote and cost gate, script anchors, cues, one media context, preview build, animatic, export card. Phase V4 (punch-in) next. No live calls approved.*
+  *Status: In progress. Phases V1 to V4 complete (V4 checkpoint `3142330`): speech provider, quote and cost gate, script anchors, cues, one media context, preview build, animatic, export card, punch-in with sound match, automatic cover and Play edit. Phase V5 (offline acceptance and docs) next. No live calls approved.*
   *Link: [./tracks/voice_clone_20261129](./tracks/voice_clone_20261129/)*
 
 - [x] **Track: Range Sequence Foundation** [created: 2026-11-28] [completed: 2026-11-28]
