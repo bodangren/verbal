@@ -302,7 +302,7 @@ function withGeneratedCovers(
   for (const slice of slices) {
     for (const item of slice.items) {
       if (item.kind === "generated" && !itemScene.has(item.itemId)) {
-        itemScene.set(item.itemId, slice.id);
+        itemScene.set(item.itemId, sceneAtGeneratedItemStart(slices, item.itemId));
       }
     }
   }
@@ -337,6 +337,19 @@ function withGeneratedCovers(
       };
     }),
   }));
+}
+
+/** Finds the scene that contains the first fragment of a generated item. */
+export function sceneAtGeneratedItemStart(
+  slices: readonly SceneSlice[],
+  itemId: string,
+): string | null {
+  for (const slice of slices) {
+    if (slice.items.some((item) => item.kind === "generated" && item.itemId === itemId)) {
+      return slice.id;
+    }
+  }
+  return null;
 }
 
 /**

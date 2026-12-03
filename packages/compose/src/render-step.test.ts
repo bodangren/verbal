@@ -523,6 +523,27 @@ describe("createStepRenderer with a generated step", () => {
     expect(args).toContain("-framerate");
   });
 
+  it("renders a moving cover through the whole item and selects the fragment offset without changing matched gain", async () => {
+    const { deps, renderer, run } = makeDeps();
+    const render = createStepRenderer(deps);
+
+    await render(
+      generatedStep({
+        cover: { kind: "slide", template: "bullets", props: { title: "Moving" } },
+        sourcePath: undefined,
+        visualOffsetSeconds: 0.5,
+      }),
+      0,
+    );
+
+    expect(renderer.render).toHaveBeenCalledWith(
+      expect.objectContaining({ durationSeconds: 1.7 }),
+      expect.anything(),
+    );
+    expect(filterOf(run)).toContain("[0:v]trim=start=0.500000:end=1.700000");
+    expect(filterOf(run)).not.toContain("loudnorm");
+  });
+
   it("loops a video scene asset for the run", async () => {
     const { deps, run } = makeDeps();
     const render = createStepRenderer(deps);
@@ -532,6 +553,7 @@ describe("createStepRenderer with a generated step", () => {
         cover: { kind: "asset", assetId: "asset-2", assetKind: "video" },
         sourcePath: undefined,
         coverAssetPath: "/media/cover.mp4",
+        visualOffsetSeconds: 0.6,
       }),
       0,
     );
@@ -540,6 +562,7 @@ describe("createStepRenderer with a generated step", () => {
     expect(args).toContain("-stream_loop");
     expect(args).toContain("/media/cover.mp4");
     expect(filterOf(run)).toContain("[1:a]atrim=start=0.400000:end=1.600000");
+    expect(filterOf(run)).toContain("[0:v]trim=start=0.600000:end=1.800000");
   });
 
   it("refuses an asset cover without its file", async () => {

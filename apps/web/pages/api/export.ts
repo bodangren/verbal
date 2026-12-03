@@ -11,7 +11,7 @@ import {
 } from "@verbal/media";
 import type { TimelineItem } from "@verbal/media";
 import { resolvePreset, withPresetExtension } from "@verbal/media/presets";
-import { compileSequence, type CompiledItem, type SequenceState } from "@verbal/sequence";
+import { compileSequence, type CompiledItem, type SequenceState, type SourceWord } from "@verbal/sequence";
 import { failure } from "../../server/api-errors";
 import { chooseCover } from "../../server/cover";
 import { frameRoundItems, runExportJob } from "../../server/export-job";
@@ -23,7 +23,9 @@ import {
   rendererDependenciesInstalled,
   resolveRendererPath,
 } from "../../server/remotion-renderer";
-import { resolveSpeechAssetPath } from "../../server/speech-db";
+import { resolveMatchedAsset } from "../../server/matched-asset";
+import { createSpeechRuntime } from "../../server/speech-provider";
+import { resolveGeneratedCoverContext } from "../../server/generated-cover-context";
 import { asRecord, requireAbsolutePath, requireString } from "../../server/validation";
 
 /** Reads the revision of one request; every export names a whole revision at or above zero. */
@@ -39,18 +41,18 @@ function unknownRevision(message: string): { status: 422; body: { code: string; 
 }
 
 /** Resolves every matched asset of the compiled timeline to its file. */
-function resolveGeneratedInputs(
+async function resolveGeneratedInputs(
   projectRoot: string,
   db: ProjectDb,
   compiled: readonly CompiledItem[],
-): { missing: string | null; paths: Record<string, string> } {
+): Promise<{ missing: string | null; paths: Record<string, string> }> {
   const paths: Record<string, string> = {};
   for (const item of compiled) {
     if (item.kind !== "generated" || paths[item.assetId] !== undefined) continue;
     const row = db.speechAsset(item.assetId);
-    const resolved =
-      row === null ? null : resolveSpeechAssetPath(projectRoot, row.path);
-    if (resolved === null || !existsSync(resolved)) {
+    const expectedProvider = createSpeechRuntime(projectRoot).provider.id;
+    const resolved = await resolveMatchedAsset(projectRoot, row, expectedProvider);
+    if (resolved === null) {
       return { missing: item.itemId, paths };
     }
     paths[item.assetId] = resolved;
@@ -82,14 +84,19 @@ export default async function handler(
     const db = ProjectDb.open(projectRoot);
     let source: SourceRow | null;
     let state: SequenceState | null;
+    let transcriptVersion: number;
+    let transcriptWords: SourceWord[];
     let generated: { missing: string | null; paths: Record<string, string> };
     try {
       source = db.activeSource();
       state = db.stateAt(sequenceId, revision);
+      const transcript = source === null ? null : db.latestTranscript(source.id);
+      transcriptVersion = transcript?.version ?? 0;
+      transcriptWords = transcript?.words ?? [];
       generated =
         source === null || state === null || state.sourceId !== source.id
           ? { missing: null, paths: {} }
-          : resolveGeneratedInputs(projectRoot, db, compileSequence(state));
+          : await resolveGeneratedInputs(projectRoot, db, compileSequence(state));
     } finally {
       db.close();
     }
@@ -158,9 +165,22 @@ export default async function handler(
     // The cover clamps to the probed video length first, as the storyboard
     // export does: there is no second cover policy.
     const coverDurationSeconds = videoStream?.durationSeconds ?? state.sourceDurationSeconds;
+    const coverContext = await resolveGeneratedCoverContext({
+      root: projectRoot,
+      state,
+      sourceId: source.id,
+      transcriptVersion,
+      words: transcriptWords,
+      sequenceId,
+      revision,
+      fps: video?.fps ?? 30,
+      sourceDurationSeconds: coverDurationSeconds,
+      realpath,
+    });
     const compiled = compileSequence(state, {
-      coverFor: (item) =>
-        chooseCover({
+      coverFor: (item) => {
+        const resolved = coverContext.get(item.id);
+        return resolved?.cover ?? chooseCover({
           cover: item.cover,
           coverSourceSeconds: item.coverSourceSeconds,
           visualOffsetSeconds: item.inSeconds,
@@ -168,7 +188,8 @@ export default async function handler(
           scene: null,
           hasSceneAsset: false,
           punchedText: item.text,
-        }).cover,
+        }).cover;
+      },
     });
 
     // A generated piece plays its matched asset. A missing asset refuses
@@ -214,7 +235,6 @@ export default async function handler(
     }
 
     const registry = await getJobRegistry();
-    const job = await registry.create("export");
 
     // A generated run becomes its own step with the matched audio and the
     // same D12 cover as the storyboard export (spec D10). Without generated
@@ -222,10 +242,12 @@ export default async function handler(
     // keeps the legacy single pass.
     const hasGenerated = compiled.some((item) => item.kind === "generated");
     if (hasGenerated && preset.codecs?.videoCodec !== undefined && video !== undefined) {
-      const textCard = compiled.some(
-        (item) => item.kind === "generated" && item.cover.kind === "text-card",
+      const needsRenderer = compiled.some(
+        (item) =>
+          item.kind === "generated" &&
+          (item.cover.kind === "text-card" || item.cover.kind === "slide"),
       );
-      if (textCard && !rendererDependenciesInstalled(resolveRendererPath(), existsSync)) {
+      if (needsRenderer && !rendererDependenciesInstalled(resolveRendererPath(), existsSync)) {
         sendJson(response, {
           status: 503,
           body: {
@@ -234,7 +256,8 @@ export default async function handler(
         });
         return;
       }
-      await runPlainGeneratedExport({
+      const job = await registry.create("export");
+      void runPlainGeneratedExport({
         projectRoot,
         mediaPath,
         outputPath,
@@ -243,6 +266,11 @@ export default async function handler(
         revision,
         items,
         generated: generated.paths,
+        coverAssets: Object.fromEntries(
+          [...coverContext.entries()]
+            .filter(([, cover]) => cover.assetPath !== undefined)
+            .map(([itemId, cover]) => [itemId, cover.assetPath!]),
+        ),
         hasAudio,
         geometry: video,
         codecs: preset.codecs,
@@ -254,6 +282,7 @@ export default async function handler(
       return;
     }
 
+    const job = await registry.create("export");
     void runExportJob(registry, job.id, async (report, signal) => {
       await runExport({
         inputPath: mediaPath,

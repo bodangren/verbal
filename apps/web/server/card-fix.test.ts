@@ -354,4 +354,54 @@ describe("checkCardFix", () => {
       db.close();
     }
   });
+
+  it("refuses a partially cut error span even when the Hear names the kept fragment", () => {
+    const { project, takeId } = seed("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+    ]);
+    const db = project.open();
+    try {
+      const view = db.view();
+      const clip = view.items.find((item) => item.kind === "clip")!;
+      if (clip.kind !== "clip") throw new Error("no clip");
+      const cut = db.applyOperation(
+        {
+          opId: randomUUID(),
+          sequenceId: view.sequenceId!,
+          expectedRevision: view.revision,
+          op: {
+            kind: "cut",
+            targets: [{ itemId: clip.id, inSeconds: 0.5, outSeconds: 0.7 }],
+          },
+        },
+        "Cut half the wrong number",
+      );
+      expect(cut.status).toBe(200);
+      const current = db.view();
+      const kept = current.items.find(
+        (item) => item.kind === "clip" && item.inSeconds === 0.7,
+      )!;
+      const heardId = randomUUID();
+      writeHearRow(project.root, {
+        heardId,
+        targets: [{ itemId: kept.id, inSeconds: 0.7, outSeconds: 0.9 }],
+        textHash: "text-hash-for-fixed",
+      });
+      const take = db.take(takeId)!;
+      const result = checkCardFix(db, project.root, {
+        card: { takeId, scriptRevision: take.scriptRevision, beatId: "b0" },
+        sequenceId: current.sequenceId!,
+        expectedRevision: current.revision,
+        transcriptVersion: 1,
+        heardId,
+      });
+      expect(result).toEqual({
+        ok: false,
+        code: "card-changed",
+        message: expect.stringContaining("span"),
+      });
+    } finally {
+      db.close();
+    }
+  });
 });

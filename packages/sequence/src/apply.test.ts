@@ -49,6 +49,30 @@ describe("createSequence and sequenceDuration", () => {
   it("adds the clip and gap seconds and skips the removed seconds", () => {
     expect(sequenceDuration(sequence([clip("a", 0, 2.5), removed("r", 2.5, 4), gap("g", 1.25)]))).toBe(3.75);
   });
+
+  it("counts a generated item by its played range", () => {
+    expect(
+      sequenceDuration(
+        sequence([
+          clip("a", 0, 2),
+          {
+            kind: "generated",
+            id: "g",
+            assetId: "sha",
+            assetDurationSeconds: 5,
+            inSeconds: 1,
+            outSeconds: 3,
+            punchInId: "p1",
+            words: [],
+            text: "fixed",
+            cover: "auto",
+            coverSourceSeconds: 0,
+          },
+          gap("g1", 1.25),
+        ]),
+      ),
+    ).toBe(5.25);
+  });
 });
 
 describe("cut", () => {

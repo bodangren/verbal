@@ -250,6 +250,7 @@ describe("ProjectDb.open", () => {
       opened.close();
     }
   });
+
 });
 
 describe("ProjectDb.rename", () => {
@@ -462,6 +463,65 @@ describe("ProjectDb transcripts", () => {
 });
 
 describe("ProjectDb.applyOperation", () => {
+  it("refuses an invalid saved state and saves a legal moved state", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = pairedProject(root);
+    try {
+      const initial = db.stateAt(sequenceId, 0)!;
+      const invalid = { ...initial, sourceDurationSeconds: 11 };
+      const rawDb = raw(root);
+      try {
+        rawDb.prepare("UPDATE sequences SET state_json = ? WHERE id = ?").run(
+          JSON.stringify(invalid),
+          sequenceId,
+        );
+      } finally {
+        rawDb.close();
+      }
+      const refused = db.applyOperation(
+        {
+          opId: "invalid-state",
+          sequenceId,
+          expectedRevision: 0,
+          op: { kind: "cut", targets: [{ itemId: `${sequenceId}:c0`, inSeconds: 2, outSeconds: 3 }] },
+        },
+        "move",
+      );
+      expect(refused).toMatchObject({
+        status: 422,
+        code: "invalid-operation",
+        message: "Clips and removed ranges must cover the source exactly once.",
+      });
+      expect(db.view().revision).toBe(0);
+      expect(operationCount(root)).toBe(0);
+    } finally {
+      db.close();
+    }
+
+    const legalRoot = tempRoot();
+    const legal = pairedProject(legalRoot);
+    try {
+      const saved = legal.db.applyOperation(
+        {
+          opId: "legal-move",
+          sequenceId: legal.sequenceId,
+          expectedRevision: 0,
+          op: {
+            kind: "move",
+            targets: [{ itemId: `${legal.sequenceId}:c0`, inSeconds: 0, outSeconds: 2 }],
+            to: null,
+          },
+        },
+        "move",
+      );
+      expect(saved.status).toBe(200);
+      expect(legal.db.view().revision).toBe(1);
+      expect(legal.db.stateAt(legal.sequenceId, 1)?.items).toHaveLength(2);
+    } finally {
+      legal.db.close();
+    }
+  });
+
   it("applies a cut in one revision", () => {
     const root = tempRoot();
     const { db, sequenceId } = pairedProject(root);

@@ -17,6 +17,7 @@ import {
   normalizeWords,
   project,
   toTranscriptDocument,
+  validateState,
   type LogEntry,
   type EditOperation,
   type OperationRequest,
@@ -309,7 +310,13 @@ export type ApplyOutcome =
   | { status: 409; code: "stale-revision"; revision: number }
   | {
       status: 409;
-      code: "heard-not-ready" | "heard-expired" | "heard-mismatch" | "card-changed";
+      code:
+        | "heard-not-ready"
+        | "heard-expired"
+        | "heard-mismatch"
+        | "stale-transcript"
+        | "asset-missing"
+        | "card-changed";
       message: string;
     }
   | {
@@ -320,12 +327,21 @@ export type ApplyOutcome =
 
 /**
  * A card decision check that runs inside the operation's transaction. A
- * string refuses 422 `invalid-operation`; a `card-changed` refusal answers 409
- * (spec D14: a Fix whose card, span or versions moved).
+ * string refuses 422 `invalid-operation`; a typed refusal answers 409.
  */
 export type CardOperationCheck = (
   db: ProjectDb,
-) => string | { code: "card-changed"; message: string } | null;
+) => string | {
+  code:
+    | "card-changed"
+    | "heard-not-ready"
+    | "heard-expired"
+    | "heard-mismatch"
+    | "stale-transcript"
+    | "asset-missing"
+    | "limit-duration";
+  message: string;
+} | null;
 
 /** The result of a card Keep decision, checked and stored in one transaction. */
 export type CardKeepOutcome =
@@ -2620,7 +2636,14 @@ export class ProjectDb {
         }
         if (refusal !== null) {
           this.db.exec("COMMIT");
-          return { status: 409, code: refusal.code, message: refusal.message };
+          if (refusal.code === "limit-duration") {
+            return { status: 422, code: refusal.code, message: refusal.message };
+          }
+          return {
+            status: 409,
+            code: refusal.code,
+            message: refusal.message,
+          };
         }
       }
 
@@ -2725,6 +2748,11 @@ export class ProjectDb {
         return { status: 200, view: this.viewUnlocked() };
       }
 
+      const invalidState = validateState(state);
+      if (invalidState !== null) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "invalid-operation", message: invalidState };
+      }
       const revision = sequence.revision + 1;
       const createdAt = now().toISOString();
       this.statement(
@@ -2913,6 +2941,10 @@ export class ProjectDb {
     | { ok: false; code: RefusalCode; message: string } {
     const applied = apply(parseState(sequence.state_json), op, opId);
     if (!applied.ok) return applied;
+    const invalidState = validateState(applied.state);
+    if (invalidState !== null) {
+      return { ok: false, code: "invalid-operation", message: invalidState };
+    }
     const revision = sequence.revision + 1;
     const createdAt = now().toISOString();
     this.statement(

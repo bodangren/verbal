@@ -1,7 +1,7 @@
 import { ProjectDb } from "@verbal/core/project-db";
 import type { Target } from "@verbal/sequence";
 import { canonicalJson } from "@verbal/storyboard/hash";
-import { deriveFixTarget, keptExtent } from "@verbal/takes";
+import { deriveFixTarget } from "@verbal/takes";
 import { openSpeechDatabase } from "./speech-db";
 import { buildCards, buildTakePlan } from "./review-cards";
 
@@ -101,27 +101,24 @@ export function checkCardFix(
     return changed("The card no longer names a fixable error.");
   }
   const decision = planned.bundle.plan.beats.find((beat) => beat.beatId === input.card.beatId);
-  const attempt = decision?.attempt ?? null;
-  if (decision === undefined || attempt === null) {
+  if (decision === undefined) {
     return changed("The card is not open. Check the card again.");
   }
   const beat = planned.bundle.beats.find((entry) => entry.id === input.card.beatId);
   if (beat === undefined) {
     return changed("The card is not open. Check the card again.");
   }
-  const usableExtents = planned.bundle.plan.attempts
-    .filter((candidate) => candidate.beatId === decision.beatId && candidate.usable)
-    .flatMap((candidate) => {
-      const extent = keptExtent(candidate);
-      return extent === null ? [] : [extent];
-    });
+  // The identical derivation the card offer uses (spec D14): the one playing
+  // attempt, the whole-span rules and the one-passage rule. The transaction
+  // caller runs this inside the Insert transaction, so nothing can change
+  // between the check and the Insert.
   const fix = deriveFixTarget({
     beatText: beat.text,
     language: planned.bundle.language,
     reasons: card.reasons,
-    words: attempt.words,
+    attempts: planned.bundle.plan.attempts,
+    beatId: input.card.beatId,
     state: planned.bundle.state,
-    usableExtents,
   });
   if (fix.kind !== "ready") {
     return changed("The error span changed. Make a new Hear.");

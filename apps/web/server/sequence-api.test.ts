@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import {
@@ -36,6 +36,7 @@ let project: TestProject;
 const extraFolders: string[] = [];
 
 beforeEach(() => {
+  vi.stubEnv("SPEECH_PROVIDER", "fake");
   project = makeTestProject({
     media: { fileName: "clip.mp4", durationSeconds: 10 },
     words: sampleWords(WORDS),
@@ -43,6 +44,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   project.cleanup();
   while (extraFolders.length > 0) {
     rmSync(extraFolders.pop()!, { recursive: true, force: true });
@@ -952,6 +954,50 @@ describe("POST /api/sequence/ops with a punch-in", () => {
     }
   });
 
+  it.each(["changed bytes", "wrong provider", "symlinked file"] as const)(
+    "refuses Insert with %s before creating a job",
+    async (failure) => {
+      const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+      setJobRegistry(memory);
+      let outside = "";
+      try {
+        const view = await currentView();
+        const target = targetOf(view);
+        const { heardId, assetId } = writeHearRow(project.root, { targets: [target] });
+        const file = path.join(project.root, "assets", "speech", `${assetId}.wav`);
+        if (failure === "changed bytes") writeFileSync(file, "changed bytes");
+        if (failure === "wrong provider") {
+          const raw = openSpeechDatabase(project.root);
+          try {
+            raw.prepare("UPDATE speech_assets SET provider = 'minimax' WHERE asset_id = ?").run(assetId);
+          } finally {
+            raw.close();
+          }
+        }
+        if (failure === "symlinked file") {
+          outside = mkdtempSync(path.join(os.tmpdir(), "verbal-hear-asset-"));
+          const outsideFile = path.join(outside, "asset.wav");
+          writeFileSync(outsideFile, Buffer.from(`matched audio for ${heardId}`));
+          unlinkSync(file);
+          symlinkSync(outsideFile, file);
+        }
+        const response = await api.post(punchBody(view, target, heardId, assetId));
+        expect(response).toEqual({
+          status: 409,
+          body: {
+            code: "asset-missing",
+            message: `The generated clip in ${OP_ID}:1 is missing. Undo the punch-in.`,
+          },
+        });
+        expect(memory.list()).toHaveLength(0);
+        expect((await currentView()).revision).toBe(view.revision);
+      } finally {
+        if (outside !== "") rmSync(outside, { recursive: true, force: true });
+        setJobRegistry(undefined);
+      }
+    },
+  );
+
   it("inserts the heard clip and ignores forged client values", async () => {
     const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
     setJobRegistry(memory);
@@ -959,7 +1005,14 @@ describe("POST /api/sequence/ops with a punch-in", () => {
       const view = await currentView();
       const target = targetOf(view);
       const { heardId, assetId, matchedAssetId } = writeHearRow(project.root, { targets: [target] });
-      const response = await api.post(punchBody(view, target, heardId, assetId));
+      const response = await api.post(
+        punchBody(view, target, heardId, assetId, {
+          assetDurationSeconds: "not-a-duration",
+          words: "not-an-array",
+          coverSourceSeconds: { forged: true },
+          providerAssetId: 42,
+        }),
+      );
       expect(response.status).toBe(200);
       if (response.status !== 200) throw new Error(JSON.stringify(response.body));
       const result = response.body as SequenceView;
@@ -977,6 +1030,74 @@ describe("POST /api/sequence/ops with a punch-in", () => {
       ).toEqual([`${OP_ID}:w1`]);
       expect(result.revision).toBe(1);
     } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("replays a successful Insert by opId before resolving its expired Hear", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const { heardId, assetId } = writeHearRow(project.root, { targets: [target] });
+      const body = punchBody(view, target, heardId, assetId);
+      const inserted = await api.post(body);
+      expect(inserted.status).toBe(200);
+      const replayed = await api.post(body);
+      expect(replayed.status).toBe(200);
+      expect(replayed.body).toMatchObject({ replayed: true, revision: 1 });
+      expect((await currentView()).revision).toBe(1);
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("refuses a transcript change between route validation and the real decision transaction", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    const original = ProjectDb.prototype.applyOperation;
+    let calls = 0;
+    const spy = vi.spyOn(ProjectDb.prototype, "applyOperation").mockImplementation(function (
+      this: ProjectDb,
+      request,
+      label,
+      now,
+      check,
+    ) {
+      calls += 1;
+      if (calls === 2) {
+        const concurrent = project.open();
+        try {
+          const sourceId = concurrent.view().sourceId!;
+          concurrent.addTranscriptVersion(sourceId, {
+            engine: "test",
+            language: "en",
+            words: sampleWords(WORDS),
+          });
+        } finally {
+          concurrent.close();
+        }
+      }
+      return original.call(this, request, label, now, check);
+    });
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const { heardId, assetId } = writeHearRow(project.root, { targets: [target] });
+      const response = await api.post(punchBody(view, target, heardId, assetId));
+      expect(response).toEqual({
+        status: 409,
+        body: { code: "stale-transcript", message: "The transcript changed." },
+      });
+      const persisted = project.open();
+      try {
+        expect(persisted.view().revision).toBe(0);
+      } finally {
+        persisted.close();
+      }
+    } finally {
+      spy.mockRestore();
       setJobRegistry(undefined);
     }
   });

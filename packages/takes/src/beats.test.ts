@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countWords, formatReadTime, readTimeSeconds, splitBeats } from "./beats";
+import { countWords, formatReadTime, punchInTextError, readTimeSeconds, splitBeats } from "./beats";
 
 describe("splitBeats", () => {
   it("splits on sentence endings but keeps the punctuation", () => {
@@ -72,5 +72,35 @@ describe("read time", () => {
     expect(formatReadTime(60)).toBe("1:00");
     expect(formatReadTime(5)).toBe("0:05");
     expect(formatReadTime(0)).toBe("0:00");
+  });
+});
+
+describe("punchInTextError", () => {
+  it("accepts one short sentence", () => {
+    expect(punchInTextError("Call 1999 now.", "en")).toBeNull();
+  });
+
+  it("refuses an empty text", () => {
+    expect(punchInTextError("   ", "en")).toBe("Enter the text to fix.");
+  });
+
+  it("refuses more than 25 English words", () => {
+    const text = Array.from({ length: 26 }, (_, index) => `word${index}`).join(" ");
+    expect(punchInTextError(text, "en")).toBe(
+      "A punch-in holds at most 25 words. Shorten the text.",
+    );
+  });
+
+  it("refuses two sentences", () => {
+    expect(punchInTextError("Call now. Call again.", "en")).toBe(
+      "A punch-in holds one sentence only.",
+    );
+  });
+
+  it("refuses more than 25 Thai words", () => {
+    const text = Array.from({ length: 26 }, () => "สวัสดี").join(" ");
+    expect(punchInTextError(text, "th")).toBe(
+      "A punch-in holds at most 25 words. Shorten the text.",
+    );
   });
 });

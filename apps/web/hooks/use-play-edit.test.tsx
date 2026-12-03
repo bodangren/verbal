@@ -61,6 +61,7 @@ describe("usePlayEdit", () => {
         playbackId: "a".repeat(64),
         url: `/api/media/playback?root=/p&id=${"a".repeat(64)}`,
         revision: 3,
+        scope: "/p\nseq_1\n",
       }),
     );
     expect(result.current.playingEdit).toBe(true);
@@ -83,6 +84,7 @@ describe("usePlayEdit", () => {
       playbackId: "b".repeat(64),
       url: `/api/media/playback?root=/p&id=${"b".repeat(64)}`,
       revision: 3,
+      scope: "/p\nseq_1\n",
     });
   });
 
@@ -154,6 +156,7 @@ describe("usePlayEdit", () => {
       playbackId: "b".repeat(64),
       url: `/api/media/playback?root=/p&id=${"b".repeat(64)}`,
       revision: 3,
+      scope: "/p\nseq_1\n",
     });
     expect(result.current.playingEdit).toBe(false);
   });

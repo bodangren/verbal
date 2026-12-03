@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import type { Operation, SourceWord } from "@verbal/sequence";
 import { openSpeechDatabase } from "./speech-db";
 import { LINKED_SOURCE_CHANGED_MESSAGE, type SourceRow } from "@verbal/core/project-db";
@@ -175,6 +176,13 @@ function edit(project: TestProject, op: Operation): void {
 
 function outputPath(project: TestProject, name = "out.mp4"): string {
   return path.join(project.root, "exports", name);
+}
+
+async function waitForExportJob(): Promise<void> {
+  for (let attempt = 0; attempt < 200 && jobResults.current === undefined; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  expect(jobResults.current).toBeDefined();
 }
 
 /** The sequence id and the current revision of a fixture. */
@@ -768,6 +776,11 @@ describe("POST /api/export with a generated item", () => {
 });
 
 describe("POST /api/export with a generated cover", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    jobResults.current = undefined;
+  });
+
   /** Inserts a matched speech row and punches in directly with the stored facts. */
   function punchForExport(
     project: TestProject,
@@ -777,11 +790,14 @@ describe("POST /api/export with a generated cover", () => {
       coverSourceSeconds?: number;
     } = { cover: "keep-picture" },
   ): { assetId: string } {
+    jobResults.current = undefined;
+    vi.stubEnv("SPEECH_PROVIDER", "fake");
     const duration = options.assetSeconds ?? 1;
     const coverSourceSeconds = options.coverSourceSeconds ?? 1;
-    const assetId = "m".repeat(64);
+    const bytes = Buffer.from("matched-bytes");
+    const assetId = createHash("sha256").update(bytes).digest("hex");
     mkdirSync(path.join(project.root, "assets", "speech"), { recursive: true });
-    writeFileSync(path.join(project.root, "assets", "speech", `${assetId}.wav`), "matched-bytes");
+    writeFileSync(path.join(project.root, "assets", "speech", `${assetId}.wav`), bytes);
     const raw = openSpeechDatabase(project.root);
     try {
       raw
@@ -824,6 +840,7 @@ describe("POST /api/export with a generated cover", () => {
       const { writeFile } = await import("node:fs/promises");
       const output = args[args.length - 1];
       if (output !== undefined) {
+        mkdirSync(path.dirname(output), { recursive: true });
         await writeFile(output, "x");
       }
     });
@@ -847,6 +864,7 @@ describe("POST /api/export with a generated cover", () => {
       await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
       expect(res.statusCode).toBe(202);
+      await waitForExportJob();
       expect(runExport).not.toHaveBeenCalled();
       const generated = spawnCalls().filter((args) =>
         args.includes(`${project.root}/assets/speech/${assetId}.wav`),
@@ -863,6 +881,54 @@ describe("POST /api/export with a generated cover", () => {
       project.cleanup();
     }
   });
+
+  it.each(["changed bytes", "wrong provider", "symlinked file"] as const)(
+    "refuses plain export when the matched asset has %s before creating a job",
+    async (failure) => {
+      const project = projectWithWords(WORDS);
+      let outside = "";
+      try {
+        const { assetId } = punchForExport(project, { cover: "keep-picture" });
+        const file = path.join(project.root, "assets", "speech", `${assetId}.wav`);
+        if (failure === "changed bytes") writeFileSync(file, "changed bytes");
+        if (failure === "wrong provider") {
+          const raw = openSpeechDatabase(project.root);
+          try {
+            raw.prepare("UPDATE speech_assets SET provider = 'minimax' WHERE asset_id = ?").run(assetId);
+          } finally {
+            raw.close();
+          }
+        }
+        if (failure === "symlinked file") {
+          outside = mkdtempSync(path.join(tmpdir(), "verbal-export-asset-"));
+          const external = path.join(outside, "asset.wav");
+          writeFileSync(external, Buffer.from("matched-bytes"));
+          unlinkSync(file);
+          symlinkSync(external, file);
+        }
+        probeMedia.mockResolvedValue({
+          durationSeconds: 10,
+          streams: [
+            { kind: "video", width: 1280, height: 720, frameRate: 30 },
+            { kind: "audio" },
+          ],
+        });
+        const res = response();
+        await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+        expect(res.statusCode).toBe(409);
+        expect(res.body).toMatchObject({
+          code: "asset-missing",
+          error: expect.stringContaining("is missing. Undo the punch-in."),
+        });
+        expect(create).not.toHaveBeenCalled();
+      } finally {
+        if (outside !== "") {
+          rmSync(outside, { recursive: true, force: true });
+        }
+        project.cleanup();
+      }
+    },
+  );
 
   it("renders an auto cover through the title slide", async () => {
     const project = projectWithWords(WORDS);
@@ -882,6 +948,7 @@ describe("POST /api/export with a generated cover", () => {
       await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
       expect(res.statusCode).toBe(202);
+      await waitForExportJob();
       expect(rendererMock.render).toHaveBeenCalledWith(
         expect.objectContaining({ template: "title", props: { title: "fixed" } }),
         expect.anything(),
@@ -892,6 +959,58 @@ describe("POST /api/export with a generated cover", () => {
       expect(generated).toHaveLength(1);
       expect(generated[0]).toContain("-framerate");
     } finally {
+      project.cleanup();
+    }
+  });
+
+  it("answers with the job id while a generated export render is pending", async () => {
+    const project = projectWithWords(WORDS);
+    let releaseRender!: () => void;
+    let renderEntered!: () => void;
+    const heldRender = new Promise<void>((resolve) => {
+      releaseRender = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      renderEntered = resolve;
+    });
+    try {
+      vi.stubEnv("SPEECH_PROVIDER", "fake");
+      punchForExport(project, { cover: "keep-picture" });
+      probeMedia.mockResolvedValue({
+        durationSeconds: 10,
+        streams: [
+          { kind: "video", width: 1280, height: 720, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "job-pending" });
+      mkdirSync(path.dirname(outputPath(project)), { recursive: true });
+      jobResults.current = undefined;
+      spawnProcess.mockImplementation(async (_file: string, args: string[]) => {
+        renderEntered();
+        await heldRender;
+        const output = args.at(-1);
+        if (output !== undefined) {
+          const { writeFile } = await import("node:fs/promises");
+          await writeFile(output, "x");
+        }
+      });
+
+      const res = response();
+      const requestPromise = handler(
+        request(bodyOf(project, { outputPath: outputPath(project) })),
+        res,
+      );
+      await entered;
+      await requestPromise;
+      expect(res.statusCode).toBe(202);
+      expect(res.body).toMatchObject({ id: "job-pending" });
+      expect(spawnProcess).toHaveBeenCalled();
+      releaseRender();
+      await waitForExportJob();
+    } finally {
+      releaseRender();
+      vi.unstubAllEnvs();
       project.cleanup();
     }
   });
@@ -930,13 +1049,14 @@ describe("POST /api/export with a generated cover", () => {
     const project = projectWithWords(WORDS);
     try {
       punchForExport(project, { cover: "keep-picture", assetSeconds: 0.3 });
-      probeMedia.mockResolvedValue({
+      probeMedia.mockResolvedValueOnce({
         durationSeconds: 10,
         streams: [
           { kind: "video", width: 1280, height: 720, frameRate: 30 },
           { kind: "audio" },
         ],
       });
+      probeMedia.mockResolvedValue({ durationSeconds: 9.3, streams: [] });
       create.mockResolvedValue({ id: "job-short" });
       emulateFfmpeg();
 
@@ -944,6 +1064,7 @@ describe("POST /api/export with a generated cover", () => {
       await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
       expect(res.statusCode).toBe(202);
+      await waitForExportJob();
       const generated = spawnCalls().filter((args) =>
         args.some((arg) => arg.includes("assets/speech")),
       );
@@ -960,11 +1081,13 @@ describe("POST /api/export cover clamp", () => {
   it("clamps the keep-picture cover to the probed video length, not the state length", async () => {
     const project = projectWithWords(WORDS);
     try {
+      vi.stubEnv("SPEECH_PROVIDER", "fake");
       const { assetId } = ((): { assetId: string } => {
         const duration = 1;
-        const id = "m".repeat(64);
+        const bytes = Buffer.from("matched-bytes");
+        const id = createHash("sha256").update(bytes).digest("hex");
         mkdirSync(path.join(project.root, "assets", "speech"), { recursive: true });
-        writeFileSync(path.join(project.root, "assets", "speech", `${id}.wav`), "matched-bytes");
+        writeFileSync(path.join(project.root, "assets", "speech", `${id}.wav`), bytes);
         const raw = openSpeechDatabase(project.root);
         try {
           raw
@@ -1008,6 +1131,7 @@ describe("POST /api/export cover clamp", () => {
       spawnProcess.mockImplementation(async (_file: string, args: string[]) => {
         const output = args[args.length - 1];
         if (output !== undefined) {
+          mkdirSync(path.dirname(output), { recursive: true });
           await writeFile(output, "x");
         }
       });
@@ -1016,6 +1140,7 @@ describe("POST /api/export cover clamp", () => {
       await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
       expect(res.statusCode).toBe(202);
+      await waitForExportJob();
       const generated = (spawnProcess.mock.calls as unknown as [string, string[]][])
         .map(([, args]) => args)
         .filter((args) => args.includes(`${project.root}/assets/speech/${assetId}.wav`));

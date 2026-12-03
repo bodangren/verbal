@@ -197,6 +197,8 @@ export type GeneratedStepRequest = {
   audioInput: string;
   /** The asset-local play start of this piece. */
   inSeconds: number;
+  /** The piece start in the whole item's cover. */
+  visualOffsetSeconds?: number;
   durationSeconds: number;
   outputPath: string;
   width: number;
@@ -234,6 +236,10 @@ export function buildGeneratedStepArgs(request: GeneratedStepRequest): string[] 
     request.durationSeconds <= 0
   ) {
     throw new GeneratedStepError("inSeconds and durationSeconds must be a finite, non-empty range");
+  }
+  const visualOffsetSeconds = request.visualOffsetSeconds ?? 0;
+  if (!Number.isFinite(visualOffsetSeconds) || visualOffsetSeconds < 0) {
+    throw new GeneratedStepError("visualOffsetSeconds must be finite and non-negative");
   }
   if (!Number.isFinite(request.width) || request.width < 2) {
     throw new GeneratedStepError("width must be at least 2");
@@ -301,10 +307,12 @@ export function buildGeneratedStepArgs(request: GeneratedStepRequest): string[] 
       `[0:v]trim=start=${esc(floorSeconds(start))}:end=${esc(ceilSeconds(start + request.durationSeconds))},` +
       `setpts=PTS-STARTPTS,${normalize},${hold}[vout]`;
   } else if (cover.kind === "frames") {
-    video = `[0:v]${normalize},${hold}[vout]`;
+    video =
+      `[0:v]trim=start=${esc(floorSeconds(visualOffsetSeconds))}:end=${esc(ceilSeconds(visualOffsetSeconds + request.durationSeconds))},` +
+      `setpts=PTS-STARTPTS,${normalize},${hold}[vout]`;
   } else {
     video =
-      `[0:v]trim=start=${esc("0.000000")}:end=${esc(preciseSeconds(request.durationSeconds))},` +
+      `[0:v]trim=start=${esc(floorSeconds(visualOffsetSeconds))}:end=${esc(ceilSeconds(visualOffsetSeconds + request.durationSeconds))},` +
       `setpts=PTS-STARTPTS,${normalize},${hold}[vout]`;
   }
 

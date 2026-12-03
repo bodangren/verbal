@@ -1,6 +1,8 @@
 import {
+  checkPassage,
   roundSeconds,
   type CardIdentity,
+  type PassageRange,
   type SequenceState,
   type Target,
 } from "@verbal/sequence";
@@ -478,32 +480,83 @@ export function decideFixOffer(input: {
   };
 }
 
+/** A punch-in target with its source range. */
+type RangedTarget = { itemId: string; inSeconds: number; outSeconds: number };
+
+/** True when a target names a source range, rather than a whole item. */
+function isRangedTarget(target: Target): target is RangedTarget {
+  return "inSeconds" in target;
+}
+
+/**
+ * Resolves Fix targets to their clips for the passage check. A target
+ * without a range names a whole item, which a punch-in cannot replace (spec
+ * D9 names source ranges); the derivation then offers no Fix.
+ * @returns The ranges in state order, or null when a target is unresolvable.
+ */
+export function toPassageRanges(
+  state: SequenceState,
+  targets: readonly Target[],
+): PassageRange[] | null {
+  const indexById = new Map(state.items.map((item, index) => [item.id, index]));
+  const ordered: PassageRange[] = [];
+  for (const target of targets) {
+    if (!isRangedTarget(target)) return null;
+    const itemIndex = indexById.get(target.itemId);
+    const item = itemIndex === undefined ? undefined : state.items[itemIndex];
+    if (itemIndex === undefined || item === undefined || item.kind !== "clip") return null;
+    ordered.push({
+      itemId: target.itemId,
+      itemIndex,
+      itemFrom: toMicro(item.inSeconds),
+      itemTo: toMicro(item.outSeconds),
+      from: toMicro(target.inSeconds),
+      to: toMicro(target.outSeconds),
+    });
+  }
+  return ordered.sort((left, right) => left.itemIndex - right.itemIndex || left.from - right.from);
+}
+
 /**
  * Derives the Fix action of one beat from stored data only: the span rules of
  * `fixSpansForBeat`, the ambiguity and size rules of `decideFixOffer`, and the
- * current clips for targets. A span with no kept material leaves no targets
- * and the action stays absent.
+ * current clips for targets.
+ *
+ * The source is the one usable attempt that still plays in the current state,
+ * never the beat's original choice: a manual restore and cut can change the
+ * playing attempt without a card operation. The complete error span must keep
+ * whole words (every span word is fully kept or fully removed) and the
+ * derived targets must form one passage; a partially cut span leaves no
+ * action. A span with no kept material leaves no targets and the action stays
+ * absent.
  */
 export function deriveFixTarget(input: {
   beatText: string;
   language?: string;
   reasons: readonly ChoiceReason[];
-  words: readonly TakeWord[];
+  attempts: readonly Attempt[];
+  beatId: string;
   state: SequenceState;
-  usableExtents: readonly SourceRange[];
 }): FixOffer {
-  const { beatText, language, reasons, words, state, usableExtents } = input;
-  const wordIds = words.map((word, index) => word.id ?? String(index));
-  const { spans, gaps } = fixSpansForBeat({ beatText, language, words, reasons });
-  const playing = usableExtents.filter((extent) =>
-    state.items.some(
+  const { beatText, language, reasons, attempts, beatId, state } = input;
+  const candidates = attempts.filter((attempt) => attempt.beatId === beatId && attempt.usable);
+  const playing = candidates.filter((attempt) => {
+    const extent = keptExtent(attempt);
+    if (extent === null) return false;
+    return state.items.some(
       (item) =>
         item.kind === "clip" &&
         toMicro(item.inSeconds) < toMicro(extent.end) &&
         toMicro(extent.start) < toMicro(item.outSeconds),
-    ),
-  ).length;
-  const offer = decideFixOffer({ spans, gaps, attemptWordIds: wordIds, playingAttempts: playing });
+    );
+  });
+  // The Fix replaces what the one playing attempt says. With zero or several
+  // playing attempts no Fix is derivable; the span count still comes from the
+  // first usable attempt so the action disables with the right sentence.
+  const source = (playing.length === 1 ? playing[0] : candidates[0])?.words ?? [];
+  const wordIds = source.map((word, index) => word.id ?? String(index));
+  const { spans, gaps } = fixSpansForBeat({ beatText, language, words: source, reasons });
+  const offer = decideFixOffer({ spans, gaps, attemptWordIds: wordIds, playingAttempts: playing.length });
   if (offer.kind !== "ready") return offer;
   const targets: Target[] = [];
   for (const item of state.items) {
@@ -515,6 +568,29 @@ export function deriveFixTarget(input: {
     }
   }
   if (targets.length === 0) return { kind: "off" };
+  const byId = new Map<string, TakeWord>();
+  source.forEach((word, index) => {
+    byId.set(word.id ?? String(index), word);
+  });
+  for (const id of offer.span.takeWordIds) {
+    const word = byId.get(id);
+    if (word === undefined) return { kind: "off" };
+    const kept = state.items.some(
+      (item) =>
+        item.kind === "clip" &&
+        toMicro(item.inSeconds) <= toMicro(word.start) &&
+        toMicro(word.end) <= toMicro(item.outSeconds),
+    );
+    const removed = state.items.some(
+      (item) =>
+        item.kind === "removed" &&
+        toMicro(item.inSeconds) <= toMicro(word.start) &&
+        toMicro(word.end) <= toMicro(item.outSeconds),
+    );
+    if (!kept && !removed) return { kind: "off" };
+  }
+  const ordered = toPassageRanges(state, targets);
+  if (ordered === null || checkPassage(state, ordered) !== null) return { kind: "off" };
   return { ...offer, targets };
 }
 
@@ -664,22 +740,14 @@ function fixOfferFor(
 ): FixOffer {
   if (!open || fixContext === undefined) return { kind: "off" };
   if (!reasons.includes("number") && !reasons.includes("name")) return { kind: "off" };
-  const attempt = decision.attempt;
-  if (attempt === null) return { kind: "off" };
   const beatText = fixContext.beatTexts.get(decision.beatId);
   if (beatText === undefined) return { kind: "off" };
-  const usableExtents = plan.attempts
-    .filter((candidate) => candidate.beatId === decision.beatId && candidate.usable)
-    .flatMap((candidate) => {
-      const extent = keptExtent(candidate);
-      return extent === null ? [] : [extent];
-    });
   return deriveFixTarget({
     beatText,
     language: fixContext.language,
     reasons,
-    words: attempt.words,
+    attempts: plan.attempts,
+    beatId: decision.beatId,
     state,
-    usableExtents,
   });
 }

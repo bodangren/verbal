@@ -16,6 +16,7 @@ import {
   buildLoudnessArgs,
   clampSpeechGainDb,
   fadeForDuration,
+  intersectAudioRanges,
   hearDurationSentence,
   resolveSurroundLoudness,
   roomToneWindows,
@@ -29,6 +30,7 @@ import { createSpeechStore, type HearPreparation } from "./speech-store";
 import { runSpeechJob } from "./speech-job";
 import { makeTestProject, sampleWords, type TestProject } from "./test-project";
 import { openSpeechDatabase } from "./speech-db";
+import { createJobApi } from "./jobs-api";
 
 const MODEL = "speech-2.8-hd";
 const NOW = () => new Date("2026-11-30T10:00:00.000Z");
@@ -128,9 +130,29 @@ describe("fadeForDuration", () => {
     });
   });
 
-  it("uses half-duration fades below 80 ms and none below 40 ms", () => {
-    expect(fadeForDuration(0.06)).toEqual({ fadeInSeconds: 0.015, fadeOutSeconds: 0.015 });
+  it("uses half-duration fades capped at 20 ms", () => {
+    expect(fadeForDuration(0.06)).toEqual({ fadeInSeconds: 0.02, fadeOutSeconds: 0.02 });
     expect(fadeForDuration(0.03)).toEqual({ fadeInSeconds: 0, fadeOutSeconds: 0 });
+    expect(fadeForDuration(0.01)).toEqual({ fadeInSeconds: 0, fadeOutSeconds: 0 });
+  });
+});
+
+describe("intersectAudioRanges", () => {
+  it("measures only kept source intervals and excludes target overlap", () => {
+    expect(
+      intersectAudioRanges(
+        0,
+        10,
+        [
+          { inSeconds: 0, outSeconds: 3 },
+          { inSeconds: 5, outSeconds: 10 },
+        ],
+        [{ inSeconds: 2, outSeconds: 6 }],
+      ),
+    ).toEqual([
+      { start: 0, duration: 2 },
+      { start: 6, duration: 4 },
+    ]);
   });
 });
 
@@ -281,6 +303,15 @@ describe("room tone search", () => {
   it("falls back to silence when no window is quiet", () => {
     expect(selectRoomTone([{ startSeconds: 0, rmsDbfs: -20 }], [], [])).toBeNull();
   });
+
+  it("rejects every room-tone window that overlaps any transcript word", () => {
+    const picked = selectRoomTone(
+      [{ startSeconds: 1, rmsDbfs: -70 }],
+      [{ start: 1.49, end: 1.51 }],
+      [],
+    );
+    expect(picked).toBeNull();
+  });
 });
 
 describe("hear hashes and duration sentence", () => {
@@ -367,7 +398,7 @@ describe("runHearJob", () => {
       }
       const output = args.at(-1) ?? "";
       const { writeFileSync } = await import("node:fs");
-      if (args.some((arg) => arg.includes("aloop"))) {
+      if (args.some((arg) => arg.includes("aloop")) || args.includes("-filter_complex")) {
         writeFileSync(output, options.mixOut);
         return { stdout: "", stderr: "" };
       }
@@ -477,7 +508,14 @@ describe("runHearJob", () => {
     providerAssetId: string,
     runner: CommandRunner & { calls: StubCalls },
     heardId = `heard-${Math.random().toString(36).slice(2)}`,
-  ): Promise<{ jobId: string; heardId: string; request: HearJobRequest }> {
+  ): Promise<{
+    jobId: string;
+    heardId: string;
+    request: HearJobRequest;
+    result: unknown;
+    response: unknown;
+    error: string | null;
+  }> {
     const store = storeFor(project);
     const registry = await JobRegistry.open(createMemoryJobStore(), NOW);
     const request: HearJobRequest = {
@@ -488,7 +526,14 @@ describe("runHearJob", () => {
     };
     const job = await registry.create("speech");
     await runHearJob({ registry, root: project.root, store, providerId: "fake", runner }, { jobId: job.id, request });
-    return { jobId: job.id, heardId, request };
+    return {
+      jobId: job.id,
+      heardId,
+      request,
+      result: registry.get(job.id)?.result,
+      response: createJobApi(registry).get(job.id).body,
+      error: registry.get(job.id)?.error ?? null,
+    };
   }
 
   it("renders one matched asset and one Hear row, and changes no provider state", async () => {
@@ -505,15 +550,18 @@ describe("runHearJob", () => {
           ebur128Summary("-40.0", "-30.0"),
           ebur128Summary("-40.0", "-30.0"),
           ebur128Summary("-40.0", "-30.0"),
+          ebur128Summary("-40.0", "-30.0"),
           ebur128Summary("-50.0", "-20.0"),
           ebur128Summary("-1.5", "-1.5"),
         ],
-        regionWav: monoWav(4, 0.0005),
-        bedWav: monoWav(0.5, 0.0005),
+        regionWav: stereoWav(4, 0.0005),
+        bedWav: stereoWav(0.5, 0.0005),
         mixOut: out,
       });
       const before = heardRows(project).length;
-      const { jobId } = await runJob(project, preparation, providerAssetId, runner, "heard-1");
+      const { jobId, result, response } = await runJob(project, preparation, providerAssetId, runner, "heard-1");
+      expect(result).toMatchObject({ roomTone: "bed" });
+      expect(response).toMatchObject({ result: { roomTone: "bed" } });
       const rows = heardRows(project);
       expect(rows).toHaveLength(before + 1);
       const row = rows[0]!;
@@ -540,6 +588,28 @@ describe("runHearJob", () => {
     }
   });
 
+  it("persists the no-room-tone fallback in the Hear row and job result", async () => {
+    const project = projectWithVoice(sampleWords(Array.from({ length: 20 }, (_, index) => `word${index}`)));
+    try {
+      const db = project.open();
+      const clipId = db.view().items[0]!.id;
+      db.close();
+      const target = { itemId: clipId, inSeconds: 4, outSeconds: 5 };
+      const { preparation, providerAssetId } = await prepared(project, target);
+      const runner = stubRunner({
+        measurements: Array.from({ length: 6 }, () => ebur128Summary("-40.0", "-30.0")),
+        regionWav: stereoWav(4, 0.0005),
+        bedWav: stereoWav(0.5, 0.0005),
+        mixOut: stereoWav(1.2, 0.05),
+      });
+      const { result, response, error } = await runJob(project, preparation, providerAssetId, runner, "heard-no-bed");
+      expect(result, error ?? undefined).toMatchObject({ roomTone: "none" });
+      expect(response).toMatchObject({ result: { roomTone: "none" } });
+    } finally {
+      project.cleanup();
+    }
+  });
+
   it("lowers the room bed first when the mix would clip", async () => {
     const project = projectWithVoice(sampleWords(["one", "two"], 3.5));
     try {
@@ -553,12 +623,13 @@ describe("runHearJob", () => {
           ebur128Summary("-20.0", "-30.0"),
           ebur128Summary("-20.0", "-30.0"),
           ebur128Summary("-20.0", "-30.0"),
+          ebur128Summary("-20.0", "-30.0"),
           ebur128Summary("-50.0", "-3.0"),
           ebur128Summary("-0.5", "-0.5"),
           ebur128Summary("-1.5", "-1.5"),
         ],
-        regionWav: monoWav(4, 0.0005),
-        bedWav: monoWav(0.5, 0.0005),
+        regionWav: stereoWav(4, 0.0005),
+        bedWav: stereoWav(0.5, 0.0005),
         mixOut: stereoWav(1.2, 0.02),
       });
       await runJob(project, preparation, providerAssetId, runner, "heard-2");
@@ -566,6 +637,44 @@ describe("runHearJob", () => {
       expect(mixes.length).toBe(2);
       const second = mixes[1]!.args[mixes[1]!.args.indexOf("-filter_complex") + 1] ?? "";
       expect(second).toContain("volume=-1dB[b]");
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("reuses one matched asset for repeat and concurrent Hears", async () => {
+    const project = projectWithVoice(sampleWords(["one", "two"], 3.5));
+    try {
+      const db = project.open();
+      const clipId = db.view().items[0]!.id;
+      db.close();
+      const target = { itemId: clipId, inSeconds: 4, outSeconds: 5 };
+      const { preparation, providerAssetId } = await prepared(project, target);
+      const output = stereoWav(1.2, 0.04);
+      const runner = () =>
+        stubRunner({
+          measurements: Array.from({ length: 7 }, () => ebur128Summary("-20.0", "-1.5")),
+          regionWav: stereoWav(4, 0),
+          bedWav: stereoWav(0.5, 0),
+          mixOut: output,
+        });
+      await runJob(project, preparation, providerAssetId, runner(), "heard-repeat-1");
+      await runJob(project, preparation, providerAssetId, runner(), "heard-repeat-2");
+      await Promise.all([
+        runJob(project, preparation, providerAssetId, runner(), "heard-concurrent-1"),
+        runJob(project, preparation, providerAssetId, runner(), "heard-concurrent-2"),
+      ]);
+      const dbAssets = openSpeechDatabase(project.root);
+      try {
+        expect(
+          dbAssets.prepare("SELECT COUNT(*) AS count FROM speech_assets WHERE kind = 'matched'").get(),
+        ).toMatchObject({ count: 1 });
+        expect(dbAssets.prepare("SELECT COUNT(*) AS count FROM hear_records").get()).toMatchObject({
+          count: 4,
+        });
+      } finally {
+        dbAssets.close();
+      }
     } finally {
       project.cleanup();
     }

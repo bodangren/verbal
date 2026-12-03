@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import { VOICE_CONSENT_SENTENCE } from "@verbal/core/project-db";
 import { createFakeSpeechProvider } from "@verbal/ai";
@@ -35,7 +35,12 @@ const MODEL = "speech-2.8-hd";
 const NOW = () => new Date("2026-11-30T10:00:00.000Z");
 const projects: TestProject[] = [];
 
+beforeEach(() => {
+  vi.stubEnv("SPEECH_PROVIDER", "fake");
+});
+
 afterEach(() => {
+  vi.unstubAllEnvs();
   setJobRegistry(undefined);
   while (projects.length > 0) {
     projects.pop()?.cleanup();

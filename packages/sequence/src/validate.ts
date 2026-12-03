@@ -338,7 +338,10 @@ export function validateState(state: SequenceState): string | null {
     return "The source duration must be a positive number.";
   }
   const endUs = validateMicroseconds(state.sourceDurationSeconds);
-  let cursor = 0;
+  // Coverage is a source property, not a playback property: a move reorders
+  // the items without changing the covered source, so the check sorts the
+  // clip and removed ranges into source order first.
+  const ranges: { id: string; from: number; to: number }[] = [];
   for (const item of state.items) {
     if (item.kind === "clip" || item.kind === "removed") {
       if (!Number.isFinite(item.inSeconds) || !Number.isFinite(item.outSeconds)) {
@@ -349,10 +352,7 @@ export function validateState(state: SequenceState): string | null {
       if (from < 0 || to > endUs || from >= to) {
         return `Item ${item.id} is outside the source.`;
       }
-      if (from !== cursor) {
-        return "Clips and removed ranges must cover the source exactly once.";
-      }
-      cursor = to;
+      ranges.push({ id: item.id, from, to });
       continue;
     }
     if (item.kind === "gap") {
@@ -363,6 +363,14 @@ export function validateState(state: SequenceState): string | null {
     }
     const failure = validateGenerated(item);
     if (failure !== null) return failure;
+  }
+  ranges.sort((left, right) => left.from - right.from || left.to - right.to);
+  let cursor = 0;
+  for (const range of ranges) {
+    if (range.from !== cursor) {
+      return "Clips and removed ranges must cover the source exactly once.";
+    }
+    cursor = range.to;
   }
   if (cursor !== endUs) {
     return "Clips and removed ranges must cover the source exactly once.";
@@ -377,6 +385,69 @@ export function validateState(state: SequenceState): string | null {
     }
   }
   return null;
+}
+
+/** One punch-in target resolved to its clip, in whole microseconds. */
+export type PassageRange = {
+  itemId: string;
+  itemIndex: number;
+  itemFrom: number;
+  itemTo: number;
+  from: number;
+  to: number;
+};
+
+/**
+ * Checks punch-in targets against the one-passage rule (spec D9): sorted in
+ * state order with no overlap, adjacent inside one clip, whole-item edges
+ * with only removed ranges between two clips, and no kept source material
+ * between the first and last target in source order. Callers resolve the
+ * item kinds first and keep their own kind sentences.
+ * @param state The input state.
+ * @param ordered The targets sorted by state order, then source time.
+ * @returns Null when the targets form one passage, else the refusal sentence.
+ */
+export function checkPassage(state: SequenceState, ordered: readonly PassageRange[]): string | null {
+  if (ordered.length === 0) return "The target list is empty.";
+  for (let index = 1; index < ordered.length; index += 1) {
+    const previous = ordered[index - 1]!;
+    const current = ordered[index]!;
+    if (current.itemIndex === previous.itemIndex) {
+      if (current.from < previous.to) return "Targets overlap.";
+      if (current.from > previous.to) return "A punch-in replaces one passage.";
+      continue;
+    }
+    if (previous.to !== previous.itemTo || current.from !== current.itemFrom) {
+      return "A punch-in replaces one passage.";
+    }
+    for (let between = previous.itemIndex + 1; between < current.itemIndex; between += 1) {
+      if (state.items[between]?.kind !== "removed") {
+        return "A punch-in replaces one passage.";
+      }
+    }
+  }
+  let start = ordered[0]!.from;
+  let end = ordered[0]!.to;
+  for (const target of ordered) {
+    start = Math.min(start, target.from);
+    end = Math.max(end, target.to);
+  }
+  const spans: [number, number][] = [];
+  for (const item of state.items) {
+    if (item.kind === "removed") {
+      spans.push([validateMicroseconds(item.inSeconds), validateMicroseconds(item.outSeconds)]);
+    }
+  }
+  for (const target of ordered) spans.push([target.from, target.to]);
+  spans.sort((left, right) => left[0] - right[0] || left[1] - right[1]);
+  let cursor = start;
+  for (const [from, to] of spans) {
+    if (to <= cursor) continue;
+    if (from > cursor) return "A punch-in replaces one passage.";
+    cursor = Math.max(cursor, to);
+    if (cursor >= end) break;
+  }
+  return cursor >= end ? null : "A punch-in replaces one passage.";
 }
 
 /** Checks one generated item: the asset range and every asset-local word. */

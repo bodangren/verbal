@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { JobRecord } from "@verbal/core/browser";
 import type { PunchInOperation, Target } from "@verbal/sequence";
+import { punchInTextError } from "@verbal/takes";
 import {
   confirmSpeech,
   getRecordedSpeechCost,
@@ -9,6 +10,7 @@ import {
   speechAssetUrl,
   type HearSpeechResult,
   type SequenceOperationResult,
+  type SpeechQuotePartView,
   type SpeechQuoteView,
 } from "../lib/api-client";
 import { useJobActions } from "../hooks/use-job";
@@ -45,8 +47,15 @@ export type PunchInStage =
   | { stage: "quote"; quote: SpeechQuoteView }
   | { stage: "confirming"; quote: SpeechQuoteView }
   | { stage: "generating"; quote: SpeechQuoteView; confirmedPriceCents: number }
-  | { stage: "ready-to-hear"; quote: SpeechQuoteView; confirmedPriceCents: number; recordedPriceCents: number | null }
+  | { stage: "ready-to-hear"; quote: SpeechQuoteView; confirmedPriceCents: number; recordedPriceCents: number | null; durationSeconds: number | null }
   | { stage: "hearing"; quote: SpeechQuoteView; confirmedPriceCents: number; recordedPriceCents: number | null }
+  | {
+      stage: "too-long";
+      quote: SpeechQuoteView;
+      durationSeconds: number;
+      confirmedPriceCents: number;
+      recordedPriceCents: number | null;
+    }
   | {
       stage: "listened";
       quote: SpeechQuoteView;
@@ -126,6 +135,40 @@ function heardAssetOf(result: unknown): { assetId: string; durationSeconds: numb
   return { assetId: record.assetId, durationSeconds: record.durationSeconds };
 }
 
+/** A generated clip runs longer than 10 s when the paid result stays cached (spec D11). */
+const MAX_PUNCH_IN_CLIP_SECONDS = 10;
+
+/** Sums the ready durations of quote parts, or null when any part has none. */
+function quoteReadyDuration(parts: readonly SpeechQuotePartView[]): number | null {
+  let total = 0;
+  for (const part of parts) {
+    if (typeof part.durationSeconds !== "number") return null;
+    total += part.durationSeconds;
+  }
+  return total;
+}
+
+/** Sums the asset durations of one finished speech job, or null when any part has none. */
+function speechResultDuration(result: unknown): number | null {
+  const record =
+    typeof result === "object" && result !== null ? (result as Record<string, unknown>) : {};
+  const assets = record.assets;
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  let total = 0;
+  for (const asset of assets) {
+    const entry =
+      typeof asset === "object" && asset !== null ? (asset as Record<string, unknown>) : {};
+    if (typeof entry.durationSeconds !== "number") return null;
+    total += entry.durationSeconds;
+  }
+  return total;
+}
+
+/** The D11 sentence for a generated clip over 10 s. */
+function tooLongMessage(durationSeconds: number): string {
+  return `This clip is ${durationSeconds.toFixed(1)} s. Shorten the text to 10 s or less.`;
+}
+
 async function readRecordedCost(root: string, jobId: string): Promise<number | null> {
   const recorded = await getRecordedSpeechCost(root, jobId).catch(() => null);
   return recorded === null ? null : recorded.recordedPriceCents;
@@ -165,6 +208,11 @@ export function PunchInPanel({
       const activeLanguage = language ?? chosenLanguage;
       if (activeLanguage === null) {
         setStage({ stage: "choosing-language" });
+        return;
+      }
+      const limit = punchInTextError(quoteText, activeLanguage);
+      if (limit !== null) {
+        setStage({ stage: "error", message: limit, detail: limit, action: "quote", quote: null });
         return;
       }
       const run = runRef.current + 1;
@@ -214,6 +262,12 @@ export function PunchInPanel({
         setStage({ stage: "choosing-language" });
         return;
       }
+      const limit = punchInTextError(fix.text, activeLanguage);
+      if (limit !== null) {
+        if (runRef.current !== run) return;
+        setStage({ stage: "error", message: limit, detail: limit, action: "quote", quote: null });
+        return;
+      }
       try {
         const quoted = await quoteSpeech({
           root,
@@ -240,11 +294,14 @@ export function PunchInPanel({
   const confirm = useCallback(async () => {
     if (stage.stage !== "quote") return;
     const { quote } = stage;
-    if (text.trim() === "") {
+    const activeLanguage = language ?? chosenLanguage;
+    const limit =
+      activeLanguage === null ? "Choose Thai or English. Nothing is quoted yet." : punchInTextError(text, activeLanguage);
+    if (limit !== null) {
       setStage({
         stage: "error",
-        message: "Enter the text to fix.",
-        detail: "The text is empty.",
+        message: limit,
+        detail: limit,
         action: "quote",
         quote,
       });
@@ -254,8 +311,19 @@ export function PunchInPanel({
       await requestQuote(text);
       return;
     }
+    const ready = (
+      durationSeconds: number | null,
+      confirmedPriceCents: number,
+      recordedPriceCents: number | null,
+    ) => {
+      if (durationSeconds !== null && durationSeconds > MAX_PUNCH_IN_CLIP_SECONDS) {
+        setStage({ stage: "too-long", quote, durationSeconds, confirmedPriceCents, recordedPriceCents });
+        return;
+      }
+      setStage({ stage: "ready-to-hear", quote, confirmedPriceCents, recordedPriceCents, durationSeconds });
+    };
     if (quote.state === "all-cached") {
-      setStage({ stage: "ready-to-hear", quote, confirmedPriceCents: 0, recordedPriceCents: 0 });
+      ready(quoteReadyDuration(quote.parts), 0, 0);
       return;
     }
     if (quote.quoteId === null) {
@@ -269,7 +337,7 @@ export function PunchInPanel({
       const confirmed = await confirmSpeech(root, quoteId, crypto.randomUUID());
       if (runRef.current !== run) return;
       if ("ready" in confirmed) {
-        setStage({ stage: "ready-to-hear", quote, confirmedPriceCents: 0, recordedPriceCents: 0 });
+        ready(quoteReadyDuration(confirmed.parts), 0, 0);
         return;
       }
       const confirmedPriceCents = confirmed.confirmedPriceCents;
@@ -303,12 +371,12 @@ export function PunchInPanel({
         });
         return;
       }
-      setStage({ stage: "ready-to-hear", quote, confirmedPriceCents, recordedPriceCents: recorded });
+      ready(speechResultDuration(finished.result) ?? quoteReadyDuration(quote.parts), confirmedPriceCents, recorded);
     } catch (cause) {
       if (runRef.current !== run) return;
       setStage({ stage: "error", ...punchInErrorCopy(cause), quote });
     }
-  }, [stage, root, pollJob, text, requestQuote]);
+  }, [stage, root, pollJob, text, requestQuote, language, chosenLanguage]);
 
   const hear = useCallback(async () => {
     const base =
@@ -482,6 +550,13 @@ export function PunchInPanel({
         <>
           <p className="muted">Selected text: {fix.text}</p>
           <p className="muted">Estimated {formatPrice(stage.quote.priceCents)}</p>
+          <p className="muted">
+            {stage.quote.characters} characters · Voice {stage.quote.voiceId} · Model {stage.quote.model}
+          </p>
+          <p className="muted">
+            Pricing revision {stage.quote.pricingRevision} · Expires{" "}
+            {stage.quote.expiresAt === null ? "on use" : stage.quote.expiresAt.slice(0, 10)}
+          </p>
           <label>
             Correct text
             <input
@@ -530,6 +605,26 @@ export function PunchInPanel({
           </button>
         </div>
       )}
+      {stage.stage === "too-long" && (
+        <div role="alert">
+          <p>{tooLongMessage(stage.durationSeconds)}</p>
+          <p className="muted">
+            Estimated {formatPrice(stage.quote.priceCents)} · Confirmed{" "}
+            {formatPrice(stage.confirmedPriceCents)} · Recorded: {formatRecorded(stage.recordedPriceCents)}
+          </p>
+          <button
+            type="button"
+            className="button"
+            onClick={() => setStage({ stage: "quote", quote: stage.quote })}
+            disabled={busy}
+          >
+            Edit text
+          </button>
+          <button type="button" className="button" onClick={onClose} disabled={busy}>
+            Keep cached take
+          </button>
+        </div>
+      )}
       {stage.stage === "listened" && (
         <div>
           <p className="muted">
@@ -547,6 +642,18 @@ export function PunchInPanel({
         <div role="alert">
           <p>{stage.message}</p>
           {stage.detail !== stage.message && <p className="muted">{stage.detail}</p>}
+          {stage.action === "quote" && (
+            <label>
+              Correct text
+              <input
+                type="text"
+                aria-label="Correct text"
+                value={text}
+                disabled={busy}
+                onChange={(event) => setText(event.target.value)}
+              />
+            </label>
+          )}
           {stage.action === "hear" ? (
             <button type="button" className="button" onClick={() => void hear()} disabled={busy}>
               Make a new Hear

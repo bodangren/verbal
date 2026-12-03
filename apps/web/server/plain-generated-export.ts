@@ -12,7 +12,7 @@ import {
   type StepScene,
 } from "@verbal/compose";
 import { nodeFileSystem, type JobRegistry } from "@verbal/core";
-import { ExportError, publishAtomically, spawnProcess } from "@verbal/media";
+import { ExportError, probeMedia, publishAtomically, runCommand, spawnProcess } from "@verbal/media";
 import type { TimelineItem } from "@verbal/media";
 import { runExportJob } from "./export-job";
 import { createStoryboardRenderer } from "./remotion-renderer";
@@ -30,6 +30,8 @@ export type PlainGeneratedExportInput = {
   items: readonly TimelineItem[];
   /** The resolved matched-audio file of every generated asset id. */
   generated: Record<string, string>;
+  /** The resolved storyboard asset file for each generated item. */
+  coverAssets?: Record<string, string>;
   hasAudio: boolean;
   geometry: { width: number; height: number; fps: number };
   codecs: { videoCodec?: string; audioCodec?: string; videoArgs?: string[]; audioArgs?: string[] };
@@ -39,6 +41,8 @@ export type PlainGeneratedExportInput = {
   jobId: string;
   /** Runs each segment; injected so tests never spawn ffmpeg. */
   run?: FfmpegRun;
+  /** Probes the private concat output before publication. */
+  probeOutput?: (file: string) => Promise<{ durationSeconds: number | null }>;
   /** Receives the planned total duration before the first segment renders. */
   onPlanned?: (durationSeconds: number) => void;
   /**
@@ -54,6 +58,24 @@ export type PlainGeneratedPlan = {
   scenes: Map<string, StepScene>;
 };
 
+/** Rejects a private output whose probed length differs from the frame plan. */
+export function assertPlannedOutputDuration(
+  observedDurationSeconds: number | null,
+  plannedDurationSeconds: number,
+  fps: number,
+): void {
+  if (
+    observedDurationSeconds === null ||
+    !Number.isFinite(observedDurationSeconds) ||
+    Math.abs(observedDurationSeconds - plannedDurationSeconds) > 1 / fps
+  ) {
+    throw new ExportError(
+      "output-failed",
+      "the rendered export does not match the planned duration",
+    );
+  }
+}
+
 /**
  * Splits a rounded timeline into plain-export steps (pure).
  *
@@ -68,6 +90,7 @@ export function planPlainGeneratedSteps(
   generated: Record<string, string>,
   mediaPath: string,
   sourceDurationSeconds: number,
+  coverAssets: Record<string, string> = {},
 ): PlainGeneratedPlan {
   const steps: AssemblyStep[] = [];
   const scenes = new Map<string, StepScene>();
@@ -87,7 +110,11 @@ export function planPlainGeneratedSteps(
         cover: run.item.cover,
         matchedAudioPath: audioPath,
         inSeconds: run.item.inSeconds,
+        visualOffsetSeconds: run.item.visualOffsetSeconds,
       };
+      if (coverAssets[run.item.itemId] !== undefined) {
+        media.coverAssetPath = coverAssets[run.item.itemId];
+      }
       if (run.item.cover.kind === "source-video") {
         media.sourcePath = mediaPath;
         media.sourceDurationSeconds = sourceDurationSeconds;
@@ -142,13 +169,14 @@ async function realpathsById(paths: Record<string, string>): Promise<Record<stri
  * same audio format. Progress reports per rendered step.
  */
 export async function runPlainGeneratedExport(input: PlainGeneratedExportInput): Promise<void> {
-  const generated = await realpathsById(input.generated);
   await runExportJob(input.registry, input.jobId, async (report, signal) => {
+    const generated = await realpathsById(input.generated);
     const { steps, scenes } = planPlainGeneratedSteps(
       input.items,
       generated,
       input.mediaPath,
       input.sourceDurationSeconds,
+      input.coverAssets,
     );
 
     const run: FfmpegRun = input.run ?? (async (file, args, options) => {
@@ -200,6 +228,10 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
             buildConcatArgs(listPath, partialPath),
             { signal },
           );
+          const probe = input.probeOutput ?? (async (file: string) => probeMedia(runCommand, file));
+          const result = await probe(partialPath);
+          const plannedDuration = plannedFramesTotal / input.geometry.fps;
+          assertPlannedOutputDuration(result.durationSeconds, plannedDuration, input.geometry.fps);
         },
         beforeRename: () => input.registry.beginPublish(input.jobId),
       });

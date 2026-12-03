@@ -1,6 +1,6 @@
 import { roundSeconds } from "./time";
 import { MAX_GAP_SECONDS } from "./types";
-import { restoreEligibility, MAX_PUNCH_IN_SECONDS } from "./validate";
+import { checkPassage, restoreEligibility, MAX_PUNCH_IN_SECONDS } from "./validate";
 import type {
   ApplyResult,
   Clip,
@@ -58,11 +58,17 @@ export function createSequence(sequenceId: string, sourceId: string, sourceDurat
   };
 }
 
-/** Returns the rounded sum of the clip and gap seconds. Removed ranges play nothing. */
+/** Returns the rounded sum of the clip, generated and gap seconds. Removed ranges play nothing. */
 export function sequenceDuration(state: SequenceState): number {
   return roundSeconds(
     state.items.reduce(
-      (sum, item) => sum + (item.kind === "clip" ? item.outSeconds - item.inSeconds : item.kind === "gap" ? item.seconds : 0),
+      (sum, item) => {
+        if (item.kind === "clip" || item.kind === "gap") {
+          return sum + (item.kind === "clip" ? item.outSeconds - item.inSeconds : item.seconds);
+        }
+        if (item.kind === "generated") return sum + (item.outSeconds - item.inSeconds);
+        return sum;
+      },
       0,
     ),
   );
@@ -571,38 +577,23 @@ function punchInOp(state: SequenceState, op: PunchInOperation, opId: string): Ap
     ordered.push({ item, itemIndex: indexById.get(item.id) ?? -1, from, to });
   }
   ordered.sort((a, b) => a.itemIndex - b.itemIndex || a.from - b.from);
-  for (let k = 1; k < ordered.length; k += 1) {
-    const previous = ordered[k - 1]!;
-    const current = ordered[k]!;
-    if (current.itemIndex === previous.itemIndex) {
-      if (current.from < previous.to) return refuse("Targets overlap.");
-      if (current.from > previous.to) {
-        return refuse("A punch-in replaces one passage.");
-      }
-    }
-  }
+  const passage = checkPassage(
+    state,
+    ordered.map((target) => ({
+      itemId: target.item.id,
+      itemIndex: target.itemIndex,
+      itemFrom: toMicro(target.item.inSeconds),
+      itemTo: toMicro(target.item.outSeconds),
+      from: target.from,
+      to: target.to,
+    })),
+  );
+  if (passage !== null) return refuse(passage);
   let totalUs = 0;
   for (const target of ordered) totalUs += target.to - target.from;
   if (totalUs > toMicro(MAX_PUNCH_IN_SECONDS)) {
     return { ok: false, code: "limit-duration", message: "A punch-in replaces at most 30 s." };
   }
-  for (let k = 1; k < ordered.length; k += 1) {
-    const previous = ordered[k - 1]!;
-    const current = ordered[k]!;
-    if (current.itemIndex === previous.itemIndex) continue;
-    const [, previousTo] = rangeSpan(previous.item);
-    const [currentFrom] = rangeSpan(current.item);
-    if (previous.to !== previousTo || current.from !== currentFrom) {
-      return refuse("A punch-in replaces one passage.");
-    }
-    for (let index = previous.itemIndex + 1; index < current.itemIndex; index += 1) {
-      const between = state.items[index]!;
-      if (between.kind !== "removed") {
-        return refuse("A punch-in replaces one passage.");
-      }
-    }
-  }
-
   const targetsByItem = new Map<string, Span[]>();
   for (const target of ordered) {
     const spans = targetsByItem.get(target.item.id) ?? [];

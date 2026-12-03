@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import type { MediaInfo } from "@verbal/media";
 import { makeTestProject, type TestProject } from "./test-project";
@@ -24,7 +24,12 @@ const WORDS = [
 
 const projects: TestProject[] = [];
 
+beforeEach(() => {
+  vi.stubEnv("SPEECH_PROVIDER", "fake");
+});
+
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (projects.length > 0) {
     projects.pop()?.cleanup();
   }
@@ -43,12 +48,19 @@ function seeded(): TestProject {
 /** Inserts a matched speech row and punches in directly with the stored facts. */
 function punch(
   project: TestProject,
-  options: { withRow?: boolean; assetId?: string; cover?: "auto" | "keep-picture" } = {},
+  options: {
+    withRow?: boolean;
+    assetId?: string;
+    cover?: "auto" | "keep-picture";
+    bytes?: Buffer;
+    targetStart?: number;
+  } = {},
 ): { assetId: string; itemId: string } {
-  const assetId = options.assetId ?? "m".repeat(64);
+  const bytes = options.bytes ?? Buffer.from("matched-bytes");
+  const assetId = options.assetId ?? createHash("sha256").update(bytes).digest("hex");
   if (options.withRow !== false) {
     mkdirSync(path.join(project.root, "assets", "speech"), { recursive: true });
-    writeFileSync(path.join(project.root, "assets", "speech", `${assetId}.wav`), "matched-bytes");
+    writeFileSync(path.join(project.root, "assets", "speech", `${assetId}.wav`), bytes);
     const raw = openSpeechDatabase(project.root);
     try {
       raw
@@ -66,7 +78,10 @@ function punch(
   const db = project.open();
   try {
     const view = db.view();
-    const clip = view.items.find((item) => item.kind === "clip");
+    const targetStart = options.targetStart ?? 1;
+    const clip = view.items.find(
+      (item) => item.kind === "clip" && item.inSeconds <= targetStart && item.outSeconds >= targetStart + 1,
+    );
     if (clip === undefined || clip.kind !== "clip") throw new Error("no clip");
     const outcome = db.applyOperation(
       {
@@ -75,7 +90,7 @@ function punch(
         expectedRevision: view.revision,
         op: {
           kind: "punchIn",
-          targets: [{ itemId: clip.id, inSeconds: 1, outSeconds: 2 }],
+          targets: [{ itemId: clip.id, inSeconds: targetStart, outSeconds: targetStart + 1 }],
           assetId,
           heardId: "heard-1",
           transcriptVersion: 1,
@@ -90,7 +105,7 @@ function punch(
       },
       'punch in "fixed"',
     );
-    expect(outcome.status).toBe(200);
+    expect(outcome.status, JSON.stringify(outcome)).toBe(200);
     const after = db.view();
     const generated = after.items.find((item) => item.kind === "generated");
     if (generated === undefined) throw new Error("no generated item");
@@ -249,9 +264,9 @@ describe("play edit", () => {
     expect(secondStatus, registry.get(secondBody.jobId)?.error ?? undefined).toBe("done");
   });
 
-  it("gives a changed matched asset a new key", async () => {
+  it("gives a different matched asset a new key", async () => {
     const project = seeded();
-    const { assetId } = punch(project);
+    punch(project);
     const { deps, run, registry } = await testDeps();
     emulateFfmpeg(run);
     const { sequenceId, revision } = currentSequence(project);
@@ -261,13 +276,36 @@ describe("play edit", () => {
     const firstId = (first.body as { playbackId: string }).playbackId;
     expect(await waitForJob(registry, (first.body as { jobId: string }).jobId)).toBe("done");
 
-    writeFileSync(path.join(project.root, "assets", "speech", `${assetId}.wav`), "changed-bytes");
-    const second = await startPlaybackRender(deps, { root: project.root, sequenceId, revision });
+    punch(project, { bytes: Buffer.from("different-matched-bytes"), targetStart: 2.5 });
+    const second = await startPlaybackRender(deps, {
+      root: project.root,
+      sequenceId,
+      revision: currentSequence(project).revision,
+    });
 
     expect(second.status).toBe(202);
     const secondBody = second.body as { jobId: string; playbackId: string };
     expect(secondBody.playbackId).not.toBe(firstId);
     expect(await waitForJob(registry, secondBody.jobId)).toBe("done");
+  });
+
+  it("refuses bytes changed in place with the D10 missing-asset response", async () => {
+    const project = seeded();
+    const { assetId, itemId } = punch(project);
+    const { deps, run, registry } = await testDeps();
+    writeFileSync(path.join(project.root, "assets", "speech", `${assetId}.wav`), "changed-bytes");
+    const { sequenceId, revision } = currentSequence(project);
+    const response = await startPlaybackRender(deps, { root: project.root, sequenceId, revision });
+    expect(response).toEqual({
+      status: 409,
+      body: {
+        code: "asset-missing",
+        error: `The generated clip in ${itemId} is missing. Undo the punch-in.`,
+        itemId,
+      },
+    });
+    expect(registry.list()).toHaveLength(0);
+    expect(run).not.toHaveBeenCalled();
   });
 
   it("refuses a missing matched asset before any job with the one sentence", async () => {
@@ -534,12 +572,42 @@ describe("play edit matched asset containment", () => {
 
       const response = await startPlaybackRender(deps, { root: project.root, sequenceId, revision });
 
-      expect(response.status).toBe(400);
+      const itemId = (project.open().view().items.find((item) => item.kind === "generated"))!.id;
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({
+        code: "asset-missing",
+        error: `The generated clip in ${itemId} is missing. Undo the punch-in.`,
+        itemId,
+      });
       expect(registry.list()).toHaveLength(0);
       expect(run).not.toHaveBeenCalled();
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  it("refuses a matched asset from another provider before any job", async () => {
+    const project = seeded();
+    const { assetId, itemId } = punch(project);
+    const raw = openSpeechDatabase(project.root);
+    try {
+      raw.prepare("UPDATE speech_assets SET provider = 'minimax' WHERE asset_id = ?").run(assetId);
+    } finally {
+      raw.close();
+    }
+    const { deps, run, registry } = await testDeps();
+    const { sequenceId, revision } = currentSequence(project);
+    const response = await startPlaybackRender(deps, { root: project.root, sequenceId, revision });
+    expect(response).toEqual({
+      status: 409,
+      body: {
+        code: "asset-missing",
+        error: `The generated clip in ${itemId} is missing. Undo the punch-in.`,
+        itemId,
+      },
+    });
+    expect(registry.list()).toHaveLength(0);
+    expect(run).not.toHaveBeenCalled();
   });
 });
 
@@ -561,7 +629,7 @@ describe("play edit cache pruning", () => {
 
   it("keeps the newest three of one sequence and touches nothing else", async () => {
     const project = seeded();
-    const { assetId } = punch(project);
+    punch(project);
     const { deps, run, registry } = await testDeps();
     emulateFfmpeg(run);
     const { sequenceId, revision } = currentSequence(project);
@@ -593,8 +661,13 @@ describe("play edit cache pruning", () => {
         JSON.stringify({ playbackId: linkId, sequenceId, durationSeconds: 10 }),
       );
 
-      writeFileSync(path.join(project.root, "assets", "speech", `${assetId}.wav`), "changed-bytes");
-      const second = await startPlaybackRender(deps, { root: project.root, sequenceId, revision });
+      punch(project, { bytes: Buffer.from("new-pruned-asset"), targetStart: 2.5 });
+      const latest = currentSequence(project);
+      const second = await startPlaybackRender(deps, {
+        root: project.root,
+        sequenceId,
+        revision: latest.revision,
+      });
       expect(second.status).toBe(202);
       const secondBody = second.body as { jobId: string; playbackId: string };
       expect(await waitForJob(registry, secondBody.jobId)).toBe("done");
@@ -619,5 +692,53 @@ describe("play edit cache pruning", () => {
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  it("keeps both concurrent publishes for one sequence and prunes to three", async () => {
+    const project = seeded();
+    punch(project);
+    const { deps, run, registry } = await testDeps();
+    const { sequenceId } = currentSequence(project);
+    const base = Date.now() - 10_000;
+    const previous = ["a", "b", "c"].map((letter) => letter.repeat(64));
+    previous.forEach((id, index) => seedEntry(project, id, sequenceId, base + index * 1000));
+    let calls = 0;
+    let release = (): void => undefined;
+    const bothRendering = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    run.mockImplementation(async (_file: string, args: string[]) => {
+      calls += 1;
+      if (calls === 2) release();
+      await bothRendering;
+      const output = args[args.length - 1];
+      if (output !== undefined) writeFileSync(output, "x");
+    });
+    const initial = currentSequence(project);
+    const first = await startPlaybackRender(deps, {
+      root: project.root,
+      sequenceId,
+      revision: initial.revision,
+    });
+    expect(first.status).toBe(202);
+    punch(project, { bytes: Buffer.from("concurrent-new-asset"), targetStart: 2.5 });
+    const second = await startPlaybackRender(deps, {
+      root: project.root,
+      sequenceId,
+      revision: currentSequence(project).revision,
+    });
+    expect(second.status).toBe(202);
+    const firstBody = first.body as { jobId: string; playbackId: string };
+    const secondBody = second.body as { jobId: string; playbackId: string };
+    expect(firstBody.playbackId).not.toBe(secondBody.playbackId);
+    expect(await Promise.all([
+      waitForJob(registry, firstBody.jobId),
+      waitForJob(registry, secondBody.jobId),
+    ])).toEqual(["done", "done"]);
+    const files = readdirSync(path.join(project.root, "cache", "playback"))
+      .filter((name) => name.endsWith(".mp4"));
+    expect(files).toHaveLength(3);
+    expect(files).toContain(`${firstBody.playbackId}.mp4`);
+    expect(files).toContain(`${secondBody.playbackId}.mp4`);
   });
 });

@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import { ProjectError } from "@verbal/core";
 import type { JobRegistry } from "@verbal/core";
 import {
@@ -17,7 +15,7 @@ import { checkCardFix } from "./card-fix";
 import { hearDurationSentence, HEAR_MAX_CLIP_SECONDS, textHashFor } from "./hear-job";
 import type { ApiResponse } from "./jobs-api";
 import { getJobRegistry } from "./registry";
-import { resolveSpeechAssetPath } from "./speech-db";
+import { resolveMatchedAsset } from "./matched-asset";
 import { createSpeechRuntime } from "./speech-provider";
 import { withProjectLock } from "./project-lock";
 import { checkCardDecision } from "./review-cards";
@@ -25,6 +23,21 @@ import { asRecord, requireAbsolutePath } from "./validation";
 
 /** The largest POST body for one operation request (spec "HTTP contract"). */
 export const SEQUENCE_BODY_LIMIT_BYTES = 256 * 1024;
+
+function stripClientPunchInFacts(body: unknown): unknown {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return body;
+  const request = body as Record<string, unknown>;
+  const op = request["op"];
+  if (typeof op !== "object" || op === null || Array.isArray(op)) return body;
+  const operation = op as Record<string, unknown>;
+  if (operation["kind"] !== "punchIn") return body;
+  const clientOperation = { ...operation };
+  delete clientOperation["assetDurationSeconds"];
+  delete clientOperation["words"];
+  delete clientOperation["coverSourceSeconds"];
+  delete clientOperation["providerAssetId"];
+  return { ...request, op: clientOperation };
+}
 
 /** The number of word texts a label shows before it ends with an ellipsis. */
 const LABEL_WORD_LIMIT = 3;
@@ -102,17 +115,15 @@ function cardLabel(kind: "Swap" | "Cut", beatId: string): string | null {
 /** A Hear refusal for an Insert: the route answers 409, or 422 for an over-long clip. */
 export type HearInsertRefusal = {
   status: 409 | 422;
-  code: "heard-not-ready" | "heard-expired" | "heard-mismatch" | "limit-duration";
+  code:
+    | "heard-not-ready"
+    | "heard-expired"
+    | "heard-mismatch"
+    | "stale-transcript"
+    | "asset-missing"
+    | "limit-duration";
   message: string;
 };
-
-function sha256File(file: string): string | null {
-  try {
-    return createHash("sha256").update(readFileSync(file)).digest("hex");
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Fills a client punch-in with the server-owned facts of its Hear record
@@ -200,15 +211,22 @@ export async function fillPunchInFromHear(input: {
     return { ok: false, refusal: mismatch("The Hear settings changed. Make a new Hear.") };
   }
   const asset = db.speechAsset(record.assetId);
-  const assetPath = asset === null ? null : resolveSpeechAssetPath(root, asset.path);
-  if (
-    asset === null ||
-    asset.kind !== "matched" ||
-    assetPath === null ||
-    !existsSync(assetPath) ||
-    sha256File(assetPath) !== record.assetId
-  ) {
-    return { ok: false, refusal: mismatch("The heard clip is missing. Make a new Hear.") };
+  const assetPath = await resolveMatchedAsset(
+    root,
+    asset === null
+      ? null
+      : { assetId: record.assetId, provider: asset.provider, kind: asset.kind, path: asset.path },
+    createSpeechRuntime(root).provider.id,
+  );
+  if (assetPath === null) {
+    return {
+      ok: false,
+      refusal: {
+        status: 409,
+        code: "asset-missing",
+        message: `The generated clip in ${opId}:1 is missing. Undo the punch-in.`,
+      },
+    };
   }
   // The client names the matched asset Hear returned (spec D9, D13).
   if (op.assetId !== record.assetId) {
@@ -268,6 +286,63 @@ export function withoutServerFacts(op: PunchInOperation): PunchInOperation {
   delete client.coverSourceSeconds;
   delete client.providerAssetId;
   return client;
+}
+
+function checkPunchInBindingInTransaction(
+  db: ProjectDb,
+  op: PunchInOperation,
+  sequenceId: string,
+  expectedRevision: number,
+  record: {
+    expiresAt: string;
+    revision: number;
+    projectId: string;
+    sourceId: string;
+    sequenceId: string;
+    transcriptVersion: number;
+    targetsJson: string;
+    cardJson: string | null;
+    textHash: string;
+    settingsHash: string;
+    assetId: string;
+  } | null,
+): HearInsertRefusal | null {
+  const source = db.activeSource();
+  const transcript = source === null ? null : db.latestTranscript(source.id);
+  const mismatch = (message: string): HearInsertRefusal => ({
+    status: 409,
+    code: "heard-mismatch",
+    message,
+  });
+  if (record === null) {
+    return { status: 409, code: "heard-expired", message: "The Hear expired. Make a new Hear." };
+  }
+  if (Date.parse(record.expiresAt) <= Date.now() || record.revision !== expectedRevision) {
+    return { status: 409, code: "heard-expired", message: "The sequence changed since the Hear." };
+  }
+  if (
+    record.projectId !== db.project().id ||
+    source === null ||
+    record.sourceId !== source.id ||
+    record.sequenceId !== sequenceId
+  ) {
+    return mismatch("The Hear belongs to another project or source.");
+  }
+  if (
+    record.transcriptVersion !== op.transcriptVersion ||
+    record.transcriptVersion !== transcript?.version
+  ) {
+    return { status: 409, code: "stale-transcript", message: "The transcript changed." };
+  }
+  if (canonicalJson(op.targets) !== record.targetsJson) return mismatch("The Hear targets changed. Make a new Hear.");
+  if ((op.card === undefined ? "null" : canonicalJson(op.card)) !== (record.cardJson ?? "null")) {
+    return mismatch("The Hear card changed. Make a new Hear.");
+  }
+  if (textHashFor(op.text) !== record.textHash) return mismatch("The Hear text changed. Make a new Hear.");
+  if (op.heardSettingsHash !== record.settingsHash || op.assetId !== record.assetId) {
+    return mismatch("The Hear settings or asset changed. Make a new Hear.");
+  }
+  return null;
 }
 
 /**
@@ -379,7 +454,7 @@ export function createSequenceApi() {
     async post(body: unknown): Promise<ApiResponse> {
       try {
         const root = requireAbsolutePath(asRecord(body).root, "root");
-        const checked = validateRequest(body);
+        const checked = validateRequest(stripClientPunchInFacts(body));
         if (!checked.ok) {
           return { status: 422, body: { code: checked.code, message: checked.message } };
         }
@@ -393,6 +468,10 @@ export function createSequenceApi() {
           const db = ProjectDb.open(root);
           try {
             if (checked.request.op.kind === "punchIn") {
+              const replay = db.applyOperation(checked.request, null);
+              if (replay.status === 200 && replay.replayed === true) {
+                return { outcome: replay, sourceWarning: null };
+              }
               const registry = await getJobRegistry();
               const filled = await fillPunchInFromHear({
                 db,
@@ -428,40 +507,54 @@ export function createSequenceApi() {
                 : op.kind === "swap"
                   ? { kind: "swap" as const, restore: op.restore, cut: op.cut }
                   : null;
+            const transactionHearRecord =
+              op.kind === "punchIn"
+                ? createSpeechRuntime(root).store.hearRecord(op.heardId)
+                : null;
+            const decisionCheck = card !== null || op.kind === "punchIn"
+              ? (transaction: ProjectDb) => {
+                  if (op.kind === "punchIn") {
+                    const binding = checkPunchInBindingInTransaction(
+                      transaction,
+                      op,
+                      checked.request.sequenceId,
+                      checked.request.expectedRevision,
+                      transactionHearRecord,
+                    );
+                    if (binding !== null) return { code: binding.code, message: binding.message };
+                  }
+                  if (card === null) return null;
+                  if (op.kind === "punchIn") {
+                    const fix = checkCardFix(transaction, root, {
+                      card: {
+                        takeId: card.takeId,
+                        scriptRevision: card.scriptRevision,
+                        beatId: card.beatId,
+                      },
+                      sequenceId: checked.request.sequenceId,
+                      expectedRevision: checked.request.expectedRevision,
+                      transcriptVersion: op.transcriptVersion,
+                      heardId: op.heardId,
+                    });
+                    if (!fix.ok) return { code: fix.code, message: fix.message };
+                  }
+                  const result = checkCardDecision(transaction, {
+                    takeId: card.takeId,
+                    scriptRevision: card.scriptRevision,
+                    beatId: card.beatId,
+                    sequenceId: checked.request.sequenceId,
+                    requireActiveSource: false,
+                    attemptIndex: card.attemptIndex,
+                    ...(cardOp === null ? {} : { op: cardOp }),
+                  });
+                  return result.ok ? null : result.message;
+                }
+              : undefined;
             const outcome = db.applyOperation(
               checked.request,
               label,
               undefined,
-              card === null
-                ? undefined
-                : (transaction) => {
-                    // A Fix re-derives its single span inside this transaction
-                    // and refuses 409 card-changed when anything moved (D14).
-                    if (op.kind === "punchIn") {
-                      const fix = checkCardFix(transaction, root, {
-                        card: {
-                          takeId: card.takeId,
-                          scriptRevision: card.scriptRevision,
-                          beatId: card.beatId,
-                        },
-                        sequenceId: checked.request.sequenceId,
-                        expectedRevision: checked.request.expectedRevision,
-                        transcriptVersion: op.transcriptVersion,
-                        heardId: op.heardId,
-                      });
-                      if (!fix.ok) return { code: fix.code, message: fix.message };
-                    }
-                    const result = checkCardDecision(transaction, {
-                      takeId: card.takeId,
-                      scriptRevision: card.scriptRevision,
-                      beatId: card.beatId,
-                      sequenceId: checked.request.sequenceId,
-                      requireActiveSource: false,
-                      attemptIndex: card.attemptIndex,
-                      ...(cardOp === null ? {} : { op: cardOp }),
-                    });
-                    return result.ok ? null : result.message;
-                  },
+              decisionCheck,
             );
             if (outcome.status !== 200) return { outcome, sourceWarning: null };
             const source =

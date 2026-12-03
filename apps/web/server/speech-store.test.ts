@@ -1004,6 +1004,19 @@ describe("speech context validation", () => {
     expect(asError(() => store.quote(input)).code).toBe("invalid-target");
   });
 
+  it("refuses targets with kept source material between them", () => {
+    const { store, sequenceId } = setup(fake, { media: true });
+    const input = punch(sequenceId!, "Hello.", {
+      targets: [
+        { itemId: `${sequenceId}:c0`, inSeconds: 0, outSeconds: 1 },
+        { itemId: `${sequenceId}:c0`, inSeconds: 2, outSeconds: 3 },
+      ],
+    });
+    const error = asError(() => store.quote(input));
+    expect(error.code).toBe("invalid-target");
+    expect(error.message).toBe("A punch-in replaces one passage, without a kept fragment.");
+  });
+
   it("refuses a target with no recorded word midpoint", () => {
     const { store, sequenceId } = setup(fake, { media: true });
     const input = punch(sequenceId!, "Hello.", {

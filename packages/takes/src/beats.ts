@@ -49,6 +49,28 @@ export function splitBeats(text: string, language?: string): Beat[] {
   return beats;
 }
 
+/** The most words one punch-in may speak (spec D11). */
+export const PUNCH_IN_MAX_WORDS = 25;
+
+/**
+ * Checks the correct text against the language-aware size limits before any
+ * quote request (spec D11): non-empty, at most 25 words, one sentence or
+ * line. Tags and punctuation count as text, not words.
+ * @returns Null when the text passes, else the sentence the panel shows.
+ */
+export function punchInTextError(text: string, language: "th" | "en"): string | null {
+  if (text.trim() === "") {
+    return "Enter the text to fix.";
+  }
+  if (countWords(text, language) > PUNCH_IN_MAX_WORDS) {
+    return "A punch-in holds at most 25 words. Shorten the text.";
+  }
+  if (splitBeats(text, language).length > 1) {
+    return "A punch-in holds one sentence only.";
+  }
+  return null;
+}
+
 /** Seconds to read `words` at `wpm`, rounded up. */
 export function readTimeSeconds(words: number, wpm = 150): number {
   if (!Number.isFinite(words) || words <= 0) {

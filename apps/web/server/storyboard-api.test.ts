@@ -13,7 +13,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, type FileSystem } from "@verbal/core";
 import { hashScriptSnapshot, LINKED_SOURCE_CHANGED_MESSAGE, ProjectDb } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
@@ -106,7 +106,12 @@ const MEDIA: NonNullable<TestProjectOptions["media"]> = {
 
 const projects: TestProject[] = [];
 
+beforeEach(() => {
+  vi.stubEnv("SPEECH_PROVIDER", "fake");
+});
+
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (projects.length > 0) {
     projects.pop()?.cleanup();
   }
@@ -2675,10 +2680,11 @@ describe("storyboard export with a generated run", () => {
     const start = options.start ?? 0.2;
     const end = options.end ?? 0.7;
     const duration = options.duration ?? 1.2;
-    const assetId = options.assetId ?? "m".repeat(64);
+    const bytes = Buffer.from("matched-bytes");
+    const assetId = options.assetId ?? createHash("sha256").update(bytes).digest("hex");
     if (options.withRow !== false) {
       await mkdir(path.join(project.root, "assets", "speech"), { recursive: true });
-      await writeFile(path.join(project.root, "assets", "speech", `${assetId}.wav`), "matched-bytes");
+      await writeFile(path.join(project.root, "assets", "speech", `${assetId}.wav`), bytes);
       const raw = openSpeechDatabase(project.root);
       try {
         raw
@@ -2943,6 +2949,57 @@ describe("storyboard export with a generated run", () => {
     });
     expect(create).not.toHaveBeenCalled();
   });
+
+  it.each(["changed bytes", "wrong provider", "symlinked file"] as const)(
+    "refuses storyboard export when the matched asset has %s before creating a job",
+    async (failure) => {
+      const { fs, root, registry, renderer, run, project } = await setup({
+        media: true,
+        words: THREE_WORDS,
+        storyboard: TALK_BOARD,
+      });
+      const { assetId, itemId } = await punchForExport(project, {
+        cover: "keep-picture",
+        start: 0,
+        end: 0.6,
+      });
+      const assetPath = path.join(root, "assets", "speech", `${assetId}.wav`);
+      let outside = "";
+      if (failure === "changed bytes") await writeFile(assetPath, "modified");
+      if (failure === "wrong provider") {
+        const raw = openSpeechDatabase(root);
+        try {
+          raw.prepare("UPDATE speech_assets SET provider = 'minimax' WHERE asset_id = ?").run(assetId);
+        } finally {
+          raw.close();
+        }
+      }
+      if (failure === "symlinked file") {
+        outside = await mkdtemp(path.join(tmpdir(), "verbal-storyboard-asset-"));
+        const external = path.join(outside, "asset.wav");
+        await writeFile(external, Buffer.from("matched-bytes"));
+        await unlinkFile(assetPath);
+        await symlink(external, assetPath);
+      }
+      const create = vi.spyOn(registry, "create");
+      try {
+        const response = await startExport(
+          { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
+          { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+        );
+        expect(response).toEqual({
+          status: 409,
+          body: {
+            code: "asset-missing",
+            error: `The generated clip in ${itemId} is missing. Undo the punch-in.`,
+          },
+        });
+        expect(create).not.toHaveBeenCalled();
+      } finally {
+        if (outside !== "") await rm(outside, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("falls to a text card with a warning when the scene asset is missing", async () => {
     const { fs, root, registry, renderer, run, project } = await setup({

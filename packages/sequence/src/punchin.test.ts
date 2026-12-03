@@ -358,6 +358,43 @@ describe("validateState coverage invariant", () => {
     }))).toContain("outside its asset");
     expect(validateState(over({ ...base, assetId: " " }))).toContain("needs an asset");
   });
+
+  it("accepts a moved state that keeps the source coverage", () => {
+    const state: SequenceState = {
+      sequenceId: "seq",
+      sourceId: "src",
+      sourceDurationSeconds: 4,
+      items: [
+        { kind: "clip", id: "b", inSeconds: 2, outSeconds: 4 },
+        { kind: "clip", id: "a", inSeconds: 0, outSeconds: 2 },
+      ],
+      paragraphBreaks: [],
+    };
+    expect(validateState(state)).toBeNull();
+  });
+
+  it("refuses playback-adjacent targets with kept source material between them", () => {
+    const state: SequenceState = {
+      sequenceId: "seq",
+      sourceId: "src",
+      sourceDurationSeconds: 6,
+      items: [
+        { kind: "clip", id: "a", inSeconds: 0, outSeconds: 2 },
+        { kind: "clip", id: "b", inSeconds: 4, outSeconds: 6 },
+        { kind: "clip", id: "c", inSeconds: 2, outSeconds: 4 },
+      ],
+      paragraphBreaks: [],
+    };
+    const result = apply(state, stored([
+      { itemId: "a", inSeconds: 0, outSeconds: 2 },
+      { itemId: "b", inSeconds: 4, outSeconds: 6 },
+    ]), OP_ID);
+    expect(result).toEqual({
+      ok: false,
+      code: "invalid-operation",
+      message: "A punch-in replaces one passage.",
+    });
+  });
 });
 
 describe("restoreEligibility shared by restore and swap", () => {

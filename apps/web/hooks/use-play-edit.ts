@@ -4,27 +4,39 @@ import { useJob, useJobActions } from "./use-job";
 
 export type PlayEditStatus =
   | { stage: "idle" }
-  | { stage: "rendering"; playbackId: string; jobId: string; progress: number; revision: number }
-  | { stage: "ready"; playbackId: string; url: string; revision: number }
-  | { stage: "stale"; playbackId: string; url: string; revision: number }
+  | { stage: "rendering"; playbackId: string; jobId: string; progress: number; revision: number; scope: string }
+  | { stage: "ready"; playbackId: string; url: string; revision: number; scope: string }
+  | { stage: "stale"; playbackId: string; url: string; revision: number; scope: string }
   | { stage: "error"; message: string; detail: string | null; itemId: string | null };
 
 export type UsePlayEditInput = {
   root: string;
   sequenceId: string | null;
   revision: number | null;
+  /** Null or absent when the transcript version is unknown; scoping needs it. */
+  transcriptVersion?: number | null;
 };
+
+const RENDER_FAILED_MESSAGE = "The edit could not be rendered. Try again.";
+
+/** The detail of a rejected render request: the raw error, or nothing usable. */
+function renderDetail(cause: unknown): string | null {
+  if (cause instanceof Error && cause.message !== "") return cause.message;
+  if (typeof cause === "string" && cause !== "") return cause;
+  return null;
+}
 
 /**
  * Plays the edited revision in context.
  *
  * A click starts a play-edit render (or answers the cached file) through the
- * shared job progress, then plays the rendered file. A revision change marks
- * the shown file stale and returns the player to the source. A failed render
+ * shared job progress, then plays the rendered file. The shown file belongs
+ * to one root, sequence and transcript version: a change there drops it,
+ * while a revision change in place marks it stale. A failed render
  * shows one sentence with the raw error as the detail; a missing matched
  * asset shows the D10 sentence instead of playing.
  */
-export function usePlayEdit({ root, sequenceId, revision }: UsePlayEditInput): {
+export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = null }: UsePlayEditInput): {
   status: PlayEditStatus;
   /** True when the player should show the rendered edit. */
   playingEdit: boolean;
@@ -35,6 +47,8 @@ export function usePlayEdit({ root, sequenceId, revision }: UsePlayEditInput): {
   const { job: sharedJob } = useJob();
   const { pollJob } = useJobActions();
   const runRef = useRef(0);
+  /** The root, sequence and transcript version the shown file belongs to. */
+  const scope = `${root}\n${sequenceId ?? ""}\n${transcriptVersion ?? ""}`;
 
   const backToSource = useCallback(() => {
     runRef.current += 1;
@@ -47,7 +61,22 @@ export function usePlayEdit({ root, sequenceId, revision }: UsePlayEditInput): {
     }
     const run = runRef.current + 1;
     runRef.current = run;
-    const begun = await startPlayback({ root, sequenceId, revision });
+    const startedScope = scope;
+    let begun: Awaited<ReturnType<typeof startPlayback>>;
+    try {
+      begun = await startPlayback({ root, sequenceId, revision });
+    } catch (cause) {
+      if (runRef.current !== run) {
+        return;
+      }
+      setStatus({
+        stage: "error",
+        message: RENDER_FAILED_MESSAGE,
+        detail: renderDetail(cause),
+        itemId: null,
+      });
+      return;
+    }
     if (runRef.current !== run) {
       return;
     }
@@ -66,11 +95,26 @@ export function usePlayEdit({ root, sequenceId, revision }: UsePlayEditInput): {
         playbackId: begun.playbackId,
         url: playbackFileUrl(root, begun.playbackId),
         revision,
+        scope: startedScope,
       });
       return;
     }
-    setStatus({ stage: "rendering", playbackId: begun.playbackId, jobId: begun.jobId, progress: 0, revision });
-    const finished = await pollJob(begun.jobId);
+    setStatus({ stage: "rendering", playbackId: begun.playbackId, jobId: begun.jobId, progress: 0, revision, scope: startedScope });
+    let finished: Awaited<ReturnType<typeof pollJob>>;
+    try {
+      finished = await pollJob(begun.jobId);
+    } catch (cause) {
+      if (runRef.current !== run) {
+        return;
+      }
+      setStatus({
+        stage: "error",
+        message: RENDER_FAILED_MESSAGE,
+        detail: renderDetail(cause),
+        itemId: null,
+      });
+      return;
+    }
     if (runRef.current !== run) {
       return;
     }
@@ -80,6 +124,7 @@ export function usePlayEdit({ root, sequenceId, revision }: UsePlayEditInput): {
         playbackId: begun.playbackId,
         url: playbackFileUrl(root, begun.playbackId),
         revision,
+        scope: startedScope,
       });
       return;
     }
@@ -93,17 +138,26 @@ export function usePlayEdit({ root, sequenceId, revision }: UsePlayEditInput): {
       detail: typeof finished.error === "string" ? finished.error : "",
       itemId: null,
     });
-  }, [root, sequenceId, revision, pollJob]);
+  }, [root, sequenceId, revision, scope, pollJob]);
 
   // The progress comes from the shared job value while the ids match; a
   // revision change marks the shown file stale. Both derive during render,
   // so no effect needs to set state.
   let current = status;
-  if (current.stage === "rendering" && sharedJob?.id === current.jobId) {
-    current = { ...current, progress: sharedJob.progress };
-  }
-  if (current.stage === "ready" && current.revision !== revision) {
-    current = { stage: "stale", playbackId: current.playbackId, url: current.url, revision: current.revision };
+  if (current.stage === "rendering" || current.stage === "ready" || current.stage === "stale") {
+    if (current.scope !== scope) {
+      current = { stage: "idle" };
+    } else if (current.stage === "rendering" && sharedJob !== null && sharedJob !== undefined && sharedJob.id === current.jobId) {
+      current = { ...current, progress: sharedJob.progress };
+    } else if (current.stage === "ready" && current.revision !== revision) {
+      current = {
+        stage: "stale",
+        playbackId: current.playbackId,
+        url: current.url,
+        revision: current.revision,
+        scope: current.scope,
+      };
+    }
   }
 
   return {

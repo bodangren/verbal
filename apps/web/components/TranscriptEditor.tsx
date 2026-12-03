@@ -144,6 +144,7 @@ type WordProps = {
   index: number;
   removed: boolean;
   active: boolean;
+  generated: boolean;
   matchSet: ReadonlySet<number>;
   selected: boolean;
   caret: boolean;
@@ -157,6 +158,7 @@ const Word = memo(function Word({
   index,
   removed,
   active,
+  generated,
   matchSet,
   selected,
   caret,
@@ -175,6 +177,7 @@ const Word = memo(function Word({
         aria-disabled={removed || undefined}
         data-word-id={word.id}
         data-removed={removed ? "true" : undefined}
+        data-generated={generated ? "true" : undefined}
         data-active={active ? "true" : undefined}
         data-selected={selected ? "true" : undefined}
         data-caret={caret ? "true" : undefined}
@@ -183,6 +186,7 @@ const Word = memo(function Word({
         onClick={(event) => onActivate(index, event.shiftKey)}
       >
         {word.text}
+        {generated ? <span className="sr-only"> (generated)</span> : null}
       </span>
       {silenceSeconds !== undefined && (
         <span
@@ -421,6 +425,7 @@ export function TranscriptEditor({
                 index={index}
                 removed={isRemoved}
                 active={isActive}
+                generated={word.origin === "generated"}
                 matchSet={matchSet}
                 selected={isSelected}
                 caret={index === activeCaret}

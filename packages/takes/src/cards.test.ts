@@ -18,6 +18,7 @@ import {
   deriveFixTarget,
   rangesFingerprint,
   sameTargets,
+  toPassageRanges,
   type CardPlan,
   type EffectiveCardOp,
 } from "./cards";
@@ -846,6 +847,8 @@ function attemptOf(input: {
 }
 
 describe("fix with my voice", () => {
+  const RESTORE_ID = "11111111-2222-4333-8444-555555555555";
+  const CUT_ID = "22222222-3333-4444-8555-666666666666";
   const AMBIGUOUS_MESSAGE = "This beat plays more than one attempt. Keep one attempt before you fix a word.";
   const SEPARATE_MESSAGE = "This beat has more than one separate error. Fix them manually or re-record the beat.";
   const NUMBER_GAP_MESSAGE = "The wrong number has no spoken passage. Cut or re-record the beat.";
@@ -868,7 +871,7 @@ describe("fix with my voice", () => {
   }
 
   it("offers one short number span even when no-good-attempt also applies", () => {
-    const { beats, attempts, decision, attempt, state } = fixed("Call 1999 now.", [
+    const { beats, attempts, decision, state } = fixed("Call 1999 now.", [
       { beatId: "b0", words: ["Call", "2000", "now"] },
     ]);
     expect(decision.reasons).toContain("number");
@@ -876,9 +879,9 @@ describe("fix with my voice", () => {
       beatText: beats[0]!.text,
       language: "en",
       reasons: decision.reasons,
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: extentsOf(attempts),
     });
     expect(fix.kind).toBe("ready");
     if (fix.kind !== "ready") throw new Error("expected a ready fix");
@@ -889,7 +892,7 @@ describe("fix with my voice", () => {
   });
 
   it("covers a number that spans several take words with one span", () => {
-    const { beats, attempts, decision, attempt, state } = fixed("Pay twenty four now.", [
+    const { beats, attempts, decision, state } = fixed("Pay twenty four now.", [
       { beatId: "b0", words: ["Pay", "twenty", "five", "now"] },
     ]);
     expect(decision.reasons).toContain("number");
@@ -897,9 +900,9 @@ describe("fix with my voice", () => {
       beatText: beats[0]!.text,
       language: "en",
       reasons: decision.reasons,
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: extentsOf(attempts),
     });
     expect(fix.kind).toBe("ready");
     if (fix.kind !== "ready") throw new Error("expected a ready fix");
@@ -908,17 +911,17 @@ describe("fix with my voice", () => {
   });
 
   it("offers a unique name substitution span", () => {
-    const { beats, attempts, decision, attempt, state } = fixed("Say hello John.", [
-      { beatId: "b0", words: ["Say", "hello", "Joan"] },
+    const { beats, attempts, decision, state } = fixed("Say hello John now.", [
+      { beatId: "b0", words: ["Say", "hello", "Joan", "now"] },
     ]);
     expect(decision.reasons).toContain("name");
     const fix = deriveFixTarget({
       beatText: beats[0]!.text,
       language: "en",
       reasons: decision.reasons,
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: extentsOf(attempts),
     });
     expect(fix.kind).toBe("ready");
     if (fix.kind !== "ready") throw new Error("expected a ready fix");
@@ -926,7 +929,7 @@ describe("fix with my voice", () => {
   });
 
   it("disables a missing name with the name sentence", () => {
-    const { beats, attempts, decision, attempt, state } = fixed("Say hello John.", [
+    const { beats, attempts, decision, state } = fixed("Say hello John.", [
       { beatId: "b0", words: ["Say", "hello"] },
     ]);
     expect(decision.reasons).toContain("name");
@@ -934,30 +937,30 @@ describe("fix with my voice", () => {
       beatText: beats[0]!.text,
       language: "en",
       reasons: decision.reasons,
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: extentsOf(attempts),
     });
     expect(fix).toEqual({ kind: "disabled", reason: NAME_GAP_MESSAGE });
   });
 
   it("disables a repeated name with the name sentence", () => {
-    const { beats, attempts, attempt, state } = fixed("John John.", [
+    const { beats, attempts, state } = fixed("John John.", [
       { beatId: "b0", words: ["Joan"] },
     ]);
     const fix = deriveFixTarget({
       beatText: beats[0]!.text,
       language: "en",
       reasons: ["no-good-attempt", "name"],
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: extentsOf(attempts),
     });
     expect(fix).toEqual({ kind: "disabled", reason: NAME_GAP_MESSAGE });
   });
 
   it("disables a gap number with the gap sentence", () => {
-    const { beats, attempts, decision, attempt, state } = fixed("Call 1999 now.", [
+    const { beats, attempts, decision, state } = fixed("Call 1999 now.", [
       { beatId: "b0", words: ["Call", "now"] },
     ]);
     expect(decision.reasons).toContain("number");
@@ -965,39 +968,39 @@ describe("fix with my voice", () => {
       beatText: beats[0]!.text,
       language: "en",
       reasons: decision.reasons,
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: extentsOf(attempts),
     });
     expect(fix).toEqual({ kind: "disabled", reason: NUMBER_GAP_MESSAGE });
   });
 
   it("disables two separate errors with the separate sentence", () => {
-    const { beats, attempts, decision, attempt, state } = fixed("Call 1999 John.", [
+    const { beats, attempts, decision, state } = fixed("Call 1999 John.", [
       { beatId: "b0", words: ["Call", "2000", "Joan"] },
     ]);
     const fix = deriveFixTarget({
       beatText: beats[0]!.text,
       language: "en",
       reasons: decision.reasons,
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: extentsOf(attempts),
     });
     expect(fix).toEqual({ kind: "disabled", reason: SEPARATE_MESSAGE });
   });
 
   it("disables two equal number expressions with the separate sentence", () => {
-    const { beats, attempts, decision, attempt, state } = fixed("1999 and 1999.", [
+    const { beats, attempts, decision, state } = fixed("1999 and 1999.", [
       { beatId: "b0", words: ["2000", "and", "2000"] },
     ]);
     const fix = deriveFixTarget({
       beatText: beats[0]!.text,
       language: "en",
       reasons: decision.reasons,
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: extentsOf(attempts),
     });
     expect(fix).toEqual({ kind: "disabled", reason: SEPARATE_MESSAGE });
   });
@@ -1031,7 +1034,7 @@ describe("fix with my voice", () => {
   });
 
   it("disables two playing attempts without guessing", () => {
-    const { beats, attempts, decision, attempt } = fixed("Call 1999 now.", [
+    const { beats, attempts, decision } = fixed("Call 1999 now.", [
       { beatId: "b0", words: ["Call", "2000", "now"] },
       { beatId: "b0", words: ["Call", "2001", "now"] },
     ]);
@@ -1042,15 +1045,15 @@ describe("fix with my voice", () => {
       beatText: beats[0]!.text,
       language: "en",
       reasons: decision.reasons,
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: both,
     });
     expect(fix).toEqual({ kind: "disabled", reason: AMBIGUOUS_MESSAGE });
   });
 
   it("leaves the action absent for skipped and no-good beats", () => {
-    const { beats, decision } = fixed("Call 1999 now.", [
+    const { beats, attempts, decision } = fixed("Call 1999 now.", [
       { beatId: "b0", words: ["Call", "2000", "now"] },
     ]);
     const state = createSequence("s", "src", 20);
@@ -1059,9 +1062,9 @@ describe("fix with my voice", () => {
         beatText: beats[0]!.text,
         language: "en",
         reasons: [...reasons],
-        words: decision.attempt!.words,
+        attempts,
+        beatId: "b0",
         state,
-        usableExtents: [],
       });
       expect(fix).toEqual({ kind: "off" });
     }
@@ -1069,16 +1072,104 @@ describe("fix with my voice", () => {
   });
 
   it("leaves the action absent when the span replaces the whole beat", () => {
-    const { beats, attempts, attempt, state } = fixed("John Smith.", [
+    const { beats, attempts, state } = fixed("John Smith.", [
       { beatId: "b0", words: ["Joan"] },
     ]);
     const fix = deriveFixTarget({
       beatText: beats[0]!.text,
       language: "en",
       reasons: ["no-good-attempt", "name"],
-      words: attempt.words,
+      attempts,
+      beatId: "b0",
       state,
-      usableExtents: extentsOf(attempts),
+    });
+    expect(fix).toEqual({ kind: "off" });
+  });
+
+  it("derives the Fix from the playing attempt after a manual restore and cut", () => {
+    const { beats, attempts, decision, state } = fixed("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+      { beatId: "b0", words: ["Call", "2001", "now"] },
+    ]);
+    const chosen = decision.attempt;
+    if (chosen === null) throw new Error("the beat has no attempt");
+    const other = attempts.find(
+      (attempt) => attempt.beatId === "b0" && attempt.usable && attempt.attempt !== chosen.attempt,
+    );
+    if (other === undefined) throw new Error("the beat has no second attempt");
+    const chosenExtent = keptExtent(chosen);
+    const otherExtent = keptExtent(other);
+    if (chosenExtent === null || otherExtent === null) throw new Error("an extent is missing");
+    const restoreTargets: { itemId: string; inSeconds: number; outSeconds: number }[] = [];
+    const cutTargets: { itemId: string; inSeconds: number; outSeconds: number }[] = [];
+    for (const item of state.items) {
+      if (item.kind === "removed") {
+        const start = Math.max(otherExtent.start, item.inSeconds);
+        const end = Math.min(otherExtent.end, item.outSeconds);
+        if (end > start) restoreTargets.push({ itemId: item.id, inSeconds: start, outSeconds: end });
+      }
+      if (item.kind === "clip") {
+        const start = Math.max(chosenExtent.start, item.inSeconds);
+        const end = Math.min(chosenExtent.end, item.outSeconds);
+        if (end > start) cutTargets.push({ itemId: item.id, inSeconds: start, outSeconds: end });
+      }
+    }
+    expect(restoreTargets.length).toBeGreaterThan(0);
+    expect(cutTargets.length).toBeGreaterThan(0);
+    const restored = apply(state, { kind: "restore", targets: restoreTargets }, RESTORE_ID);
+    if (!restored.ok) throw new Error(`Unexpected refusal: ${restored.message}`);
+    const cut = apply(restored.state, { kind: "cut", targets: cutTargets }, CUT_ID);
+    if (!cut.ok) throw new Error(`Unexpected refusal: ${cut.message}`);
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      attempts,
+      beatId: "b0",
+      state: cut.state,
+    });
+    expect(fix.kind).toBe("ready");
+    if (fix.kind !== "ready") throw new Error("expected a ready fix");
+    expect(fix.text).toBe("1999");
+    for (const target of fix.targets) {
+      if (!("inSeconds" in target)) throw new Error("expected a ranged target");
+      expect(target.inSeconds).toBeGreaterThanOrEqual(otherExtent.start);
+      expect(target.outSeconds).toBeLessThanOrEqual(otherExtent.end);
+    }
+  });
+
+  it("resolves no passage for a whole-item target without a range", () => {
+    const state = createSequence("s", "src", 10);
+    expect(toPassageRanges(state, [{ itemId: "s:c0" }])).toBeNull();
+    const ranged = toPassageRanges(state, [{ itemId: "s:c0", inSeconds: 0.5, outSeconds: 0.9 }]);
+    expect(ranged).toHaveLength(1);
+    expect(ranged![0]).toMatchObject({ itemId: "s:c0", from: 500000, to: 900000 });
+  });
+
+  it("leaves the action absent when the error span is only partly kept", () => {    const { beats, attempts, decision, attempt, state } = fixed("Call 1999 now.", [
+      { beatId: "b0", words: ["Call", "2000", "now"] },
+    ]);
+    const wrong = attempt.words[1];
+    if (wrong === undefined) throw new Error("the take has no wrong number");
+    const middle = (wrong.start + wrong.end) / 2;
+    const clip = state.items.find(
+      (item) =>
+        item.kind === "clip" && item.inSeconds <= wrong.start && wrong.end <= item.outSeconds,
+    );
+    if (clip === undefined) throw new Error("the wrong number is not kept");
+    const cut = apply(
+      state,
+      { kind: "cut", targets: [{ itemId: clip.id, inSeconds: wrong.start, outSeconds: middle }] },
+      CUT_ID,
+    );
+    if (!cut.ok) throw new Error(`Unexpected refusal: ${cut.message}`);
+    const fix = deriveFixTarget({
+      beatText: beats[0]!.text,
+      language: "en",
+      reasons: decision.reasons,
+      attempts,
+      beatId: "b0",
+      state: cut.state,
     });
     expect(fix).toEqual({ kind: "off" });
   });

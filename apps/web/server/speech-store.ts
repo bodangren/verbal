@@ -17,7 +17,7 @@ import {
 } from "@verbal/ai";
 import { canonicalJson } from "@verbal/storyboard/hash";
 import { countWords, splitBeats } from "@verbal/takes";
-import type { SequenceState, SourceWord } from "@verbal/sequence";
+import { checkPassage, type SequenceState, type SourceWord } from "@verbal/sequence";
 import {
   planPreviewBeats,
   PreviewPlanError,
@@ -710,6 +710,28 @@ function validatePunchTargets(
     previous = { index, item, inSeconds, outSeconds };
     normalized.push({ itemId: item.id, inSeconds, outSeconds });
     total += outSeconds - inSeconds;
+  }
+
+  const passageRefusal = checkPassage(
+    state,
+    normalized.map((target) => {
+      const itemIndex = indexById.get(target.itemId)!;
+      const item = state.items[itemIndex]!;
+      if (item.kind !== "clip") {
+        throw invalidTarget("A punch-in target must be a recorded clip.");
+      }
+      return {
+        itemId: target.itemId,
+        itemIndex,
+        itemFrom: Math.round(item.inSeconds * 1_000_000),
+        itemTo: Math.round(item.outSeconds * 1_000_000),
+        from: Math.round(target.inSeconds * 1_000_000),
+        to: Math.round(target.outSeconds * 1_000_000),
+      };
+    }),
+  );
+  if (passageRefusal !== null) {
+    throw invalidTarget("A punch-in replaces one passage, without a kept fragment.");
   }
 
   if (total > 30 + 1e-6) {

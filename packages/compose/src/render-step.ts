@@ -169,7 +169,7 @@ async function renderGeneratedStep(
         sceneId: step.stepId,
         template: slide.template,
         props: slide.props,
-        durationSeconds: step.durationSeconds,
+        durationSeconds: (media.visualOffsetSeconds ?? 0) + step.durationSeconds,
         fps: deps.geometry.fps,
         width: deps.geometry.width,
         height: deps.geometry.height,
@@ -203,6 +203,7 @@ async function renderGeneratedStep(
       coverVideo,
       audioInput: media.matchedAudioPath,
       inSeconds: media.inSeconds,
+      visualOffsetSeconds: media.visualOffsetSeconds,
       durationSeconds: step.durationSeconds,
       outputPath,
       width: deps.geometry.width,
@@ -212,9 +213,6 @@ async function renderGeneratedStep(
         ? {}
         : { sourceDurationSeconds: media.sourceDurationSeconds }),
       ...(media.sourceFps === undefined ? {} : { sourceFps: media.sourceFps }),
-      ...(deps.audio.loudnessLufs === undefined
-        ? {}
-        : { loudnessLufs: deps.audio.loudnessLufs }),
       ...(deps.codecs?.videoCodec === undefined
         ? {}
         : { videoCodec: deps.codecs.videoCodec }),

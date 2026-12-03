@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, readFile, realpath as nodeRealpath, readdir, rename, rm } from "node:fs/promises";
+import { lstat, realpath as nodeRealpath, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import { ProjectError, resolveContainedFile, resolveInsideProject, type RealpathFn } from "@verbal/core";
+import { ProjectError, resolveInsideProject, type RealpathFn } from "@verbal/core";
 import {
   ensurePlaybackCacheDir,
+  resolvePlaybackCacheDir,
   readPlaybackSidecar,
   resolvePlaybackFile,
   writePlaybackSidecar,
@@ -14,7 +15,7 @@ import { ProjectDb, checkLinkedSource, type SourceRow } from "@verbal/core/proje
 import type { MediaInfo } from "@verbal/media";
 import { probeMedia, runCommand } from "@verbal/media";
 import { resolvePreset } from "@verbal/media/presets";
-import { compileSequence, type SequenceState } from "@verbal/sequence";
+import { compileSequence, type SequenceState, type SourceWord } from "@verbal/sequence";
 import { canonicalJson } from "@verbal/storyboard/hash";
 import type { JobRegistry } from "@verbal/core";
 import type { FfmpegRun } from "@verbal/compose";
@@ -29,6 +30,10 @@ import {
   rendererDependenciesInstalled,
   resolveRendererPath,
 } from "./remotion-renderer";
+import { resolveMatchedAsset } from "./matched-asset";
+import { createSpeechRuntime } from "./speech-provider";
+import { resolveGeneratedCoverContext } from "./generated-cover-context";
+import type { TimelineCover } from "@verbal/media";
 
 const PLAYBACK_DIR = "playback";
 const PLAYBACK_PRESET_ID = "web-h264" as const;
@@ -60,6 +65,10 @@ export type PlaybackInputs = {
   renderer: string;
   /** The matched audio content hash of every generated asset id. */
   matchedAssets: Record<string, string>;
+  /** The D12 cover selected for every generated item. */
+  covers?: Record<string, TimelineCover>;
+  /** The content hash of each referenced storyboard asset. */
+  coverAssets?: Record<string, string>;
 };
 
 /**
@@ -95,6 +104,29 @@ const playbackJobs = new Map<string, string>();
  * requests share one start and one job.
  */
 const playbackStarts = new Map<string, Promise<ApiResponse>>();
+const playbackSequenceLocks = new Map<string, Promise<void>>();
+
+async function withPlaybackSequenceLock<T>(
+  root: string,
+  sequenceId: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const key = `${path.resolve(root)}\n${sequenceId}`;
+  const previous = playbackSequenceLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const queued = previous.then(() => current);
+  playbackSequenceLocks.set(key, queued);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (playbackSequenceLocks.get(key) === queued) playbackSequenceLocks.delete(key);
+  }
+}
 
 /** The job still rendering this cache key, if any. */
 function runningPlaybackJob(registry: JobRegistry, key: string): string | undefined {
@@ -118,7 +150,7 @@ const PLAYBACK_KEEP_PER_SEQUENCE = 3;
  * so other sequences, other caches and link targets are never removed.
  */
 async function prunePlaybackCache(root: string, sequenceId: string, keepId: string): Promise<void> {
-  const directory = path.join(path.resolve(root), "cache", PLAYBACK_DIR);
+  const directory = await resolvePlaybackCacheDir(root);
   let names: string[];
   try {
     names = await readdir(directory);
@@ -158,8 +190,11 @@ async function prunePlaybackCache(root: string, sequenceId: string, keepId: stri
   const doomed = entries.filter((entry) => entry.playbackId !== keepId).slice(PLAYBACK_KEEP_PER_SEQUENCE - 1);
   for (const entry of doomed) {
     for (const filePath of [playbackFileFor(root, entry.playbackId), playbackSidecarFor(root, entry.playbackId)]) {
+      const checkedDirectory = await resolvePlaybackCacheDir(root).catch(() => null);
+      if (checkedDirectory !== directory) continue;
       const target = await lstat(filePath).catch(() => null);
       if (target === null || !target.isFile() || target.isSymbolicLink()) continue;
+      if ((await nodeRealpath(filePath).catch(() => null)) !== filePath) continue;
       await rm(filePath, { force: true }).catch(() => undefined);
     }
   }
@@ -221,16 +256,18 @@ export async function startPlaybackRender(
     const sequenceId = requireString(body.sequenceId, "sequenceId");
     const revision = requireRevision(body.revision);
     const probe = deps.probe ?? ((file: string) => probeMedia(runCommand, file));
-    const realpath = deps.realpath ?? nodeRealpath;
 
     const db = ProjectDb.open(root);
     let source: SourceRow | null;
     let state: SequenceState | null;
     let transcriptVersion: number;
+    let transcriptWords: SourceWord[];
     try {
       source = db.activeSource();
       state = db.stateAt(sequenceId, revision);
-      transcriptVersion = db.latestTranscript(source?.id ?? "")?.version ?? 0;
+      const transcript = db.latestTranscript(source?.id ?? "");
+      transcriptVersion = transcript?.version ?? 0;
+      transcriptWords = transcript?.words ?? [];
     } finally {
       db.close();
     }
@@ -289,31 +326,41 @@ export async function startPlaybackRender(
               },
             };
           }
-          try {
-            matched[assetId] = await resolveContainedFile(root, row.path, realpath);
-          } catch (error) {
-            if (error instanceof ProjectError && error.code === "not-found") {
-              return {
-                status: 409,
-                body: {
-                  code: "asset-missing",
-                  error: `The generated clip in ${itemId} is missing. Undo the punch-in.`,
-                  itemId,
-                },
-              };
-            }
-            throw error;
+          const expectedProvider = createSpeechRuntime(root).provider.id;
+          const resolved = await resolveMatchedAsset(root, row, expectedProvider);
+          if (resolved === null) {
+            return {
+              status: 409,
+              body: {
+                code: "asset-missing",
+                error: `The generated clip in ${itemId} is missing. Undo the punch-in.`,
+                itemId,
+              },
+            };
           }
-          matchedHashes[assetId] = createHash("sha256").update(await readFile(matched[assetId]!)).digest("hex");
+          matched[assetId] = resolved;
+          matchedHashes[assetId] = assetId;
         }
       } finally {
         db.close();
       }
     }
 
+    const coverContext = await resolveGeneratedCoverContext({
+      root,
+      state,
+      sourceId: source.id,
+      transcriptVersion,
+      words: transcriptWords,
+      sequenceId,
+      revision,
+      fps: geometry.fps,
+      sourceDurationSeconds: videoDurationSeconds,
+      realpath: deps.realpath,
+    });
     const compiled = compileSequence(state, {
       coverFor: (item) =>
-        chooseCover({
+        coverContext.get(item.id)?.cover ?? chooseCover({
           cover: item.cover,
           coverSourceSeconds: item.coverSourceSeconds,
           visualOffsetSeconds: item.inSeconds,
@@ -347,7 +394,9 @@ export async function startPlaybackRender(
     // A text-card cover renders its frames first; without the slide renderer
     // the job would fail, so refuse before it starts, as the export does.
     const needsRenderer = compiled.some(
-      (item) => item.kind === "generated" && item.cover.kind === "text-card",
+      (item) =>
+        item.kind === "generated" &&
+        (item.cover.kind === "text-card" || item.cover.kind === "slide"),
     );
     const rendererReady =
       deps.rendererReady ?? (() => rendererDependenciesInstalled(resolveRendererPath(), existsSync));
@@ -366,6 +415,16 @@ export async function startPlaybackRender(
       preset: PLAYBACK_PRESET_ID,
       renderer: PLAYBACK_RENDERER_VERSION,
       matchedAssets: matchedHashes,
+      covers: Object.fromEntries(
+        compiled
+          .filter((item) => item.kind === "generated")
+          .map((item) => [item.itemId, item.cover]),
+      ),
+      coverAssets: Object.fromEntries(
+        [...coverContext.entries()]
+          .filter(([, cover]) => cover.assetHash !== undefined)
+          .map(([itemId, cover]) => [itemId, cover.assetHash!]),
+      ),
     });
     const outPath = playbackFileFor(root, playbackId);
     const jobKey = `${path.resolve(root)}\0${playbackId}`;
@@ -426,6 +485,11 @@ export async function startPlaybackRender(
           revision,
           items,
           generated: matched,
+          coverAssets: Object.fromEntries(
+            [...coverContext.entries()]
+              .filter(([, cover]) => cover.assetPath !== undefined)
+              .map(([itemId, cover]) => [itemId, cover.assetPath!]),
+          ),
           hasAudio,
           geometry,
           codecs,
@@ -433,6 +497,24 @@ export async function startPlaybackRender(
           registry: deps.registry,
           jobId: job.id,
           run: deps.run,
+          probeOutput: async (file) => {
+            let result: MediaInfo;
+            try {
+              result = await probe(file);
+            } catch {
+              throw new Error("playback-off-plan: the rendered play-edit could not be probed.");
+            }
+            if (
+              result.durationSeconds === null ||
+              !Number.isFinite(result.durationSeconds) ||
+              Math.abs(result.durationSeconds - plannedDurationSeconds) > 1 / geometry.fps
+            ) {
+              throw new Error(
+                `playback-off-plan: the render is ${result.durationSeconds} s, the plan is ${plannedDurationSeconds} s.`,
+              );
+            }
+            return { durationSeconds: result.durationSeconds };
+          },
           onPlanned: (durationSeconds) => {
             plannedDurationSeconds = durationSeconds;
           },
@@ -454,10 +536,11 @@ export async function startPlaybackRender(
                 `playback-off-plan: the render is ${probed.durationSeconds} s, the plan is ${plannedDurationSeconds} s.`,
               );
             }
-            await rename(renderedPath, outPath);
-            await writePlaybackSidecar(root, playbackId, plannedDurationSeconds, sequenceId);
-            // Pruning is housekeeping: a failure never fails a published render.
-            await prunePlaybackCache(root, sequenceId, playbackId).catch(() => undefined);
+            await withPlaybackSequenceLock(root, sequenceId, async () => {
+              await rename(renderedPath, outPath);
+              await writePlaybackSidecar(root, playbackId, plannedDurationSeconds, sequenceId);
+              await prunePlaybackCache(root, sequenceId, playbackId).catch(() => undefined);
+            });
             return outPath;
           },
         });

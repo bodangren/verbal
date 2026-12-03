@@ -26,6 +26,27 @@ import { PreviewVoicePanel } from "./PreviewVoicePanel";
 import { PlaybackScreen } from "./PlaybackScreen";
 import { TranscriptEditor, type WordSelection } from "./TranscriptEditor";
 import { CleanupReview } from "./CleanupReview";
+
+/**
+ * Names one search match for the creator, carrying the generated label when
+ * the match touches a punch-in word (spec D10).
+ */
+export function searchMatchLabel(
+  transcript: TranscriptDocument | null,
+  match: WordSelection,
+  cursor: number,
+  count: number,
+): string {
+  const words = transcript?.words ?? [];
+  let generated = false;
+  for (let index = match.fromIndex; index <= match.toIndex; index += 1) {
+    if (words[index]?.origin === "generated") {
+      generated = true;
+      break;
+    }
+  }
+  return `Match ${cursor + 1} of ${count}${generated ? " (generated)" : ""}`;
+}
 import { EmptyState } from "./EmptyState";
 import { PaneAlert } from "./PaneAlert";
 
@@ -257,6 +278,7 @@ export function EditWorkspace({
     root,
     sequenceId: editing.sequenceId,
     revision: editing.revision,
+    transcriptVersion: editing.transcriptVersion,
   });
   const editUrl = playEdit.status.stage === "ready" ? playEdit.status.url : null;
   const missingEditItemId = playEdit.status.stage === "error" ? playEdit.status.itemId : null;
@@ -610,8 +632,13 @@ export function EditWorkspace({
     });
   }
 
-  function announceMatch(cursor: number, count: number) {
-    setMessage(count === 0 ? "No matches" : `Match ${cursor + 1} of ${count}`);
+  function announceMatch(cursor: number, ranges: readonly WordSelection[]) {
+    const match = ranges[cursor];
+    setMessage(
+      match === undefined
+        ? "No matches"
+        : searchMatchLabel(transcript, match, cursor, ranges.length),
+    );
   }
 
   function stepMatch(direction: 1 | -1) {
@@ -621,7 +648,7 @@ export function EditWorkspace({
 
     const next = (matchCursor + direction + matches.length) % matches.length;
     setMatchCursor(next);
-    announceMatch(next, matches.length);
+    announceMatch(next, matches);
 
     const match = matches[next];
     if (match !== undefined) {
@@ -766,7 +793,7 @@ export function EditWorkspace({
                                 : { fromIndex: first.fromIndex, toIndex: first.toIndex },
                             );
                             if (value.trim() !== "") {
-                              announceMatch(0, nextMatches.length);
+                              announceMatch(0, nextMatches);
                             }
                           }}
                           onKeyDown={(event) => {

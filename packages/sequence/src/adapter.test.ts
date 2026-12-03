@@ -115,6 +115,77 @@ describe("toTranscriptDocument", () => {
     expect(droppedLeadingGapSeconds).toBe(0);
   });
 
+  it("keeps the generated origin on generated words", () => {
+    const generated = (source: SourceWord, itemId: string): ProjectedWord => ({
+      ...kept(source, itemId),
+      origin: "generated",
+    });
+    const projection = [
+      kept(word("w1", "alpha", 0, 0.4), "c1", true),
+      generated(word("gw1", "fixed", 0.1, 0.5), "g1"),
+    ];
+
+    const { document } = toTranscriptDocument(
+      state([
+        clip("c1", 0, 1),
+        {
+          kind: "generated",
+          id: "g1",
+          assetId: "sha",
+          assetDurationSeconds: 1,
+          inSeconds: 0,
+          outSeconds: 1,
+          punchInId: "p1",
+          words: [],
+          text: "fixed",
+          cover: "auto",
+          coverSourceSeconds: 0,
+        },
+      ]),
+      projection,
+    );
+
+    expect(document.words.map((entry) => ({ id: entry.id, origin: entry.origin ?? "source" }))).toEqual([
+      { id: "w1", origin: "source" },
+      { id: "gw1", origin: "generated" },
+    ]);
+  });
+
+  it("attaches a gap after generated speech to the generated word", () => {
+    const generated = (source: SourceWord, itemId: string): ProjectedWord => ({
+      ...kept(source, itemId),
+      origin: "generated",
+    });
+    const projection = [
+      kept(word("w1", "alpha", 0, 0.4), "c1", true),
+      generated(word("gw1", "fixed", 0.1, 0.5), "g1"),
+    ];
+
+    const { document } = toTranscriptDocument(
+      state([
+        clip("c1", 0, 1),
+        {
+          kind: "generated",
+          id: "g1",
+          assetId: "sha",
+          assetDurationSeconds: 1,
+          inSeconds: 0,
+          outSeconds: 1,
+          punchInId: "p1",
+          words: [],
+          text: "fixed",
+          cover: "auto",
+          coverSourceSeconds: 0,
+        },
+        gap("g2", 0.6),
+        clip("c2", 1, 2),
+      ]),
+      projection,
+    );
+
+    expect(document.silences).toEqual([{ afterWordId: "gw1", seconds: 0.6 }]);
+  });
+
   it("numbers repeated kept occurrences", () => {
     const projection = [
       kept(word("w1", "go", 0, 0.4), "c1", true),

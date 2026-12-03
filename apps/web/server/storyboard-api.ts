@@ -99,6 +99,8 @@ import {
 import { runStoryboardExport, splitSliceRuns } from "./storyboard-export";
 import { resolvePropCuesWithReport, type DroppedPropCue } from "./prop-cues";
 import { chooseCover, type CoverScene } from "./cover";
+import { resolveMatchedAsset } from "./matched-asset";
+import { createSpeechRuntime } from "./speech-provider";
 import {
   computeSceneSlices,
   wordPositions,
@@ -941,7 +943,6 @@ type MatchedAudio = {
 async function resolveMatchedAudio(
   root: string,
   state: SequenceState,
-  realpath: RealpathFn | undefined,
 ): Promise<MatchedAudio> {
   const wanted = new Map<string, string>();
   for (const item of state.items) {
@@ -960,14 +961,10 @@ async function resolveMatchedAudio(
       if (row === null) {
         return { missing: itemId, paths };
       }
-      try {
-        paths.set(assetId, await resolveContainedFile(root, row.path, realpath));
-      } catch (error) {
-        if (error instanceof ProjectError && error.code === "not-found") {
-          return { missing: itemId, paths };
-        }
-        throw error;
-      }
+      const expectedProvider = createSpeechRuntime(root).provider.id;
+      const resolved = await resolveMatchedAsset(root, row, expectedProvider);
+      if (resolved === null) return { missing: itemId, paths };
+      paths.set(assetId, resolved);
     }
     return { missing: null, paths };
   } finally {
@@ -1581,7 +1578,7 @@ export async function startStoryboardExport(
 
     // A generated run plays its matched audio under its D12 cover. A missing
     // matched asset refuses before the job with one sentence (spec D10).
-    const matched = await resolveMatchedAudio(root, state, deps.realpath);
+    const matched = await resolveMatchedAudio(root, state);
     if (matched.missing !== null) {
       return {
         status: 409,
@@ -1666,6 +1663,7 @@ export async function startStoryboardExport(
         cover: item.cover,
         matchedAudioPath: audioPath,
         inSeconds: item.inSeconds,
+        visualOffsetSeconds: item.visualOffsetSeconds,
       };
       if (item.cover.kind === "source-video") {
         media.sourcePath = mediaPath;

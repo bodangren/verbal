@@ -19,6 +19,7 @@ import {
   type RealpathFn,
 } from "@verbal/core";
 import { openSpeechDatabase, resolveSpeechAssetPath, speechAssetRelativePath } from "./speech-db";
+import { resolveMatchedAsset } from "./matched-asset";
 
 const MIME_TYPES: Record<string, string> = {
   ".mp4": "video/mp4",
@@ -647,6 +648,7 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
       const project = await openProject(deps.fs, root);
       const db = openSpeechDatabase(root);
       let storedPath: string | null = null;
+      let matchedAsset: { assetId: string; provider: string; kind: string; path: string } | null = null;
       try {
         const row = db
           .prepare(
@@ -666,15 +668,23 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
         if (storedPath === null) {
           const matched = db
             .prepare(
-              `SELECT a.path AS path, a.media_type AS media_type
+              `SELECT a.asset_id AS asset_id, a.path AS path, a.media_type AS media_type,
+                      a.provider AS provider, a.kind AS kind
                FROM speech_assets a
                JOIN hear_records h ON h.asset_id = a.asset_id
                WHERE a.asset_id = ? AND a.kind = 'matched' AND h.project_id = ?
+                 AND a.provider = ?
                LIMIT 1`,
             )
-            .get(assetId, project.id) as Record<string, unknown> | undefined;
+            .get(assetId, project.id, providerId) as Record<string, unknown> | undefined;
           if (matched !== undefined && matched["media_type"] === "audio/wav") {
             storedPath = String(matched["path"]);
+            matchedAsset = {
+              assetId: String(matched["asset_id"]),
+              provider: String(matched["provider"]),
+              kind: String(matched["kind"]),
+              path: String(matched["path"]),
+            };
           }
         }
       } finally {
@@ -683,6 +693,11 @@ export function createMediaFileApi(overrides: Partial<MediaFileDeps> = {}) {
 
       if (storedPath === null || storedPath !== speechAssetRelativePath(assetId)) {
         throw unknown();
+      }
+      if (matchedAsset !== null) {
+        const filePath = await resolveMatchedAsset(root, matchedAsset, providerId);
+        if (filePath === null) throw unknown();
+        return { path: filePath, size: await deps.statSize(filePath) };
       }
       const filePath = resolveSpeechAssetPath(root, storedPath);
       if (filePath === null) {

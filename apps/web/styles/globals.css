@@ -260,6 +260,12 @@ code {
   text-decoration: underline;
 }
 
+/* A punch-in word: the text color never changes, so the contrast of the
+   word itself is unchanged; the dotted underline names the generated span. */
+.transcript__word[data-generated="true"] {
+  border-bottom: 2px dotted var(--primary);
+}
+
 .transcript__word[aria-disabled="true"] {
   color: var(--text-secondary);
   cursor: default;

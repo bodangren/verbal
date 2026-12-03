@@ -1,7 +1,15 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import { ExportError } from "@verbal/media";
 import type { TimelineItem } from "@verbal/media";
-import { planPlainGeneratedSteps } from "./plain-generated-export";
+import {
+  assertPlannedOutputDuration,
+  planPlainGeneratedSteps,
+  runPlainGeneratedExport,
+} from "./plain-generated-export";
 
 const MATCHED = { "asset-sha": "/media/matched.wav" };
 
@@ -22,6 +30,12 @@ function generated(itemId: string): TimelineItem {
 }
 
 describe("planPlainGeneratedSteps", () => {
+  it("refuses an off-plan duration before publication", () => {
+    expect(() => assertPlannedOutputDuration(1.25, 1.2, 30)).toThrow(
+      "the rendered export does not match the planned duration",
+    );
+  });
+
   it("splits source and generated runs into steps in order", () => {
     const { steps, scenes } = planPlainGeneratedSteps(
       [video(0, 1), generated("g"), video(1, 2)],
@@ -73,5 +87,54 @@ describe("planPlainGeneratedSteps", () => {
     expect(() => planPlainGeneratedSteps([], MATCHED, "/media/source.mp4", 6)).toThrow(
       ExportError,
     );
+  });
+});
+
+describe("runPlainGeneratedExport publication", () => {
+  it("does not publish a private output when its probed duration is off-plan", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "verbal-export-plan-"));
+    const matchedPath = path.join(root, "matched.wav");
+    const outputPath = path.join(root, "output.mp4");
+    await writeFile(matchedPath, "matched");
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    const job = await registry.create("export");
+    const keep: TimelineItem = {
+      kind: "generated",
+      itemId: "generated-1",
+      assetId: "asset-sha",
+      inSeconds: 0,
+      durationSeconds: 1,
+      cover: { kind: "source-video", sourceSeconds: 0, mute: true, freezeLastFrame: true },
+      visualOffsetSeconds: 0,
+    };
+
+    try {
+      await runPlainGeneratedExport({
+        projectRoot: root,
+        mediaPath: path.join(root, "source.mp4"),
+        outputPath,
+        presetId: "default",
+        sequenceId: "sequence",
+        revision: 1,
+        items: [keep],
+        generated: { "asset-sha": matchedPath },
+        hasAudio: true,
+        geometry: { width: 320, height: 180, fps: 30 },
+        codecs: { videoCodec: "mpeg4", audioCodec: "aac" },
+        sourceDurationSeconds: 10,
+        registry,
+        jobId: job.id,
+        run: async (_file, args) => {
+          const target = args.at(-1);
+          if (target !== undefined) await writeFile(target, "rendered");
+        },
+        probeOutput: async () => ({ durationSeconds: 2 }),
+      });
+
+      expect(registry.get(job.id)?.status).toBe("failed");
+      await expect(readFile(outputPath)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

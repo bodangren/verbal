@@ -239,8 +239,7 @@ describe("PunchInPanel", () => {
     expect(screen.getByRole("button", { name: "Make a new quote" })).toBeTruthy();
   });
 
-  it("shows an insert refusal and keeps the heard clip", async () => {
-    api.quoteSpeech.mockResolvedValue(quote());
+  it("shows an insert refusal and keeps the heard clip", async () => {    api.quoteSpeech.mockResolvedValue(quote());
     api.confirmSpeech.mockResolvedValue({ jobId: "speech-1", requestKeys: ["key-1"], confirmedPriceCents: 60 });
     api.getJob.mockImplementation(async (id: string) =>
       id === "speech-1"
@@ -262,6 +261,96 @@ describe("PunchInPanel", () => {
 
     expect(await screen.findByText("The Hear text changed. Make a new Hear.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Make a new Hear" })).toBeTruthy();
+  });
+
+  it("shows the full quote details from Story V1", async () => {
+    api.quoteSpeech.mockResolvedValue(quote());
+    renderPanel();
+
+    expect(await screen.findByText(/11 characters/)).toBeTruthy();
+    expect(screen.getByText(/Voice voice-1/)).toBeTruthy();
+    expect(screen.getByText(/Model speech-2\.8-hd/)).toBeTruthy();
+    expect(screen.getByText(/Pricing revision 0/)).toBeTruthy();
+    expect(screen.getByText(/Expires 2026-12-01/)).toBeTruthy();
+  });
+
+  it("refuses an over-limit English selection before any quote", async () => {
+    const text = Array.from({ length: 26 }, (_, index) => `word${index}`).join(" ");
+    renderPanel({ fix: { targets: [{ itemId: "c0", inSeconds: 0.5, outSeconds: 0.9 }], text } });
+
+    expect(await screen.findByText("A punch-in holds at most 25 words. Shorten the text.")).toBeTruthy();
+    expect(api.quoteSpeech).not.toHaveBeenCalled();
+    expect((screen.getByRole("textbox", { name: "Correct text" }) as HTMLInputElement).value).toBe(text);
+  });
+
+  it("refuses an over-limit Thai selection before any quote", async () => {
+    const text = Array.from({ length: 26 }, () => "สวัสดี").join(" ");
+    renderPanel({
+      language: "th",
+      fix: { targets: [{ itemId: "c0", inSeconds: 0.5, outSeconds: 0.9 }], text },
+    });
+
+    expect(await screen.findByText("A punch-in holds at most 25 words. Shorten the text.")).toBeTruthy();
+    expect(api.quoteSpeech).not.toHaveBeenCalled();
+    expect((screen.getByRole("textbox", { name: "Correct text" }) as HTMLInputElement).value).toBe(text);
+  });
+
+  it("refuses a cached long clip with the two D11 recovery actions", async () => {
+    api.quoteSpeech.mockResolvedValue(
+      quote({
+        state: "all-cached",
+        parts: [
+          {
+            ordinal: 0,
+            requestKey: "key-1",
+            characters: 11,
+            priceCents: 0,
+            cached: true,
+            assetId: "ready-1",
+            durationSeconds: 12.3,
+          },
+        ],
+      }),
+    );
+    renderPanel();
+
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm/ }));
+
+    expect(await screen.findByText("This clip is 12.3 s. Shorten the text to 10 s or less.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Hear it" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Edit text" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Keep cached take" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Edit text" }));
+    expect((await screen.findByRole("textbox", { name: "Correct text" }) as HTMLInputElement).value).toBe(
+      "fixed words",
+    );
+    expect(screen.getByRole("button", { name: /Confirm/ })).toBeTruthy();
+  });
+
+  it("keeps a cached long clip and closes on Keep cached take", async () => {
+    api.quoteSpeech.mockResolvedValue(
+      quote({
+        state: "all-cached",
+        parts: [
+          {
+            ordinal: 0,
+            requestKey: "key-1",
+            characters: 11,
+            priceCents: 0,
+            cached: true,
+            assetId: "ready-1",
+            durationSeconds: 12.3,
+          },
+        ],
+      }),
+    );
+    const { onClose } = renderPanel();
+
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm/ }));
+
+    expect(await screen.findByText("This clip is 12.3 s. Shorten the text to 10 s or less.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Keep cached take" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 });
 

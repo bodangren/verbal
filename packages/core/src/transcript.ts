@@ -11,6 +11,8 @@ export type TranscriptWord = {
   /** Seconds from the start of the media. */
   start: number;
   end: number;
+  /** `generated` for a word of a punch-in clip; absent means source speech. */
+  origin?: "source" | "generated";
 };
 
 export type TranscriptSegment = {
@@ -123,7 +125,7 @@ function parseWord(value: unknown): TranscriptWord {
     throw new TranscriptError("invalid-document", "transcript word must be an object");
   }
 
-  const { id, text, start, end } = value;
+  const { id, text, start, end, origin } = value;
 
   if (typeof id !== "string" || id.trim() === "") {
     throw new TranscriptError("invalid-document", "word id must be a non-empty string");
@@ -137,8 +139,11 @@ function parseWord(value: unknown): TranscriptWord {
   if (end < start) {
     throw new TranscriptError("invalid-document", `word ${id} ends before it starts`);
   }
+  if (origin !== undefined && origin !== "source" && origin !== "generated") {
+    throw new TranscriptError("invalid-document", `word ${id} has an unknown origin`);
+  }
 
-  return { id, text, start, end };
+  return { id, text, start, end, ...(origin === undefined ? {} : { origin }) };
 }
 
 function parseSegment(value: unknown, wordIds: ReadonlySet<string>): TranscriptSegment {

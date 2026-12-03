@@ -52,7 +52,13 @@ export function toTranscriptDocument(
 
     const viewIndex = docIds.length;
     docIds.push(id);
-    words.push({ id, text: projected.text, start: projected.start, end: projected.end });
+    words.push({
+      id,
+      text: projected.text,
+      start: projected.start,
+      end: projected.end,
+      ...(projected.origin === "generated" ? { origin: "generated" as const } : {}),
+    });
 
     if (projected.state === "kept" && projected.itemId !== null) {
       keptOccurrences.push({ docId: id, viewIndex, itemId: projected.itemId });
@@ -77,10 +83,10 @@ export function toTranscriptDocument(
     segments.push({ id: `s${segments.length}`, wordIds: current });
   }
 
-  const clipIndexById = new Map<string, number>();
+  const keptIndexById = new Map<string, number>();
   state.items.forEach((item, index) => {
-    if (item.kind === "clip") {
-      clipIndexById.set(item.id, index);
+    if (item.kind === "clip" || item.kind === "generated") {
+      keptIndexById.set(item.id, index);
     }
   });
 
@@ -95,8 +101,8 @@ export function toTranscriptDocument(
 
     let anchor: KeptOccurrence | undefined;
     for (const occurrence of keptOccurrences) {
-      const clipIndex = clipIndexById.get(occurrence.itemId);
-      if (clipIndex !== undefined && clipIndex < gapIndex) {
+      const keptIndex = keptIndexById.get(occurrence.itemId);
+      if (keptIndex !== undefined && keptIndex < gapIndex) {
         if (anchor === undefined || occurrence.viewIndex > anchor.viewIndex) {
           anchor = occurrence;
         }

@@ -172,8 +172,7 @@ describe("play edit in the Edit pane", () => {
     );
   });
 
-  it("shows the one sentence when a matched asset is missing", async () => {
-    api.startPlayback.mockResolvedValue({
+  it("shows the one sentence when a matched asset is missing", async () => {    api.startPlayback.mockResolvedValue({
       ok: false,
       status: 409,
       code: "asset-missing",
@@ -191,6 +190,154 @@ describe("play edit in the Edit pane", () => {
         screen.getAllByText("The generated clip in op-1:2 is missing. Undo the punch-in."),
       ).toHaveLength(2),
     );
+  });
+
+  it("drops the shown file on a root switch with the same revision", async () => {
+    api.startPlayback.mockResolvedValue({ ok: true, started: false, playbackId: "b".repeat(64) });
+    const view = render(
+      <JobProvider>
+        <EditWorkspace
+          active
+          root="/projects/demo"
+          project={project}
+          transcript={null}
+          selection={null}
+          setSelection={() => undefined}
+          editing={editingOf({ transcriptVersion: 1 })}
+          proposals={[]}
+          acceptance={{ categories: [], ids: [], aggressiveness: 0.5 }}
+          setProposals={() => undefined}
+          setAcceptance={() => undefined}
+          setMessage={() => undefined}
+          guard={async (run) => run()}
+          paneError={null}
+          onDismissPaneError={() => undefined}
+          onTranscribe={() => undefined}
+          onGoToIngest={() => undefined}
+        />
+      </JobProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Play edit" }));
+    await waitFor(() => expect(screen.getByText("Playing the edit")).toBeTruthy());
+
+    view.rerender(
+      <JobProvider>
+        <EditWorkspace
+          active
+          root="/projects/other"
+          project={project}
+          transcript={null}
+          selection={null}
+          setSelection={() => undefined}
+          editing={editingOf({ transcriptVersion: 1 })}
+          proposals={[]}
+          acceptance={{ categories: [], ids: [], aggressiveness: 0.5 }}
+          setProposals={() => undefined}
+          setAcceptance={() => undefined}
+          setMessage={() => undefined}
+          guard={async (run) => run()}
+          paneError={null}
+          onDismissPaneError={() => undefined}
+          onTranscribe={() => undefined}
+          onGoToIngest={() => undefined}
+        />
+      </JobProvider>,
+    );
+
+    expect(screen.queryByText("Playing the edit")).toBeNull();
+    expect(document.querySelector("video")?.getAttribute("src")).toBe(
+      "/api/media/file?root=%2Fprojects%2Fother",
+    );
+  });
+
+  it("drops the shown file on a retranscription", async () => {
+    api.startPlayback.mockResolvedValue({ ok: true, started: false, playbackId: "b".repeat(64) });
+    const view = render(
+      <JobProvider>
+        <EditWorkspace
+          active
+          root="/projects/demo"
+          project={project}
+          transcript={null}
+          selection={null}
+          setSelection={() => undefined}
+          editing={editingOf({ transcriptVersion: 1 })}
+          proposals={[]}
+          acceptance={{ categories: [], ids: [], aggressiveness: 0.5 }}
+          setProposals={() => undefined}
+          setAcceptance={() => undefined}
+          setMessage={() => undefined}
+          guard={async (run) => run()}
+          paneError={null}
+          onDismissPaneError={() => undefined}
+          onTranscribe={() => undefined}
+          onGoToIngest={() => undefined}
+        />
+      </JobProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Play edit" }));
+    await waitFor(() => expect(screen.getByText("Playing the edit")).toBeTruthy());
+
+    view.rerender(
+      <JobProvider>
+        <EditWorkspace
+          active
+          root="/projects/demo"
+          project={project}
+          transcript={null}
+          selection={null}
+          setSelection={() => undefined}
+          editing={editingOf({ transcriptVersion: 2 })}
+          proposals={[]}
+          acceptance={{ categories: [], ids: [], aggressiveness: 0.5 }}
+          setProposals={() => undefined}
+          setAcceptance={() => undefined}
+          setMessage={() => undefined}
+          guard={async (run) => run()}
+          paneError={null}
+          onDismissPaneError={() => undefined}
+          onTranscribe={() => undefined}
+          onGoToIngest={() => undefined}
+        />
+      </JobProvider>,
+    );
+
+    expect(screen.queryByText("Playing the edit")).toBeNull();
+    expect(document.querySelector("video")?.getAttribute("src")).toBe(
+      "/api/media/file?root=%2Fprojects%2Fdemo",
+    );
+  });
+
+  it("shows the render sentence when the start request rejects", async () => {
+    api.startPlayback.mockRejectedValue(new Error("the network failed"));
+    renderWorkspace(editingOf());
+
+    fireEvent.click(screen.getByRole("button", { name: "Play edit" }));
+
+    await waitFor(() =>
+      expect(screen.getByText("The edit could not be rendered. Try again.")).toBeTruthy(),
+    );
+    expect(screen.getByText("the network failed")).toBeTruthy();
+  });
+
+  it("shows the render sentence when the render poll rejects", async () => {
+    api.startPlayback.mockResolvedValue({
+      ok: true,
+      started: true,
+      jobId: "job-1",
+      playbackId: "a".repeat(64),
+    });
+    api.getJob.mockRejectedValue(new Error("the poll failed"));
+    renderWorkspace(editingOf());
+
+    fireEvent.click(screen.getByRole("button", { name: "Play edit" }));
+
+    await waitFor(() =>
+      expect(screen.getByText("The edit could not be rendered. Try again.")).toBeTruthy(),
+    );
+    expect(screen.getByText("the poll failed")).toBeTruthy();
   });
 });
 

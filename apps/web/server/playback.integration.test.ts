@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createHash, randomUUID } from "node:crypto";
 import { createProject, nodeFileSystem } from "@verbal/core";
 import { ProjectDb } from "@verbal/core/project-db";
 import { probeMedia, runCommand, spawnProcess } from "@verbal/media";
@@ -29,9 +29,11 @@ describe.skipIf(!ffmpegAvailable)("play edit through real ffmpeg", () => {
   let directory = "";
   let projectRoot = "";
   let sequenceId = "";
-  const assetId = "m".repeat(64);
+  const pendingAssetId = "m".repeat(64);
+  let assetId = "";
 
   beforeAll(async () => {
+    vi.stubEnv("SPEECH_PROVIDER", "fake");
     directory = mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), "verbal-playback-"));
     const source = path.join(directory, "source.mp4");
     await runCommand("ffmpeg", [
@@ -80,8 +82,14 @@ describe.skipIf(!ffmpegAvailable)("play edit through real ffmpeg", () => {
       "sine=frequency=880:sample_rate=48000:duration=1",
       "-c:a",
       "pcm_s16le",
-      path.join(projectRoot, "assets", "speech", `${assetId}.wav`),
+      path.join(projectRoot, "assets", "speech", `${pendingAssetId}.wav`),
     ]);
+    const assetPath = path.join(projectRoot, "assets", "speech", `${pendingAssetId}.wav`);
+    assetId = createHash("sha256").update(readFileSync(assetPath)).digest("hex");
+    const finalPath = path.join(projectRoot, "assets", "speech", `${assetId}.wav`);
+    if (assetPath !== finalPath) {
+      renameSync(assetPath, finalPath);
+    }
     const raw = openSpeechDatabase(projectRoot);
     try {
       raw
@@ -130,6 +138,7 @@ describe.skipIf(!ffmpegAvailable)("play edit through real ffmpeg", () => {
   }, 120000);
 
   afterAll(async () => {
+    vi.unstubAllEnvs();
     if (directory !== "") {
       rmSync(directory, { recursive: true, force: true });
     }

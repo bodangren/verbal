@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdtemp, rm, symlink } from "node:fs/promises";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -482,6 +482,72 @@ describe("speech asset route", () => {
     expect((await fetch(url(project.root, assetId))).status).toBe(404);
     writeFileSync(file, original);
   });
+
+  it.each(["changed bytes", "wrong provider", "symlinked file"] as const)(
+    "does not serve a matched asset with %s",
+    async (failure) => {
+      const bytes = Buffer.from(`matched route bytes ${failure}`);
+      const id = createHash("sha256").update(bytes).digest("hex");
+      const relative = `assets/speech/${id}.wav`;
+      const file = path.join(project.root, relative);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, bytes);
+      const projectDb = project.open();
+      const view = projectDb.view();
+      const projectId = projectDb.project().id;
+      const sourceId = view.sourceId!;
+      const sequenceId = view.sequenceId!;
+      projectDb.close();
+      const raw = new DatabaseSync(path.join(project.root, "project.db"));
+      try {
+        raw.prepare(
+          `INSERT INTO speech_assets
+             (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+              channels, created_at)
+           VALUES (?, 'fake', 'matched', ?, 'audio/wav', 0.5, 48000, 2, ?)`,
+        ).run(id, relative, new Date().toISOString());
+        raw.prepare(
+          `INSERT INTO hear_records
+             (heard_id, project_id, source_id, sequence_id, transcript_version, revision,
+              targets_json, text_hash, settings_hash, asset_id, provider_asset_id,
+              duration_seconds, words_json, cover_source_seconds, created_at, expires_at)
+           VALUES (?, ?, ?, ?, 1, 0, '[]', ?, ?, ?, ?, 0.5, '[]', 0, ?, ?)`,
+        ).run(
+          `heard-${id}`,
+          projectId,
+          sourceId ?? "source",
+          sequenceId ?? "sequence",
+          "a".repeat(64),
+          "b".repeat(64),
+          id,
+          "provider",
+          new Date().toISOString(),
+          new Date(Date.now() + 60_000).toISOString(),
+        );
+        if (failure === "wrong provider") {
+          raw.prepare("UPDATE speech_assets SET provider = 'minimax' WHERE asset_id = ?").run(id);
+        }
+      } finally {
+        raw.close();
+      }
+      let outside = "";
+      try {
+        if (failure === "changed bytes") writeFileSync(file, "changed");
+        if (failure === "symlinked file") {
+          outside = mkdtempSync(path.join(tmpdir(), "verbal-media-asset-"));
+          const outsideFile = path.join(outside, "asset.wav");
+          writeFileSync(outsideFile, bytes);
+          unlinkSync(file);
+          symlinkSync(outsideFile, file);
+        }
+        const response = await fetch(url(project.root, id));
+        expect(response.status).toBe(404);
+      } finally {
+        if (outside !== "") rmSync(outside, { recursive: true, force: true });
+        rmSync(file, { force: true });
+      }
+    },
+  );
 
   it("rejects a relative root and a non-read method", async () => {
     const relative = await fetch(`${base}/api/media/speech/${assetId}?root=relative`);

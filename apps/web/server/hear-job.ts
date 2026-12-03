@@ -128,10 +128,31 @@ export function resolveSurroundLoudness(
   return clipLufs;
 }
 
+export function intersectAudioRanges(
+  start: number,
+  end: number,
+  keptRanges: readonly { inSeconds: number; outSeconds: number }[],
+  excludedRanges: readonly { inSeconds: number; outSeconds: number }[] = [],
+): { start: number; duration: number }[] {
+  const pieces: { start: number; end: number }[] = [];
+  for (const kept of keptRanges) {
+    let intervals = [{ start: Math.max(start, kept.inSeconds), end: Math.min(end, kept.outSeconds) }];
+    for (const excluded of excludedRanges) {
+      intervals = intervals.flatMap((interval) => {
+        if (excluded.outSeconds <= interval.start || excluded.inSeconds >= interval.end) return [interval];
+        const result: { start: number; end: number }[] = [];
+        if (excluded.inSeconds > interval.start) result.push({ start: interval.start, end: excluded.inSeconds });
+        if (excluded.outSeconds < interval.end) result.push({ start: excluded.outSeconds, end: interval.end });
+        return result;
+      });
+    }
+    pieces.push(...intervals.filter((interval) => interval.end > interval.start));
+  }
+  return pieces.map((piece) => ({ start: piece.start, duration: piece.end - piece.start }));
+}
+
 /**
- * The fade inside one clip: 20 ms each side; below 80 ms a quarter of the
- * duration each side; below 40 ms no fade, so a very short clip keeps every
- * sample.
+ * The fade inside one clip: half its duration, capped at 20 ms per side.
  */
 export function fadeForDuration(durationSeconds: number): {
   fadeInSeconds: number;
@@ -139,10 +160,8 @@ export function fadeForDuration(durationSeconds: number): {
 } {
   if (!(durationSeconds > 0)) return { fadeInSeconds: 0, fadeOutSeconds: 0 };
   if (durationSeconds < 0.04) return { fadeInSeconds: 0, fadeOutSeconds: 0 };
-  if (durationSeconds < 0.08) {
-    return { fadeInSeconds: durationSeconds / 4, fadeOutSeconds: durationSeconds / 4 };
-  }
-  return { fadeInSeconds: HEAR_FADE_SECONDS, fadeOutSeconds: HEAR_FADE_SECONDS };
+  const fade = Math.min(HEAR_FADE_SECONDS, durationSeconds / 2);
+  return { fadeInSeconds: fade, fadeOutSeconds: fade };
 }
 
 /** The argv that measures integrated loudness and true peak, on an optional segment. */
@@ -163,6 +182,7 @@ export function buildExtractWavArgs(
   startSeconds: number,
   durationSeconds: number,
   outputPath: string,
+  channels = 1,
 ): string[] {
   return [
     "-v",
@@ -177,7 +197,7 @@ export function buildExtractWavArgs(
     "-ar",
     String(HEAR_SAMPLE_RATE),
     "-ac",
-    "1",
+    String(channels),
     "-c:a",
     "pcm_s16le",
     outputPath,
@@ -318,10 +338,7 @@ export function selectRoomTone(
   for (const window of windows) {
     if (!(window.rmsDbfs < HEAR_ROOM_FLOOR_DBFS)) continue;
     const end = window.startSeconds + HEAR_ROOM_WINDOW_SECONDS;
-    const hasWord = words.some((word) => {
-      const midpoint = (word.start + word.end) / 2;
-      return midpoint >= window.startSeconds && midpoint < end;
-    });
+    const hasWord = words.some((word) => word.start < end && word.end > window.startSeconds);
     if (hasWord) continue;
     const inTarget = targets.some(
       (target) => window.startSeconds < target.outSeconds && end > target.inSeconds,
@@ -406,6 +423,7 @@ export type HearJobResult = {
   providerAssetId: string;
   durationSeconds: number;
   words: SpeechWord[];
+  roomTone: "bed" | "none";
 };
 
 function hearFailure(error: unknown): HearJobError {
@@ -429,6 +447,22 @@ function hearMediaPath(root: string, source: { mode: string; path: string }): st
   throw new HearJobError("hear-failed", "The source media path is not absolute.", 409);
 }
 
+async function checkedHearCache(root: string): Promise<string> {
+  const realRoot = await fs.realpath(path.resolve(root));
+  const directory = path.join(realRoot, "cache");
+  try {
+    await fs.lstat(directory);
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ENOENT") throw error;
+    await fs.mkdir(directory);
+  }
+  const stat = await fs.lstat(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (await fs.realpath(directory)) !== directory) {
+    throw new HearJobError("hear-failed", "The Hear work directory is not safe.", 409);
+  }
+  return directory;
+}
+
 function failJob(registry: JobRegistry, jobId: string, error: HearJobError): Promise<void> {
   return registry.fail(jobId, `${error.code}: ${error.message}`).then(
     () => undefined,
@@ -447,8 +481,12 @@ export async function runHearJob(
   const { jobId, request } = input;
   const signal = registry.signalOf(jobId);
   const tempFiles: string[] = [];
+  let tempDirectory: string | null = null;
   const temp = async (name: string): Promise<string> => {
-    const file = path.join(root, "cache", `hear-${request.heardId}-${name}-${randomUUID()}.wav`);
+    tempDirectory ??= await checkedHearCache(root);
+    const file = path.join(tempDirectory, `hear-${request.heardId}-${name}-${randomUUID()}.wav`);
+    const handle = await fs.open(file, "wx");
+    await handle.close();
     tempFiles.push(file);
     return file;
   };
@@ -477,6 +515,7 @@ export async function runHearJob(
     let mediaPath: string;
     let sourceDurationSeconds: number;
     let transcriptWords: SourceWord[];
+    let keptRanges: { inSeconds: number; outSeconds: number }[];
     try {
       const view = db.view();
       if (view.sequenceId !== request.sequenceId || view.sourceId === null) {
@@ -496,6 +535,9 @@ export async function runHearJob(
       }
       mediaPath = hearMediaPath(safeRoot, source);
       sourceDurationSeconds = state.sourceDurationSeconds;
+      keptRanges = state.items
+        .filter((item) => item.kind === "clip")
+        .map((item) => ({ inSeconds: item.inSeconds, outSeconds: item.outSeconds }));
       transcriptWords = document.words;
     } finally {
       db.close();
@@ -519,16 +561,38 @@ export async function runHearJob(
     const beforeDuration = firstTarget.inSeconds - beforeStart;
     const afterStart = lastTarget.outSeconds;
     const afterDuration = Math.min(sourceDurationSeconds, lastTarget.outSeconds + HEAR_SURROUND_SECONDS) - afterStart;
-    const measure = async (start: number, duration: number): Promise<{ lufs: number | null; peak: number | null }> => {
-      if (!(duration > 0)) return { lufs: null, peak: null };
-      const summary = parseLoudnessSummary(
-        (await runner("ffmpeg", buildLoudnessArgs(mediaPath, start, duration))).stderr,
+    const measure = async (
+      start: number,
+      duration: number,
+      excludeTargets = false,
+    ): Promise<{ lufs: number | null; peak: number | null }> => {
+      const pieces = intersectAudioRanges(
+        start,
+        start + duration,
+        keptRanges,
+        excludeTargets ? sorted : [],
       );
-      return { lufs: summary.integratedLufs, peak: summary.truePeakDbtp };
+      const readings: { lufs: number | null; peak: number | null }[] = [];
+      for (const piece of pieces) {
+        const summary = parseLoudnessSummary(
+          (await runner("ffmpeg", buildLoudnessArgs(mediaPath, piece.start, piece.duration))).stderr,
+        );
+        readings.push({ lufs: summary.integratedLufs, peak: summary.truePeakDbtp });
+      }
+      const levels = readings.flatMap((reading) =>
+        reading.lufs !== null && Number.isFinite(reading.lufs) ? [reading.lufs] : [],
+      );
+      const peaks = readings.flatMap((reading) =>
+        reading.peak !== null && Number.isFinite(reading.peak) ? [reading.peak] : [],
+      );
+      return {
+        lufs: levels.length === 0 ? null : levels.reduce((sum, level) => sum + level, 0) / levels.length,
+        peak: peaks.length === 0 ? null : Math.max(...peaks),
+      };
     };
     const before = await measure(beforeStart, beforeDuration);
     const after = await measure(afterStart, afterDuration);
-    const whole = await measure(0, sourceDurationSeconds);
+    const whole = await measure(0, sourceDurationSeconds, true);
     const clip = await measureProviderClip(runner, providerPath);
     const surround = resolveSurroundLoudness(before.lufs, after.lufs, whole.lufs, clip.lufs);
     let gainSpeechDb = clampSpeechGainDb(surround, clip.lufs);
@@ -560,6 +624,8 @@ export async function runHearJob(
     const { fadeInSeconds, fadeOutSeconds } = fadeForDuration(ready.durationSeconds);
     const outputPath = await temp("matched.wav");
     let gainRoomDb = 0;
+    let peakVerified = false;
+    let peakSilentCandidate = false;
     for (let attempt = 0; attempt < 60; attempt += 1) {
       await runner(
         "ffmpeg",
@@ -578,7 +644,17 @@ export async function runHearJob(
         (await runner("ffmpeg", buildLoudnessArgs(outputPath))).stderr,
       );
       const peak = summary.truePeakDbtp;
-      if (peak === null || !Number.isFinite(peak) || peak <= HEAR_TRUE_PEAK_CEILING_DBTP) break;
+      if (peak !== null && Number.isFinite(peak) && peak <= HEAR_TRUE_PEAK_CEILING_DBTP) {
+        peakVerified = true;
+        break;
+      }
+      if (peak === Number.NEGATIVE_INFINITY) {
+        peakSilentCandidate = true;
+        break;
+      }
+      if (peak === null || !Number.isFinite(peak)) {
+        throw new HearJobError("hear-failed", "The matched clip peak could not be verified.", 409);
+      }
       if (room.bedPath !== null && gainRoomDb > HEAR_MIN_ROOM_GAIN_DB) {
         gainRoomDb -= 1;
       } else {
@@ -591,9 +667,24 @@ export async function runHearJob(
     }
 
     await registry.progress(jobId, 0.8, "verifying the matched clip");
+    if (tempDirectory === null) {
+      throw new HearJobError("hear-failed", "The Hear work directory is missing.", 409);
+    }
+    const outputStat = await fs.lstat(outputPath);
+    if (
+      !outputStat.isFile() ||
+      outputStat.isSymbolicLink() ||
+      path.dirname(outputPath) !== tempDirectory ||
+      (await fs.realpath(outputPath)) !== outputPath
+    ) {
+      throw new HearJobError("hear-failed", "The Hear output path is not safe.", 409);
+    }
     const matched = new Uint8Array(await fs.readFile(outputPath));
     const { samples, frames } = readPcm16(matched, HEAR_SAMPLE_RATE, HEAR_CHANNELS);
-    void samples;
+    const digitalSilence = samples.every((sample) => sample === 0);
+    if (!peakVerified && !(peakSilentCandidate && digitalSilence)) {
+      throw new HearJobError("hear-failed", "The matched clip peak exceeds the ceiling.", 409);
+    }
     const renderedSeconds = frames / HEAR_SAMPLE_RATE;
     if (Math.abs(renderedSeconds - ready.durationSeconds) > HEAR_DURATION_TOLERANCE_SECONDS) {
       throw new HearJobError(
@@ -631,6 +722,7 @@ export async function runHearJob(
       providerAssetId: ready.assetId,
       durationSeconds: renderedSeconds,
       words: ready.words,
+      roomTone: room.bedPath === null ? "none" : "bed",
     } satisfies HearJobResult);
   } catch (error) {
     await failJob(registry, jobId, hearFailure(error));
@@ -690,13 +782,13 @@ async function findRoomTone(
     const regionPath = await temp("region.wav");
     await runner(
       "ffmpeg",
-      buildExtractWavArgs(input.mediaPath, region.start, region.duration, regionPath),
+      buildExtractWavArgs(input.mediaPath, region.start, region.duration, regionPath, HEAR_CHANNELS),
     );
-    const { samples } = readPcm16(
-      new Uint8Array(await fs.readFile(regionPath)),
-      HEAR_SAMPLE_RATE,
-      1,
-    );
+      const { samples } = readPcm16(
+        new Uint8Array(await fs.readFile(regionPath)),
+        HEAR_SAMPLE_RATE,
+      HEAR_CHANNELS,
+      );
     for (const window of roomToneWindows(samples, HEAR_SAMPLE_RATE, region.start)) {
       windows.push(window);
     }
@@ -762,12 +854,27 @@ async function publishHearResult(root: string, input: HearPublication): Promise<
     throw new HearJobError("hear-failed", "The hear asset id is invalid.", 409);
   }
   const relative = speechAssetRelativePath(assetId);
-  const directory = path.resolve(root, SPEECH_ASSET_DIR);
-  const target = path.resolve(root, relative);
-  if (!target.startsWith(`${directory}${path.sep}`)) {
+  const realRoot = await fs.realpath(path.resolve(root));
+  const directory = path.join(realRoot, SPEECH_ASSET_DIR);
+  const expectedDirectory = path.join(realRoot, SPEECH_ASSET_DIR);
+  const target = path.join(directory, `${assetId}.wav`);
+  if (directory !== expectedDirectory || target !== path.join(expectedDirectory, `${assetId}.wav`)) {
     throw new HearJobError("hear-failed", "The hear asset path leaves the project.", 409);
   }
-  await fs.mkdir(directory, { recursive: true });
+  try {
+    await fs.lstat(directory);
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ENOENT") throw error;
+    await fs.mkdir(directory, { recursive: true });
+  }
+  const directoryStat = await fs.lstat(directory);
+  if (
+    !directoryStat.isDirectory() ||
+    directoryStat.isSymbolicLink() ||
+    (await fs.realpath(directory)) !== directory
+  ) {
+    throw new HearJobError("hear-failed", "The speech asset directory is not safe.", 409);
+  }
   const partial = path.join(directory, `.${assetId}.${randomUUID()}.part`);
   const nowIso = input.clock().toISOString();
   const expiresAt = new Date(input.clock().getTime() + HEAR_RECORD_TTL_MS).toISOString();
@@ -778,14 +885,30 @@ async function publishHearResult(root: string, input: HearPublication): Promise<
     end: word.endSeconds,
   }));
   try {
-    const handle = await fs.open(partial, "w");
+    const handle = await fs.open(partial, "wx");
     try {
       await handle.writeFile(input.assetBytes);
       await handle.sync();
     } finally {
       await handle.close();
     }
-    await fs.rename(partial, target);
+    const existing = await fs.lstat(target).catch((error: unknown) => {
+      if ((error as { code?: string }).code === "ENOENT") return null;
+      throw error;
+    });
+    if (existing === null) {
+      await fs.rename(partial, target);
+    } else {
+      if (
+        !existing.isFile() ||
+        existing.isSymbolicLink() ||
+        (await fs.realpath(target)) !== target ||
+        sha256(new Uint8Array(await fs.readFile(target))) !== assetId
+      ) {
+        throw new HearJobError("hear-failed", "The existing matched asset is not valid.", 409);
+      }
+      await fs.unlink(partial);
+    }
   } catch (error) {
     await fs.unlink(partial).catch(() => undefined);
     throw error;
@@ -813,7 +936,7 @@ async function publishHearResult(root: string, input: HearPublication): Promise<
         throw new HearJobError("stale-hear", "The sequence changed. Make a new Hear.", 409);
       }
       db.prepare(
-        `INSERT INTO speech_assets
+        `INSERT OR IGNORE INTO speech_assets
            (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
             channels, created_at)
          VALUES (?, ?, 'matched', ?, 'audio/wav', ?, 48000, 2, ?)`,
@@ -824,12 +947,38 @@ async function publishHearResult(root: string, input: HearPublication): Promise<
         input.durationSeconds,
         nowIso,
       );
+      const publishedAsset = db.prepare(
+        `SELECT provider, kind, path, media_type, duration_seconds, sample_rate, channels
+         FROM speech_assets WHERE asset_id = ?`,
+      ).get(assetId) as
+        | {
+            provider: string;
+            kind: string;
+            path: string;
+            media_type: string;
+            duration_seconds: number;
+            sample_rate: number;
+            channels: number;
+          }
+        | undefined;
+      if (
+        publishedAsset === undefined ||
+        publishedAsset.provider !== input.providerId ||
+        publishedAsset.kind !== "matched" ||
+        publishedAsset.path !== relative ||
+        publishedAsset.media_type !== "audio/wav" ||
+        publishedAsset.duration_seconds !== input.durationSeconds ||
+        publishedAsset.sample_rate !== HEAR_SAMPLE_RATE ||
+        publishedAsset.channels !== HEAR_CHANNELS
+      ) {
+        throw new HearJobError("hear-failed", "The matched asset metadata changed.", 409);
+      }
       db.prepare(
         `INSERT INTO hear_records
            (heard_id, project_id, source_id, sequence_id, transcript_version, revision,
             targets_json, card_json, text_hash, settings_hash, asset_id, provider_asset_id,
-            duration_seconds, words_json, cover_source_seconds, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             duration_seconds, words_json, cover_source_seconds, created_at, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         input.heardId,
         input.preparation.projectId,

@@ -236,7 +236,7 @@ describe("script api", () => {
 
     const raw = new DatabaseSync(path.join(root, PROJECT_DB_FILE));
     try {
-      raw.exec("PRAGMA user_version = 6");
+      raw.exec("PRAGMA user_version = 7");
     } finally {
       raw.close();
     }

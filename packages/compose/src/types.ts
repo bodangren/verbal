@@ -69,6 +69,8 @@ export type GeneratedStepMedia = {
   matchedAudioPath: string;
   /** The asset-local play start of this piece. */
   inSeconds: number;
+  /** The piece start in the whole item's cover. */
+  visualOffsetSeconds?: number;
   /** The resolved source video; required for a source-video cover. */
   sourcePath?: string;
   /** The source video length, for clamping a past-end cover start. */
