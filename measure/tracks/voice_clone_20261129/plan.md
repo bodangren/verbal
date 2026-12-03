@@ -323,6 +323,7 @@ _Story refs: all three stories_
 
 - [~] Task V5-1: Thai and English offline journey
     - Dispatched 2026-12-03 to `openai/gpt-6-luna#high` (ra-quota first pick; the V4-6 e2e session). The walkthrough already runs storyboard → preview → recording → one punch-in → export for th and en; this task adds the missing checks.
+    - The luna worker stopped on a provider quota error (token plan limit) before any change; re-dispatched 2026-12-03 to `opencode-go/muse-spark-1.3-contributor#high` (the only ra-quota pick), V4-8 session.
     - Files: `apps/web/server/e2e.test.ts`, `tools/e2e/voice-clone.mjs`, `tools/e2e/voice-clone.test.mjs`, `tools/e2e/walkthrough.mjs`, fixtures under `apps/web/server/__fixtures__/voice-clone/`.
     - Tests: storyboard → preview → recording → one punch-in → export for Thai and English; fake provider only; the export checks of the `verbal-video` skill; one PREVIEW card; one cover; exact undo; a cached rerun needs no quote.
     - Edge cases: rerun the same preview (all cached); resume after one failed beat.
