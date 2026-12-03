@@ -785,6 +785,30 @@ describe("fake speech provider", () => {
       code: "request-failed",
     });
   });
+
+  it("fails a matching text once, then synthesizes it", async () => {
+    const fake = createFakeSpeechProvider({ failTexts: ["xylophone"] });
+
+    await expect(
+      fake.synthesize({ ...enRequest, text: "A xylophone answers." }),
+    ).rejects.toMatchObject({ code: "request-failed" });
+
+    const retry = await fake.synthesize({ ...enRequest, text: "A xylophone answers." });
+    expect(retry.durationSeconds).toBe(0.5);
+    const other = await fake.synthesize(enRequest);
+    expect(other.durationSeconds).toBe(0.5);
+  });
+
+  it("fails once per fragment across provider instances", async () => {
+    const first = createFakeSpeechProvider({ failTexts: ["once-only-fragment"] });
+    const second = createFakeSpeechProvider({ failTexts: ["once-only-fragment"] });
+
+    await expect(
+      first.synthesize({ ...enRequest, text: "a once-only-fragment here" }),
+    ).rejects.toMatchObject({ code: "request-failed" });
+    const retry = await second.synthesize({ ...enRequest, text: "a once-only-fragment here" });
+    expect(retry.durationSeconds).toBe(0.5);
+  });
 });
 
 describe.skipIf(!ffmpegAvailable)("FFmpeg speech decode integration", () => {

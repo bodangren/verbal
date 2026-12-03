@@ -6,6 +6,28 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
+import {
+  assertSameSequence,
+  cachedRerunCheck,
+  checkVerify,
+  expectedPlainFrames,
+  generatedCoverCheck,
+  previewCardCheck,
+  previewProvenanceCheck,
+  runResumeJourney,
+  runVerifySh,
+  transcriptWords,
+  wordsEqual,
+} from "./voice-clone.mjs";
+
+// The verbal-video skill's export check; VERBAL_VERIFY_SH overrides the path.
+const VERIFY_SH =
+  process.env.VERBAL_VERIFY_SH ?? "/home/daniebo/.agents/skills/verbal-video/scripts/verify.sh";
+// The fake speech provider fails these request texts once each, so the resume
+// journey can rehearse a partial failure without touching the product.
+const RESUME_FAIL_TEXTS = "xylophone,ขอบคุณที่รับชม";
+// verify.sh targets collected along the journey: { name, file, expectedFrames }.
+const verifyTargets = [];
 
 /**
  * Browser walkthrough for the storyboard page.
@@ -103,6 +125,8 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
   }
   await panel.getByRole("button", { name: "Hear it", exact: true }).click();
   await panel.locator('audio[aria-label="Heard clip"]').waitFor();
+  const preWords = await transcriptWords(editor);
+  const preView = await api("GET", `/api/sequence?root=${encodeURIComponent(root)}`);
   await panel.getByRole("button", { name: "Insert the fix", exact: true }).click();
   await panel.waitFor({ state: "detached" });
 
@@ -118,6 +142,33 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
     .locator('.transcript__word[data-word-id*=":w"]')
     .filter({ hasText: correctionText })
     .waitFor();
+  const postWords = await transcriptWords(editor);
+
+  // V5-1: exactly one generated item, and the D12 cover for a sceneless project.
+  const board = await api("GET", `/api/storyboard?root=${encodeURIComponent(root)}`);
+  const cover = generatedCoverCheck(name, generated, board, correctionText);
+  console.log(`${name}: one generated item, D12 cover is ${cover}`);
+
+  // V5-1: exact undo restores the transcript and the sequence; redo brings the fix back.
+  await editor.getByRole("button", { name: /^Undo/ }).click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('.transcript__word[data-generated="true"]').length === 0,
+  );
+  const undoWords = await transcriptWords(editor);
+  const undoView = await api("GET", `/api/sequence?root=${encodeURIComponent(root)}`);
+  assert(wordsEqual(undoWords, preWords), `${name}: undo must restore the exact transcript words`);
+  assertSameSequence(name, undoView, preView, "Undo");
+  console.log(`${name}: undo restored the transcript and the sequence exactly`);
+
+  await editor.getByRole("button", { name: /^Redo/ }).click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('.transcript__word[data-generated="true"]').length > 0,
+  );
+  const redoWords = await transcriptWords(editor);
+  const redoView = await api("GET", `/api/sequence?root=${encodeURIComponent(root)}`);
+  assert(wordsEqual(redoWords, postWords), `${name}: redo must restore the inserted transcript words`);
+  assertSameSequence(name, redoView, generated, "Redo");
+  console.log(`${name}: redo brought the punch-in back exactly`);
 
   const playbackResponse = page.waitForResponse(
     (response) => new URL(response.url()).pathname === "/api/media/playback",
@@ -221,6 +272,13 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
     Math.abs(exportedSeconds - sequenceSeconds) <= frameSeconds,
     `${name}: export ${exportedSeconds}s differs from sequence ${sequenceSeconds}s by more than one frame (${frameSeconds}s)`,
   );
+  const [frameNumerator, frameDenominator] = String(video?.r_frame_rate ?? "30/1").split("/").map(Number);
+  const exportFps = frameNumerator > 0 && frameDenominator > 0 ? frameNumerator / frameDenominator : 30;
+  verifyTargets.push({
+    name: `punch-in ${name}`,
+    file: outputPath,
+    expectedFrames: expectedPlainFrames(generated.items, exportFps),
+  });
   console.log(
     `punch-in ${name}: ${outputPath} (${kinds.join("+")}, ${exportedSeconds.toFixed(3)}s)`,
   );
@@ -295,6 +353,7 @@ const server = spawn(process.execPath, ["dist/standalone/server.js"], {
     VERBAL_ASR: "cloud",
     SPEECH_PROVIDER: "fake",
     SPEECH_LIVE: "1",
+    SPEECH_FAKE_FAIL_TEXT: RESUME_FAIL_TEXTS,
     MINIMAX_API_KEY: "",
   },
   stdio: ["ignore", "pipe", "pipe"],
@@ -529,6 +588,24 @@ try {
     }
     errors.push(`http ${response.status()}: ${response.url()} ${body}`);
   });
+  // The walkthrough asserts the exact PREVIEW card from the app's own plan:
+  // capture every successful storyboard preview response, keyed by project.
+  const previewPlans = new Map();
+  page.on("response", async (response) => {
+    try {
+      if (response.request().method() !== "POST") return;
+      if (!new URL(response.url()).pathname.endsWith("/api/storyboard/preview")) return;
+      if (!response.ok()) return;
+      const sent = JSON.parse(response.request().postData() ?? "{}");
+      const received = JSON.parse(await response.text());
+      if (typeof sent.root === "string" && Array.isArray(received?.output?.steps)) {
+        previewPlans.set(sent.root, received.output);
+      }
+    } catch {
+      // Non-JSON bodies are covered by the error listener above.
+    }
+  });
+
   page.on("requestfailed", (request) => {
     if (!request.url().includes("favicon")) {
       const body = request.postData() ?? "";
@@ -1336,6 +1413,19 @@ try {
   assert(probe === "48000,2", `the preview export should be 48 kHz stereo, got ${probe}`);
   console.log(`voice: exported ${outputName} at 48 kHz stereo, provenance carries the preview label`);
 
+  const enPlan = previewPlans.get(voiceRoot);
+  assert(enPlan !== undefined, "voice en: no preview plan was captured for the voice project");
+  const enFrames = previewCardCheck("voice en", enPlan);
+  console.log(
+    `voice en: exactly one PREVIEW card first (2.0 s), plan frames ${enFrames.totalFrames} at ${enFrames.fps} fps`,
+  );
+  previewProvenanceCheck("voice en", provenance);
+  console.log("voice en: provenance carries the preview label");
+  const enQuoteAgain = await api("POST", "/api/preview/quote", { root: voiceRoot, language: "en" });
+  const enCachedCount = cachedRerunCheck("voice en", enQuoteAgain);
+  console.log(`voice en: cached rerun needs no quote (${enCachedCount} cached parts, no confirm)`);
+  verifyTargets.push({ name: "voice en", file: outputPath, expectedFrames: enFrames.totalFrames });
+
   const thaiVoiceRoot = path.join(home, "voice-th");
   await mkdir(thaiVoiceRoot, { recursive: true });
   await api("POST", "/api/projects", { root: thaiVoiceRoot, name: "Thai Voice Preview" });
@@ -1443,6 +1533,19 @@ try {
     `voice th: storyboard animatic ${thaiAnimaticProbe}s, exported ${thaiOutputName} (${thaiExportKinds.join("+")})`,
   );
 
+  const thaiPlan = previewPlans.get(thaiVoiceRoot);
+  assert(thaiPlan !== undefined, "voice th: no preview plan was captured for the Thai voice project");
+  const thaiFrames = previewCardCheck("voice th", thaiPlan);
+  console.log(
+    `voice th: exactly one PREVIEW card first (2.0 s), plan frames ${thaiFrames.totalFrames} at ${thaiFrames.fps} fps`,
+  );
+  const thaiProvenance = JSON.parse(readFileSync(`${thaiOutputPath}.provenance.json`, "utf8"));
+  previewProvenanceCheck("voice th", thaiProvenance);
+  console.log("voice th: provenance carries the preview label");
+  const thaiQuoteAgain = await api("POST", "/api/preview/quote", { root: thaiVoiceRoot, language: "th" });
+  const thaiCachedCount = cachedRerunCheck("voice th", thaiQuoteAgain);
+  console.log(`voice th: cached rerun needs no quote (${thaiCachedCount} cached parts, no confirm)`);
+
   await runSelectionPunchIn(
     page,
     openProject,
@@ -1459,6 +1562,35 @@ try {
     thaiAsrWords[0].word,
     "พรุ่งนี้เราจะพบกัน",
   );
+
+  await runResumeJourney({
+    base: BASE,
+    name: "resume en",
+    root: path.join(home, "resume-en"),
+    projectName: "Resume EN",
+    language: "en",
+    voiceId: "walkthrough-resume-en",
+    script: "The harbor bell rings at dawn.\nA xylophone answers from the pier.",
+    failBeatText: "A xylophone answers from the pier.",
+  });
+  await runResumeJourney({
+    base: BASE,
+    name: "resume th",
+    root: path.join(home, "resume-th"),
+    projectName: "Resume TH",
+    language: "th",
+    voiceId: "walkthrough-resume-th",
+    script: "วันนี้อากาศดี.\nขอบคุณที่รับชม",
+    failBeatText: "ขอบคุณที่รับชม",
+  });
+
+  assert(existsSync(VERIFY_SH), `verify: no verify.sh at ${VERIFY_SH}; set VERBAL_VERIFY_SH`);
+  for (const target of verifyTargets) {
+    const verified = runVerifySh(VERIFY_SH, target.file, target.expectedFrames);
+    const checked = checkVerify(target.name, target.file, target.expectedFrames, verified);
+    for (const line of checked.lines) console.log(line);
+  }
+  console.log("verify: all walkthrough exports passed the mechanics checks (loudness N/A: silent fake audio)");
 
   assert(errors.length === 0, `browser errors:\n${errors.join("\n")}`);
   console.log("browser: no console or page errors");

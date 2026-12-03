@@ -52,7 +52,11 @@ export function selectSpeechProvider(env: SpeechEnv = process.env): SpeechProvid
   if (env["SPEECH_PROVIDER"] === "fake") {
     const raw = Number(env["SPEECH_FAKE_DURATION_SECONDS"] ?? "0.5");
     const durationSeconds = Number.isFinite(raw) && raw > 0 ? raw : 0.5;
-    return createFakeSpeechProvider({ durationSeconds });
+    const failTexts = (env["SPEECH_FAKE_FAIL_TEXT"] ?? "")
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+    return createFakeSpeechProvider({ durationSeconds, failTexts });
   }
 
   const apiKey = env["MINIMAX_API_KEY"] ?? "";

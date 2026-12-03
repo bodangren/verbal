@@ -92,6 +92,12 @@ export type FakeSpeechConfig = {
   usageCharacters?: number | null;
   voiceFeeIncurred?: boolean;
   traceId?: string | null;
+  /**
+   * Request-text fragments that fail once each, then succeed. A test walkthrough
+   * sets one fragment per resumed beat so the first confirm reports the partial
+   * failure and the retry generates only that beat.
+   */
+  failTexts?: string[];
 };
 
 export const DEFAULT_SPEECH_MODEL = "speech-2.8-hd";
@@ -891,6 +897,9 @@ function createSilentWav(durationSeconds: number): Uint8Array {
   return data;
 }
 
+/** Request-text fragments that already failed once in this process (test-only). */
+const firedFailTexts = new Set<string>();
+
 export function createFakeSpeechProvider(config: FakeSpeechConfig = {}): SpeechProvider {
   return {
     id: "fake",
@@ -909,6 +918,15 @@ export function createFakeSpeechProvider(config: FakeSpeechConfig = {}): SpeechP
         );
       }
 
+      // Fires once per fragment per process: the provider is rebuilt for
+      // every server request, so instance state alone would fail forever.
+      const failedFragment = (config.failTexts ?? []).find(
+        (fragment) => text.includes(fragment) && !firedFailTexts.has(fragment),
+      );
+      if (failedFragment !== undefined) {
+        firedFailTexts.add(failedFragment);
+        throw new AiError("request-failed", `fake speech failed once for "${text}".`);
+      }
       const durationSeconds = config.durationSeconds ?? 0.5;
       if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
         throw new AiError("invalid-request", "fake speech needs a positive duration.");
