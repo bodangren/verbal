@@ -25,6 +25,24 @@ const MANIFEST = {
   hasAlpha: true,
   pattern: "element-%02d.png",
 };
+/**
+ * A fake slide renderer that writes the frames its manifest names, as the real
+ * renderer does, so a cached slide passes the frame check on the next render.
+ */
+async function writeManifestFrames(
+  _request: unknown,
+  options: { outputDirectory: string },
+): Promise<typeof MANIFEST> {
+  await mkdir(options.outputDirectory, { recursive: true });
+  for (let frame = 0; frame < MANIFEST.frames; frame += 1) {
+    await writeFile(
+      path.join(options.outputDirectory, `element-${String(frame).padStart(2, "0")}.png`),
+      "png",
+    );
+  }
+  return MANIFEST;
+}
+
 const STEREO_STEP: MediaInfo = {
   durationSeconds: 1,
   formatName: "mov,mp4,m4a,3gp,3g2,mj2",
@@ -157,7 +175,7 @@ async function runAnimatic(
   rendererRender: ReturnType<typeof vi.fn>;
   run: ReturnType<typeof vi.fn>;
 }> {
-  const rendererRender = vi.fn(async () => MANIFEST);
+  const rendererRender = vi.fn(writeManifestFrames);
   const run = vi.fn(async (_command: string, args: readonly string[]) => {
     const target = args[args.length - 1];
     if (target !== undefined && /\.(mp4|mov|webm|mkv)$/.test(target)) {
@@ -597,7 +615,7 @@ describe("storyboard animatic (V3-A02)", () => {
     const seed = seedPreview();
     const version = await save(seed.root, document(seed));
     const planned = await plannedDurationSeconds(seed, version);
-    const rendererRender = vi.fn(async () => MANIFEST);
+    const rendererRender = vi.fn(writeManifestFrames);
     // No mkdir here: the handler must create the animatic directory itself.
     const run = vi.fn(async (_command: string, args: readonly string[]) => {
       const target = args[args.length - 1];

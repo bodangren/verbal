@@ -536,6 +536,12 @@ export function createSequenceApi() {
                     if ("status" in binding) {
                       return { code: binding.code, message: binding.message };
                     }
+                    if (binding.durationSeconds > HEAR_MAX_CLIP_SECONDS) {
+                      return {
+                        code: "limit-duration" as const,
+                        message: hearDurationSentence(binding.durationSeconds),
+                      };
+                    }
                     const transactionOp = punchInFromHearRecord(op, binding, checked.request.opId);
                     if ("status" in transactionOp) {
                       return { code: transactionOp.code, message: transactionOp.message };

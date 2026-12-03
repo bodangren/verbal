@@ -4,6 +4,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rename as renameFile,
   rm,
   symlink,
@@ -921,7 +922,18 @@ describe("storyboard export API", () => {
     const { fs, root } = fixture;
     await saveStoryboard(root, options.storyboard ?? STORYBOARD);
     const registry = await jobRegistry();
-    const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
+    const renderer: SlideRenderer = {
+      render: vi.fn(async (_request, options) => {
+        for (let frame = 0; frame < MANIFEST.frames; frame += 1) {
+          const file = MANIFEST.pattern.replace(
+            "%02d",
+            String(frame).padStart(2, "0"),
+          );
+          await writeFile(path.join(options.outputDirectory, file), "frame");
+        }
+        return MANIFEST;
+      }),
+    };
     const run = vi.fn(concatWritingRun(fs));
     return { ...fixture, registry, renderer, run };
   }
@@ -2261,7 +2273,15 @@ describe("storyboard export API", () => {
     it("gives two overlapping exports of one project separate work directories", async () => {
       const { fs, root } = seeded();
       const registry = await jobRegistry();
-      const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
+      const renderer: SlideRenderer = {
+        render: vi.fn(async (_request, options) => {
+          for (let frame = 0; frame < MANIFEST.frames; frame += 1) {
+            const file = MANIFEST.pattern.replace("%02d", String(frame).padStart(2, "0"));
+            await writeFile(path.join(options.outputDirectory, file), "frame");
+          }
+          return MANIFEST;
+        }),
+      };
       const { run, concatLists } = delayedRunner(fs);
       const { deps } = exportDeps(fs, registry, renderer, run);
 
@@ -2773,7 +2793,8 @@ describe("storyboard export with a generated run", () => {
     );
 
     expect(response.status).toBe(202);
-    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    const jobId = (response.body as { id: string }).id;
+    expect(await waitForJob(registry, jobId), JSON.stringify(registry.get(jobId))).toBe("done");
     const calls = ffmpegCalls(run);
     const generated = calls.filter((args) => args.includes(`${root}/assets/speech/${assetId}.wav`));
     expect(generated).toHaveLength(1);
@@ -2814,7 +2835,8 @@ describe("storyboard export with a generated run", () => {
     );
 
     expect(response.status).toBe(202);
-    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    const jobId = (response.body as { id: string }).id;
+    expect(await waitForJob(registry, jobId)).toBe("done");
     const rendered = (renderer.render as ReturnType<typeof vi.fn>).mock.calls.map(
       ([request]) => request as { template: string; durationSeconds: number; props: Record<string, unknown> },
     );
@@ -2841,7 +2863,7 @@ describe("storyboard export with a generated run", () => {
       scenes: [
         {
           id: "s1",
-          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: punched.wordIds[0], endWordId: punched.wordIds[0] },
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: punched.wordIds[0]!, endWordId: punched.wordIds[0]! },
           visual: "slide",
           layer: "full-frame",
           template: "title",
@@ -2849,7 +2871,7 @@ describe("storyboard export with a generated run", () => {
         },
         {
           id: "s2",
-          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: punched.wordIds[1], endWordId: punched.wordIds[1] },
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: punched.wordIds[1]!, endWordId: punched.wordIds[1]! },
           visual: "slide",
           layer: "full-frame",
           template: "bullets",
@@ -2863,25 +2885,20 @@ describe("storyboard export with a generated run", () => {
       { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
     );
 
-    expect(response.status).toBe(202);
-    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    expect(response.status, JSON.stringify(response.body)).toBe(202);
+    const exportJobId = (response.body as { id: string }).id;
+    const exportStatus = await waitForJob(registry, exportJobId);
+    expect(exportStatus).toBe("done");
     const rendered = (renderer.render as ReturnType<typeof vi.fn>).mock.calls.map(
       ([request]) => request as { template: string; durationSeconds: number },
     );
     const calls = (run.mock.calls as unknown[]).filter(
       (call) => (call as unknown[])[0] === "ffmpeg",
     ) as [string, string[]][];
-    // Both fragments share the item-start scene's slide cover: one title
-    // render (the second fragment reuses the cached frames) and two steps
-    // with coherent matched-audio offsets.
+    // All fragments share the whole-item cover render and keep their visual offsets.
     expect(
       rendered.filter(
-        (request) => request.template === "title" && Math.abs(request.durationSeconds - 1) < 1e-9,
-      ),
-    ).toHaveLength(1);
-    expect(
-      rendered.filter(
-        (request) => request.template === "title" && Math.abs(request.durationSeconds - 0.2) < 1e-9,
+        (request) => request.template === "title" && Math.abs(request.durationSeconds - 2) < 1e-9,
       ),
     ).toHaveLength(1);
     const steps = calls
@@ -2891,11 +2908,47 @@ describe("storyboard export with a generated run", () => {
     const filters = steps.map((args) => args[args.indexOf("-filter_complex") + 1] ?? "");
     expect(filters[0]).toContain("[1:a]atrim=start=0.000000:end=1.000000");
     expect(filters[1]).toContain("[1:a]atrim=start=1.000000:end=2.000000");
+    expect(filters[0]).toContain("[0:v]trim=start=0.000000");
+    expect(filters[1]).toContain("[0:v]trim=start=1.000000");
     for (const args of steps) {
       expect(args).toContain("-framerate");
     }
     expect(rendered.some((request) => request.template === "bullets")).toBe(true);
   });
+
+  it.each(["assembly", "slides"] as const)(
+    "rejects a symlinked storyboard %s directory before rendering into it",
+    async (target) => {
+      const { fs, root, registry, renderer, run, project } = await setup({
+        media: true,
+        words: THREE_WORDS,
+        storyboard: TALK_BOARD,
+      });
+      await punchForExport(project, { cover: "auto" });
+      const cacheRoot = path.join(root, "cache");
+      await mkdir(cacheRoot, { recursive: true });
+      const outside = await mkdtemp(path.join(tmpdir(), `verbal-storyboard-${target}-`));
+      const symlinkTarget =
+        target === "assembly"
+          ? path.join(cacheRoot, "assembly")
+          : path.join(cacheRoot, "slides");
+      await symlink(outside, symlinkTarget);
+      try {
+        const response = await startExport(
+          { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
+          { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+        );
+        expect(response.status).toBe(202);
+        const jobId = (response.body as { id: string }).id;
+        expect(await waitForJob(registry, jobId)).toBe("failed");
+        expect(await readdir(outside)).toEqual([]);
+        expect(run).not.toHaveBeenCalled();
+        if (target === "slides") expect(renderer.render).not.toHaveBeenCalled();
+      } finally {
+        await rm(outside, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("covers a generated item at the sequence start from the first scene", async () => {
     const { fs, root, registry, renderer, run, project } = await setup({

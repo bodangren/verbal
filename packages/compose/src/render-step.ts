@@ -8,7 +8,7 @@ import { buildSilenceArgs, buildVideoRangeArgs } from "./video-range";
 import type { PreviewGeometry } from "./preview";
 import { renderSceneSlide, slideRequestHash } from "./slides";
 import { buildSliceMediaArgs, type SliceMediaItem } from "./slice-media";
-import type { GeneratedStepMedia, SlideRenderer } from "./types";
+import type { GeneratedStepMedia, SlideManifest, SlideRenderer } from "./types";
 
 /** Template and props for one scene, or an already-rendered asset. */
 export type StepScene = {
@@ -54,7 +54,8 @@ export type RenderStepDeps = {
   /** Runs ffmpeg; injected so the adapter stays testable. */
   run: FfmpegRun;
   workDirectory: string;
-  ensureDirectory?: (directory: string) => Promise<void>;
+  ensureDirectory: (directory: string) => Promise<void>;
+  ensureFile: (file: string) => Promise<void>;
   geometry: PreviewGeometry;
   speaker: { input: string; hasAudio?: boolean };
   audio: CompositeAudio;
@@ -76,6 +77,33 @@ export class StepAdapterError extends Error {
     super(message);
     this.name = "StepAdapterError";
     this.code = code;
+  }
+}
+
+async function verifySlideFrames(
+  deps: RenderStepDeps,
+  directory: string,
+  manifest: SlideManifest,
+): Promise<void> {
+  const placeholder = /%0?(\d*)d/g;
+  const matches = [...manifest.pattern.matchAll(placeholder)];
+  if (
+    !Number.isInteger(manifest.frames) ||
+    manifest.frames < 1 ||
+    matches.length !== 1 ||
+    manifest.pattern.includes("/") ||
+    manifest.pattern.includes("\\")
+  ) {
+    throw new StepAdapterError("slide-failed", "slide cache has an invalid frame manifest");
+  }
+  const match = matches[0];
+  if (match === undefined) {
+    throw new StepAdapterError("slide-failed", "slide cache has an invalid frame manifest");
+  }
+  const width = Number(match[1] ?? 0);
+  for (let frame = 0; frame < manifest.frames; frame += 1) {
+    const fileName = manifest.pattern.replace(placeholder, String(frame).padStart(width, "0"));
+    await deps.ensureFile(path.join(directory, fileName));
   }
 }
 
@@ -175,7 +203,7 @@ async function renderGeneratedStep(
       width: deps.geometry.width,
       height: deps.geometry.height,
     };
-    await deps.ensureDirectory?.(deps.cache.directory(slideRequestHash(slideRequest)));
+    await deps.ensureDirectory(deps.cache.directory(slideRequestHash(slideRequest)));
     const outcome = await renderSceneSlide(
       { renderer: deps.renderer, cache: deps.cache },
       slideRequest,
@@ -186,6 +214,10 @@ async function renderGeneratedStep(
         "slide-failed",
         `generated step ${step.stepId} failed to render: ${outcome.error}`,
       );
+    }
+    await deps.ensureDirectory(outcome.directory);
+    if (outcome.cached) {
+      await verifySlideFrames(deps, outcome.directory, outcome.manifest);
     }
     coverVideo = {
       kind: "frames",
@@ -241,7 +273,7 @@ async function renderGeneratedStep(
  */
 export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, index: number) => Promise<string> {
   return async (step, index) => {
-    await deps.ensureDirectory?.(deps.workDirectory);
+    await deps.ensureDirectory(deps.workDirectory);
     const outputPath = path.join(
       deps.workDirectory,
       `step-${String(index).padStart(3, "0")}.mp4`,
@@ -379,7 +411,7 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
       width: deps.geometry.width,
       height: deps.geometry.height,
     };
-    await deps.ensureDirectory?.(deps.cache.directory(slideRequestHash(slideRequest)));
+    await deps.ensureDirectory(deps.cache.directory(slideRequestHash(slideRequest)));
     const outcome = await renderSceneSlide(
       { renderer: deps.renderer, cache: deps.cache },
       slideRequest,
@@ -391,6 +423,10 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
         "slide-failed",
         `step ${index} (${step.kind}) failed to render: ${outcome.error}`,
       );
+    }
+    await deps.ensureDirectory(outcome.directory);
+    if (outcome.cached) {
+      await verifySlideFrames(deps, outcome.directory, outcome.manifest);
     }
 
     const request: CompositeRequest = {

@@ -62,6 +62,7 @@ describe("usePlayEdit", () => {
         url: `/api/media/playback?root=/p&id=${"a".repeat(64)}`,
         revision: 3,
         scope: "/p\nseq_1\n",
+        generation: 0,
       }),
     );
     expect(result.current.playingEdit).toBe(true);
@@ -85,6 +86,7 @@ describe("usePlayEdit", () => {
       url: `/api/media/playback?root=/p&id=${"b".repeat(64)}`,
       revision: 3,
       scope: "/p\nseq_1\n",
+        generation: 0,
     });
   });
 
@@ -110,6 +112,9 @@ describe("usePlayEdit", () => {
       message: "The generated clip in op-1:2 is missing. Undo the punch-in.",
       detail: null,
       itemId: "op-1:2",
+      scope: "/p\nseq_1\n",
+      revision: 3,
+      generation: 0,
     });
     expect(apiGetJob).not.toHaveBeenCalled();
     expect(result.current.playingEdit).toBe(false);
@@ -133,6 +138,9 @@ describe("usePlayEdit", () => {
         message: "The edit could not be rendered. Try again.",
         detail: "boom",
         itemId: null,
+        scope: "/p\nseq_1\n",
+        revision: 3,
+        generation: 0,
       }),
     );
   });
@@ -157,6 +165,7 @@ describe("usePlayEdit", () => {
       url: `/api/media/playback?root=/p&id=${"b".repeat(64)}`,
       revision: 3,
       scope: "/p\nseq_1\n",
+      generation: 0,
     });
     expect(result.current.playingEdit).toBe(false);
   });
@@ -233,6 +242,48 @@ describe("usePlayEdit", () => {
       await started;
     });
 
+    expect(result.current.status).toEqual({ stage: "idle" });
+    expect(result.current.playingEdit).toBe(false);
+  });
+
+  it("drops a stored error across a project switch", async () => {
+    apiStartPlayback.mockRejectedValue(new Error("the network failed"));
+    const { result, rerender } = renderHook((props: ReturnType<typeof input>) => usePlayEdit(props), {
+      initialProps: input(),
+      wrapper,
+    });
+
+    await act(async () => {
+      await result.current.start();
+    });
+    expect(result.current.status).toMatchObject({
+      stage: "error",
+      message: "The edit could not be rendered. Try again.",
+      detail: "the network failed",
+    });
+
+    rerender(input({ root: "/other" }));
+    expect(result.current.status).toEqual({ stage: "idle" });
+    expect(result.current.playingEdit).toBe(false);
+  });
+
+  it("drops a stored error across a revision change", async () => {
+    apiStartPlayback.mockRejectedValue(new Error("the network failed"));
+    const { result, rerender } = renderHook((props: ReturnType<typeof input>) => usePlayEdit(props), {
+      initialProps: input(),
+      wrapper,
+    });
+
+    await act(async () => {
+      await result.current.start();
+    });
+    expect(result.current.status).toMatchObject({
+      stage: "error",
+      message: "The edit could not be rendered. Try again.",
+      detail: "the network failed",
+    });
+
+    rerender(input({ revision: 4 }));
     expect(result.current.status).toEqual({ stage: "idle" });
     expect(result.current.playingEdit).toBe(false);
   });

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import path from "node:path";
 import { createMemorySlideCache } from "./cache";
 import type { AssemblyStep } from "./assemble";
 import {
@@ -25,6 +26,8 @@ function makeDeps(overrides: Partial<RenderStepDeps> = {}) {
     cache: createMemorySlideCache("/cache"),
     run,
     workDirectory: "/tmp/work",
+    ensureDirectory: vi.fn(async () => undefined),
+    ensureFile: vi.fn(async () => undefined),
     geometry: { fps: 10, width: 320, height: 180 },
     speaker: { input: "/media/speaker.mp4" },
     audio: { loudnessLufs: -16 },
@@ -536,6 +539,13 @@ describe("createStepRenderer with a generated step", () => {
       }),
       0,
     );
+    await render(
+      generatedStep({
+        cover: { kind: "slide", template: "crime-a", props: { title: "Opening" } },
+        sourcePath: undefined,
+      }),
+      1,
+    );
 
     expect(renderer.render).toHaveBeenCalledWith(
       expect.objectContaining({ durationSeconds: 1.7 }),
@@ -580,6 +590,35 @@ describe("createStepRenderer with a generated step", () => {
       "[0:v]trim=start=1.000000:end=2.200000",
     );
     expect(renderer.render).toHaveBeenCalledTimes(1);
+  });
+
+  it("verifies every cached frame input before rendering a generated step", async () => {
+    const { deps } = makeDeps();
+    const render = createStepRenderer(deps);
+    await render(
+      generatedStep({
+        cover: { kind: "slide", template: "crime-a", props: { title: "Opening" } },
+        sourcePath: undefined,
+      }),
+      0,
+    );
+    await render(
+      generatedStep({
+        cover: { kind: "slide", template: "crime-a", props: { title: "Opening" } },
+        sourcePath: undefined,
+      }),
+      1,
+    );
+    const ensured = (deps.ensureFile as ReturnType<typeof vi.fn>).mock.calls.map(
+      ([file]) => file,
+    );
+    expect(ensured).toHaveLength(MANIFEST.frames);
+    expect(ensured.map((file) => path.basename(file))).toEqual(
+      Array.from({ length: MANIFEST.frames }, (_, frame) =>
+        `element-${String(frame).padStart(2, "0")}.png`,
+      ),
+    );
+    expect(new Set(ensured.map((file) => path.dirname(file))).size).toBe(1);
   });
 
   it("loops a video scene asset for the run", async () => {

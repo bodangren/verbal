@@ -1,5 +1,5 @@
 import path from "node:path";
-import { lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import {
   buildConcatArgs,
   buildConcatListContent,
@@ -17,6 +17,7 @@ import type { TimelineItem } from "@verbal/media";
 import { runExportJob } from "./export-job";
 import { createStoryboardRenderer } from "./remotion-renderer";
 import { splitSliceRuns } from "./storyboard-export";
+import { ensureCheckedDirectory, ensureCheckedFile } from "./checked-work-directory";
 
 /** The inputs one segment-based plain export renders and concatenates. */
 export type PlainGeneratedExportInput = {
@@ -156,35 +157,6 @@ export function planPlainGeneratedSteps(
   return { steps, scenes };
 }
 
-async function ensureCheckedDirectory(root: string, directory: string): Promise<void> {
-  const rootPath = path.resolve(root);
-  const rootStat = await lstat(rootPath);
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (await realpath(rootPath)) !== rootPath) {
-    throw new ExportError("output-failed", "the project work directory is not a canonical directory");
-  }
-  const targetPath = path.resolve(directory);
-  const relative = path.relative(rootPath, targetPath);
-  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    throw new ExportError("output-failed", "the export work directory is outside the project");
-  }
-  let current = rootPath;
-  for (const component of relative.split(path.sep).filter(Boolean)) {
-    current = path.join(current, component);
-    try {
-      await mkdir(current);
-    } catch (error) {
-      if (!(typeof error === "object" && error !== null && "code" in error &&
-          (error as { code?: unknown }).code === "EEXIST")) {
-        throw error;
-      }
-    }
-    const stat = await lstat(current);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (await realpath(current)) !== current) {
-      throw new ExportError("output-failed", "the export work directory is not a canonical directory");
-    }
-  }
-}
-
 /**
  * Exports a timeline with generated items as segments (spec D10).
  *
@@ -216,6 +188,7 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
       run,
       workDirectory,
       ensureDirectory: (directory) => ensureCheckedDirectory(input.projectRoot, directory),
+      ensureFile: (file) => ensureCheckedFile(input.projectRoot, file),
       geometry: input.geometry,
       speaker: { input: input.mediaPath, hasAudio: input.hasAudio },
       audio: {},

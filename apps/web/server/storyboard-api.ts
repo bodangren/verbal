@@ -97,6 +97,7 @@ import {
 } from "./remotion-renderer";
 import { runStoryboardExport, splitSliceRuns } from "./storyboard-export";
 import { resolveStoryboardPropsWithCues } from "./generated-cover-context";
+import { ensureCheckedDirectory, ensureCheckedFile } from "./checked-work-directory";
 import type { DroppedPropCue } from "./prop-cues";
 import { chooseCover, type CoverScene } from "./cover";
 import { resolveMatchedAsset } from "./matched-asset";
@@ -1646,7 +1647,7 @@ export async function startStoryboardExport(
         matchedAudioPath: audioPath,
         inSeconds: item.inSeconds,
         visualOffsetSeconds: item.visualOffsetSeconds,
-        coverDurationSeconds: item.durationSeconds,
+        coverDurationSeconds: item.coverDurationSeconds,
       };
       if (item.cover.kind === "source-video") {
         media.sourcePath = mediaPath;
@@ -1911,6 +1912,8 @@ export async function startStoryboardExport(
       cache,
       run: deps.run,
       workDirectory,
+      ensureDirectory: (directory) => ensureCheckedDirectory(root, directory),
+      ensureFile: (file) => ensureCheckedFile(root, file),
       geometry,
       speaker: { input: mediaPath, hasAudio },
       audio: audioFromBrand(audioBrand),
@@ -1929,7 +1932,7 @@ export async function startStoryboardExport(
       rename: (from, to) => deps.fs.rename(from, to),
       unlink: (path) => deps.fs.unlink(path),
       assemble: async (steps, target, report, signal) => {
-        await deps.fs.mkdir(workDirectory);
+        await ensureCheckedDirectory(root, workDirectory);
         const total = steps.length + 1;
 
         const renderWithProgress: typeof renderStep = async (step, index) => {

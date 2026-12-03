@@ -1149,6 +1149,62 @@ describe("POST /api/sequence/ops with a punch-in", () => {
     }
   });
 
+  it("refuses a duration that crosses the Insert limit before filling transaction facts", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    const original = ProjectDb.prototype.applyOperation;
+    let calls = 0;
+    const spy = vi.spyOn(ProjectDb.prototype, "applyOperation").mockImplementation(function (
+      this: ProjectDb,
+      request,
+      label,
+      now,
+      check,
+    ) {
+      calls += 1;
+      if (calls === 2) {
+        const raw = openSpeechDatabase(project.root);
+        try {
+          raw
+            .prepare("UPDATE hear_records SET duration_seconds = ? WHERE heard_id = ?")
+            .run(10.1, (request.op as { heardId: string }).heardId);
+        } finally {
+          raw.close();
+        }
+      }
+      return original.call(this, request, label, now, check);
+    });
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const { heardId, assetId } = writeHearRow(project.root, { targets: [target] });
+      const response = await api.post(punchBody(view, target, heardId, assetId));
+      expect(response).toEqual({
+        status: 422,
+        body: {
+          code: "limit-duration",
+          message: "This clip is 10.1 s. Shorten the text to 10 s or less.",
+        },
+      });
+      const persisted = project.open();
+      try {
+        expect(persisted.view().revision).toBe(0);
+      } finally {
+        persisted.close();
+      }
+      const raw = openSpeechDatabase(project.root);
+      try {
+        const row = raw.prepare("SELECT COUNT(*) AS count FROM operations").get() as { count: number };
+        expect(row.count).toBe(0);
+      } finally {
+        raw.close();
+      }
+    } finally {
+      spy.mockRestore();
+      setJobRegistry(undefined);
+    }
+  });
+
   it("refuses changed targets, text and settings with heard-mismatch", async () => {
     const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
     setJobRegistry(memory);

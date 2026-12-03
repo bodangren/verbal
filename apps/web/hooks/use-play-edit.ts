@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { playbackFileUrl, startPlayback } from "../lib/api-client";
 import { useJob, useJobActions } from "./use-job";
 
 export type PlayEditStatus =
   | { stage: "idle" }
-  | { stage: "rendering"; playbackId: string; jobId: string; progress: number; revision: number; scope: string }
-  | { stage: "ready"; playbackId: string; url: string; revision: number; scope: string }
-  | { stage: "stale"; playbackId: string; url: string; revision: number; scope: string }
-  | { stage: "error"; message: string; detail: string | null; itemId: string | null };
+  | { stage: "rendering"; playbackId: string; jobId: string; progress: number; revision: number; scope: string; generation: number }
+  | { stage: "ready"; playbackId: string; url: string; revision: number; scope: string; generation: number }
+  | { stage: "stale"; playbackId: string; url: string; revision: number; scope: string; generation: number }
+  | { stage: "error"; message: string; detail: string | null; itemId: string | null; scope: string; revision: number; generation: number };
 
 export type UsePlayEditInput = {
   root: string;
@@ -57,9 +57,12 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
     setRequest({ scope, generation: request.generation + 1 });
     setStatus({ stage: "idle" });
   }
-  /** The current scope, revision and scope generation, read by continuations. */
+  /** The committed scope, revision and scope generation, read by continuations. */
   const liveRef = useRef({ scope, revision, generation: 0 });
-  useEffect(() => {
+  // A layout effect commits the ref synchronously with the render, so a
+  // continuation that runs after the commit but before passive effects still
+  // sees the current scope and revision.
+  useLayoutEffect(() => {
     liveRef.current = { scope, revision, generation: request.generation };
   });
 
@@ -99,6 +102,9 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
         message: RENDER_FAILED_MESSAGE,
         detail: renderDetail(cause),
         itemId: null,
+        scope: startedScope,
+        revision: startedRevision,
+        generation: startedGeneration,
       });
       return;
     }
@@ -111,6 +117,9 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
         message: begun.message,
         detail: null,
         itemId: "itemId" in begun && typeof begun.itemId === "string" ? begun.itemId : null,
+        scope: startedScope,
+        revision: startedRevision,
+        generation: startedGeneration,
       });
       return;
     }
@@ -121,10 +130,11 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
         url: playbackFileUrl(root, begun.playbackId),
         revision,
         scope: startedScope,
+        generation: startedGeneration,
       });
       return;
     }
-    setStatus({ stage: "rendering", playbackId: begun.playbackId, jobId: begun.jobId, progress: 0, revision, scope: startedScope });
+    setStatus({ stage: "rendering", playbackId: begun.playbackId, jobId: begun.jobId, progress: 0, revision, scope: startedScope, generation: startedGeneration });
     let finished: Awaited<ReturnType<typeof pollJob>>;
     try {
       finished = await pollJob(begun.jobId);
@@ -137,6 +147,9 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
         message: RENDER_FAILED_MESSAGE,
         detail: renderDetail(cause),
         itemId: null,
+        scope: startedScope,
+        revision: startedRevision,
+        generation: startedGeneration,
       });
       return;
     }
@@ -150,6 +163,7 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
         url: playbackFileUrl(root, begun.playbackId),
         revision,
         scope: startedScope,
+        generation: startedGeneration,
       });
       return;
     }
@@ -162,17 +176,20 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
       message: "The edit could not be rendered. Try again.",
       detail: typeof finished.error === "string" ? finished.error : "",
       itemId: null,
+      scope: startedScope,
+      revision: startedRevision,
+      generation: startedGeneration,
     });
   }, [root, sequenceId, revision, scope, request.generation, pollJob]);
 
-  // The progress comes from the shared job value while the ids match; a
-  // root, sequence or transcript-version change drops the shown file, while a
-  // revision change in place marks it stale. A rendering result for an old
-  // revision is dropped instead of shown. Both derive during render, so
-  // no effect needs to set state.
+  // The progress comes from the shared job value while the ids match. A
+  // scope change drops the stored file, while a revision change in place
+  // marks it stale. A rendering result for an old revision is dropped instead
+  // of shown. An error or a ready file from another generation, scope or
+  // revision is never displayed. All derive during render.
   let current = status;
   if (current.stage === "rendering" || current.stage === "ready" || current.stage === "stale") {
-    if (current.scope !== scope) {
+    if (current.scope !== scope || current.generation !== request.generation) {
       current = { stage: "idle" };
     } else if (current.stage === "rendering" && current.revision !== revision) {
       current = { stage: "idle" };
@@ -185,7 +202,16 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
         url: current.url,
         revision: current.revision,
         scope: current.scope,
+        generation: current.generation,
       };
+    }
+  } else if (current.stage === "error") {
+    if (
+      current.scope !== scope ||
+      current.revision !== revision ||
+      current.generation !== request.generation
+    ) {
+      current = { stage: "idle" };
     }
   }
 
