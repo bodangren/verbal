@@ -79,7 +79,6 @@ import {
 import {
   buildPreviewContext,
   buildRecordingContext,
-  cueContextOf,
   resolveStoryboard,
   type AnchorContext,
   type AnchorUnresolvedReason,
@@ -97,13 +96,13 @@ import {
   resolveRendererPath,
 } from "./remotion-renderer";
 import { runStoryboardExport, splitSliceRuns } from "./storyboard-export";
-import { resolvePropCuesWithReport, type DroppedPropCue } from "./prop-cues";
+import { resolveStoryboardPropsWithCues } from "./generated-cover-context";
+import type { DroppedPropCue } from "./prop-cues";
 import { chooseCover, type CoverScene } from "./cover";
 import { resolveMatchedAsset } from "./matched-asset";
 import { createSpeechRuntime } from "./speech-provider";
 import {
   computeSceneSlices,
-  wordPositions,
   type TalkItem,
 } from "./talk-ranges";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
@@ -892,24 +891,7 @@ function cueProps(
   slices: ReturnType<typeof computeSceneSlices>,
   context: AnchorContext | null,
 ): { document: StoryboardDocument; dropped: (DroppedPropCue & { sceneId: string })[] } {
-  const cueContext = cueContextOf(context);
-  const positions = wordPositions(state, projectWords(state, words));
-  const dropped: (DroppedPropCue & { sceneId: string })[] = [];
-  const scenes = resolved.document.scenes.map((scene) => {
-    if (scene.props === undefined) {
-      return scene;
-    }
-    const slice = slices.find((candidate) => candidate.id === scene.id);
-    const outcome = resolvePropCuesWithReport(
-      scene.props,
-      positions,
-      slice?.items ?? [],
-      cueContext,
-    );
-    dropped.push(...outcome.dropped.map((entry) => ({ ...entry, sceneId: scene.id })));
-    return { ...scene, props: outcome.props };
-  });
-  return { document: { ...resolved.document, scenes }, dropped };
+  return resolveStoryboardPropsWithCues(resolved.document, state, words, slices, context);
 }
 
 /** The slice audio for assembly: source runs only, so no source audio ever plays over a generated run. */
@@ -1664,6 +1646,7 @@ export async function startStoryboardExport(
         matchedAudioPath: audioPath,
         inSeconds: item.inSeconds,
         visualOffsetSeconds: item.visualOffsetSeconds,
+        coverDurationSeconds: item.durationSeconds,
       };
       if (item.cover.kind === "source-video") {
         media.sourcePath = mediaPath;

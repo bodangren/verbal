@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import { VOICE_CONSENT_SENTENCE } from "@verbal/core/project-db";
@@ -13,6 +16,7 @@ import {
   HEAR_SAMPLE_RATE,
   buildExtractWavArgs,
   buildHearMixArgs,
+  buildKeptLoudnessArgs,
   buildLoudnessArgs,
   clampSpeechGainDb,
   fadeForDuration,
@@ -263,21 +267,43 @@ describe("room tone search", () => {
 
   it("picks the quietest window below the floor without a word or a target", () => {
     const frames = Math.round(2 * HEAR_SAMPLE_RATE);
-    const samples = new Int16Array(frames);
+    const samples = new Int16Array(frames * 2);
     for (let index = 0; index < frames; index += 1) {
       const second = index / HEAR_SAMPLE_RATE;
       const level =
         second >= 1.5 ? 0.5 : second >= 0.5 && second < 1.0 ? 0.0005 : 0.01;
-      samples[index] = Math.round(
+      const sample = Math.round(
         level * 32767 * Math.sin((2 * Math.PI * 440 * index) / HEAR_SAMPLE_RATE),
       );
+      samples[index * 2] = sample;
+      samples[index * 2 + 1] = sample;
     }
-    const windows = roomToneWindows(samples, HEAR_SAMPLE_RATE, 0);
+    const windows = roomToneWindows(samples, HEAR_SAMPLE_RATE, 0, 2);
     expect(windows.length).toBeGreaterThan(0);
     const picked = selectRoomTone(windows, words, targets);
     expect(picked).not.toBeNull();
     expect(picked!.startSeconds).toBeCloseTo(0.5, 1);
     expect(picked!.rmsDbfs).toBeLessThan(HEAR_ROOM_FLOOR_DBFS);
+  });
+
+  it("measures stereo room tone by frames and accounts for both channels", () => {
+    const frames = HEAR_SAMPLE_RATE;
+    const samples = new Int16Array(frames * 2);
+    for (let frame = 0; frame < frames; frame += 1) {
+      const left = frame < HEAR_SAMPLE_RATE / 2 ? 0 : 0.0005;
+      const right = frame < HEAR_SAMPLE_RATE / 2 ? 0.2 : 0.0005;
+      samples[frame * 2] = Math.round(left * 32767);
+      samples[frame * 2 + 1] = Math.round(right * 32767);
+    }
+
+    const windows = roomToneWindows(samples, HEAR_SAMPLE_RATE, 10, 2);
+
+    expect(windows).toHaveLength(6);
+    expect(windows[0]?.startSeconds).toBe(10);
+    expect(windows[5]?.startSeconds).toBeCloseTo(10.5);
+    expect(windows[0]?.rmsDbfs).toBeGreaterThan(HEAR_ROOM_FLOOR_DBFS);
+    expect(windows[5]?.rmsDbfs).toBeLessThan(HEAR_ROOM_FLOOR_DBFS);
+    expect(selectRoomTone(windows, [], [])?.startSeconds).toBeCloseTo(10.5);
   });
 
   it("takes the quietest window and prefers the earlier pause on a tie", () => {
@@ -311,6 +337,21 @@ describe("room tone search", () => {
       [],
     );
     expect(picked).toBeNull();
+  });
+});
+
+describe("integrated kept-range loudness", () => {
+  it("joins unequal kept fragments before measuring one integrated level", () => {
+    const args = buildKeptLoudnessArgs("source.wav", [
+      { start: 1, duration: 1 },
+      { start: 5, duration: 4 },
+    ]);
+
+    const graph = args[args.indexOf("-filter_complex") + 1] ?? "";
+    expect(graph).toContain("atrim=start=1.000000:end=2.000000");
+    expect(graph).toContain("atrim=start=5.000000:end=9.000000");
+    expect(graph).toContain("concat=n=2:v=0:a=1");
+    expect(graph.match(/ebur128=peak=true/g)).toHaveLength(1);
   });
 });
 
@@ -508,6 +549,7 @@ describe("runHearJob", () => {
     providerAssetId: string,
     runner: CommandRunner & { calls: StubCalls },
     heardId = `heard-${Math.random().toString(36).slice(2)}`,
+    storeOverride?: ReturnType<typeof storeFor>,
   ): Promise<{
     jobId: string;
     heardId: string;
@@ -516,7 +558,7 @@ describe("runHearJob", () => {
     response: unknown;
     error: string | null;
   }> {
-    const store = storeFor(project);
+    const store = storeOverride ?? storeFor(project);
     const registry = await JobRegistry.open(createMemoryJobStore(), NOW);
     const request: HearJobRequest = {
       ...preparation,
@@ -610,6 +652,94 @@ describe("runHearJob", () => {
     }
   });
 
+  it("refuses publication through a symlinked assets directory without writing outside", async () => {
+    const project = projectWithVoice(sampleWords(["one", "two"], 3.5));
+    const outside = mkdtempSync(path.join(os.tmpdir(), "verbal-hear-publication-"));
+    try {
+      const db = project.open();
+      const clipId = db.view().items[0]!.id;
+      db.close();
+      const target = { itemId: clipId, inSeconds: 4, outSeconds: 5 };
+      const { preparation, providerAssetId } = await prepared(project, target);
+      const store = storeFor(project);
+      const ready = store.readyHearPart(preparation.requestKey);
+      store.readyHearPart = () => ready;
+      const assets = path.join(project.root, "assets");
+      rmSync(assets, { recursive: true, force: true });
+      symlinkSync(outside, assets);
+      const runner = stubRunner({
+        measurements: Array.from({ length: 8 }, () => ebur128Summary("-40.0", "-30.0")),
+        regionWav: stereoWav(4, 0.0005),
+        bedWav: stereoWav(0.5, 0.0005),
+        mixOut: stereoWav(1.2, 0.05),
+      });
+
+      const { error } = await runJob(
+        project,
+        preparation,
+        providerAssetId,
+        runner,
+        "heard-symlink",
+        store,
+      );
+
+      expect(error).toContain("hear-failed");
+      expect(readdirSync(outside)).toEqual([]);
+      expect(heardRows(project)).toEqual([]);
+    } finally {
+      project.cleanup();
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses publication after the active source changes during rendering", async () => {
+    const project = projectWithVoice(sampleWords(["one", "two"], 3.5));
+    try {
+      const db = project.open();
+      const clipId = db.view().items[0]!.id;
+      db.close();
+      const target = { itemId: clipId, inSeconds: 4, outSeconds: 5 };
+      const { preparation, providerAssetId } = await prepared(project, target);
+      let switched = false;
+      const runner = stubRunner({
+        measurements: Array.from({ length: 8 }, () => ebur128Summary("-40.0", "-30.0")),
+        regionWav: stereoWav(4, 0.0005),
+        bedWav: stereoWav(0.5, 0.0005),
+        mixOut: stereoWav(1.2, 0.05),
+      });
+      const switchSource = runner;
+      const wrapped = (async (file: string, args: string[]) => {
+        if (!switched && (args.includes("-filter_complex") || args.some((arg) => arg.includes("aloop")))) {
+          switched = true;
+          const concurrent = project.open();
+          try {
+            concurrent.addSource({
+              contentHash: "f".repeat(64),
+              path: "assets/sources/other.mp4",
+              mode: "copy",
+              sizeBytes: 1,
+              mtimeMs: 0,
+              durationSeconds: 12,
+              hasVideo: true,
+              hasAudio: true,
+            });
+          } finally {
+            concurrent.close();
+          }
+        }
+        return switchSource(file, args);
+      }) as CommandRunner & { calls: typeof runner.calls };
+      wrapped.calls = runner.calls;
+
+      const { error } = await runJob(project, preparation, providerAssetId, wrapped, "heard-stale-source");
+
+      expect(error).toContain("stale-hear");
+      expect(heardRows(project)).toEqual([]);
+    } finally {
+      project.cleanup();
+    }
+  });
+
   it("lowers the room bed first when the mix would clip", async () => {
     const project = projectWithVoice(sampleWords(["one", "two"], 3.5));
     try {
@@ -620,8 +750,6 @@ describe("runHearJob", () => {
       const { preparation, providerAssetId } = await prepared(project, target);
       const runner = stubRunner({
         measurements: [
-          ebur128Summary("-20.0", "-30.0"),
-          ebur128Summary("-20.0", "-30.0"),
           ebur128Summary("-20.0", "-30.0"),
           ebur128Summary("-20.0", "-30.0"),
           ebur128Summary("-50.0", "-3.0"),

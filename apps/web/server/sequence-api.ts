@@ -5,6 +5,7 @@ import {
   ProjectDb,
   checkLinkedSource,
   type ApplyOutcome,
+  type HearOperationRow,
   type SequenceView,
 } from "@verbal/core/project-db";
 import type { Operation, PunchInOperation, SourceWord, StoredPunchInOperation, Target } from "@verbal/sequence";
@@ -224,7 +225,7 @@ export async function fillPunchInFromHear(input: {
       refusal: {
         status: 409,
         code: "asset-missing",
-        message: `The generated clip in ${opId}:1 is missing. Undo the punch-in.`,
+        message: "The heard clip is missing. Make a new Hear.",
       },
     };
   }
@@ -242,39 +243,11 @@ export async function fillPunchInFromHear(input: {
       },
     };
   }
-  let heardWords: unknown;
-  try {
-    heardWords = JSON.parse(record.wordsJson) as unknown;
-  } catch {
-    return { ok: false, refusal: mismatch("The heard clip changed. Make a new Hear.") };
-  }
-  if (!Array.isArray(heardWords)) {
-    return { ok: false, refusal: mismatch("The heard clip changed. Make a new Hear.") };
-  }
-  const words: SourceWord[] = [];
-  for (const entry of heardWords) {
-    if (
-      typeof entry !== "object" ||
-      entry === null ||
-      typeof (entry as { text?: unknown }).text !== "string" ||
-      typeof (entry as { start?: unknown }).start !== "number" ||
-      typeof (entry as { end?: unknown }).end !== "number"
-    ) {
-      return { ok: false, refusal: mismatch("The heard clip changed. Make a new Hear.") };
-    }
-    const word = entry as { text: string; start: number; end: number };
-    words.push({ id: `${opId}:w${words.length + 1}`, text: word.text, start: word.start, end: word.end });
-  }
+  const filled = punchInFromHearRecord(op, record, opId);
+  if ("status" in filled) return { ok: false, refusal: filled };
   return {
     ok: true,
-    op: {
-      ...withoutServerFacts(op),
-      assetId: record.assetId,
-      assetDurationSeconds: record.durationSeconds,
-      words,
-      coverSourceSeconds: record.coverSourceSeconds,
-      providerAssetId: record.providerAssetId,
-    },
+    op: filled,
   };
 }
 
@@ -293,20 +266,8 @@ function checkPunchInBindingInTransaction(
   op: PunchInOperation,
   sequenceId: string,
   expectedRevision: number,
-  record: {
-    expiresAt: string;
-    revision: number;
-    projectId: string;
-    sourceId: string;
-    sequenceId: string;
-    transcriptVersion: number;
-    targetsJson: string;
-    cardJson: string | null;
-    textHash: string;
-    settingsHash: string;
-    assetId: string;
-  } | null,
-): HearInsertRefusal | null {
+): HearOperationRow | HearInsertRefusal {
+  const record = db.hearOperation(op.heardId);
   const source = db.activeSource();
   const transcript = source === null ? null : db.latestTranscript(source.id);
   const mismatch = (message: string): HearInsertRefusal => ({
@@ -332,17 +293,69 @@ function checkPunchInBindingInTransaction(
     record.transcriptVersion !== op.transcriptVersion ||
     record.transcriptVersion !== transcript?.version
   ) {
-    return { status: 409, code: "stale-transcript", message: "The transcript changed." };
+    return mismatch("The transcript changed since the Hear.");
   }
   if (canonicalJson(op.targets) !== record.targetsJson) return mismatch("The Hear targets changed. Make a new Hear.");
   if ((op.card === undefined ? "null" : canonicalJson(op.card)) !== (record.cardJson ?? "null")) {
     return mismatch("The Hear card changed. Make a new Hear.");
   }
   if (textHashFor(op.text) !== record.textHash) return mismatch("The Hear text changed. Make a new Hear.");
-  if (op.heardSettingsHash !== record.settingsHash || op.assetId !== record.assetId) {
-    return mismatch("The Hear settings or asset changed. Make a new Hear.");
+  if (op.heardSettingsHash !== record.settingsHash) return mismatch("The Hear settings changed. Make a new Hear.");
+  if (op.assetId !== record.assetId) return mismatch("The heard clip asset changed. Make a new Hear.");
+  return record;
+}
+
+function punchInFromHearRecord(
+  op: PunchInOperation,
+  record: Pick<
+    HearOperationRow,
+    "assetId" | "providerAssetId" | "durationSeconds" | "wordsJson" | "coverSourceSeconds"
+  >,
+  opId: string,
+): StoredPunchInOperation | HearInsertRefusal {
+  let heardWords: unknown;
+  try {
+    heardWords = JSON.parse(record.wordsJson) as unknown;
+  } catch {
+    return {
+      status: 409,
+      code: "heard-mismatch",
+      message: "The heard clip changed. Make a new Hear.",
+    };
   }
-  return null;
+  if (!Array.isArray(heardWords)) {
+    return {
+      status: 409,
+      code: "heard-mismatch",
+      message: "The heard clip changed. Make a new Hear.",
+    };
+  }
+  const words: SourceWord[] = [];
+  for (const entry of heardWords) {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      typeof (entry as { text?: unknown }).text !== "string" ||
+      typeof (entry as { start?: unknown }).start !== "number" ||
+      typeof (entry as { end?: unknown }).end !== "number"
+    ) {
+      return {
+        status: 409,
+        code: "heard-mismatch",
+        message: "The heard clip changed. Make a new Hear.",
+      };
+    }
+    const word = entry as { text: string; start: number; end: number };
+    words.push({ id: `${opId}:w${words.length + 1}`, text: word.text, start: word.start, end: word.end });
+  }
+  return {
+    ...withoutServerFacts(op),
+    assetId: record.assetId,
+    assetDurationSeconds: record.durationSeconds,
+    words,
+    coverSourceSeconds: record.coverSourceSeconds,
+    providerAssetId: record.providerAssetId,
+  };
 }
 
 /**
@@ -486,7 +499,11 @@ export function createSequenceApi() {
                   refusal.status === 409
                     ? {
                         status: 409,
-                        code: refusal.code as "heard-not-ready" | "heard-expired" | "heard-mismatch",
+                        code: refusal.code as
+                          | "heard-not-ready"
+                          | "heard-expired"
+                          | "heard-mismatch"
+                          | "asset-missing",
                         message: refusal.message,
                       }
                     : { status: 422, code: "limit-duration", message: refusal.message };
@@ -507,10 +524,6 @@ export function createSequenceApi() {
                 : op.kind === "swap"
                   ? { kind: "swap" as const, restore: op.restore, cut: op.cut }
                   : null;
-            const transactionHearRecord =
-              op.kind === "punchIn"
-                ? createSpeechRuntime(root).store.hearRecord(op.heardId)
-                : null;
             const decisionCheck = card !== null || op.kind === "punchIn"
               ? (transaction: ProjectDb) => {
                   if (op.kind === "punchIn") {
@@ -519,9 +532,15 @@ export function createSequenceApi() {
                       op,
                       checked.request.sequenceId,
                       checked.request.expectedRevision,
-                      transactionHearRecord,
                     );
-                    if (binding !== null) return { code: binding.code, message: binding.message };
+                    if ("status" in binding) {
+                      return { code: binding.code, message: binding.message };
+                    }
+                    const transactionOp = punchInFromHearRecord(op, binding, checked.request.opId);
+                    if ("status" in transactionOp) {
+                      return { code: transactionOp.code, message: transactionOp.message };
+                    }
+                    checked.request.op = transactionOp;
                   }
                   if (card === null) return null;
                   if (op.kind === "punchIn") {

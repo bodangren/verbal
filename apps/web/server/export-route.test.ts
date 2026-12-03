@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -9,6 +9,7 @@ import type { Operation, SourceWord } from "@verbal/sequence";
 import { openSpeechDatabase } from "./speech-db";
 import { LINKED_SOURCE_CHANGED_MESSAGE, type SourceRow } from "@verbal/core/project-db";
 import { makeTestProject, type TestProject } from "./test-project";
+import { STORYBOARD_SCHEMA_VERSION, serializeStoryboard } from "@verbal/storyboard";
 
 const { runExport, create, probeMedia, realpath, spawnProcess } = vi.hoisted(() => ({
   runExport: vi.fn(),
@@ -32,6 +33,7 @@ vi.mock("@verbal/media", async (importOriginal) => {
       source: string,
       destination: string,
       realpath: (path: string) => Promise<string>,
+      options?: { aliasMessage?: string },
     ) => {
       let left: string;
       let right: string;
@@ -48,7 +50,7 @@ vi.mock("@verbal/media", async (importOriginal) => {
         throw error;
       }
       if (left.toLowerCase() === right.toLowerCase()) {
-        throw new Error("outputPath must not be the source video");
+        throw new Error(options?.aliasMessage ?? "outputPath must not be the source video");
       }
     },
     runExport,
@@ -511,6 +513,21 @@ describe("POST /api/export timeline", () => {
     }
   });
 
+  it("exports a plain recording when the unrelated storyboard is invalid", async () => {
+    const project = projectWithWords(WORDS, 3);
+    try {
+      writeFileSync(path.join(project.root, "storyboard.json"), "{ invalid");
+      probeMedia.mockResolvedValue(videoStream());
+      create.mockResolvedValue({ id: "job-invalid-storyboard" });
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+      expect(res.statusCode).toBe(202);
+      expect(runExport).toHaveBeenCalledTimes(1);
+    } finally {
+      project.cleanup();
+    }
+  });
+
   it("passes an inserted gap to the runner, rounded to whole frames", async () => {
     const project = projectWithWords(WORDS.slice(0, 2), 2);
     try {
@@ -850,6 +867,7 @@ describe("POST /api/export with a generated cover", () => {
     const project = projectWithWords(WORDS);
     try {
       const { assetId } = punchForExport(project, { cover: "keep-picture" });
+      writeFileSync(path.join(project.root, "storyboard.json"), "{ invalid");
       probeMedia.mockResolvedValue({
         durationSeconds: 10,
         streams: [
@@ -863,7 +881,7 @@ describe("POST /api/export with a generated cover", () => {
       const res = response();
       await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
 
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode, JSON.stringify(res.body)).toBe(202);
       await waitForExportJob();
       expect(runExport).not.toHaveBeenCalled();
       const generated = spawnCalls().filter((args) =>
@@ -877,6 +895,59 @@ describe("POST /api/export with a generated cover", () => {
       expect(
         spawnCalls().some((args) => args.includes("-f") && args.includes("concat")),
       ).toBe(true);
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("refuses a cover asset as the output and leaves the asset unchanged", async () => {
+    const project = projectWithWords(WORDS);
+    try {
+      punchForExport(project, { cover: "auto" });
+      const assetId = "b".repeat(64);
+      const assetPath = path.join(project.root, "assets", "generated", assetId);
+      mkdirSync(path.dirname(assetPath), { recursive: true });
+      writeFileSync(assetPath, "cover-bytes");
+      const db = project.open();
+      const source = db.activeSource();
+      db.close();
+      if (source === null) throw new Error("no source");
+      writeFileSync(
+        path.join(project.root, "storyboard.json"),
+        serializeStoryboard({
+          schemaVersion: STORYBOARD_SCHEMA_VERSION,
+          scenes: [
+            {
+              id: "cover-scene",
+              anchor: {
+                kind: "words",
+                sourceId: source.id,
+                transcriptVersion: 1,
+                startWordId: "w0",
+                endWordId: "w2",
+              },
+              visual: "generated-video",
+              layer: "full-frame",
+              assetId,
+            },
+          ],
+        }),
+      );
+      probeMedia.mockResolvedValue({
+        durationSeconds: 10,
+        streams: [
+          { kind: "video", width: 1280, height: 720, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "unexpected-job" });
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: assetPath })), res);
+      if (res.statusCode === 202) await waitForExportJob();
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toMatchObject({ error: "outputPath must not be a scene picture" });
+      expect(readFileSync(assetPath, "utf8")).toBe("cover-bytes");
+      expect(create).not.toHaveBeenCalled();
     } finally {
       project.cleanup();
     }
@@ -934,6 +1005,36 @@ describe("POST /api/export with a generated cover", () => {
     const project = projectWithWords(WORDS);
     try {
       const { assetId } = punchForExport(project, { cover: "auto" });
+      const db = project.open();
+      const source = db.activeSource();
+      db.close();
+      if (source === null) throw new Error("no source");
+      writeFileSync(
+        path.join(project.root, "storyboard.json"),
+        serializeStoryboard({
+          schemaVersion: STORYBOARD_SCHEMA_VERSION,
+          scenes: [
+            {
+              id: "slide-cues",
+              anchor: {
+                kind: "words",
+                sourceId: source.id,
+                transcriptVersion: 1,
+                startWordId: "w0",
+                endWordId: "w2",
+              },
+              visual: "slide",
+              layer: "full-frame",
+              template: "title",
+              props: {
+                title: "Scene cover",
+                card: { cueWordId: "w2" },
+                dropped: { cueWordId: "not-in-transcript" },
+              },
+            },
+          ],
+        }),
+      );
       probeMedia.mockResolvedValue({
         durationSeconds: 10,
         streams: [
@@ -950,7 +1051,14 @@ describe("POST /api/export with a generated cover", () => {
       expect(res.statusCode).toBe(202);
       await waitForExportJob();
       expect(rendererMock.render).toHaveBeenCalledWith(
-        expect.objectContaining({ template: "title", props: { title: "fixed" } }),
+        expect.objectContaining({
+          template: "title",
+          props: {
+            title: "Scene cover",
+            card: { cueWordId: "w2", cueSeconds: 0 },
+            droppedSuppressed: true,
+          },
+        }),
         expect.anything(),
       );
       const generated = spawnCalls().filter((args) =>
@@ -958,6 +1066,57 @@ describe("POST /api/export with a generated cover", () => {
       );
       expect(generated).toHaveLength(1);
       expect(generated[0]).toContain("-framerate");
+    } finally {
+      project.cleanup();
+    }
+  });
+
+  it("records a missing scene picture warning in the plain export job result", async () => {
+    const project = projectWithWords(WORDS);
+    const assetId = "d".repeat(64);
+    try {
+      punchForExport(project, { cover: "auto" });
+      const db = project.open();
+      const source = db.activeSource();
+      db.close();
+      if (source === null) throw new Error("no source");
+      writeFileSync(
+        path.join(project.root, "storyboard.json"),
+        serializeStoryboard({
+          schemaVersion: STORYBOARD_SCHEMA_VERSION,
+          scenes: [
+            {
+              id: "missing-picture",
+              anchor: {
+                kind: "words",
+                sourceId: source.id,
+                transcriptVersion: 1,
+                startWordId: "w0",
+                endWordId: "w2",
+              },
+              visual: "generated-image",
+              layer: "full-frame",
+              assetId,
+            },
+          ],
+        }),
+      );
+      probeMedia.mockResolvedValue({
+        durationSeconds: 10,
+        streams: [
+          { kind: "video", width: 1280, height: 720, frameRate: 30 },
+          { kind: "audio" },
+        ],
+      });
+      create.mockResolvedValue({ id: "job-cover-warning" });
+      emulateFfmpeg();
+      const res = response();
+      await handler(request(bodyOf(project, { outputPath: outputPath(project) })), res);
+      expect(res.statusCode, JSON.stringify(res.body)).toBe(202);
+      await waitForExportJob();
+      expect(jobResults.current).toMatchObject({
+        warnings: [`The scene picture ${assetId} is missing. A text card is shown instead.`],
+      });
     } finally {
       project.cleanup();
     }

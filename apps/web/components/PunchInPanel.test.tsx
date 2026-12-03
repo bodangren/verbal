@@ -263,6 +263,56 @@ describe("PunchInPanel", () => {
     expect(screen.getByRole("button", { name: "Make a new Hear" })).toBeTruthy();
   });
 
+  it("offers a new Hear when the heard clip is missing", async () => {
+    api.quoteSpeech.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({ jobId: "speech-1", requestKeys: ["key-1"], confirmedPriceCents: 60 });
+    api.getJob.mockImplementation(async (id: string) =>
+      id === "speech-1"
+        ? doneJob(id)
+        : doneJob(id, { heardId: id, assetId: "matched-1", durationSeconds: 1.2 }),
+    );
+    api.hearSpeech.mockResolvedValue({ jobId: "hear-1", heardId: "hear-1", heardSettingsHash: "hash-1" });
+    const onInsert = vi.fn(async () => ({
+      ok: false as const,
+      status: 409 as const,
+      code: "asset-missing" as const,
+      message: "The heard clip is missing. Make a new Hear.",
+    }));
+    renderPanel({ onInsert });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Hear it" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Insert the fix" }));
+
+    expect(await screen.findByText("The heard clip is missing. Make a new Hear.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Make a new Hear" })).toBeTruthy();
+  });
+
+  it("offers a new Hear when the transcript changed", async () => {
+    api.quoteSpeech.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({ jobId: "speech-1", requestKeys: ["key-1"], confirmedPriceCents: 60 });
+    api.getJob.mockImplementation(async (id: string) =>
+      id === "speech-1"
+        ? doneJob(id)
+        : doneJob(id, { heardId: id, assetId: "matched-1", durationSeconds: 1.2 }),
+    );
+    api.hearSpeech.mockResolvedValue({ jobId: "hear-1", heardId: "hear-1", heardSettingsHash: "hash-1" });
+    const onInsert = vi.fn(async () => ({
+      ok: false as const,
+      status: 409 as const,
+      code: "stale-transcript" as const,
+      message: "The transcript changed.",
+    }));
+    renderPanel({ onInsert });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Hear it" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Insert the fix" }));
+
+    expect(await screen.findByText("The transcript changed.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Make a new Hear" })).toBeTruthy();
+  });
+
   it("shows the full quote details from Story V1", async () => {
     api.quoteSpeech.mockResolvedValue(quote());
     renderPanel();
@@ -271,7 +321,7 @@ describe("PunchInPanel", () => {
     expect(screen.getByText(/Voice voice-1/)).toBeTruthy();
     expect(screen.getByText(/Model speech-2\.8-hd/)).toBeTruthy();
     expect(screen.getByText(/Pricing revision 0/)).toBeTruthy();
-    expect(screen.getByText(/Expires 2026-12-01/)).toBeTruthy();
+    expect(screen.getByText(/Expires 2026-12-01T00:00:00\.000Z/)).toBeTruthy();
   });
 
   it("refuses an over-limit English selection before any quote", async () => {
@@ -324,11 +374,50 @@ describe("PunchInPanel", () => {
     expect((await screen.findByRole("textbox", { name: "Correct text" }) as HTMLInputElement).value).toBe(
       "fixed words",
     );
-    expect(screen.getByRole("button", { name: /Confirm/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Confirm/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Make a new quote" })).toBeTruthy();
   });
 
-  it("keeps a cached long clip and closes on Keep cached take", async () => {
-    api.quoteSpeech.mockResolvedValue(
+  it("gets a fresh quote from Edit text before confirming again", async () => {
+    api.quoteSpeech
+      .mockResolvedValueOnce(
+        quote({
+          state: "all-cached",
+          parts: [
+            {
+              ordinal: 0,
+              requestKey: "key-1",
+              characters: 11,
+              priceCents: 0,
+              cached: true,
+              assetId: "ready-1",
+              durationSeconds: 12.3,
+            },
+          ],
+        }),
+      )
+      .mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({ jobId: "speech-1", requestKeys: ["key-1"], confirmedPriceCents: 60 });
+    api.getJob.mockResolvedValue(doneJob("speech-1", { assets: [{ durationSeconds: 1.2 }] }));
+    api.getRecordedSpeechCost.mockResolvedValue({ recordedPriceCents: 55 });
+    renderPanel();
+
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm/ }));
+    expect(await screen.findByText("This clip is 12.3 s. Shorten the text to 10 s or less.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit text" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "Correct text" }), {
+      target: { value: "short fix" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Make a new quote" }));
+
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm/ }));
+    await waitFor(() => expect(api.quoteSpeech).toHaveBeenCalledTimes(2));
+    expect(api.quoteSpeech).toHaveBeenLastCalledWith(expect.objectContaining({ text: "short fix" }));
+    expect(await screen.findByRole("button", { name: "Hear it" })).toBeTruthy();
+  });
+
+  it("keeps a cached long clip and closes on Keep cached take", async () => {    api.quoteSpeech.mockResolvedValue(
       quote({
         state: "all-cached",
         parts: [

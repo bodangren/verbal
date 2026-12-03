@@ -117,7 +117,13 @@ export type SequenceOperationResult =
   | {
       ok: false;
       status: 409;
-      code: "heard-not-ready" | "heard-expired" | "heard-mismatch" | "card-changed";
+      code:
+        | "heard-not-ready"
+        | "heard-expired"
+        | "heard-mismatch"
+        | "card-changed"
+        | "stale-transcript"
+        | "asset-missing";
       message: string;
     }
   | { ok: false; status: 422; code: OperationRefusalCode; message: string }
@@ -156,7 +162,13 @@ export async function postSequenceOperation(
       return {
         ok: false,
         status: 409,
-        code: record.code as "heard-not-ready" | "heard-expired" | "heard-mismatch" | "card-changed",
+        code: record.code as
+          | "heard-not-ready"
+          | "heard-expired"
+          | "heard-mismatch"
+          | "card-changed"
+          | "stale-transcript"
+          | "asset-missing",
         message: typeof record.message === "string" ? record.message : "The Hear is not usable.",
       };
     }

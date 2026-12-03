@@ -291,6 +291,26 @@ export type SpeechAssetRow = {
   mediaType: string;
   durationSeconds: number;
 };
+
+/** The Hear binding and server facts read on the active project connection. */
+export type HearOperationRow = {
+  heardId: string;
+  projectId: string;
+  sourceId: string;
+  sequenceId: string;
+  transcriptVersion: number;
+  revision: number;
+  targetsJson: string;
+  cardJson: string | null;
+  textHash: string;
+  settingsHash: string;
+  assetId: string;
+  providerAssetId: string;
+  durationSeconds: number;
+  wordsJson: string;
+  coverSourceSeconds: number;
+  expiresAt: string;
+};
 /** The Edit view of the active sequence (spec "HTTP contract"). */
 export type SequenceView = {
   sequenceId: string | null;
@@ -1849,6 +1869,32 @@ export class ProjectDb {
       path: readText(row, "path"),
       mediaType: readText(row, "media_type"),
       durationSeconds: readNumber(row, "duration_seconds"),
+    };
+  }
+
+  /** Reads a Hear binding through this project's active SQLite connection. */
+  hearOperation(heardId: string): HearOperationRow | null {
+    const row = this.statement("SELECT * FROM hear_records WHERE heard_id = ?").get(heardId) as
+      | Record<string, unknown>
+      | undefined;
+    if (row === undefined) return null;
+    return {
+      heardId: String(row["heard_id"]),
+      projectId: String(row["project_id"]),
+      sourceId: String(row["source_id"]),
+      sequenceId: String(row["sequence_id"]),
+      transcriptVersion: Number(row["transcript_version"]),
+      revision: Number(row["revision"]),
+      targetsJson: String(row["targets_json"]),
+      cardJson: row["card_json"] === null ? null : String(row["card_json"]),
+      textHash: String(row["text_hash"]),
+      settingsHash: String(row["settings_hash"]),
+      assetId: String(row["asset_id"]),
+      providerAssetId: String(row["provider_asset_id"]),
+      durationSeconds: Number(row["duration_seconds"]),
+      wordsJson: String(row["words_json"]),
+      coverSourceSeconds: Number(row["cover_source_seconds"]),
+      expiresAt: String(row["expires_at"]),
     };
   }
 

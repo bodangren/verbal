@@ -39,6 +39,8 @@ export type TimelineGenerated = {
   cover: TimelineCover;
   /** Asset-local start of this piece; split pieces add their slice offset. */
   visualOffsetSeconds: number;
+  /** Duration of the complete generated item cover, before fragmenting. */
+  coverDurationSeconds?: number;
 };
 
 /** One piece of the ordered export timeline. */

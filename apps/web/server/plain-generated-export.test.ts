@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -91,6 +91,98 @@ describe("planPlainGeneratedSteps", () => {
 });
 
 describe("runPlainGeneratedExport publication", () => {
+  it("refuses a symlinked slide cache before rendering", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "verbal-export-slides-"));
+    const outside = await mkdtemp(path.join(tmpdir(), "verbal-export-slides-outside-"));
+    const matchedPath = path.join(root, "matched.wav");
+    await writeFile(matchedPath, "matched");
+    await mkdir(path.join(root, "cache"));
+    await symlink(outside, path.join(root, "cache", "slides"));
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    const job = await registry.create("export");
+    const slide: TimelineItem = {
+      kind: "generated",
+      itemId: "generated-slide",
+      assetId: "asset-sha",
+      inSeconds: 0,
+      durationSeconds: 1,
+      cover: { kind: "text-card", text: "fixed" },
+      visualOffsetSeconds: 0,
+    };
+    try {
+      await runPlainGeneratedExport({
+        projectRoot: root,
+        mediaPath: path.join(root, "source.mp4"),
+        outputPath: path.join(root, "output.mp4"),
+        presetId: "default",
+        sequenceId: "sequence",
+        revision: 1,
+        items: [slide],
+        generated: { "asset-sha": matchedPath },
+        hasAudio: true,
+        geometry: { width: 320, height: 180, fps: 30 },
+        codecs: { videoCodec: "mpeg4", audioCodec: "aac" },
+        sourceDurationSeconds: 10,
+        registry,
+        jobId: job.id,
+      });
+      expect(registry.get(job.id)?.status).toBe("failed");
+      expect(await readdir(outside)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a symlinked assembly work folder before writing into its target", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "verbal-export-work-"));
+    const outside = await mkdtemp(path.join(tmpdir(), "verbal-export-outside-"));
+    const matchedPath = path.join(root, "matched.wav");
+    await writeFile(matchedPath, "matched");
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    const job = await registry.create("export");
+    await mkdir(path.join(root, "cache", "assembly"), { recursive: true });
+    await symlink(outside, path.join(root, "cache", "assembly", job.id));
+    const keep: TimelineItem = {
+      kind: "generated",
+      itemId: "generated-1",
+      assetId: "asset-sha",
+      inSeconds: 0,
+      durationSeconds: 1,
+      cover: { kind: "source-video", sourceSeconds: 0, mute: true, freezeLastFrame: true },
+      visualOffsetSeconds: 0,
+    };
+
+    try {
+      await runPlainGeneratedExport({
+        projectRoot: root,
+        mediaPath: path.join(root, "source.mp4"),
+        outputPath: path.join(root, "output.mp4"),
+        presetId: "default",
+        sequenceId: "sequence",
+        revision: 1,
+        items: [keep],
+        generated: { "asset-sha": matchedPath },
+        hasAudio: true,
+        geometry: { width: 320, height: 180, fps: 30 },
+        codecs: { videoCodec: "mpeg4", audioCodec: "aac" },
+        sourceDurationSeconds: 10,
+        registry,
+        jobId: job.id,
+        run: async (_file, args) => {
+          const target = args.at(-1);
+          if (target !== undefined) await writeFile(target, "rendered");
+        },
+      });
+      expect(registry.get(job.id)?.status).toBe("failed");
+      expect(await readdir(outside)).toEqual([]);
+      expect((await lstat(path.join(root, "cache", "assembly", job.id))).isSymbolicLink()).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
   it("does not publish a private output when its probed duration is off-plan", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "verbal-export-plan-"));
     const matchedPath = path.join(root, "matched.wav");

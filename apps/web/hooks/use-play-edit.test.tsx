@@ -208,4 +208,82 @@ describe("usePlayEdit", () => {
     expect(result.current.status).toEqual({ stage: "idle" });
     expect(result.current.playingEdit).toBe(false);
   });
+
+  it("drops a delayed failure across a project switch", async () => {
+    apiStartPlayback.mockResolvedValue({ ok: true, started: true, jobId: "job-1", playbackId: "a".repeat(64) });
+    let rejectGet: ((cause: unknown) => void) | null = null;
+    apiGetJob.mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectGet = reject;
+        }),
+    );
+    const { result, rerender } = renderHook((props: ReturnType<typeof input>) => usePlayEdit(props), {
+      initialProps: input(),
+      wrapper,
+    });
+
+    let started: Promise<void> | null = null;
+    act(() => {
+      started = result.current.start();
+    });
+    rerender(input({ root: "/other" }));
+    await act(async () => {
+      rejectGet?.(new Error("the old poll failed"));
+      await started;
+    });
+
+    expect(result.current.status).toEqual({ stage: "idle" });
+    expect(result.current.playingEdit).toBe(false);
+  });
+
+  it("shows no old ready result on a return without a new Play edit", async () => {
+    apiStartPlayback.mockResolvedValue({ ok: true, started: false, playbackId: "b".repeat(64) });
+    const { result, rerender } = renderHook((props: ReturnType<typeof input>) => usePlayEdit(props), {
+      initialProps: input(),
+      wrapper,
+    });
+
+    await act(async () => {
+      await result.current.start();
+    });
+    expect(result.current.playingEdit).toBe(true);
+
+    rerender(input({ root: "/other" }));
+    expect(result.current.status).toEqual({ stage: "idle" });
+    expect(result.current.playingEdit).toBe(false);
+
+    rerender(input());
+    expect(result.current.status).toEqual({ stage: "idle" });
+    expect(result.current.playingEdit).toBe(false);
+    expect(apiStartPlayback).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a delayed result across a revision change", async () => {
+    apiStartPlayback.mockResolvedValue({ ok: true, started: true, jobId: "job-1", playbackId: "a".repeat(64) });
+    let resolveGet: ((record: unknown) => void) | null = null;
+    apiGetJob.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveGet = resolve as (record: unknown) => void;
+        }),
+    );
+    const { result, rerender } = renderHook((props: ReturnType<typeof input>) => usePlayEdit(props), {
+      initialProps: input(),
+      wrapper,
+    });
+
+    let started: Promise<void> | null = null;
+    act(() => {
+      started = result.current.start();
+    });
+    rerender(input({ revision: 4 }));
+    await act(async () => {
+      resolveGet?.(doneJob());
+      await started;
+    });
+
+    expect(result.current.status).toEqual({ stage: "idle" });
+    expect(result.current.playingEdit).toBe(false);
+  });
 });

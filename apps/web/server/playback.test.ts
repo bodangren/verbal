@@ -3,10 +3,30 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { STORYBOARD_SCHEMA_VERSION, serializeStoryboard } from "@verbal/storyboard";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import type { MediaInfo } from "@verbal/media";
 import { makeTestProject, type TestProject } from "./test-project";
 import { openSpeechDatabase } from "./speech-db";
+const { playbackRenderer } = vi.hoisted(() => ({
+  playbackRenderer: {
+    render: vi.fn(async () => ({
+      frames: 10,
+      fps: 10,
+      width: 320,
+      height: 180,
+      hasAlpha: true,
+      pattern: "frame-%04d.png",
+    })),
+  },
+}));
+vi.mock("./remotion-renderer", () => ({
+  RENDERER_MISSING_MESSAGE:
+    "Cannot find package '@remotion/bundler': the slide renderer is not installed in tools/remotion",
+  createStoryboardRenderer: () => playbackRenderer,
+  rendererDependenciesInstalled: () => true,
+  resolveRendererPath: () => "/renderer",
+}));
 import {
   playbackFileFor,
   playbackIdFor,
@@ -26,6 +46,7 @@ const projects: TestProject[] = [];
 
 beforeEach(() => {
   vi.stubEnv("SPEECH_PROVIDER", "fake");
+  playbackRenderer.render.mockClear();
 });
 
 afterEach(() => {
@@ -198,9 +219,120 @@ function currentSequence(project: TestProject): { sequenceId: string; revision: 
 }
 
 describe("play edit", () => {
+  it("resolves slide cues before rendering an automatic cover", async () => {
+    const project = seeded();
+    punch(project, { cover: "auto" });
+    const db = project.open();
+    const source = db.activeSource();
+    db.close();
+    if (source === null) throw new Error("no source");
+    writeFileSync(
+      path.join(project.root, "storyboard.json"),
+      serializeStoryboard({
+        schemaVersion: STORYBOARD_SCHEMA_VERSION,
+        scenes: [
+          {
+            id: "slide-cues",
+            anchor: {
+              kind: "words",
+              sourceId: source.id,
+              transcriptVersion: 1,
+              startWordId: "w0",
+              endWordId: "w2",
+            },
+            visual: "slide",
+            layer: "full-frame",
+            template: "title",
+            props: {
+              title: "Scene cover",
+              card: { cueWordId: "w2" },
+              dropped: { cueWordId: "not-in-transcript" },
+            },
+          },
+        ],
+      }),
+    );
+    const { deps, run, registry } = await testDeps();
+    deps.rendererReady = () => true;
+    emulateFfmpeg(run);
+    const { sequenceId, revision } = currentSequence(project);
+    const response = await startPlaybackRender(deps, { root: project.root, sequenceId, revision });
+    expect(response.status).toBe(202);
+    const body = response.body as { jobId: string };
+    expect(await waitForJob(registry, body.jobId)).toBe("done");
+    expect(playbackRenderer.render).toHaveBeenCalledWith(
+      expect.objectContaining({
+        template: "title",
+        props: {
+          title: "Scene cover",
+          card: { cueWordId: "w2", cueSeconds: 0 },
+          droppedSuppressed: true,
+        },
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("records a missing scene picture warning in the Play edit job result", async () => {
+    const project = seeded();
+    punch(project, { cover: "auto" });
+    const db = project.open();
+    const source = db.activeSource();
+    db.close();
+    if (source === null) throw new Error("no source");
+    const missingAssetId = "e".repeat(64);
+    writeFileSync(
+      path.join(project.root, "storyboard.json"),
+      serializeStoryboard({
+        schemaVersion: STORYBOARD_SCHEMA_VERSION,
+        scenes: [
+          {
+            id: "missing-picture",
+            anchor: {
+              kind: "words",
+              sourceId: source.id,
+              transcriptVersion: 1,
+              startWordId: "w0",
+              endWordId: "w2",
+            },
+            visual: "generated-image",
+            layer: "full-frame",
+            assetId: missingAssetId,
+          },
+        ],
+      }),
+    );
+    const { deps, run, registry } = await testDeps();
+    deps.rendererReady = () => true;
+    emulateFfmpeg(run);
+    const { sequenceId, revision } = currentSequence(project);
+    const response = await startPlaybackRender(deps, { root: project.root, sequenceId, revision });
+    expect(response.status).toBe(202);
+    const body = response.body as { jobId: string };
+    expect(await waitForJob(registry, body.jobId)).toBe("done");
+    expect(registry.get(body.jobId)?.result).toMatchObject({
+      warnings: [
+        `The scene picture ${missingAssetId} is missing. A text card is shown instead.`,
+      ],
+    });
+  });
+
+  it("plays a plain recording when the unrelated storyboard is invalid", async () => {
+    const project = seeded();
+    writeFileSync(path.join(project.root, "storyboard.json"), "{ invalid");
+    const { deps, run, registry } = await testDeps();
+    emulateFfmpeg(run);
+    const { sequenceId, revision } = currentSequence(project);
+    const response = await startPlaybackRender(deps, { root: project.root, sequenceId, revision });
+    expect(response.status).toBe(202);
+    const body = response.body as { jobId: string };
+    expect(await waitForJob(registry, body.jobId)).toBe("done");
+  });
+
   it("renders a miss into the cache and publishes it", async () => {
     const project = seeded();
     punch(project);
+    writeFileSync(path.join(project.root, "storyboard.json"), "{ invalid");
     const { deps, run, registry } = await testDeps();
     emulateFfmpeg(run);
     const { sequenceId, revision } = currentSequence(project);

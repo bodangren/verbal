@@ -109,13 +109,12 @@ export function checkCardFix(
     return changed("The card is not open. Check the card again.");
   }
   // The identical derivation the card offer uses (spec D14): the one playing
-  // attempt, the whole-span rules and the one-passage rule. The transaction
-  // caller runs this inside the Insert transaction, so nothing can change
-  // between the check and the Insert.
+  // attempt, both error categories, the whole-span rules and the
+  // one-passage rule. The transaction caller runs this inside the Insert
+  // transaction, so nothing can change between the check and the Insert.
   const fix = deriveFixTarget({
     beatText: beat.text,
     language: planned.bundle.language,
-    reasons: card.reasons,
     attempts: planned.bundle.plan.attempts,
     beatId: input.card.beatId,
     state: planned.bundle.state,

@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { createMemorySlideCache } from "./cache";
+import type { AssemblyStep } from "./assemble";
 import {
   createStepRenderer,
   type RenderStepDeps,
 } from "./render-step";
-import type { SlideManifest, SlideRenderer } from "./types";
+import type { GeneratedStepMedia, SlideManifest, SlideRenderer } from "./types";
 
 const MANIFEST: SlideManifest = {
   frames: 10,
@@ -459,7 +460,7 @@ describe("createStepRenderer with a generated step", () => {
     inSeconds: 0.4,
   };
 
-  function generatedStep(overrides: Record<string, unknown> = {}) {
+  function generatedStep(overrides: Partial<GeneratedStepMedia> = {}): Extract<AssemblyStep, { kind: "generated" }> {
     return {
       kind: "generated" as const,
       stepId: "gen-0",
@@ -542,6 +543,43 @@ describe("createStepRenderer with a generated step", () => {
     );
     expect(filterOf(run)).toContain("[0:v]trim=start=0.500000:end=1.700000");
     expect(filterOf(run)).not.toContain("loudnorm");
+  });
+
+  it("uses one whole-cover duration for fragments split by a scene edge or a cut", async () => {
+    const fragments = [
+      generatedStep({
+        cover: { kind: "slide", template: "crime-a", props: { title: "Opening" } },
+        sourcePath: undefined,
+        coverDurationSeconds: 4,
+        visualOffsetSeconds: 0,
+      }),
+      generatedStep({
+        cover: { kind: "slide", template: "crime-a", props: { title: "Opening" } },
+        sourcePath: undefined,
+        coverDurationSeconds: 4,
+        visualOffsetSeconds: 1,
+      }),
+    ];
+    const requests: number[] = [];
+    const renderer: SlideRenderer = {
+      render: vi.fn(async (request) => {
+        requests.push(request.durationSeconds);
+        return MANIFEST;
+      }),
+    };
+    const { deps, run } = makeDeps({ renderer });
+    const render = createStepRenderer(deps);
+    const first = fragments[0];
+    const second = fragments[1];
+    if (first === undefined || second === undefined) throw new Error("two cover fragments are required");
+    await render(first, 0);
+    await render(second, 1);
+    expect(requests).toEqual([4]);
+    expect(filterOf(run)).toContain("[0:v]trim=start=0.000000:end=1.200000");
+    expect(argsAt(run, 1).join(" ")).toContain(
+      "[0:v]trim=start=1.000000:end=2.200000",
+    );
+    expect(renderer.render).toHaveBeenCalledTimes(1);
   });
 
   it("loops a video scene asset for the run", async () => {

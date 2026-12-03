@@ -176,6 +176,42 @@ export function buildLoudnessArgs(
   return [...args, "-i", inputPath, "-af", "ebur128=peak=true", "-f", "null", "-"];
 }
 
+/** The argv that measures one integrated LUFS value across joined kept ranges. */
+export function buildKeptLoudnessArgs(
+  inputPath: string,
+  ranges: readonly { start: number; duration: number }[],
+): string[] {
+  if (ranges.length === 0) throw new Error("at least one kept audio range is required");
+  const parts = ranges.map((range, index) => {
+    const end = range.start + range.duration;
+    if (
+      !Number.isFinite(range.start) ||
+      !Number.isFinite(end) ||
+      range.start < 0 ||
+      range.duration <= 0
+    ) {
+      throw new Error("kept audio ranges must be finite and positive");
+    }
+    return `[0:a]atrim=start=${seconds(range.start)}:end=${seconds(end)},asetpts=PTS-STARTPTS[k${index}]`;
+  });
+  const joined = ranges.map((_, index) => `[k${index}]`).join("");
+  parts.push(`${joined}concat=n=${ranges.length}:v=0:a=1[joined]`);
+  parts.push("[joined]ebur128=peak=true[measured]");
+  return [
+    "-hide_banner",
+    "-nostats",
+    "-i",
+    inputPath,
+    "-filter_complex",
+    parts.join(";"),
+    "-map",
+    "[measured]",
+    "-f",
+    "null",
+    "-",
+  ];
+}
+
 /** The argv that decodes one segment to 48 kHz mono WAV. */
 export function buildExtractWavArgs(
   inputPath: string,
@@ -289,14 +325,16 @@ export type RoomToneWindow = { startSeconds: number; rmsDbfs: number };
 /** A no-word, no-target span the search may take its bed from. */
 export type RoomToneExclusion = { start: number; end: number };
 
-/** dBFS of one 16-bit mono sample block; digital silence reads -Infinity. */
-function rmsDbfs(samples: Int16Array, from: number, to: number): number {
+/** dBFS of one 16-bit interleaved sample block; silence reads -Infinity. */
+function rmsDbfs(samples: Int16Array, fromFrame: number, toFrame: number, channels: number): number {
   let sum = 0;
-  for (let index = from; index < to; index += 1) {
-    const sample = (samples[index] ?? 0) / 32768;
-    sum += sample * sample;
+  for (let frame = fromFrame; frame < toFrame; frame += 1) {
+    for (let channel = 0; channel < channels; channel += 1) {
+      const sample = (samples[frame * channels + channel] ?? 0) / 32768;
+      sum += sample * sample;
+    }
   }
-  const mean = sum / Math.max(1, to - from);
+  const mean = sum / Math.max(1, (toFrame - fromFrame) * channels);
   if (!(mean > 0)) return Number.NEGATIVE_INFINITY;
   return 10 * Math.log10(mean);
 }
@@ -310,15 +348,17 @@ export function roomToneWindows(
   samples: Int16Array,
   sampleRate: number,
   regionStartSeconds: number,
+  channels = HEAR_CHANNELS,
 ): RoomToneWindow[] {
-  if (!(sampleRate > 0)) return [];
-  const windowSamples = Math.round(HEAR_ROOM_WINDOW_SECONDS * sampleRate);
-  const hopSamples = Math.max(1, Math.round(HEAR_ROOM_HOP_SECONDS * sampleRate));
+  if (!(sampleRate > 0) || !Number.isInteger(channels) || channels <= 0) return [];
+  const frames = Math.floor(samples.length / channels);
+  const windowFrames = Math.round(HEAR_ROOM_WINDOW_SECONDS * sampleRate);
+  const hopFrames = Math.max(1, Math.round(HEAR_ROOM_HOP_SECONDS * sampleRate));
   const windows: RoomToneWindow[] = [];
-  for (let first = 0; first + windowSamples <= samples.length; first += hopSamples) {
+  for (let first = 0; first + windowFrames <= frames; first += hopFrames) {
     windows.push({
       startSeconds: regionStartSeconds + first / sampleRate,
-      rmsDbfs: rmsDbfs(samples, first, first + windowSamples),
+      rmsDbfs: rmsDbfs(samples, first, first + windowFrames, channels),
     });
   }
   return windows;
@@ -463,6 +503,34 @@ async function checkedHearCache(root: string): Promise<string> {
   return directory;
 }
 
+async function createCheckedDirectory(parent: string, name: string): Promise<string> {
+  const parentStat = await fs.lstat(parent);
+  if (
+    !parentStat.isDirectory() ||
+    parentStat.isSymbolicLink() ||
+    (await fs.realpath(parent)) !== parent
+  ) {
+    throw new HearJobError("hear-failed", "The speech asset directory is not safe.", 409);
+  }
+  const directory = path.join(parent, name);
+  try {
+    await fs.lstat(directory);
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ENOENT") throw error;
+    await fs.mkdir(directory);
+  }
+  const stat = await fs.lstat(directory);
+  if (
+    !stat.isDirectory() ||
+    stat.isSymbolicLink() ||
+    (await fs.realpath(parent)) !== parent ||
+    (await fs.realpath(directory)) !== directory
+  ) {
+    throw new HearJobError("hear-failed", "The speech asset directory is not safe.", 409);
+  }
+  return directory;
+}
+
 function failJob(registry: JobRegistry, jobId: string, error: HearJobError): Promise<void> {
   return registry.fail(jobId, `${error.code}: ${error.message}`).then(
     () => undefined,
@@ -564,37 +632,33 @@ export async function runHearJob(
     const measure = async (
       start: number,
       duration: number,
-      excludeTargets = false,
-    ): Promise<{ lufs: number | null; peak: number | null }> => {
+    ): Promise<number | null> => {
       const pieces = intersectAudioRanges(
         start,
         start + duration,
         keptRanges,
-        excludeTargets ? sorted : [],
+        sorted,
       );
-      const readings: { lufs: number | null; peak: number | null }[] = [];
-      for (const piece of pieces) {
-        const summary = parseLoudnessSummary(
-          (await runner("ffmpeg", buildLoudnessArgs(mediaPath, piece.start, piece.duration))).stderr,
-        );
-        readings.push({ lufs: summary.integratedLufs, peak: summary.truePeakDbtp });
-      }
-      const levels = readings.flatMap((reading) =>
-        reading.lufs !== null && Number.isFinite(reading.lufs) ? [reading.lufs] : [],
+      if (pieces.length === 0) return null;
+      pieces.sort((a, b) => a.start - b.start);
+      const summary = parseLoudnessSummary(
+        (await runner("ffmpeg", buildKeptLoudnessArgs(mediaPath, pieces))).stderr,
       );
-      const peaks = readings.flatMap((reading) =>
-        reading.peak !== null && Number.isFinite(reading.peak) ? [reading.peak] : [],
-      );
-      return {
-        lufs: levels.length === 0 ? null : levels.reduce((sum, level) => sum + level, 0) / levels.length,
-        peak: peaks.length === 0 ? null : Math.max(...peaks),
-      };
+      return summary.integratedLufs !== null && Number.isFinite(summary.integratedLufs)
+        ? summary.integratedLufs
+        : null;
     };
     const before = await measure(beforeStart, beforeDuration);
     const after = await measure(afterStart, afterDuration);
-    const whole = await measure(0, sourceDurationSeconds, true);
     const clip = await measureProviderClip(runner, providerPath);
-    const surround = resolveSurroundLoudness(before.lufs, after.lufs, whole.lufs, clip.lufs);
+    let whole: number | null = null;
+    if (before === null && after === null) {
+      const summary = parseLoudnessSummary(
+        (await runner("ffmpeg", buildLoudnessArgs(mediaPath))).stderr,
+      );
+      whole = summary.integratedLufs;
+    }
+    const surround = resolveSurroundLoudness(before, after, whole, clip.lufs);
     let gainSpeechDb = clampSpeechGainDb(surround, clip.lufs);
     if (clip.peak !== null && Number.isFinite(clip.peak)) {
       while (clip.peak + gainSpeechDb > HEAR_TRUE_PEAK_CEILING_DBTP) {
@@ -745,7 +809,7 @@ async function measureProviderClip(
   };
 }
 
-type RoomToneFound = { bedPath: string | null };
+type RoomToneFound = { bedPath: string | null; startSeconds: number | null };
 
 /**
  * Finds the quietest 0.5 s pause outside the targets: backward from the first
@@ -784,29 +848,40 @@ async function findRoomTone(
       "ffmpeg",
       buildExtractWavArgs(input.mediaPath, region.start, region.duration, regionPath, HEAR_CHANNELS),
     );
-      const { samples } = readPcm16(
-        new Uint8Array(await fs.readFile(regionPath)),
-        HEAR_SAMPLE_RATE,
+    const { samples } = readPcm16(
+      new Uint8Array(await fs.readFile(regionPath)),
+      HEAR_SAMPLE_RATE,
       HEAR_CHANNELS,
-      );
+    );
     for (const window of roomToneWindows(samples, HEAR_SAMPLE_RATE, region.start)) {
       windows.push(window);
     }
   }
   const picked = selectRoomTone(windows, input.words, input.targets);
-  if (picked === null) return { bedPath: null };
+  if (picked === null) return { bedPath: null, startSeconds: null };
   const owner = regions.find(
     (region) =>
       picked.startSeconds >= region.start &&
       picked.startSeconds + HEAR_ROOM_WINDOW_SECONDS <= region.start + region.duration + 1e-9,
   );
-  if (owner === undefined) return { bedPath: null };
+  if (owner === undefined) return { bedPath: null, startSeconds: null };
   const bedPath = await temp("bed.wav");
   await runner(
     "ffmpeg",
     buildExtractBedArgs(input.mediaPath, picked.startSeconds, bedPath),
   );
-  return { bedPath };
+  const { samples: bedSamples, frames: bedFrames } = readPcm16(
+    new Uint8Array(await fs.readFile(bedPath)),
+    HEAR_SAMPLE_RATE,
+    HEAR_CHANNELS,
+  );
+  if (
+    Math.abs(bedFrames / HEAR_SAMPLE_RATE - HEAR_ROOM_WINDOW_SECONDS) > 1 / HEAR_SAMPLE_RATE ||
+    !(rmsDbfs(bedSamples, 0, bedFrames, HEAR_CHANNELS) < HEAR_ROOM_FLOOR_DBFS)
+  ) {
+    return { bedPath: null, startSeconds: null };
+  }
+  return { bedPath, startSeconds: picked.startSeconds };
 }
 
 /** The argv that extracts one stereo 48 kHz bed window. */
@@ -855,25 +930,17 @@ async function publishHearResult(root: string, input: HearPublication): Promise<
   }
   const relative = speechAssetRelativePath(assetId);
   const realRoot = await fs.realpath(path.resolve(root));
-  const directory = path.join(realRoot, SPEECH_ASSET_DIR);
-  const expectedDirectory = path.join(realRoot, SPEECH_ASSET_DIR);
-  const target = path.join(directory, `${assetId}.wav`);
-  if (directory !== expectedDirectory || target !== path.join(expectedDirectory, `${assetId}.wav`)) {
+  const components = SPEECH_ASSET_DIR.split("/");
+  if (components.some((component) => component === "" || component === "." || component === "..")) {
     throw new HearJobError("hear-failed", "The hear asset path leaves the project.", 409);
   }
-  try {
-    await fs.lstat(directory);
-  } catch (error) {
-    if ((error as { code?: string }).code !== "ENOENT") throw error;
-    await fs.mkdir(directory, { recursive: true });
+  let directory = realRoot;
+  for (const component of components) {
+    directory = await createCheckedDirectory(directory, component);
   }
-  const directoryStat = await fs.lstat(directory);
-  if (
-    !directoryStat.isDirectory() ||
-    directoryStat.isSymbolicLink() ||
-    (await fs.realpath(directory)) !== directory
-  ) {
-    throw new HearJobError("hear-failed", "The speech asset directory is not safe.", 409);
+  const target = path.join(directory, `${assetId}.wav`);
+  if (target !== path.join(realRoot, SPEECH_ASSET_DIR, `${assetId}.wav`)) {
+    throw new HearJobError("hear-failed", "The hear asset path leaves the project.", 409);
   }
   const partial = path.join(directory, `.${assetId}.${randomUUID()}.part`);
   const nowIso = input.clock().toISOString();
@@ -916,20 +983,44 @@ async function publishHearResult(root: string, input: HearPublication): Promise<
   const db = openSpeechDatabase(root);
   try {
     inTransaction(db, () => {
+      const project = db
+        .prepare("SELECT id, active_source_id FROM project")
+        .get() as { id: string; active_source_id: string | null } | undefined;
       const sequence = db
         .prepare("SELECT revision, source_id FROM sequences WHERE id = ?")
         .get(input.preparation.sequenceId) as
         | { revision: number; source_id: string }
         | undefined;
+      const request = db
+        .prepare(
+          "SELECT project_id, provider, status, asset_id FROM speech_requests WHERE request_key = ?",
+        )
+        .get(input.preparation.requestKey) as
+        | { project_id: string; provider: string; status: string; asset_id: string | null }
+        | undefined;
+      const providerAsset = db
+        .prepare("SELECT provider, kind FROM speech_assets WHERE asset_id = ?")
+        .get(input.providerAssetId) as { provider: string; kind: string } | undefined;
       const transcript = db
         .prepare(
           "SELECT version FROM transcripts WHERE source_id = ? ORDER BY version DESC LIMIT 1",
         )
         .get(input.preparation.sourceId) as { version: number } | undefined;
       if (
+        project === undefined ||
+        project.id !== input.preparation.projectId ||
+        project.active_source_id !== input.preparation.sourceId ||
         sequence === undefined ||
         sequence.revision !== input.preparation.revision ||
         sequence.source_id !== input.preparation.sourceId ||
+        request === undefined ||
+        request.project_id !== input.preparation.projectId ||
+        request.provider !== input.providerId ||
+        request.status !== "ready" ||
+        request.asset_id !== input.providerAssetId ||
+        providerAsset === undefined ||
+        providerAsset.provider !== input.providerId ||
+        providerAsset.kind !== "provider" ||
         transcript === undefined ||
         transcript.version !== input.preparation.transcriptVersion
       ) {

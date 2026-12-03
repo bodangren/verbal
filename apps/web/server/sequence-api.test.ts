@@ -986,7 +986,7 @@ describe("POST /api/sequence/ops with a punch-in", () => {
           status: 409,
           body: {
             code: "asset-missing",
-            message: `The generated clip in ${OP_ID}:1 is missing. Undo the punch-in.`,
+            message: "The heard clip is missing. Make a new Hear.",
           },
         });
         expect(memory.list()).toHaveLength(0);
@@ -1053,7 +1053,7 @@ describe("POST /api/sequence/ops with a punch-in", () => {
     }
   });
 
-  it("refuses a transcript change between route validation and the real decision transaction", async () => {
+  it("refuses a transcript change inside the decision transaction as heard-mismatch", async () => {
     const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
     setJobRegistry(memory);
     const original = ProjectDb.prototype.applyOperation;
@@ -1088,7 +1088,10 @@ describe("POST /api/sequence/ops with a punch-in", () => {
       const response = await api.post(punchBody(view, target, heardId, assetId));
       expect(response).toEqual({
         status: 409,
-        body: { code: "stale-transcript", message: "The transcript changed." },
+        body: {
+          code: "heard-mismatch",
+          message: "The transcript changed since the Hear.",
+        },
       });
       const persisted = project.open();
       try {
@@ -1096,6 +1099,50 @@ describe("POST /api/sequence/ops with a punch-in", () => {
       } finally {
         persisted.close();
       }
+    } finally {
+      spy.mockRestore();
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("reads settings from the decision transaction instead of the earlier Hear row", async () => {
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    const original = ProjectDb.prototype.applyOperation;
+    let calls = 0;
+    const spy = vi.spyOn(ProjectDb.prototype, "applyOperation").mockImplementation(function (
+      this: ProjectDb,
+      request,
+      label,
+      now,
+      check,
+    ) {
+      calls += 1;
+      if (calls === 2) {
+        const raw = openSpeechDatabase(project.root);
+        try {
+          raw
+            .prepare("UPDATE hear_records SET settings_hash = ? WHERE heard_id = ?")
+            .run("changed-settings-hash", (request.op as { heardId: string }).heardId);
+        } finally {
+          raw.close();
+        }
+      }
+      return original.call(this, request, label, now, check);
+    });
+    try {
+      const view = await currentView();
+      const target = targetOf(view);
+      const { heardId, assetId } = writeHearRow(project.root, { targets: [target] });
+      const response = await api.post(punchBody(view, target, heardId, assetId));
+      expect(response).toEqual({
+        status: 409,
+        body: {
+          code: "heard-mismatch",
+          message: "The Hear settings changed. Make a new Hear.",
+        },
+      });
+      expect((await currentView()).revision).toBe(0);
     } finally {
       spy.mockRestore();
       setJobRegistry(undefined);

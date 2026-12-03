@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import {
   buildConcatArgs,
   buildConcatListContent,
@@ -32,6 +32,8 @@ export type PlainGeneratedExportInput = {
   generated: Record<string, string>;
   /** The resolved storyboard asset file for each generated item. */
   coverAssets?: Record<string, string>;
+  /** Cover fallbacks selected before the job starts. */
+  warnings?: string[];
   hasAudio: boolean;
   geometry: { width: number; height: number; fps: number };
   codecs: { videoCodec?: string; audioCodec?: string; videoArgs?: string[]; audioArgs?: string[] };
@@ -111,6 +113,7 @@ export function planPlainGeneratedSteps(
         matchedAudioPath: audioPath,
         inSeconds: run.item.inSeconds,
         visualOffsetSeconds: run.item.visualOffsetSeconds,
+        coverDurationSeconds: run.item.coverDurationSeconds ?? run.item.durationSeconds,
       };
       if (coverAssets[run.item.itemId] !== undefined) {
         media.coverAssetPath = coverAssets[run.item.itemId];
@@ -153,13 +156,33 @@ export function planPlainGeneratedSteps(
   return { steps, scenes };
 }
 
-/** Resolves every matched file to its real location before a subprocess reads it. */
-async function realpathsById(paths: Record<string, string>): Promise<Record<string, string>> {
-  const resolved: Record<string, string> = {};
-  for (const [assetId, value] of Object.entries(paths)) {
-    resolved[assetId] = await realpath(value);
+async function ensureCheckedDirectory(root: string, directory: string): Promise<void> {
+  const rootPath = path.resolve(root);
+  const rootStat = await lstat(rootPath);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (await realpath(rootPath)) !== rootPath) {
+    throw new ExportError("output-failed", "the project work directory is not a canonical directory");
   }
-  return resolved;
+  const targetPath = path.resolve(directory);
+  const relative = path.relative(rootPath, targetPath);
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new ExportError("output-failed", "the export work directory is outside the project");
+  }
+  let current = rootPath;
+  for (const component of relative.split(path.sep).filter(Boolean)) {
+    current = path.join(current, component);
+    try {
+      await mkdir(current);
+    } catch (error) {
+      if (!(typeof error === "object" && error !== null && "code" in error &&
+          (error as { code?: unknown }).code === "EEXIST")) {
+        throw error;
+      }
+    }
+    const stat = await lstat(current);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (await realpath(current)) !== current) {
+      throw new ExportError("output-failed", "the export work directory is not a canonical directory");
+    }
+  }
 }
 
 /**
@@ -170,7 +193,7 @@ async function realpathsById(paths: Record<string, string>): Promise<Record<stri
  */
 export async function runPlainGeneratedExport(input: PlainGeneratedExportInput): Promise<void> {
   await runExportJob(input.registry, input.jobId, async (report, signal) => {
-    const generated = await realpathsById(input.generated);
+    const generated = input.generated;
     const { steps, scenes } = planPlainGeneratedSteps(
       input.items,
       generated,
@@ -182,15 +205,17 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
     const run: FfmpegRun = input.run ?? (async (file, args, options) => {
       await spawnProcess(file, args, { signal: options.signal });
     });
-    const cache = createFileSlideCache(
-      nodeFileSystem,
-      path.join(input.projectRoot, "cache", "slides"),
-    );
+    const slideCacheDirectory = path.join(input.projectRoot, "cache", "slides");
+    const workDirectory = path.join(input.projectRoot, "cache", "assembly", input.jobId);
+    await ensureCheckedDirectory(input.projectRoot, slideCacheDirectory);
+    await ensureCheckedDirectory(input.projectRoot, workDirectory);
+    const cache = createFileSlideCache(nodeFileSystem, slideCacheDirectory);
     const renderStep = createStepRenderer({
       renderer: createStoryboardRenderer(),
       cache,
       run,
-      workDirectory: path.join(input.projectRoot, "cache", "assembly", input.jobId),
+      workDirectory,
+      ensureDirectory: (directory) => ensureCheckedDirectory(input.projectRoot, directory),
       geometry: input.geometry,
       speaker: { input: input.mediaPath, hasAudio: input.hasAudio },
       audio: {},
@@ -205,8 +230,6 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
     );
     input.onPlanned?.(plannedFramesTotal / input.geometry.fps);
 
-    const workDirectory = path.join(input.projectRoot, "cache", "assembly", input.jobId);
-    await mkdir(workDirectory, { recursive: true });
     try {
       const files: string[] = [];
       for (const [index, step] of steps.entries()) {
@@ -247,6 +270,7 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
       preset: input.presetId,
       sequenceId: input.sequenceId,
       revision: input.revision,
+      ...(input.warnings === undefined ? {} : { warnings: input.warnings }),
     };
   });
 }

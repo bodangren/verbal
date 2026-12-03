@@ -122,26 +122,6 @@ export default async function handler(
 
     const mediaPath =
       source.mode === "copy" ? resolveInsideProject(projectRoot, source.path) : source.path;
-    try {
-      await resolveExportDestination(mediaPath, outputPath, realpath);
-      for (const audioPath of Object.values(generated.paths)) {
-        await resolveExportDestination(audioPath, outputPath, realpath, {
-          aliasMessage: "outputPath must not be a generated clip",
-        });
-      }
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        (error.message === "outputPath must not be the source video" ||
-          error.message === "outputPath must not be a generated clip" ||
-          error.message.startsWith("cannot check the export destination"))
-      ) {
-        sendJson(response, { status: 400, body: { error: error.message } });
-        return;
-      }
-      throw error;
-    }
-
     const info = await probeMedia(runCommand, mediaPath);
     const hasAudio = info.streams.some((stream) => stream.kind === "audio");
     const videoStream = info.streams.find((stream) => stream.kind === "video");
@@ -177,6 +157,33 @@ export default async function handler(
       sourceDurationSeconds: coverDurationSeconds,
       realpath,
     });
+    try {
+      await resolveExportDestination(mediaPath, outputPath, realpath);
+      for (const audioPath of Object.values(generated.paths)) {
+        await resolveExportDestination(audioPath, outputPath, realpath, {
+          aliasMessage: "outputPath must not be a generated clip",
+        });
+      }
+      for (const cover of coverContext.values()) {
+        if (cover.assetPath !== undefined) {
+          await resolveExportDestination(cover.assetPath, outputPath, realpath, {
+            aliasMessage: "outputPath must not be a scene picture",
+          });
+        }
+      }
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.message === "outputPath must not be the source video" ||
+          error.message === "outputPath must not be a generated clip" ||
+          error.message === "outputPath must not be a scene picture" ||
+          error.message.startsWith("cannot check the export destination"))
+      ) {
+        sendJson(response, { status: 400, body: { error: error.message } });
+        return;
+      }
+      throw error;
+    }
     const compiled = compileSequence(state, {
       coverFor: (item) => {
         const resolved = coverContext.get(item.id);
@@ -204,6 +211,11 @@ export default async function handler(
       });
       return;
     }
+    const generatedCoverDurations = new Map(
+      state.items
+        .filter((entry) => entry.kind === "generated")
+        .map((entry) => [entry.id, entry.assetDurationSeconds]),
+    );
     const timeline: TimelineItem[] = compiled.map((item) =>
       item.kind === "generated"
         ? {
@@ -214,6 +226,7 @@ export default async function handler(
             durationSeconds: item.durationSeconds,
             cover: item.cover,
             visualOffsetSeconds: item.visualOffsetSeconds,
+            coverDurationSeconds: generatedCoverDurations.get(item.itemId) ?? item.durationSeconds,
           }
         : item,
     );
@@ -266,6 +279,11 @@ export default async function handler(
         revision,
         items,
         generated: generated.paths,
+        warnings: [...new Set(
+          [...coverContext.values()]
+            .map((cover) => cover.warning)
+            .filter((warning): warning is string => warning !== undefined),
+        )],
         coverAssets: Object.fromEntries(
           [...coverContext.entries()]
             .filter(([, cover]) => cover.assetPath !== undefined)

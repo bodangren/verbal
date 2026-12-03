@@ -197,6 +197,7 @@ function generatedFragment(
     durationSeconds,
     cover: item.cover,
     visualOffsetSeconds: item.visualOffsetSeconds + offsetSeconds,
+    coverDurationSeconds: item.durationSeconds,
   };
 }
 
@@ -295,14 +296,13 @@ function withGeneratedCovers(
   input: SceneSlicesInput,
 ): SceneSlice[] {
   const resolveCover = input.resolveCover;
-  if (resolveCover === undefined) {
-    return slices;
-  }
   const itemScene = new Map<string, string | null>();
-  for (const slice of slices) {
-    for (const item of slice.items) {
-      if (item.kind === "generated" && !itemScene.has(item.itemId)) {
-        itemScene.set(item.itemId, sceneAtGeneratedItemStart(slices, item.itemId));
+  if (resolveCover !== undefined) {
+    for (const slice of slices) {
+      for (const item of slice.items) {
+        if (item.kind === "generated" && !itemScene.has(item.itemId)) {
+          itemScene.set(item.itemId, sceneAtGeneratedItemStart(slices, item.itemId));
+        }
       }
     }
   }
@@ -319,21 +319,28 @@ function withGeneratedCovers(
         return item;
       }
       const stored = storedById.get(item.itemId);
-      if (stored === undefined) {
+      if (stored === undefined && resolveCover === undefined) {
         return item;
       }
       return {
         ...item,
-        cover: resolveCover(
-          {
-            itemId: item.itemId,
-            cover: stored.cover,
-            coverSourceSeconds: stored.coverSourceSeconds,
-            punchedText: stored.text,
-            visualOffsetSeconds: item.visualOffsetSeconds,
-          },
-          itemScene.get(item.itemId) ?? null,
-        ),
+        ...(stored === undefined
+          ? {}
+          : { coverDurationSeconds: stored.assetDurationSeconds }),
+        ...(resolveCover === undefined || stored === undefined
+          ? {}
+          : {
+              cover: resolveCover(
+                {
+                  itemId: item.itemId,
+                  cover: stored.cover,
+                  coverSourceSeconds: stored.coverSourceSeconds,
+                  punchedText: stored.text,
+                  visualOffsetSeconds: item.visualOffsetSeconds,
+                },
+                itemScene.get(item.itemId) ?? null,
+              ),
+            }),
       };
     }),
   }));

@@ -475,8 +475,34 @@ describe("computeSceneSlices with a generated item", () => {
       expect(piece.kind).toBe("generated");
       if (piece.kind !== "generated") continue;
       expect(piece.visualOffsetSeconds).toBeCloseTo(piece.inSeconds, 9);
+      expect(piece.coverDurationSeconds).toBe(1);
       expect(piece.cover).toEqual({ kind: "text-card", text: "fixed" });
     }
+  });
+
+  it("carries the original cover duration onto generated fragments retained by a cut", () => {
+    const original = generatedState.items.find((item) => item.kind === "generated");
+    if (original?.kind !== "generated") throw new Error("fixture has no generated item");
+    const cutState = stateWith(
+      [
+        { kind: "clip", id: "before", inSeconds: 0, outSeconds: 1 },
+        { ...original, id: "g-left", inSeconds: 0, outSeconds: 0.4, assetDurationSeconds: 2 },
+        { ...original, id: "g-right", inSeconds: 1.2, outSeconds: 1.8, assetDurationSeconds: 2 },
+        { kind: "clip", id: "after", inSeconds: 1, outSeconds: 3 },
+      ],
+      3,
+    );
+    const slices = computeSceneSlices({
+      state: cutState,
+      words: WORDS,
+      scenes: [{ id: "one-scene", startWordId: "w0", endWordId: "w2" }],
+      fps: 30,
+    });
+    const pieces = slices.flatMap((slice) =>
+      slice.items.filter((item) => item.kind === "generated"),
+    );
+    expect(pieces).toHaveLength(2);
+    expect(pieces.map((piece) => piece.coverDurationSeconds)).toEqual([2, 2]);
   });
 });
 

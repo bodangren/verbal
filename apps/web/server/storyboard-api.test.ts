@@ -2797,7 +2797,11 @@ describe("storyboard export with a generated run", () => {
             visual: "slide",
             layer: "full-frame",
             template: "title",
-            props: { title: "Hello", card: { cueWordId: "w1" } },
+            props: {
+              title: "Hello",
+              card: { cueWordId: "w1" },
+              dropped: { cueWordId: "not-in-transcript" },
+            },
           },
         ],
       },
@@ -2818,7 +2822,10 @@ describe("storyboard export with a generated run", () => {
     expect(covers.length).toBeGreaterThan(0);
     for (const cover of covers) {
       expect(cover.template).toBe("title");
-      expect(cover.props).toMatchObject({ card: { cueSeconds: 0 } });
+       expect(cover.props).toMatchObject({
+         card: { cueSeconds: 0 },
+         droppedSuppressed: true,
+       });
     }
   });
 

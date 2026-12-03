@@ -56,6 +56,8 @@ export type PunchInStage =
       confirmedPriceCents: number;
       recordedPriceCents: number | null;
     }
+  /** The used quote is set aside; a fresh quote is required before confirming. */
+  | { stage: "editing" }
   | {
       stage: "listened";
       quote: SpeechQuoteView;
@@ -473,6 +475,26 @@ export function PunchInPanel({
     }));
     if (runRef.current !== run) return;
     if (!outcome.ok) {
+      // A missing heard clip, a heard mismatch and a changed transcript all
+      // ask for a new Hear (Story V3); the server sentence is shown as given.
+      if (
+        outcome.status === 409 &&
+        "code" in outcome &&
+        (outcome.code === "asset-missing" ||
+          outcome.code === "heard-mismatch" ||
+          outcome.code === "stale-transcript")
+      ) {
+        setStage({
+          stage: "error",
+          message: outcome.message,
+          detail: outcome.message,
+          action: "hear",
+          quote,
+          confirmedPriceCents,
+          recordedPriceCents,
+        });
+        return;
+      }
       if (outcome.status === 409 && "code" in outcome && outcome.code !== "stale-revision") {
         setStage({
           stage: "error",
@@ -555,7 +577,7 @@ export function PunchInPanel({
           </p>
           <p className="muted">
             Pricing revision {stage.quote.pricingRevision} · Expires{" "}
-            {stage.quote.expiresAt === null ? "on use" : stage.quote.expiresAt.slice(0, 10)}
+            {stage.quote.expiresAt === null ? "on use" : stage.quote.expiresAt}
           </p>
           <label>
             Correct text
@@ -615,7 +637,7 @@ export function PunchInPanel({
           <button
             type="button"
             className="button"
-            onClick={() => setStage({ stage: "quote", quote: stage.quote })}
+            onClick={() => setStage({ stage: "editing" })}
             disabled={busy}
           >
             Edit text
@@ -624,6 +646,24 @@ export function PunchInPanel({
             Keep cached take
           </button>
         </div>
+      )}
+      {stage.stage === "editing" && (
+        <>
+          <p className="muted">Edit the text, then make a new quote. The used quote cannot be confirmed again.</p>
+          <label>
+            Correct text
+            <input
+              type="text"
+              aria-label="Correct text"
+              value={text}
+              disabled={busy}
+              onChange={(event) => setText(event.target.value)}
+            />
+          </label>
+          <button type="button" className="button" onClick={() => void requestQuote(text)} disabled={busy}>
+            Make a new quote
+          </button>
+        </>
       )}
       {stage.stage === "listened" && (
         <div>

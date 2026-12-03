@@ -71,6 +71,8 @@ export type GeneratedStepMedia = {
   inSeconds: number;
   /** The piece start in the whole item's cover. */
   visualOffsetSeconds?: number;
+  /** Duration of the complete generated item cover, before fragmenting. */
+  coverDurationSeconds?: number;
   /** The resolved source video; required for a source-video cover. */
   sourcePath?: string;
   /** The source video length, for clamping a past-end cover start. */

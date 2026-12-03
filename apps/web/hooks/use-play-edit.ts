@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { playbackFileUrl, startPlayback } from "../lib/api-client";
 import { useJob, useJobActions } from "./use-job";
 
@@ -46,9 +46,22 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
   const [status, setStatus] = useState<PlayEditStatus>({ stage: "idle" });
   const { job: sharedJob } = useJob();
   const { pollJob } = useJobActions();
-  const runRef = useRef(0);
   /** The root, sequence and transcript version the shown file belongs to. */
   const scope = `${root}\n${sequenceId ?? ""}\n${transcriptVersion ?? ""}`;
+  const runRef = useRef(0);
+  const [request, setRequest] = useState({ scope, generation: 0 });
+  // A scope change invalidates the stored result and every in-flight run, so
+  // a return to the first project shows nothing without a new Play edit. The
+  // adjustment runs during render, before any continuation can apply below.
+  if (request.scope !== scope) {
+    setRequest({ scope, generation: request.generation + 1 });
+    setStatus({ stage: "idle" });
+  }
+  /** The current scope, revision and scope generation, read by continuations. */
+  const liveRef = useRef({ scope, revision, generation: 0 });
+  useEffect(() => {
+    liveRef.current = { scope, revision, generation: request.generation };
+  });
 
   const backToSource = useCallback(() => {
     runRef.current += 1;
@@ -62,11 +75,23 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
     const run = runRef.current + 1;
     runRef.current = run;
     const startedScope = scope;
+    const startedRevision = revision;
+    const startedGeneration = request.generation;
+    /** True when the run is stale: superseded, or the scope or revision moved on. */
+    const stale = () => {
+      if (runRef.current !== run) return true;
+      const live = liveRef.current;
+      return (
+        live.scope !== startedScope ||
+        live.revision !== startedRevision ||
+        live.generation !== startedGeneration
+      );
+    };
     let begun: Awaited<ReturnType<typeof startPlayback>>;
     try {
       begun = await startPlayback({ root, sequenceId, revision });
     } catch (cause) {
-      if (runRef.current !== run) {
+      if (stale()) {
         return;
       }
       setStatus({
@@ -77,7 +102,7 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
       });
       return;
     }
-    if (runRef.current !== run) {
+    if (stale()) {
       return;
     }
     if (!begun.ok) {
@@ -104,7 +129,7 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
     try {
       finished = await pollJob(begun.jobId);
     } catch (cause) {
-      if (runRef.current !== run) {
+      if (stale()) {
         return;
       }
       setStatus({
@@ -115,7 +140,7 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
       });
       return;
     }
-    if (runRef.current !== run) {
+    if (stale()) {
       return;
     }
     if (finished.status === "done") {
@@ -138,14 +163,18 @@ export function usePlayEdit({ root, sequenceId, revision, transcriptVersion = nu
       detail: typeof finished.error === "string" ? finished.error : "",
       itemId: null,
     });
-  }, [root, sequenceId, revision, scope, pollJob]);
+  }, [root, sequenceId, revision, scope, request.generation, pollJob]);
 
   // The progress comes from the shared job value while the ids match; a
-  // revision change marks the shown file stale. Both derive during render,
-  // so no effect needs to set state.
+  // root, sequence or transcript-version change drops the shown file, while a
+  // revision change in place marks it stale. A rendering result for an old
+  // revision is dropped instead of shown. Both derive during render, so
+  // no effect needs to set state.
   let current = status;
   if (current.stage === "rendering" || current.stage === "ready" || current.stage === "stale") {
     if (current.scope !== scope) {
+      current = { stage: "idle" };
+    } else if (current.stage === "rendering" && current.revision !== revision) {
       current = { stage: "idle" };
     } else if (current.stage === "rendering" && sharedJob !== null && sharedJob !== undefined && sharedJob.id === current.jobId) {
       current = { ...current, progress: sharedJob.progress };

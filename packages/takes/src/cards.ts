@@ -439,10 +439,10 @@ export function decideFixOffer(input: {
   playingAttempts: number;
 }): FixOffer {
   const { spans, gaps, attemptWordIds, playingAttempts } = input;
-  if (spans.length === 0 && gaps.length === 0) return { kind: "off" };
   if (playingAttempts > 1) {
     return { kind: "disabled", reason: FIX_AMBIGUOUS_ATTEMPT_MESSAGE };
   }
+  if (spans.length === 0 && gaps.length === 0) return { kind: "off" };
   const errors = spans.length + gaps.length;
   if (errors !== 1) {
     return { kind: "disabled", reason: FIX_SEPARATE_ERRORS_MESSAGE };
@@ -533,12 +533,11 @@ export function toPassageRanges(
 export function deriveFixTarget(input: {
   beatText: string;
   language?: string;
-  reasons: readonly ChoiceReason[];
   attempts: readonly Attempt[];
   beatId: string;
   state: SequenceState;
 }): FixOffer {
-  const { beatText, language, reasons, attempts, beatId, state } = input;
+  const { beatText, language, attempts, beatId, state } = input;
   const candidates = attempts.filter((attempt) => attempt.beatId === beatId && attempt.usable);
   const playing = candidates.filter((attempt) => {
     const extent = keptExtent(attempt);
@@ -550,12 +549,22 @@ export function deriveFixTarget(input: {
         toMicro(extent.start) < toMicro(item.outSeconds),
     );
   });
-  // The Fix replaces what the one playing attempt says. With zero or several
-  // playing attempts no Fix is derivable; the span count still comes from the
-  // first usable attempt so the action disables with the right sentence.
+  // The Fix replaces what the attempt that plays now says. Several playing
+  // attempts disable the action before any span is chosen, so an ambiguous
+  // beat never omits the required sentence.
+  if (playing.length > 1) {
+    return { kind: "disabled", reason: FIX_AMBIGUOUS_ATTEMPT_MESSAGE };
+  }
+  // Both error categories are collected for the playing attempt: the card
+  // may name one reason while the attempt that plays now carries another.
   const source = (playing.length === 1 ? playing[0] : candidates[0])?.words ?? [];
   const wordIds = source.map((word, index) => word.id ?? String(index));
-  const { spans, gaps } = fixSpansForBeat({ beatText, language, words: source, reasons });
+  const { spans, gaps } = fixSpansForBeat({
+    beatText,
+    language,
+    words: source,
+    reasons: ["number", "name"],
+  });
   const offer = decideFixOffer({ spans, gaps, attemptWordIds: wordIds, playingAttempts: playing.length });
   if (offer.kind !== "ready") return offer;
   const targets: Target[] = [];
@@ -745,7 +754,6 @@ function fixOfferFor(
   return deriveFixTarget({
     beatText,
     language: fixContext.language,
-    reasons,
     attempts: plan.attempts,
     beatId: decision.beatId,
     state,

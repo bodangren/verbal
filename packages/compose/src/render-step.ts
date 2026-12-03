@@ -6,7 +6,7 @@ import { buildCompositeArgs } from "./composite";
 import { buildGeneratedStepArgs, type GeneratedCoverVideoInput } from "./slice-media";
 import { buildSilenceArgs, buildVideoRangeArgs } from "./video-range";
 import type { PreviewGeometry } from "./preview";
-import { renderSceneSlide } from "./slides";
+import { renderSceneSlide, slideRequestHash } from "./slides";
 import { buildSliceMediaArgs, type SliceMediaItem } from "./slice-media";
 import type { GeneratedStepMedia, SlideRenderer } from "./types";
 
@@ -54,6 +54,7 @@ export type RenderStepDeps = {
   /** Runs ffmpeg; injected so the adapter stays testable. */
   run: FfmpegRun;
   workDirectory: string;
+  ensureDirectory?: (directory: string) => Promise<void>;
   geometry: PreviewGeometry;
   speaker: { input: string; hasAudio?: boolean };
   audio: CompositeAudio;
@@ -163,17 +164,21 @@ async function renderGeneratedStep(
       cover.kind === "slide"
         ? { template: cover.template, props: cover.props }
         : { template: "title", props: { title: cover.text } };
+    const slideRequest = {
+      sceneId: step.stepId,
+      template: slide.template,
+      props: slide.props,
+      durationSeconds:
+        media.coverDurationSeconds ??
+        (media.visualOffsetSeconds ?? 0) + step.durationSeconds,
+      fps: deps.geometry.fps,
+      width: deps.geometry.width,
+      height: deps.geometry.height,
+    };
+    await deps.ensureDirectory?.(deps.cache.directory(slideRequestHash(slideRequest)));
     const outcome = await renderSceneSlide(
       { renderer: deps.renderer, cache: deps.cache },
-      {
-        sceneId: step.stepId,
-        template: slide.template,
-        props: slide.props,
-        durationSeconds: (media.visualOffsetSeconds ?? 0) + step.durationSeconds,
-        fps: deps.geometry.fps,
-        width: deps.geometry.width,
-        height: deps.geometry.height,
-      },
+      slideRequest,
       { signal: deps.signal },
     );
     if (outcome.status !== "rendered") {
@@ -236,6 +241,7 @@ async function renderGeneratedStep(
  */
 export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, index: number) => Promise<string> {
   return async (step, index) => {
+    await deps.ensureDirectory?.(deps.workDirectory);
     const outputPath = path.join(
       deps.workDirectory,
       `step-${String(index).padStart(3, "0")}.mp4`,
@@ -364,17 +370,19 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
 
     const slide = slideFor(step, deps.scenes);
 
+    const slideRequest = {
+      sceneId: slide.sceneId,
+      template: slide.template,
+      props: slide.props,
+      durationSeconds: step.durationSeconds,
+      fps: deps.geometry.fps,
+      width: deps.geometry.width,
+      height: deps.geometry.height,
+    };
+    await deps.ensureDirectory?.(deps.cache.directory(slideRequestHash(slideRequest)));
     const outcome = await renderSceneSlide(
       { renderer: deps.renderer, cache: deps.cache },
-      {
-        sceneId: slide.sceneId,
-        template: slide.template,
-        props: slide.props,
-        durationSeconds: step.durationSeconds,
-        fps: deps.geometry.fps,
-        width: deps.geometry.width,
-        height: deps.geometry.height,
-      },
+      slideRequest,
       { signal: deps.signal },
     );
 

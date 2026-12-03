@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -11,7 +11,11 @@ import {
   type StoryboardDocument,
 } from "@verbal/storyboard";
 import { chooseCover } from "./cover";
-import { resolveGeneratedCoverContext } from "./generated-cover-context";
+import {
+  resolveGeneratedCoverContext,
+  resolveStoryboardPropsWithCues,
+} from "./generated-cover-context";
+import { buildRecordingContext } from "./anchor-resolve";
 import { sceneAtGeneratedItemStart, computeSceneSlices } from "./talk-ranges";
 import { planPlainGeneratedSteps } from "./plain-generated-export";
 import { makeTestProject } from "./test-project";
@@ -81,7 +85,11 @@ describe("generated cover context", () => {
             visual: "slide",
             layer: "full-frame",
             template: "title",
-            props: { title: "Scene slide" },
+            props: {
+              title: "Scene slide",
+              callout: { cueWordId: "w2", label: "resolve me" },
+              evidence: { cueWordId: "missing-word", label: "drop me" },
+            },
           },
         ],
       };
@@ -98,6 +106,27 @@ describe("generated cover context", () => {
         fps: 30,
         sourceDurationSeconds: 10,
       });
+      const baseStoryboardSlices = computeSceneSlices({
+        state,
+        words: WORDS,
+        scenes: [{ id: "slide-scene", startWordId: "w0", endWordId: "w2" }],
+        fps: 30,
+      });
+      const storyboardCued = resolveStoryboardPropsWithCues(
+        slideDocument,
+        state,
+        WORDS,
+        baseStoryboardSlices,
+        buildRecordingContext(project.root, source.id, {
+          sequenceId,
+          revision,
+          transcriptVersion: 1,
+        }),
+      );
+      const cuedScene = storyboardCued.document.scenes[0];
+      if (cuedScene === undefined || cuedScene.props === undefined) {
+        throw new Error("no cued slide scene");
+      }
       const storyboardSlices = computeSceneSlices({
         state,
         words: WORDS,
@@ -110,7 +139,7 @@ describe("generated cover context", () => {
             visualOffsetSeconds: request.visualOffsetSeconds,
             sourceDurationSeconds: 10,
             scene: sceneId === "slide-scene"
-              ? { visual: "slide", template: "title", props: { title: "Scene slide" } }
+              ? { visual: "slide", template: "title", props: cuedScene.props }
               : null,
             hasSceneAsset: false,
             punchedText: request.punchedText,
@@ -131,7 +160,7 @@ describe("generated cover context", () => {
         scene: {
           visual: "slide",
           template: "title",
-          props: { title: "Scene slide" },
+          props: cuedScene.props,
         },
         hasSceneAsset: false,
         punchedText: generatedFact.text,
@@ -179,9 +208,13 @@ describe("generated cover context", () => {
       expect(storyboardGenerated?.kind === "generated" ? storyboardGenerated.cover : null)
         .toEqual(storyboardCover);
       expect(plainAndPlayback.get(generated.itemId)?.cover).toEqual({
-        kind: "slide",
-        template: "title",
-        props: { title: "Scene slide" },
+          kind: "slide",
+          template: "title",
+          props: {
+            title: "Scene slide",
+            callout: { cueWordId: "w2", label: "resolve me", cueSeconds: 0 },
+            evidenceSuppressed: true,
+          },
       });
 
       const keepPictureState: SequenceState = {
@@ -190,6 +223,7 @@ describe("generated cover context", () => {
           item.kind === "generated" ? { ...item, cover: "keep-picture" } : item,
         ),
       };
+      writeFileSync(path.join(project.root, "storyboard.json"), "{ invalid");
       const keepPictureContext = await resolveGeneratedCoverContext({
         root: project.root,
         state: keepPictureState,
@@ -230,6 +264,68 @@ describe("generated cover context", () => {
         kind: "text-card",
         text: "fixed words",
       });
+
+      const missingPictureId = "c".repeat(64);
+      writeFileSync(
+        path.join(project.root, "storyboard.json"),
+        serializeStoryboard({
+          ...slideDocument,
+          scenes: slideDocument.scenes.map((scene) => ({
+            ...scene,
+            visual: "generated-image",
+            assetId: missingPictureId,
+            props: undefined,
+          })),
+        }),
+      );
+      const missingPictureContext = await resolveGeneratedCoverContext({
+        root: project.root,
+        state,
+        sourceId: source.id,
+        transcriptVersion: 1,
+        words: WORDS,
+        sequenceId,
+        revision,
+        fps: 30,
+        sourceDurationSeconds: 10,
+      });
+      expect(missingPictureContext.get(generated.itemId)?.warning).toBe(
+        `The scene picture ${missingPictureId} is missing. A text card is shown instead.`,
+      );
+    } finally {
+      project.cleanup();
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("does not read a storyboard when no generated item needs an automatic cover", async () => {
+    const parent = mkdtempSync(path.join(os.tmpdir(), "verbal-cover-skip-"));
+    const project = makeTestProject({
+      parent,
+      media: { fileName: "source.mp4", durationSeconds: 10 },
+      words: WORDS,
+    });
+    try {
+      writeFileSync(path.join(project.root, "storyboard.json"), "{ invalid");
+      const db = project.open();
+      const source = db.activeSource();
+      const view = db.view();
+      const state = db.stateAt(view.sequenceId!, view.revision);
+      db.close();
+      if (source === null || state === null) throw new Error("missing fixture state");
+      const covers = await resolveGeneratedCoverContext({
+        root: project.root,
+        state,
+        sourceId: source.id,
+        transcriptVersion: 1,
+        words: WORDS,
+        sequenceId: view.sequenceId!,
+        revision: view.revision,
+        fps: 30,
+        sourceDurationSeconds: 10,
+      });
+      expect(covers).toEqual(new Map());
+      expect(readFileSync(path.join(project.root, "storyboard.json"), "utf8")).toBe("{ invalid");
     } finally {
       project.cleanup();
       rmSync(parent, { recursive: true, force: true });

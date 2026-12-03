@@ -370,6 +370,11 @@ export async function startPlaybackRender(
           punchedText: item.text,
         }).cover,
     });
+    const generatedCoverDurations = new Map(
+      state.items
+        .filter((entry) => entry.kind === "generated")
+        .map((entry) => [entry.id, entry.assetDurationSeconds]),
+    );
     const timeline = compiled.map((item) =>
       item.kind === "generated"
         ? {
@@ -380,6 +385,7 @@ export async function startPlaybackRender(
             durationSeconds: item.durationSeconds,
             cover: item.cover,
             visualOffsetSeconds: item.visualOffsetSeconds,
+            coverDurationSeconds: generatedCoverDurations.get(item.itemId) ?? item.durationSeconds,
           }
         : item,
     );
@@ -485,6 +491,11 @@ export async function startPlaybackRender(
           revision,
           items,
           generated: matched,
+          warnings: [...new Set(
+            [...coverContext.values()]
+              .map((cover) => cover.warning)
+              .filter((warning): warning is string => warning !== undefined),
+          )],
           coverAssets: Object.fromEntries(
             [...coverContext.entries()]
               .filter(([, cover]) => cover.assetPath !== undefined)
