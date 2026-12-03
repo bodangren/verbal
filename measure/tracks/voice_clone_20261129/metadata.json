@@ -3,11 +3,11 @@
   "id": "voice_clone_20261129",
   "title": "Voice Clone Preview and Punch-In",
   "type": "feature",
-  "status": "new",
+  "status": "completed",
   "priority": "high",
   "created": "2026-11-29",
   "created_at": "2026-11-29T00:00:00Z",
-  "updated_at": "2026-11-29T00:00:00Z",
+  "updated_at": "2026-12-04",
   "source": "Daniel, 2026-11-29: voice clone for previews before recording and punch-in edits",
   "description": "An animatic preview of the planned video in the creator's cloned voice before recording, and punch-in fixes of words and short phrases with an automatic cutaway.",
   "estimated_tasks": 16

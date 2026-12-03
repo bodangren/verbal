@@ -35,9 +35,9 @@ This file tracks all major tracks for Verbal. Each track has its own detailed pl
   *Status: Complete. Sol accepted round 2 on `e697d35`; 2,707 application tests, both walkthroughs and 25 skill tests pass. Pointing links and comments, fast video checks and 1.84 s single-scene render, locked/disabled scenes and guarded saves. Captions and the sound set remain backlog items.*
   *Link: [./tracks/openfilm_ideas_20261129](./tracks/openfilm_ideas_20261129/)*
 
-- [~] **Track: Voice Clone Preview and Punch-In** [created: 2026-11-29]
+- [x] **Track: Voice Clone Preview and Punch-In** [created: 2026-11-29] [completed: 2026-12-04]
   *Focus: Before recording, an animatic of the planned video in the creator's cloned voice (slides and templates on their cues, camera placeholders); after recording, punch-in fixes of words and short phrases with an automatic cutaway (Daniel, 2026-11-29).*
-  *Status: In progress. Phases V1 to V4 complete (V4 checkpoint `3142330`): speech provider, quote and cost gate, script anchors, cues, one media context, preview build, animatic, export card, punch-in with sound match, automatic cover and Play edit. Phase V5 (offline acceptance and docs) next. No live calls approved.*
+  *Status: Complete (offline) — V1–V5, checkpoint `5ff89b9`. Sol accepted the full track. Final gate: 3,766 tests pass; both walkthroughs pass in Thai and English (preview card and punch-in card matched on rendered frames, exact Undo/Redo, cached rerun and resume bound to the first job). D-1 (live timing probe) and D-2 (Thai review and release) stay `[b] deferred:pm` with Daniel; no live call has run.*
   *Link: [./tracks/voice_clone_20261129](./tracks/voice_clone_20261129/)*
 
 - [x] **Track: Range Sequence Foundation** [created: 2026-11-28] [completed: 2026-11-28]

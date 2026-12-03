@@ -318,7 +318,7 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
 
 ---
 
-## Phase V5: Offline acceptance and docs
+## Phase V5: Offline acceptance and docs [checkpoint: 5ff89b9]
 _Story refs: all three stories_
 
 - [x] Task V5-1: Thai and English offline journey `20babba`
@@ -341,7 +341,7 @@ _Story refs: all three stories_
     - Content: the preview recipe, the punch-in recipe, the estimated batch quote rule, the live gate and the Thai check. No company-facing claim and no price.
     - Done 2026-12-03 (orchestrator): `/home/daniebo/.agents/skills/verbal-video/references/narration.md` section "Voice preview and punch-in inside Verbal" (preview recipe, punch-in recipe, estimated batch quote, live gate, Thai check, export checks), entry in `references/changelog.md`; eight lessons in `measure/lessons-learned.md`. UI names checked against `PreviewVoicePanel.tsx`, `PunchInPanel.tsx` and `playback.ts`. No price, no company-facing claim, no new Thai text.
 
-- [~] Task V5-4: Offline closeout
+- [x] Task V5-4: Offline closeout `5ff89b9` (Sol track ACCEPT on `28c47ef`, Low fixes `5ff89b9`)
     - Sol acceptance of V1–V4. Close the track on the offline criteria. Live evidence is not a prerequisite.
     - Sol acceptance on record: V1 `e85a2d4`, V2 `f10b483`, V3 `d54680d`, V4 `7c5f71b`. Phase V5 changed code (fake fail switch, e2e checks), so one Sol final acceptance (`openai/gpt-6.2-sol#high`, report-only) of `3142330..1c82472` and the track-level criteria, dispatched 2026-12-03. Audit `~/.cache/verbal-track-acceptance.md`.
     - [x] Sol final acceptance round 1 on `1c82472`: REJECT. V1–V4 acceptances stay valid; no product defect. Medium: L01 the cover and PREVIEW checks do not observe the rendered picture; L02 verify.sh omits the Thai preview, ignores 48 kHz and accepts every black/freeze interval, and the loudness reason is wrong for punch-in exports (a 440 Hz recording, -22.5 LUFS); L03 Undo/Redo compares too few saved and shown fields; L04 the cached rerun and the resume do not bind exact part keys and assets. Low: L05 doc corrections (Get a new quote, loudness, keep-picture, recovery, fake switch).
@@ -357,7 +357,9 @@ _Story refs: all three stories_
     - [x] Fix round 3: L04 and L07 to a worker. Dispatched 2026-12-04. Committed `28c47ef`.
       - `28c47ef` (worker `opencode-go/muse-spark-1.3-contributor#high`): reruns compare with the first job's persisted asset ids and durations (en 2 parts, th 1 part, price 0); the resume parses the refused key from the real 409 body and matches the retry key (en `af06…eeb0`, th `d36d…086f9`), keeps the failed first job's ready asset `ce7c…` (0.5 s), and binds the regenerated asset and duration into the third quote; Thai tokens keep their marks and match exactly. 123 helper tests with negatives.
       - Evidence: on `28c47ef` (2026-12-04) `npm run check` exit 0, 3,762 tests pass (7 skipped); `npm run e2e` PASS, no console or page errors; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en); UX gate PASS. Logs `~/.cache/verbal-v56-*.log`.
-    - [~] Sol final acceptance round 4 on `28c47ef`. Dispatched 2026-12-04.
+    - [x] Sol final acceptance round 4 on `28c47ef`: ACCEPT (audit `~/.cache/verbal-track-acceptance-r4.md`). L04 and L07 fixed; L01, L02, L05, L06 stay fixed; all five track-level criteria met; no product regression. Low: L08 duplicate rerun entries collapse in the key lookup; L09 the refusal parser misses the "The speech request <key> is not ready." shape.
+    - [x] L08 and L09 fixed by the orchestrator in `5ff89b9` (tools/e2e only; three new negatives fail on `28c47ef`, 127 helper tests).
+      - Evidence: on `5ff89b9` (2026-12-04) `npm run check` exit 0, 3,766 tests pass (7 skipped); `npm run e2e` PASS, no console or page errors; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en); UX gate PASS. Logs `~/.cache/verbal-v57-*.log`.
 
 ---
 
