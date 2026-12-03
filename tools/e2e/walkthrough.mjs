@@ -7,15 +7,27 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
 import {
+  assertCoverDiffers,
   assertSameSequence,
   cachedRerunCheck,
+  checkPunchInLoudness,
+  checkSilentPreview,
   checkVerify,
+  compareFramesPsnr,
   expectedPlainFrames,
+  extractFrame,
   generatedCoverCheck,
+  generatedExportSpan,
+  parseVolumeDb,
+  previewAfterCardAt,
   previewCardCheck,
   previewProvenanceCheck,
+  previewStillSpans,
   runResumeJourney,
   runVerifySh,
+  runVolumedetect,
+  slug,
+  sourceProbeWindow,
   transcriptWords,
   wordsEqual,
 } from "./voice-clone.mjs";
@@ -88,7 +100,18 @@ async function waitForJob(id) {
   throw new Error(`job ${id} did not finish`);
 }
 
-async function runSelectionPunchIn(page, openProject, name, root, targetText, correctionText) {
+async function waitForRevision(root, changedFrom, what) {
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const view = await api("GET", `/api/sequence?root=${encodeURIComponent(root)}`);
+    if (view.revision !== changedFrom) {
+      return view;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`${what}: the sequence revision never advanced past ${changedFrom}`);
+}
+
+async function runSelectionPunchIn(page, openProject, name, root, targetText, correctionText, sourcePath) {
   await page.getByRole("button", { name: "Home" }).click();
   await openProject(name);
   await page.getByRole("button", { name: "Ingest", exact: true }).click();
@@ -154,8 +177,8 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
   await page.waitForFunction(
     () => document.querySelectorAll('.transcript__word[data-generated="true"]').length === 0,
   );
+  const undoView = await waitForRevision(root, generated.revision, `${name}: undo`);
   const undoWords = await transcriptWords(editor);
-  const undoView = await api("GET", `/api/sequence?root=${encodeURIComponent(root)}`);
   assert(wordsEqual(undoWords, preWords), `${name}: undo must restore the exact transcript words`);
   assertSameSequence(name, undoView, preView, "Undo");
   console.log(`${name}: undo restored the transcript and the sequence exactly`);
@@ -164,8 +187,8 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
   await page.waitForFunction(
     () => document.querySelectorAll('.transcript__word[data-generated="true"]').length > 0,
   );
+  const redoView = await waitForRevision(root, undoView.revision, `${name}: redo`);
   const redoWords = await transcriptWords(editor);
-  const redoView = await api("GET", `/api/sequence?root=${encodeURIComponent(root)}`);
   assert(wordsEqual(redoWords, postWords), `${name}: redo must restore the inserted transcript words`);
   assertSameSequence(name, redoView, generated, "Redo");
   console.log(`${name}: redo brought the punch-in back exactly`);
@@ -274,10 +297,21 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
   );
   const [frameNumerator, frameDenominator] = String(video?.r_frame_rate ?? "30/1").split("/").map(Number);
   const exportFps = frameNumerator > 0 && frameDenominator > 0 ? frameNumerator / frameDenominator : 30;
+  const [genStart, genEnd] = generatedExportSpan(redoView.items);
+  const generatedItem = redoView.items.find((item) => item.kind === "generated");
+  const [srcProbeStart, srcProbeEnd] = sourceProbeWindow(redoView.items, genStart, genEnd);
   verifyTargets.push({
     name: `punch-in ${name}`,
+    kind: "punch",
     file: outputPath,
-    expectedFrames: expectedPlainFrames(generated.items, exportFps),
+    expectedFrames: expectedPlainFrames(redoView.items, exportFps),
+    stillSpans: [[genStart, genEnd]],
+    genStart,
+    genEnd,
+    srcFile: sourcePath,
+    srcTime: (generatedItem?.coverSourceSeconds ?? 0) + 0.1,
+    srcProbeStart,
+    srcProbeEnd,
   });
   console.log(
     `punch-in ${name}: ${outputPath} (${kinds.join("+")}, ${exportedSeconds.toFixed(3)}s)`,
@@ -1419,12 +1453,31 @@ try {
   console.log(
     `voice en: exactly one PREVIEW card first (2.0 s), plan frames ${enFrames.totalFrames} at ${enFrames.fps} fps`,
   );
+  const enStillSpans = previewStillSpans(enPlan);
+  console.log(`voice en: intentional stills ${JSON.stringify(enStillSpans)}`);
   previewProvenanceCheck("voice en", provenance);
   console.log("voice en: provenance carries the preview label");
   const enQuoteAgain = await api("POST", "/api/preview/quote", { root: voiceRoot, language: "en" });
   const enCachedCount = cachedRerunCheck("voice en", enQuoteAgain);
   console.log(`voice en: cached rerun needs no quote (${enCachedCount} cached parts, no confirm)`);
-  verifyTargets.push({ name: "voice en", file: outputPath, expectedFrames: enFrames.totalFrames });
+  const enCachedBuild = await api("POST", "/api/preview/build", {
+    root: voiceRoot,
+    quoteId: "all-cached",
+    language: "en",
+    scriptRevision: enQuoteAgain.scriptRevision,
+    beats: enQuoteAgain.beats,
+  });
+  await waitForJob(enCachedBuild.jobId);
+  console.log("voice en: all-cached build finished with no confirmation");
+  verifyTargets.push({
+    name: "voice en",
+    kind: "preview",
+    file: outputPath,
+    expectedFrames: enFrames.totalFrames,
+    stillSpans: enStillSpans,
+    cardAt: 1.0,
+    afterCardAt: previewAfterCardAt(enPlan),
+  });
 
   const thaiVoiceRoot = path.join(home, "voice-th");
   await mkdir(thaiVoiceRoot, { recursive: true });
@@ -1539,12 +1592,32 @@ try {
   console.log(
     `voice th: exactly one PREVIEW card first (2.0 s), plan frames ${thaiFrames.totalFrames} at ${thaiFrames.fps} fps`,
   );
+  const thaiStillSpans = previewStillSpans(thaiPlan);
+  console.log(`voice th: intentional stills ${JSON.stringify(thaiStillSpans)}`);
   const thaiProvenance = JSON.parse(readFileSync(`${thaiOutputPath}.provenance.json`, "utf8"));
   previewProvenanceCheck("voice th", thaiProvenance);
   console.log("voice th: provenance carries the preview label");
   const thaiQuoteAgain = await api("POST", "/api/preview/quote", { root: thaiVoiceRoot, language: "th" });
   const thaiCachedCount = cachedRerunCheck("voice th", thaiQuoteAgain);
   console.log(`voice th: cached rerun needs no quote (${thaiCachedCount} cached parts, no confirm)`);
+  const thaiCachedBuild = await api("POST", "/api/preview/build", {
+    root: thaiVoiceRoot,
+    quoteId: "all-cached",
+    language: "th",
+    scriptRevision: thaiQuoteAgain.scriptRevision,
+    beats: thaiQuoteAgain.beats,
+  });
+  await waitForJob(thaiCachedBuild.jobId);
+  console.log("voice th: all-cached build finished with no confirmation");
+  verifyTargets.push({
+    name: "voice th",
+    kind: "preview",
+    file: thaiOutputPath,
+    expectedFrames: thaiFrames.totalFrames,
+    stillSpans: thaiStillSpans,
+    cardAt: 1.0,
+    afterCardAt: previewAfterCardAt(thaiPlan),
+  });
 
   await runSelectionPunchIn(
     page,
@@ -1553,6 +1626,7 @@ try {
     englishRecordingRoot,
     "hello",
     "hello again",
+    clipPath,
   );
   await runSelectionPunchIn(
     page,
@@ -1561,6 +1635,7 @@ try {
     thaiRecordingRoot,
     thaiAsrWords[0].word,
     "พรุ่งนี้เราจะพบกัน",
+    clipPath,
   );
 
   await runResumeJourney({
@@ -1585,12 +1660,35 @@ try {
   });
 
   assert(existsSync(VERIFY_SH), `verify: no verify.sh at ${VERIFY_SH}; set VERBAL_VERIFY_SH`);
+  const frameDir = path.join(home, "voice-clone-frames");
+  await mkdir(frameDir, { recursive: true });
   for (const target of verifyTargets) {
     const verified = runVerifySh(VERIFY_SH, target.file, target.expectedFrames);
-    const checked = checkVerify(target.name, target.file, target.expectedFrames, verified);
+    const checked = checkVerify(target.name, target.file, target.expectedFrames, verified, {
+      stillSpans: target.stillSpans ?? [],
+    });
     for (const line of checked.lines) console.log(line);
+    if (target.kind === "preview") {
+      console.log(checkSilentPreview(target.name, verified.report));
+      const cardFrame = path.join(frameDir, `${slug(target.name)}-card.png`);
+      const afterFrame = path.join(frameDir, `${slug(target.name)}-after.png`);
+      extractFrame(target.file, target.cardAt ?? 1.0, cardFrame);
+      extractFrame(target.file, target.afterCardAt ?? 3.0, afterFrame);
+      console.log(assertCoverDiffers(target.name, compareFramesPsnr(cardFrame, afterFrame), "PREVIEW card"));
+    } else {
+      const outside = parseVolumeDb(runVolumedetect(target.file, target.srcProbeStart, target.srcProbeEnd - target.srcProbeStart));
+      const inside = parseVolumeDb(
+        runVolumedetect(target.file, target.genStart + 0.1, Math.max(0.1, target.genEnd - target.genStart - 0.2)),
+      );
+      console.log(checkPunchInLoudness(target.name, outside, inside));
+      const genFrame = path.join(frameDir, `${slug(target.name)}-generated.png`);
+      const srcFrame = path.join(frameDir, `${slug(target.name)}-source.png`);
+      extractFrame(target.file, (target.genStart + target.genEnd) / 2, genFrame);
+      extractFrame(target.srcFile, target.srcTime, srcFrame);
+      console.log(assertCoverDiffers(target.name, compareFramesPsnr(genFrame, srcFrame)));
+    }
   }
-  console.log("verify: all walkthrough exports passed the mechanics checks (loudness N/A: silent fake audio)");
+  console.log("verify: all walkthrough exports passed the mechanics checks");
 
   assert(errors.length === 0, `browser errors:\n${errors.join("\n")}`);
   console.log("browser: no console or page errors");
