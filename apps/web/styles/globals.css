@@ -357,6 +357,15 @@ code {
   gap: var(--space-3);
 }
 
+.playback__edit-control {
+  align-items: center;
+  display: flex;
+}
+
+.playback__edit-control > .status {
+  margin: 0;
+}
+
 .playback__time {
   color: var(--text-secondary);
   font-family: var(--mono);
@@ -1944,6 +1953,21 @@ dialog.dialog::backdrop {
 
 .playback__collapse {
   margin-left: auto;
+}
+
+@media (max-width: 400px) {
+  .playback__controls {
+    gap: var(--space-1);
+  }
+
+  .playback--collapsed .playback__time {
+    display: none;
+  }
+
+  .playback__edit-control > .playback__button {
+    min-width: 72px;
+    padding-inline: var(--space-2);
+  }
 }
 
 /* Ingest: import card, media row, details, and next steps. */

@@ -239,10 +239,14 @@ describe("play edit", () => {
     cutFirstSecond(project);
     const { revision: next } = currentSequence(project);
     expect(next).toBeGreaterThan(revision);
+    deps.probe = probeMedia(9.5);
     const second = await startPlaybackRender(deps, { root: project.root, sequenceId, revision: next });
 
     expect(second.status).toBe(202);
-    expect((second.body as { playbackId: string }).playbackId).not.toBe(firstId);
+    const secondBody = second.body as { jobId: string; playbackId: string };
+    expect(secondBody.playbackId).not.toBe(firstId);
+    const secondStatus = await waitForJob(registry, secondBody.jobId);
+    expect(secondStatus, registry.get(secondBody.jobId)?.error ?? undefined).toBe("done");
   });
 
   it("gives a changed matched asset a new key", async () => {
@@ -261,7 +265,9 @@ describe("play edit", () => {
     const second = await startPlaybackRender(deps, { root: project.root, sequenceId, revision });
 
     expect(second.status).toBe(202);
-    expect((second.body as { playbackId: string }).playbackId).not.toBe(firstId);
+    const secondBody = second.body as { jobId: string; playbackId: string };
+    expect(secondBody.playbackId).not.toBe(firstId);
+    expect(await waitForJob(registry, secondBody.jobId)).toBe("done");
   });
 
   it("refuses a missing matched asset before any job with the one sentence", async () => {
@@ -434,6 +440,7 @@ describe("play edit job kind", () => {
     expect(response.status).toBe(202);
     expect(registry.list()).toHaveLength(1);
     expect(registry.list()[0]?.kind).toBe("playback");
+    expect(await waitForJob(registry, registry.list()[0]!.id)).toBe("done");
   });
 });
 

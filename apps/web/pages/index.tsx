@@ -118,11 +118,13 @@ function JobStatusBar({
   message,
   error,
   onDismissError,
+  announce,
 }: {
   mediaLabel: string;
   message: string | null;
   error: ErrorCopy | null;
   onDismissError?: () => void;
+  announce?: boolean;
 }) {
   const { job } = useJob();
   return (
@@ -132,6 +134,7 @@ function JobStatusBar({
       message={message}
       error={error}
       onDismissError={onDismissError}
+      announce={announce}
     />
   );
 }
@@ -644,10 +647,10 @@ function HomePage() {
           onMode={changeMode}
           onExport={openExport}
         />
-
         <div className="workspace">
           <IngestWorkspace
             active={mode === "ingest"}
+            announcementsEnabled={!studioOpen}
             project={project}
             language={projectLanguage.language}
             languageError={projectLanguage.error}
@@ -822,11 +825,8 @@ function HomePage() {
           mediaLabel={hasMedia ? "Media loaded" : "No media"}
           message={message}
           error={error ?? saveNotice}
-          onDismissError={
-            error === null && editing.saveMessage !== null
-              ? editing.dismissSaveMessage
-              : undefined
-          }
+          onDismissError={error === null && editing.saveMessage !== null ? editing.dismissSaveMessage : undefined}
+          announce={!studioOpen}
         />
       </main>
     </>

@@ -125,6 +125,8 @@ export function StudioOverlay({
   const onCloseRef = useRef(onClose);
   const [scriptOpened, setScriptOpened] = useState(() => script.trim() === "");
   const [takesOpen, setTakesOpen] = useState(false);
+  /** The last spoken-language confirmation, spoken by the one Studio announcer. */
+  const [languageAnnouncement, setLanguageAnnouncement] = useState("");
 
   useEffect(() => {
     if (panelRequest === undefined || panelRequest === 0) return;
@@ -178,7 +180,9 @@ export function StudioOverlay({
     ? capture.markerAnnouncement
     : draftText || capture.markerAnnouncement;
   const repeatMark = (capture.draftAnnouncement?.seq ?? 0) % 2 === 0 ? "" : "\u200b";
-  const announcement = rawAnnouncement + repeatMark;
+  // A capture announcement comes first; a language change speaks only when
+  // the capture has nothing to say. The Studio keeps one polite announcer.
+  const announcement = (rawAnnouncement || languageAnnouncement) + repeatMark;
 
   return (
     <div
@@ -340,6 +344,8 @@ export function StudioOverlay({
             value={language}
             loadError={languageError}
             onSave={onLanguageSave}
+            announce={false}
+            onAnnounce={setLanguageAnnouncement}
             disabled={capture.state === "recording" || capture.state === "uploading"}
             description="Spoken language cannot change while recording or uploading."
           />
@@ -462,6 +468,8 @@ export function StudioOverlay({
                                   value={language}
                                   loadError={languageError}
                                   onSave={onLanguageSave}
+                                  announce={false}
+                                  onAnnounce={setLanguageAnnouncement}
                                 />
                               </>
                             )}

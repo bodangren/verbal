@@ -1,5 +1,6 @@
 import { ceilSeconds, floorSeconds, plannedFrames, preciseSeconds } from "./time";
 import { escapeFiltergraphValue } from "./filtergraph";
+import { loudnessFilter } from "./composite";
 
 /** One piece of a scene's compiled slice, as the slice media needs it. */
 export type SliceMediaItem =
@@ -307,10 +308,8 @@ export function buildGeneratedStepArgs(request: GeneratedStepRequest): string[] 
       `setpts=PTS-STARTPTS,${normalize},${hold}[vout]`;
   }
 
-  const loud =
-    request.loudnessLufs === undefined
-      ? ""
-      : `,loudnorm=I=${esc(String(request.loudnessLufs))}:TP=-1.5:LRA=11`;
+  // The shared filter guards the NaN samples loudnorm makes from silence.
+  const loud = request.loudnessLufs === undefined ? "" : `,${loudnessFilter(request.loudnessLufs)}`;
   const audio =
     `[1:a]atrim=start=${esc(floorSeconds(request.inSeconds))}:end=${esc(ceilSeconds(request.inSeconds + request.durationSeconds))},` +
     `asetpts=PTS-STARTPTS${loud}[aout]`;

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { copyFile, mkdir, mkdtemp } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -66,15 +66,181 @@ async function waitForJob(id) {
   throw new Error(`job ${id} did not finish`);
 }
 
+async function runSelectionPunchIn(page, openProject, name, root, targetText, correctionText) {
+  await page.getByRole("button", { name: "Home" }).click();
+  await openProject(name);
+  await page.getByRole("button", { name: "Ingest", exact: true }).click();
+  await page.getByLabel("Voice ID").fill(`walkthrough-${name.toLowerCase().replaceAll(" ", "-")}`);
+  await page
+    .getByRole("checkbox", { name: "Use only your own voice. This app does not clone voices." })
+    .check();
+  await page.getByRole("button", { name: "Save voice" }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+
+  const editor = page.getByRole("region", { name: "Transcript editor", exact: true });
+  await editor.getByRole("option", { name: targetText, exact: true }).click();
+  await editor.getByRole("button", { name: "Punch in", exact: true }).click();
+  const panel = page.getByRole("region", { name: "Punch in", exact: true });
+  await panel.waitFor();
+  await panel.getByRole("textbox", { name: "Correct text" }).fill(correctionText);
+  const confirm = panel.getByRole("button", { name: /^Confirm/ });
+  await confirm.click();
+  await confirm.waitFor({ state: "hidden" });
+  await confirm.waitFor({ state: "visible" });
+  await confirm.click();
+  try {
+    await Promise.race([
+      panel.getByRole("button", { name: "Hear it", exact: true }).waitFor({ timeout: 180000 }),
+      panel.getByRole("alert").waitFor({ timeout: 180000 }),
+    ]);
+  } catch {
+    throw new Error(
+      `${name}: punch-in did not become ready; panel says ${await panel.innerText()}`,
+    );
+  }
+  if (await panel.getByRole("alert").count()) {
+    throw new Error(`${name}: punch-in failed; panel says ${await panel.innerText()}`);
+  }
+  await panel.getByRole("button", { name: "Hear it", exact: true }).click();
+  await panel.locator('audio[aria-label="Heard clip"]').waitFor();
+  await panel.getByRole("button", { name: "Insert the fix", exact: true }).click();
+  await panel.waitFor({ state: "detached" });
+
+  const generated = await api("GET", `/api/sequence?root=${encodeURIComponent(root)}`);
+  assert(
+    generated.items.some(
+      (item) => item.kind === "generated" && item.text?.includes(correctionText),
+    ),
+    `${name}: the inserted sequence should contain the generated transcript words`,
+  );
+  await page
+    .getByRole("region", { name: "Transcript editor", exact: true })
+    .locator('.transcript__word[data-word-id*=":w"]')
+    .filter({ hasText: correctionText })
+    .waitFor();
+
+  const playbackResponse = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === "/api/media/playback",
+    { timeout: 30000 },
+  );
+  await page.getByRole("button", { name: "Play edit", exact: true }).click();
+  const playbackState = page.getByRole("region", { name: "Playback", exact: true });
+  try {
+    await Promise.race([
+      playbackState.getByText("Playing the edit", { exact: false }).waitFor({ timeout: 30000 }),
+      playbackState.getByRole("alert").waitFor({ timeout: 30000 }),
+    ]);
+  } catch {
+    throw new Error(
+      `${name}: Play edit did not finish; playback says ${await playbackState.innerText()}`,
+    );
+  }
+  if (await playbackState.getByRole("alert").count()) {
+    throw new Error(`${name}: Play edit failed; playback says ${await playbackState.innerText()}`);
+  }
+  const playbackVideo = page.locator("video").last();
+  await playbackVideo.waitFor();
+  const playbackSource = await playbackVideo.getAttribute("src");
+  assert(
+    playbackSource !== null && new URL(playbackSource, BASE).pathname === "/api/media/playback",
+    `${name}: edited video source is ${playbackSource ?? "<empty>"}`,
+  );
+  const playbackFile = await playbackResponse;
+  assert(playbackFile.ok(), `${name}: playback file returned ${playbackFile.status()}`);
+  await page.getByRole("button", { name: "Back to source", exact: true }).click();
+
+  const sequenceSeconds = generated.items.reduce((total, item) => {
+    if (item.kind === "gap") return total + item.seconds;
+    if (item.kind === "removed") return total;
+    return total + item.outSeconds - item.inSeconds;
+  }, 0);
+  await page
+    .getByRole("navigation", { name: "Workspace mode" })
+    .getByRole("button", { name: "Export", exact: true })
+    .click();
+  const exportRegion = page.getByRole("region", { name: "Export", exact: true });
+  const brandCards = page.getByLabel("Add Title And Outro Cards");
+  if (await brandCards.isChecked()) {
+    await brandCards.uncheck();
+    await page.getByRole("button", { name: "Preview", exact: true }).click();
+  }
+  const exportButton = page.getByRole("button", { name: "Export Video", exact: true });
+  await page.waitForFunction(
+    (button) => button instanceof HTMLButtonElement && !button.disabled,
+    await exportButton.elementHandle(),
+    { timeout: 180000 },
+  );
+  await exportButton.click();
+  try {
+    await Promise.race([
+      exportRegion.locator(".export-done").waitFor({ timeout: 300000 }),
+      exportRegion.getByRole("alert").waitFor({ timeout: 300000 }),
+    ]);
+  } catch {
+    throw new Error(`${name}: export did not finish; panel says ${await exportRegion.innerText()}`);
+  }
+  if (await exportRegion.getByRole("alert").count()) {
+    await exportRegion.getByText("Error detail", { exact: true }).click();
+    const detail = await exportRegion.locator(".pane-alert__detail").innerText();
+    throw new Error(
+      `${name}: export failed; panel says ${await exportRegion.innerText()}; detail=${detail}`,
+    );
+  }
+  const outputPath = (
+    (await exportRegion.locator(".export-done__path").textContent()) ?? ""
+  ).trim();
+  assert(outputPath !== "" && existsSync(outputPath), `${name}: exported file is missing`);
+  const probe = JSON.parse(
+    execFileSync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,r_frame_rate",
+        "-of",
+        "json",
+        outputPath,
+      ],
+      { encoding: "utf8" },
+    ),
+  );
+  const kinds = (probe.streams ?? []).map((stream) => stream.codec_type);
+  assert(
+    kinds.filter((kind) => kind === "video").length === 1 &&
+      kinds.filter((kind) => kind === "audio").length === 1,
+    `${name}: export must have one video and one audio stream, got ${kinds.join("+")}`,
+  );
+  const video = probe.streams.find((stream) => stream.codec_type === "video");
+  const [numerator, denominator] = String(video?.r_frame_rate ?? "30/1")
+    .split("/")
+    .map(Number);
+  const frameSeconds = numerator > 0 && denominator > 0 ? denominator / numerator : 1 / 30;
+  const exportedSeconds = Number(probe.format?.duration);
+  assert(
+    Math.abs(exportedSeconds - sequenceSeconds) <= frameSeconds,
+    `${name}: export ${exportedSeconds}s differs from sequence ${sequenceSeconds}s by more than one frame (${frameSeconds}s)`,
+  );
+  console.log(
+    `punch-in ${name}: ${outputPath} (${kinds.join("+")}, ${exportedSeconds.toFixed(3)}s)`,
+  );
+}
 if (process.env.E2E_SKIP_BUILD !== "1") {
   execFileSync("npm", ["run", "build"], { stdio: "inherit" });
 }
 
-const asrWords = [
+const englishAsrWords = [
   { word: "hello", start: 0, end: 0.6 },
   { word: "um", start: 0.6, end: 0.9 },
   { word: "world", start: 0.9, end: 2 },
 ];
+const thaiAsrWords = [
+  { word: "วันนี้อากาศดี", start: 0, end: 0.6 },
+  { word: "พรุ่งนี้เราจะพบกัน", start: 0.6, end: 1.3 },
+  { word: "ขอบคุณที่รับชม", start: 1.3, end: 2 },
+];
+let asrWords = englishAsrWords;
+let asrLanguage = "en";
 let asrCalls = 0;
 
 const asr = createServer((request, response) => {
@@ -91,7 +257,7 @@ const asr = createServer((request, response) => {
     response.end(
       JSON.stringify({
         text: asrWords.map((word) => word.word).join(" "),
-        language: "en",
+        language: asrLanguage,
         words: asrWords,
       }),
     );
@@ -207,6 +373,7 @@ try {
     sourcePath: clipPath,
     mode: "copy",
   });
+  await api("PATCH", "/api/projects", { root: projectRoot, language: "en" });
   const mediaImported = true;
   console.log("fixture: imported a 2s clip");
 
@@ -215,6 +382,87 @@ try {
   const fixtureJob = await api("POST", "/api/transcribe", { projectRoot });
   await waitForJob(fixtureJob.id);
   console.log("fixture: transcribed the clip through the fake ASR");
+
+  const englishRecordingRoot = path.join(home, "recording-en");
+  await mkdir(englishRecordingRoot, { recursive: true });
+  await api("POST", "/api/projects", { root: englishRecordingRoot, name: "English Recording" });
+  await api("PATCH", "/api/projects", { root: englishRecordingRoot, language: "en" });
+  await api("POST", "/api/media/import", {
+    projectRoot: englishRecordingRoot,
+    sourcePath: clipPath,
+    mode: "copy",
+  });
+  const englishRecordingJob = await api("POST", "/api/transcribe", {
+    projectRoot: englishRecordingRoot,
+  });
+  await waitForJob(englishRecordingJob.id);
+  const englishStoryboard = await api(
+    "GET",
+    `/api/storyboard?root=${encodeURIComponent(englishRecordingRoot)}`,
+  );
+  await api("PUT", "/api/storyboard", {
+    root: englishRecordingRoot,
+    expectedVersion: englishStoryboard.version,
+    document: {
+      schemaVersion: 1,
+      scenes: [
+        {
+          id: "english-recording",
+          anchor: {
+            kind: "words",
+            sourceId: "",
+            transcriptVersion: 0,
+            startWordId: "w1",
+            endWordId: "w2",
+          },
+          visual: "talk",
+          layer: "full-frame",
+        },
+      ],
+    },
+  });
+
+  const thaiRecordingRoot = path.join(home, "recording-th");
+  await mkdir(thaiRecordingRoot, { recursive: true });
+  await api("POST", "/api/projects", { root: thaiRecordingRoot, name: "Thai Recording" });
+  await api("PATCH", "/api/projects", { root: thaiRecordingRoot, language: "th" });
+  await api("POST", "/api/media/import", {
+    projectRoot: thaiRecordingRoot,
+    sourcePath: clipPath,
+    mode: "copy",
+  });
+  asrWords = thaiAsrWords;
+  asrLanguage = "th";
+  const thaiRecordingJob = await api("POST", "/api/transcribe", { projectRoot: thaiRecordingRoot });
+  await waitForJob(thaiRecordingJob.id);
+  const thaiRecordingStoryboard = await api(
+    "GET",
+    `/api/storyboard?root=${encodeURIComponent(thaiRecordingRoot)}`,
+  );
+  await api("PUT", "/api/storyboard", {
+    root: thaiRecordingRoot,
+    expectedVersion: thaiRecordingStoryboard.version,
+    document: {
+      schemaVersion: 1,
+      scenes: [
+        {
+          id: "thai-recording",
+          anchor: {
+            kind: "words",
+            sourceId: "",
+            transcriptVersion: 0,
+            startWordId: "w1",
+            endWordId: "w2",
+          },
+          visual: "talk",
+          layer: "full-frame",
+        },
+      ],
+    },
+  });
+  asrWords = englishAsrWords;
+  asrLanguage = "en";
+  console.log("recording: fake ASR transcribed Thai and English recordings");
 
   browser = await chromium.launch({
     executablePath: CHROME,
@@ -290,6 +538,24 @@ try {
 
   await page.goto(BASE, { waitUntil: "networkidle" });
   console.log("page: loaded");
+
+  const thaiTakesResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/takes" && url.searchParams.get("root") === thaiRecordingRoot;
+  });
+  await openProject("Thai Recording");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const thaiTranscript = page.getByRole("region", { name: "Transcript editor", exact: true });
+  await thaiTranscript.getByRole("option", { name: thaiAsrWords[0].word }).waitFor();
+  assert(
+    (await thaiTranscript.locator(".transcript__word").allTextContents()).some((word) =>
+      word.includes(thaiAsrWords[0].word),
+    ),
+    "the Thai recording should show the fake-ASR transcript",
+  );
+  await thaiTakesResponse;
+  await page.getByRole("button", { name: "Home" }).click();
+  console.log("recording th: fake-ASR transcript shown in Edit");
 
   await openProject("Walkthrough");
   console.log("project: opened from the browser");
@@ -1069,6 +1335,130 @@ try {
   ).trim();
   assert(probe === "48000,2", `the preview export should be 48 kHz stereo, got ${probe}`);
   console.log(`voice: exported ${outputName} at 48 kHz stereo, provenance carries the preview label`);
+
+  const thaiVoiceRoot = path.join(home, "voice-th");
+  await mkdir(thaiVoiceRoot, { recursive: true });
+  await api("POST", "/api/projects", { root: thaiVoiceRoot, name: "Thai Voice Preview" });
+  await api("PATCH", "/api/projects", { root: thaiVoiceRoot, language: "th" });
+  const thaiScript = "วันนี้อากาศดี.";
+  const thaiSavedScript = await api("PUT", "/api/script", {
+    root: thaiVoiceRoot,
+    script: thaiScript,
+  });
+  const thaiStoryboard = await api(
+    "GET",
+    `/api/storyboard?root=${encodeURIComponent(thaiVoiceRoot)}`,
+  );
+  await api("PUT", "/api/storyboard", {
+    root: thaiVoiceRoot,
+    expectedVersion: thaiStoryboard.version,
+    document: {
+      schemaVersion: 2,
+      scenes: [
+        {
+          id: "thai-talk",
+          anchor: {
+            kind: "beats",
+            scriptRevision: thaiSavedScript.scriptRevision,
+            startBeatId: "b0",
+            endBeatId: "b0",
+          },
+          visual: "talk",
+          layer: "full-frame",
+        },
+      ],
+    },
+  });
+  await page.getByRole("button", { name: "Home" }).click();
+  await openProject("Thai Voice Preview");
+  await page.getByRole("button", { name: "Ingest", exact: true }).click();
+  await page.getByLabel("Voice ID").fill("walkthrough-thai-voice");
+  await page
+    .getByRole("checkbox", { name: "Use only your own voice. This app does not clone voices." })
+    .check();
+  await page.getByRole("button", { name: "Save voice" }).click();
+  await page.getByText(/Voice walkthrough-thai-voice saved/).waitFor();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByRole("button", { name: "Preview with my voice", exact: true }).click();
+  const thaiQuote = page.getByRole("region", { name: "Preview quote" });
+  await thaiQuote.waitFor();
+  await thaiQuote.getByText(/Thai/).waitFor();
+  await thaiQuote.getByRole("button", { name: /^Confirm \$/ }).click();
+  await page.getByText("Preview (synthetic voice) is ready.").waitFor({ timeout: 180000 });
+  console.log("voice th: quote, confirm, and synthetic preview completed");
+
+  await page.getByRole("button", { name: "Export", exact: true }).click();
+  await page
+    .getByRole("group", { name: "Preview source" })
+    .getByRole("button", { name: "Preview (synthetic voice)", exact: true })
+    .click();
+  const thaiPreviewRegion = page.getByRole("region", { name: "Storyboard preview" });
+  await thaiPreviewRegion.getByText("Preview (synthetic voice)").first().waitFor({
+    timeout: 30000,
+  });
+  await thaiPreviewRegion.getByRole("button", { name: "Play animatic" }).click();
+  await page.waitForFunction(
+    () => {
+      const video = document.querySelector(".preview video");
+      return video instanceof HTMLVideoElement && video.readyState >= 2 && video.duration > 2;
+    },
+    undefined,
+    { timeout: 120000 },
+  );
+  const thaiAnimaticUrl = (await thaiPreviewRegion.locator("video").getAttribute("src")) ?? "";
+  const thaiAnimaticId = new URL(thaiAnimaticUrl, "http://localhost").searchParams.get("id") ?? "";
+  assert(
+    /^[0-9a-f]{64}$/.test(thaiAnimaticId),
+    `Thai animatic URL has no cache id: ${thaiAnimaticUrl}`,
+  );
+  const thaiAnimaticPath = path.join(thaiVoiceRoot, "cache", "animatic", `${thaiAnimaticId}.mp4`);
+  const thaiAnimaticProbe = execFileSync(
+    "ffprobe",
+    ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", thaiAnimaticPath],
+    { encoding: "utf8" },
+  ).trim();
+  assert(Number(thaiAnimaticProbe) > 2, `Thai animatic is too short: ${thaiAnimaticProbe}s`);
+  await page.getByRole("button", { name: "Export Video" }).click();
+  await page.locator(".export-done").waitFor({ timeout: 300000 });
+  const thaiOutputName = ((await page.locator(".export-done strong").textContent()) ?? "").trim();
+  const thaiOutputPath = path.join(thaiVoiceRoot, "exports", thaiOutputName);
+  assert(
+    thaiOutputName.startsWith("preview-") && thaiOutputName.endsWith(".mp4"),
+    "Thai preview export name is invalid",
+  );
+  const thaiExportProbe = JSON.parse(
+    execFileSync(
+      "ffprobe",
+      ["-v", "error", "-show_entries", "stream=codec_type", "-of", "json", thaiOutputPath],
+      { encoding: "utf8" },
+    ),
+  );
+  const thaiExportKinds = (thaiExportProbe.streams ?? []).map((stream) => stream.codec_type);
+  assert(
+    thaiExportKinds.filter((kind) => kind === "video").length === 1 &&
+      thaiExportKinds.filter((kind) => kind === "audio").length === 1,
+    `Thai preview export needs one video and one audio stream, got ${thaiExportKinds.join("+")}`,
+  );
+  console.log(
+    `voice th: storyboard animatic ${thaiAnimaticProbe}s, exported ${thaiOutputName} (${thaiExportKinds.join("+")})`,
+  );
+
+  await runSelectionPunchIn(
+    page,
+    openProject,
+    "English Recording",
+    englishRecordingRoot,
+    "hello",
+    "hello again",
+  );
+  await runSelectionPunchIn(
+    page,
+    openProject,
+    "Thai Recording",
+    thaiRecordingRoot,
+    thaiAsrWords[0].word,
+    "พรุ่งนี้เราจะพบกัน",
+  );
 
   assert(errors.length === 0, `browser errors:\n${errors.join("\n")}`);
   console.log("browser: no console or page errors");

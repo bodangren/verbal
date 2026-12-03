@@ -1,6 +1,6 @@
 {
   "maxClicksToEditableTranscript": 5,
-  "maxTabStopsBeforeTranscript": 6,
+  "maxTabStopsBeforeTranscript": 7,
   "maxTabStopsInTranscript": 1,
   "maxPageScroll": 0,
   "minTranscriptLines": 3,

@@ -218,6 +218,7 @@ export function DeliverWorkspace({
   }, [pointer, transcript]);
   /** The rendered animatic id of the shown preview, or null when none played yet. */
   const [animaticId, setAnimaticId] = useState<string | null>(null);
+  const [animaticRoot, setAnimaticRoot] = useState<string | null>(null);
   const [animaticBusy, setAnimaticBusy] = useState(false);
   const [animaticJobId, setAnimaticJobId] = useState<string | null>(null);
   /** Unresolved scenes of the last preview read, by scene id to reason. */
@@ -710,6 +711,7 @@ export function DeliverWorkspace({
             return;
           }
         }
+        setAnimaticRoot(targetRoot);
         setAnimaticId(res.animaticId);
       } catch (cause) {
         if (isStaleFamily(animaticGen, gen, targetRoot)) {
@@ -1122,7 +1124,11 @@ export function DeliverWorkspace({
                     ? Math.round(job.progress * 100)
                     : null
                 }
-                animaticUrl={animaticId === null || planStale ? null : animaticUrl(root, animaticId)}
+                animaticUrl={
+                  animaticId === null || animaticRoot !== root || planStale
+                    ? null
+                    : animaticUrl(root, animaticId)
+                }
               />
             </div>
           )}

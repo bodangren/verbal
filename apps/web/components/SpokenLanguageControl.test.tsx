@@ -28,6 +28,13 @@ describe("SpokenLanguageControl", () => {
     expect(screen.queryByRole("radio", { checked: true })).toBeNull();
   });
 
+  it("can defer announcements to the active workspace announcer", () => {
+    const { container } = render(
+      <SpokenLanguageControl value="en" onSave={vi.fn()} announce={false} />,
+    );
+    expect(container.querySelector('[aria-live="polite"], [role="status"]')).toBeNull();
+  });
+
   it("shows a load error instead of the unset hint", () => {
     render(
       <SpokenLanguageControl

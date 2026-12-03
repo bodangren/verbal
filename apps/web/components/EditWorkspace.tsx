@@ -681,15 +681,6 @@ export function EditWorkspace({
           ) : (
             <>
               <div className="card card--flush" role="region" aria-label="Playback">
-                <PlayEditControl
-                  status={playEdit.status}
-                  playingEdit={playEdit.playingEdit}
-                  canPlay={editing.sequenceId !== null && editing.revision !== null}
-                  onStart={() => {
-                    void playEdit.start();
-                  }}
-                  onBackToSource={playEdit.backToSource}
-                />
                 <PlaybackScreen
                   key={playEdit.playingEdit ? "edit" : "source"}
                   transcript={transcript}
@@ -720,6 +711,17 @@ export function EditWorkspace({
                   }
                   collapsed={playerCollapsed}
                   onToggleCollapsed={() => writePlayerCollapseOverride(!playerCollapsed)}
+                  leadingControl={
+                    <PlayEditControl
+                      status={playEdit.status}
+                      playingEdit={playEdit.playingEdit}
+                      canPlay={editing.sequenceId !== null && editing.revision !== null}
+                      onStart={() => {
+                        void playEdit.start();
+                      }}
+                      onBackToSource={playEdit.backToSource}
+                    />
+                  }
                 />
               </div>
 

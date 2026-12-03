@@ -30,7 +30,13 @@ function validVoiceId(value: string): boolean {
  * Ingest next to the spoken language. No button offers cloning, upload, or a
  * library; the only voice is the creator's own.
  */
-export function ProjectVoiceControl({ root }: { root: string }) {
+export function ProjectVoiceControl({
+  root,
+  announce = true,
+}: {
+  root: string;
+  announce?: boolean;
+}) {
   const [voiceId, setVoiceId] = useState<string | null | undefined>(undefined);
   const [consentAt, setConsentAt] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -183,7 +189,11 @@ export function ProjectVoiceControl({ root }: { root: string }) {
           {error}
         </p>
       )}
-      <span className="sr-only" role="status" aria-live="polite">
+      <span
+        className="sr-only"
+        role={announce ? "status" : undefined}
+        aria-live={announce ? "polite" : undefined}
+      >
         {announcement}
       </span>
     </div>

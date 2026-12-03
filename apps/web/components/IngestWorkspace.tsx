@@ -18,6 +18,7 @@ import type { ProjectLanguage } from "@verbal/core/project-db";
 export type IngestWorkspaceProps = {
   /** True only while Ingest is the active mode; hides the pane, not the state. */
   active: boolean;
+  announcementsEnabled?: boolean;
   project: ProjectDocument | null;
   language: ProjectLanguage | null | undefined;
   languageError?: string | null;
@@ -87,6 +88,7 @@ function toProbeSummary(info: MediaInfo): ProbeSummary {
  */
 export function IngestWorkspace({
   active,
+  announcementsEnabled = true,
   project,
   language,
   languageError,
@@ -251,9 +253,16 @@ export function IngestWorkspace({
           )}
 
           {root !== "" && (
-            <SpokenLanguageControl value={language} loadError={languageError} onSave={onLanguageSave} />
+            <SpokenLanguageControl
+              value={language}
+              loadError={languageError}
+              onSave={onLanguageSave}
+              announce={announcementsEnabled}
+            />
           )}
-          {root !== "" && <ProjectVoiceControl root={root} />}
+          {root !== "" && (
+            <ProjectVoiceControl root={root} announce={announcementsEnabled} />
+          )}
           {project !== null && (
             <ScriptEditor
               script={script}

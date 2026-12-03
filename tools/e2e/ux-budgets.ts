@@ -74,6 +74,7 @@ export function checkBudgets(report: UxReport, budgets: UxBudgets): BudgetViolat
     );
   }
 
+  // "Play edit" (voice clone V4-7) adds a required tab stop before the transcript.
   if (report.transcript.tabStopsBeforeFirstWord > budgets.maxTabStopsBeforeTranscript) {
     violations.push(
       overBudget(

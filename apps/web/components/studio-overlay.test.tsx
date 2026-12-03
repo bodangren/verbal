@@ -232,6 +232,19 @@ describe("StudioOverlay", () => {
     expect(screen.getByText("Spoken language cannot change while recording or uploading.")).toBeTruthy();
   });
 
+  it("announces a language change through the one Studio announcer", async () => {
+    setup();
+    fireEvent.click(screen.getByRole("button", { name: "Script" }));
+    fireEvent.click(screen.getByRole("radio", { name: "English" }));
+
+    const dialog = screen.getByRole("dialog", { name: "Studio" });
+    await waitFor(() => {
+      const polite = dialog.querySelectorAll('[aria-live="polite"]');
+      expect(polite).toHaveLength(1);
+      expect(polite[0]?.textContent).toContain("Spoken language set to English.");
+    });
+  });
+
   it("changes devices and lists takes", () => {
     const props = setup({
       capture: capture({

@@ -15,6 +15,7 @@ const api = vi.hoisted(() => ({
   getPreviewPointer: vi.fn(),
   getJob: vi.fn(),
   requestAnimatic: vi.fn(),
+  animaticUrl: vi.fn(),
 }));
 
 vi.mock("../lib/api-client", async (importOriginal) => {
@@ -112,6 +113,7 @@ function renderDeliver(
     transcript?: TranscriptDocument | null;
     sequenceId?: string | null;
     revision?: number | null;
+    root?: string;
   } = {},
 ) {
   return render(deliverElement(overrides), { wrapper });
@@ -123,6 +125,7 @@ function deliverElement(
     sequenceId?: string | null;
     revision?: number | null;
     active?: boolean;
+    root?: string;
   } = {},
 ) {
   const { transcript = { words: [], removedWordIds: [] } as unknown as TranscriptDocument } =
@@ -130,7 +133,7 @@ function deliverElement(
   return (
     <DeliverWorkspace
       active={overrides.active ?? true}
-      root="/p"
+      root={overrides.root ?? "/p"}
       project={{ id: "p1", name: "Demo" } as ProjectDocument}
       transcript={transcript}
       sequenceId={overrides.sequenceId === undefined ? "seq-1" : overrides.sequenceId}
@@ -182,6 +185,10 @@ beforeEach(() => {
   api.getPreviewPointer.mockResolvedValue(POINTER);
   api.exportStoryboard.mockResolvedValue(exportJobRecord());
   api.getJob.mockResolvedValue(doneExportJob());
+  api.animaticUrl.mockImplementation(
+    (root: string, id: string) =>
+      `/api/media/animatic?root=${encodeURIComponent(root)}&id=${encodeURIComponent(id)}`,
+  );
 });
 
 describe("Deliver preview source", () => {
@@ -479,6 +486,22 @@ describe("Deliver preview source", () => {
     const video = await screen.findByLabelText("Animatic preview");
     expect(video.getAttribute("src")).toContain("b".repeat(64));
     expect(api.getJob).not.toHaveBeenCalledWith("anim-1");
+  });
+
+  it("does not request the previous project's animatic after a project switch", async () => {
+    const oldAnimaticId = "c".repeat(64);
+    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: oldAnimaticId });
+    const view = renderDeliver();
+    await screen.findByRole("group", { name: "Preview source" });
+    fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
+    await screen.findByText("Camera: Hello.");
+    fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
+    await screen.findByLabelText("Animatic preview");
+    expect(api.animaticUrl).toHaveBeenCalledWith("/p", oldAnimaticId);
+
+    view.rerender(deliverElement({ root: "/q" }));
+
+    expect(api.animaticUrl).not.toHaveBeenCalledWith("/q", oldAnimaticId);
   });
 
   it("refetches the pointer when a tracked build finishes in Deliver", async () => {

@@ -21,6 +21,11 @@ beforeEach(() => {
 });
 
 describe("ProjectVoiceControl", () => {
+  it("can defer announcements to the active workspace announcer", () => {
+    const { container } = render(<ProjectVoiceControl root="/p" announce={false} />);
+    expect(container.querySelector('[aria-live="polite"], [role="status"]')).toBeNull();
+  });
+
   it("keeps Save disabled until the id is valid and the exact sentence is accepted", async () => {
     render(<ProjectVoiceControl root="/p" />);
 

@@ -13,12 +13,18 @@ export function SpokenLanguageControl({
   disabled = false,
   description,
   loadError,
+  announce = true,
+  onAnnounce,
 }: {
   value: ProjectLanguage | null | undefined;
   onSave: (language: ProjectLanguage) => Promise<void | boolean>;
   disabled?: boolean;
   description?: string;
   loadError?: string | null;
+  /** False leaves the live region to the caller's one announcer. */
+  announce?: boolean;
+  /** Receives each announcement, for a caller that owns the announcer. */
+  onAnnounce?: (text: string) => void;
 }) {
   const [pending, setPending] = useState<{ language: ProjectLanguage; request: number }>();
   const selected = pending?.language ?? value;
@@ -39,7 +45,9 @@ export function SpokenLanguageControl({
       const saved = await onSave(language);
       if (request !== requestId.current || saved === false) return;
       setError(null);
-      setAnnouncement(`Spoken language set to ${choices.find((choice) => choice.value === language)?.label}.`);
+      const text = `Spoken language set to ${choices.find((choice) => choice.value === language)?.label}.`;
+      setAnnouncement(text);
+      onAnnounce?.(text);
     } catch {
       if (request !== requestId.current) return;
       setError({ value, message: "Could not save the spoken language. Try again." });
@@ -98,7 +106,13 @@ export function SpokenLanguageControl({
       {description && disabled && <p id={reasonId} className="muted">{description}</p>}
       {loadError && <p className="pane-alert__message" role="alert">{loadError}</p>}
       {error && error.value === value && <p className="pane-alert__message" role="alert">{error.message}</p>}
-      <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
+      <span
+        className="sr-only"
+        role={announce ? "status" : undefined}
+        aria-live={announce ? "polite" : undefined}
+      >
+        {announcement}
+      </span>
     </div>
   );
 }

@@ -3,12 +3,20 @@ export type StatusBarProps = {
   mediaLabel: string;
   message: string | null;
   error: { message: string; detail?: string } | null;
+  announce?: boolean;
   /** Clears the error. Shown as a Dismiss button only when it is set. */
   onDismissError?: () => void;
 };
 
 /** Status line for the job, media, and the latest message. */
-export function StatusBar({ jobText, mediaLabel, message, error, onDismissError }: StatusBarProps) {
+export function StatusBar({
+  jobText,
+  mediaLabel,
+  message,
+  error,
+  onDismissError,
+  announce = true,
+}: StatusBarProps) {
   const liveText = error?.message ?? message ?? "";
   // The summary already shows the same words, so the live copy stays for
   // assistive technology only.
@@ -23,8 +31,8 @@ export function StatusBar({ jobText, mediaLabel, message, error, onDismissError 
         className={`statusbar__message${error !== null ? " is-error" : ""}${
           shownElsewhere ? " sr-only" : ""
         }`}
-        role="status"
-        aria-live="polite"
+        role={announce ? "status" : undefined}
+        aria-live={announce ? "polite" : undefined}
       >
         {error?.message ?? message ?? ""}
       </span>

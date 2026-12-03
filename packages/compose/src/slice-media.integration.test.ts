@@ -166,6 +166,37 @@ describe.skipIf(!ffmpegAvailable)("generated step integration", () => {
     expect(Number(parsed.streams?.[0]?.nb_read_frames ?? 0)).toBe(3);
   });
 
+  it.each([
+    ["stereo silence", "anullsrc=r=48000:cl=stereo:d=0.5"],
+    ["mono silence", "anullsrc=r=48000:cl=mono:d=0.5"],
+    ["a mono tone", "sine=f=440:r=48000:d=0.5"],
+  ])("renders a loudness-normalised generated clip from %s", async (name, source) => {
+    const slug = name.replace(/ /g, "-");
+    const input = path.join(directory, `${slug}.wav`);
+    const output = path.join(directory, `${slug}-generated.mp4`);
+    await runCommand("ffmpeg", ["-y", "-f", "lavfi", "-i", source, "-c:a", "pcm_s16le", input]);
+    await runCommand(
+      "ffmpeg",
+      buildGeneratedStepArgs({
+        coverVideo: { kind: "frames", pattern: frames, frameRate: FPS },
+        audioInput: input,
+        inSeconds: 0,
+        durationSeconds: 0.5,
+        outputPath: output,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        loudnessLufs: -16,
+        videoArgs: ["-crf", "20", "-preset", "veryfast"],
+      }),
+    );
+
+    const rendered = await streams(output);
+    expect(rendered.video).toHaveLength(1);
+    expect(rendered.audio).toHaveLength(1);
+    expect(Math.abs(rendered.durationSeconds - 0.5)).toBeLessThan(0.1);
+  });
+
   it("concatenates a source range, a keep-picture step and silence with one audio format", async () => {
     const range = path.join(directory, "join-range.mp4");
     await runCommand(

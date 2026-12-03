@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import type { TranscriptDocument } from "@verbal/core/browser";
 import { useActiveWord, type PlaybackScheduler } from "../hooks/use-playback-sync";
 import { missingGeneratedMessage } from "../hooks/use-playback-sync";
@@ -26,6 +27,7 @@ export type PlaybackScreenProps = {
   /** Shrink to the transport row; the video stays mounted for playback. */
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
+  leadingControl?: ReactNode;
 };
 
 /** Seconds as m:ss, so the transport reads like a player. */
@@ -60,6 +62,7 @@ export function PlaybackScreen({
   scheduler,
   collapsed = false,
   onToggleCollapsed,
+  leadingControl,
 }: PlaybackScreenProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
@@ -213,6 +216,9 @@ export function PlaybackScreen({
       />
 
       <div className="playback__controls">
+        {leadingControl !== undefined && (
+          <div className="playback__edit-control">{leadingControl}</div>
+        )}
         <button
           type="button"
           className="playback__button"

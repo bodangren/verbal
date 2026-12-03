@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { loudnessFilter } from "./composite";
 import {
   buildGeneratedStepArgs,
   buildSliceMediaArgs,
@@ -184,7 +185,7 @@ describe("buildGeneratedStepArgs", () => {
         loudnessLufs: -16,
       }),
     );
-    expect(loud).toContain("loudnorm=I=-16");
+    expect(loud).toContain(`asetpts=PTS-STARTPTS,${loudnessFilter(-16)}[aout]`);
   });
 
   it("refuses an empty matched asset and a non-positive duration", () => {

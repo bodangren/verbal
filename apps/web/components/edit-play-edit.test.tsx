@@ -182,7 +182,9 @@ describe("play edit in the Edit pane", () => {
     });
     renderWorkspace(editingOf());
 
-    fireEvent.click(screen.getByRole("button", { name: "Play edit" }));
+    const playEdit = screen.getByRole("button", { name: "Play edit" });
+    expect(playEdit.closest(".playback__controls")).toBeTruthy();
+    fireEvent.click(playEdit);
 
     await waitFor(() =>
       expect(

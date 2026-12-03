@@ -46,6 +46,11 @@ describe("StatusBar", () => {
     expect(container.textContent).toContain(DETAIL);
   });
 
+  it("can defer announcements while a modal announcer is active", () => {
+    const { container } = setup({ announce: false });
+    expect(container.querySelector('[aria-live="polite"], [role="status"]')).toBeNull();
+  });
+
   it("renders no disclosure without a detail", () => {
     const { container } = setup({
       message: "Preview ready",
