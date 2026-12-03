@@ -293,6 +293,8 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - Worker round 2 PARTIAL 2026-12-03: the Thai storyboard → animatic → export path and the th and en fake-ASR recordings pass in `npm run e2e`; the punch-in steps wait behind a switch for V4-8. The orchestrator sent back a run-wide allowance for animatic 404s: find the root cause, and allow a 404 only in a narrow, explained window.
     - Full `npm run check`; `npm run e2e` Thai and English punch-in path with the fake provider; UX gate.
     - Measure - User Manual Verification 'Phase V4'.
+- [~] Task V4-9: Sol review of Phase V4 (with V3-6)
+    - Range `cdd75ef..bd42ffe` (V3 checkpoint to V4-6). One combined reviewer on `openai/gpt-6.2-sol#high` (correctness, security, UX/API), report-only, dispatched 2026-12-03. Audit `~/.cache/verbal-v4-review-r1.md`.
 
 ---
 
