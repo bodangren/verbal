@@ -346,6 +346,7 @@ _Story refs: all three stories_
     - Sol acceptance on record: V1 `e85a2d4`, V2 `f10b483`, V3 `d54680d`, V4 `7c5f71b`. Phase V5 changed code (fake fail switch, e2e checks), so one Sol final acceptance (`openai/gpt-6.2-sol#high`, report-only) of `3142330..1c82472` and the track-level criteria, dispatched 2026-12-03. Audit `~/.cache/verbal-track-acceptance.md`.
     - [x] Sol final acceptance round 1 on `1c82472`: REJECT. V1–V4 acceptances stay valid; no product defect. Medium: L01 the cover and PREVIEW checks do not observe the rendered picture; L02 verify.sh omits the Thai preview, ignores 48 kHz and accepts every black/freeze interval, and the loudness reason is wrong for punch-in exports (a 440 Hz recording, -22.5 LUFS); L03 Undo/Redo compares too few saved and shown fields; L04 the cached rerun and the resume do not bind exact part keys and assets. Low: L05 doc corrections (Get a new quote, loudness, keep-picture, recovery, fake switch).
     - [~] Fix round 1: L01–L04 to a worker; L05 by the orchestrator. Dispatched 2026-12-03.
+      - L05 done (orchestrator): `narration.md` now says Get a new quote then confirm, only parts that are not ready are generated, -16 LUFS gain-only under the -1 dBTP cap, keep-picture plays the muted source and freezes only at the source end, Insert recovery (Make a new Hear) apart from export recovery (Undo first), the provider key, the fake selection and the per-process fail switch, and the two loudness policies; two lessons revised in `measure/lessons-learned.md`.
 
 ---
 
