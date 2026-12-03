@@ -331,10 +331,12 @@ _Story refs: all three stories_
     - Tests: storyboard → preview → recording → one punch-in → export for Thai and English; fake provider only; the export checks of the `verbal-video` skill; one PREVIEW card; one cover; exact undo; a cached rerun needs no quote.
     - Edge cases: rerun the same preview (all cached); resume after one failed beat.
 
-- [~] Task V5-2: Full gate
+- [x] Task V5-2: Full gate `20babba`
     - `npm run check`, the UX gate and `npm run e2e` with the fake provider. Record the commands and results in the plan task result.
+    - Commands (heavy lock, `HEAVY_PRIORITY=p2 HEAVY_MIN_AVAIL_MB=1500`, `TMPDIR=~/.cache/verbal-tmp`, fake provider and fake ASR): `npm run check`; `npm run e2e`; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft`; `node tools/e2e/ux-gates.mjs`.
+    - Results on `20babba` (2026-12-03): check exit 0, 273 files, 3,667 tests pass (7 skipped); e2e PASS (preview en/th, punch-in en/th exports video+audio 1.921 s, verify.sh mechanics pass, resume th/en, no console or page errors); e2e:draft PASS (th, en); UX gate PASS (clicks 5, tab stops 7, per word 1, live regions 1). No live call, key or spend.
 
-- [ ] Task V5-3: Update the `verbal-video` skill
+- [~] Task V5-3: Update the `verbal-video` skill
     - Files: `/home/daniebo/.agents/skills/verbal-video/references/narration.md` (outside this repository; owner-approved edit), `measure/lessons-learned.md`.
     - Content: the preview recipe, the punch-in recipe, the estimated batch quote rule, the live gate and the Thai check. No company-facing claim and no price.
 
