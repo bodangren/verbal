@@ -305,7 +305,9 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - [x] Fix round 2 (second remediation), dispatched 2026-12-03: A F01 (Hear publication), F04, F08, G03, G04 server; C F01 (render work folders, plain render path), F06, F07, G01, G02; B F10, F11, F13, G04 client. Committed `c3e7098`.
       - Red: A 7, B 10, C 6. C's first reply repeated its old report; the brief went again.
       - Evidence: on `c3e7098` (2026-12-03) `npm run check` exit 0, 3,627 tests pass (7 skipped); `npm run e2e` PASS (en and th punch-in exports video+audio 1.921 s, no console errors); `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en); UX gate PASS (clicks 5, tab stops 7, per word 1, live regions 1). Schema 5. No new Thai text.
-    - [~] Sol V4 review round 3 on `c3e7098`, dispatched 2026-12-03. Audit `~/.cache/verbal-v4-review-r3.md`.
+    - [x] Sol V4 review round 3 on `c3e7098`: REJECT. Audit `~/.cache/verbal-v4-review-r3.md`. Resolved: F04, F08, F10, F13, G01-G04. Open: F01 (storyboard export work folder and renderer without the checked-directory step), F07 (the storyboard adapter passes the fragment length as `coverDurationSeconds`), F11 (the live-scope ref updates in a passive effect). Low: F06 (the cover warning lives only in the plain export job result), H01 (Insert does not repeat the 10 s limit on the transaction row).
+    - Decision (orchestrator, 2026-12-03, PM-reversible): a third fix round goes beyond the two-round limit, because the three blockers are small and exact. AGENTS.md names a third round as the orchestrator's call; reported to the PM. F06: the persisted plain export job result is its provenance (plain export has never written a provenance file).
+    - [~] Fix round 3, dispatched 2026-12-03: C F01, F07; B F11; A H01.
 
 ---
 
