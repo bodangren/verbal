@@ -321,14 +321,17 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
 ## Phase V5: Offline acceptance and docs
 _Story refs: all three stories_
 
-- [~] Task V5-1: Thai and English offline journey
+- [x] Task V5-1: Thai and English offline journey `20babba`
     - Dispatched 2026-12-03 to `openai/gpt-6-luna#high` (ra-quota first pick; the V4-6 e2e session). The walkthrough already runs storyboard → preview → recording → one punch-in → export for th and en; this task adds the missing checks.
     - The luna worker stopped on a provider quota error (token plan limit) before any change; re-dispatched 2026-12-03 to `opencode-go/muse-spark-1.3-contributor#high` (the only ra-quota pick), V4-8 session.
+    - Added checks (th and en): one PREVIEW card first (2.0 s) in plan and provenance; one generated item with the D12 cover (text card with the punched text); exact Undo and Redo (transcript words and sequence state); cached preview rerun with no quote (`all-cached`, no confirm); resume after one failed beat (fake `SPEECH_FAKE_FAIL_TEXT`, fails once per text; the second confirm generates only that beat).
+    - verify.sh (`--json`): voice en preview 201/201 frames, punch-in en and th 57/57 frames; h264 + AAC stereo; freeze/black findings accepted as intentional stills. Loudness recorded as not applicable (fake speech is silent; option (b)). Orchestrator: `VERBAL_VERIFY_SH` overrides the path, and a missing script fails with a clear sentence.
+    - Evidence: on `20babba` (2026-12-03) `npm run check` exit 0, 3,667 tests pass (7 skipped); `npm run e2e` PASS, no console or page errors; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en); UX gate PASS (clicks 5, tab stops 7, per word 1, live regions 1). Logs `~/.cache/verbal-v51-*.log`. Thai: only pieces of the committed fixture sentence.
     - Files: `apps/web/server/e2e.test.ts`, `tools/e2e/voice-clone.mjs`, `tools/e2e/voice-clone.test.mjs`, `tools/e2e/walkthrough.mjs`, fixtures under `apps/web/server/__fixtures__/voice-clone/`.
     - Tests: storyboard → preview → recording → one punch-in → export for Thai and English; fake provider only; the export checks of the `verbal-video` skill; one PREVIEW card; one cover; exact undo; a cached rerun needs no quote.
     - Edge cases: rerun the same preview (all cached); resume after one failed beat.
 
-- [ ] Task V5-2: Full gate
+- [~] Task V5-2: Full gate
     - `npm run check`, the UX gate and `npm run e2e` with the fake provider. Record the commands and results in the plan task result.
 
 - [ ] Task V5-3: Update the `verbal-video` skill
