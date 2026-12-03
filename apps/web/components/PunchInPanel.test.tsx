@@ -264,3 +264,76 @@ describe("PunchInPanel", () => {
     expect(screen.getByRole("button", { name: "Make a new Hear" })).toBeTruthy();
   });
 });
+
+describe("PunchInPanel without a card", () => {
+  const noCard = { card: undefined as never };
+
+  it("shows the selected text and prefills the correct text", async () => {
+    api.quoteSpeech.mockResolvedValue(quote());
+    renderPanel(noCard);
+
+    expect(screen.getByRole("heading", { name: "Punch in" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Punch in" })).toBeTruthy();
+    expect(await screen.findByText("Selected text: fixed words")).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: "Correct text" }) as HTMLInputElement).value).toBe(
+      "fixed words",
+    );
+  });
+
+  it("quotes, hears and inserts without a card field", async () => {
+    api.quoteSpeech.mockResolvedValue(quote());
+    api.confirmSpeech.mockResolvedValue({ jobId: "speech-1", requestKeys: ["key-1"], confirmedPriceCents: 60 });
+    api.getJob.mockImplementation(async (id: string) =>
+      id === "speech-1"
+        ? doneJob(id)
+        : doneJob(id, { heardId: id, assetId: "matched-1", durationSeconds: 1.2 }),
+    );
+    api.hearSpeech.mockResolvedValue({ jobId: "hear-1", heardId: "hear-1", heardSettingsHash: "hash-1" });
+    const { onInsert } = renderPanel(noCard);
+
+    expect(await screen.findByRole("button", { name: /Confirm/ })).toBeTruthy();
+    const quoted = api.quoteSpeech.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(quoted).toBeDefined();
+    expect("card" in quoted).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Hear it" }));
+
+    await waitFor(() => expect(api.hearSpeech).toHaveBeenCalledTimes(1));
+    const heard = api.hearSpeech.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(heard).toBeDefined();
+    expect("card" in heard).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Insert the fix" }));
+    await waitFor(() => expect(onInsert).toHaveBeenCalledTimes(1));
+    const inserted = onInsert.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(inserted).toBeDefined();
+    expect("card" in inserted).toBe(false);
+  });
+});
+
+describe("PunchInPanel language choice", () => {
+  it("asks Thai or English first and quotes nothing before the choice", async () => {
+    renderPanel({ card: undefined as never, language: null });
+
+    expect(await screen.findByText(/Choose Thai or English/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Thai" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "English" })).toBeTruthy();
+    expect(api.quoteSpeech).not.toHaveBeenCalled();
+  });
+
+  it("quotes in Thai after the choice", async () => {
+    api.quoteSpeech.mockResolvedValue(quote());
+    renderPanel({ card: undefined as never, language: null });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Thai" }));
+
+    await waitFor(() => expect(api.quoteSpeech).toHaveBeenCalledTimes(1));
+    expect(api.quoteSpeech).toHaveBeenCalledWith(
+      expect.objectContaining({ language: "th", text: "fixed words" }),
+    );
+    expect(api.quoteSpeech).not.toHaveBeenCalledWith(
+      expect.objectContaining({ language: "en" }),
+    );
+  });
+});

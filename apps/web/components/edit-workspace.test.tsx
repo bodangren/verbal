@@ -51,6 +51,8 @@ const editing: SequenceController = {
   sourceWarning: null,
   keysAt: () => [],
   indexRangeOf: () => null,
+  selectionTargets: () => null,
+  transcriptVersion: null,
   removeKeys: () => undefined,
   restoreKeys: () => undefined,
   moveKeys: () => undefined,

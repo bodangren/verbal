@@ -26,8 +26,10 @@ export type PunchInCard = {
 
 export type PunchInPanelProps = {
   root: string;
-  language: "th" | "en";
-  card: PunchInCard;
+  /** Null when the project language is unknown: the panel asks first and quotes nothing before the choice. */
+  language: "th" | "en" | null;
+  /** Absent for a transcript selection; the caller posts the op without a card. */
+  card?: PunchInCard;
   fix: PunchInFix;
   sequenceId: string;
   expectedRevision: number;
@@ -38,6 +40,7 @@ export type PunchInPanelProps = {
 };
 
 export type PunchInStage =
+  | { stage: "choosing-language" }
   | { stage: "quoting" }
   | { stage: "quote"; quote: SpeechQuoteView }
   | { stage: "confirming"; quote: SpeechQuoteView }
@@ -151,12 +154,19 @@ export function PunchInPanel({
   const [stage, setStage] = useState<PunchInStage>({ stage: "quoting" });
   const [text, setText] = useState(fix.text);
   const [cover, setCover] = useState<"auto" | "keep-picture">("auto");
+  const [chosenLanguage, setChosenLanguage] = useState<"th" | "en" | null>(null);
   const quotedText = useRef(fix.text);
   const runRef = useRef(0);
   const insertedRef = useRef(false);
+  const title = card === undefined ? "Punch in" : "Fix with my voice";
 
   const requestQuote = useCallback(
     async (quoteText: string) => {
+      const activeLanguage = language ?? chosenLanguage;
+      if (activeLanguage === null) {
+        setStage({ stage: "choosing-language" });
+        return;
+      }
       const run = runRef.current + 1;
       runRef.current = run;
       quotedText.current = quoteText;
@@ -165,13 +175,15 @@ export function PunchInPanel({
         const quoted = await quoteSpeech({
           root,
           purpose: "punch-in",
-          language,
+          language: activeLanguage,
           text: quoteText,
           sequenceId,
           expectedRevision,
           transcriptVersion,
           targets: fix.targets,
-          card: { takeId: card.takeId, scriptRevision: card.scriptRevision, beatId: card.beatId },
+          ...(card === undefined
+            ? {}
+            : { card: { takeId: card.takeId, scriptRevision: card.scriptRevision, beatId: card.beatId } }),
         });
         if (runRef.current !== run) return;
         setStage({ stage: "quote", quote: quoted });
@@ -180,7 +192,14 @@ export function PunchInPanel({
         setStage({ stage: "error", ...punchInErrorCopy(cause), quote: null });
       }
     },
-    [root, language, fix, sequenceId, expectedRevision, transcriptVersion, card],
+    [root, language, chosenLanguage, fix, sequenceId, expectedRevision, transcriptVersion, card],
+  );
+
+  const chooseLanguage = useCallback(
+    (next: "th" | "en") => {
+      setChosenLanguage(next);
+    },
+    [],
   );
 
   useEffect(() => {
@@ -189,17 +208,25 @@ export function PunchInPanel({
     runRef.current = run;
     quotedText.current = fix.text;
     void (async () => {
+      const activeLanguage = language ?? chosenLanguage;
+      if (activeLanguage === null) {
+        if (runRef.current !== run) return;
+        setStage({ stage: "choosing-language" });
+        return;
+      }
       try {
         const quoted = await quoteSpeech({
           root,
           purpose: "punch-in",
-          language,
+          language: activeLanguage,
           text: fix.text,
           sequenceId,
           expectedRevision,
           transcriptVersion,
           targets: fix.targets,
-          card: { takeId: card.takeId, scriptRevision: card.scriptRevision, beatId: card.beatId },
+          ...(card === undefined
+            ? {}
+            : { card: { takeId: card.takeId, scriptRevision: card.scriptRevision, beatId: card.beatId } }),
         });
         if (runRef.current !== run) return;
         setStage({ stage: "quote", quote: quoted });
@@ -208,7 +235,7 @@ export function PunchInPanel({
         setStage({ stage: "error", ...punchInErrorCopy(cause), quote: null });
       }
     })();
-  }, [root, language, fix, sequenceId, expectedRevision, transcriptVersion, card]);
+  }, [root, language, chosenLanguage, fix, sequenceId, expectedRevision, transcriptVersion, card]);
 
   const confirm = useCallback(async () => {
     if (stage.stage !== "quote") return;
@@ -303,14 +330,21 @@ export function PunchInPanel({
     const run = runRef.current;
     setStage({ stage: "hearing", quote, confirmedPriceCents, recordedPriceCents });
     try {
+      const activeLanguage = language ?? chosenLanguage;
+      if (activeLanguage === null) {
+        setStage({ stage: "choosing-language" });
+        return;
+      }
       const heard = await hearSpeech({
         root,
         targets: fix.targets,
         expectedRevision,
         sequenceId,
         transcriptVersion,
-        card: { takeId: card.takeId, scriptRevision: card.scriptRevision, beatId: card.beatId },
-        language,
+        ...(card === undefined
+          ? {}
+          : { card: { takeId: card.takeId, scriptRevision: card.scriptRevision, beatId: card.beatId } }),
+        language: activeLanguage,
         text,
       });
       if (runRef.current !== run) return;
@@ -348,7 +382,7 @@ export function PunchInPanel({
       if (runRef.current !== run) return;
       setStage({ stage: "error", ...punchInErrorCopy(cause), quote, confirmedPriceCents, recordedPriceCents });
     }
-  }, [stage, root, pollJob, fix, expectedRevision, sequenceId, transcriptVersion, card, language, text]);
+  }, [stage, root, pollJob, fix, expectedRevision, sequenceId, transcriptVersion, card, language, chosenLanguage, text]);
 
   const insert = useCallback(async () => {
     if (stage.stage !== "listened") return;
@@ -428,11 +462,25 @@ export function PunchInPanel({
     stage.stage === "inserting";
 
   return (
-    <div className="punch-in-panel" aria-label="Fix with my voice">
-      <h4>Fix with my voice</h4>
+    <div className="punch-in-panel" role="region" aria-label={title}>
+      <h4>{title}</h4>
+      {stage.stage === "choosing-language" && (
+        <div>
+          <p className="muted">Choose Thai or English. Nothing is quoted yet.</p>
+          <div role="group" aria-label="Punch-in language">
+            <button type="button" className="button" onClick={() => chooseLanguage("th")}>
+              Thai
+            </button>
+            <button type="button" className="button" onClick={() => chooseLanguage("en")}>
+              English
+            </button>
+          </div>
+        </div>
+      )}
       {stage.stage === "quoting" && <p className="muted">Estimating the cost…</p>}
       {(stage.stage === "quote" || stage.stage === "confirming") && (
         <>
+          <p className="muted">Selected text: {fix.text}</p>
           <p className="muted">Estimated {formatPrice(stage.quote.priceCents)}</p>
           <label>
             Correct text

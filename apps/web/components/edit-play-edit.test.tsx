@@ -49,6 +49,8 @@ function editingOf(overrides: Partial<SequenceController> = {}): SequenceControl
     sourceWarning: null,
     keysAt: () => [],
     indexRangeOf: () => null,
+    selectionTargets: () => null,
+    transcriptVersion: null,
     removeKeys: () => undefined,
     restoreKeys: () => undefined,
     moveKeys: () => undefined,

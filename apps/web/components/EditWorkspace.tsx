@@ -12,9 +12,10 @@ import type { ProjectLanguage } from "@verbal/core/project-db";
 import { searchTranscript } from "@verbal/core/browser";
 import { resolveAccepted, type Acceptance, type CleanupProposal } from "@verbal/cleanup";
 import type { SequenceController, WordKey } from "../hooks/use-sequence";
+import { waitForQueueIdle } from "../hooks/use-sequence";
 import type { PaneId } from "../hooks/use-studio";
 import type { ErrorCopy } from "../lib/error-copy";
-import { freezeMaster as freezeMasterApi, getCleanup } from "../lib/api-client";
+import { freezeMaster as freezeMasterApi, getCleanup, postSequenceOperation } from "../lib/api-client";
 import { useJob } from "../hooks/use-job";
 import { usePlayEdit } from "../hooks/use-play-edit";
 import { useReviewCards } from "../hooks/use-review-cards";
@@ -230,8 +231,15 @@ export function EditWorkspace({
     card: { takeId: string; scriptRevision: string; beatId: string };
     fix: PunchInFix;
   } | null>(null);
+  /** A punch-in from the transcript selection; no card is bound to it. */
+  const [punchRequest, setPunchRequest] = useState<PunchInFix & { id: string } | null>(null);
   const stopAtRef = useRef<number | null>(null);
   const playTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** The newest acknowledged controller, for work that starts after render. */
+  const editingRef = useRef(editing);
+  useEffect(() => {
+    editingRef.current = editing;
+  }, [editing]);
   const reviewCards = useReviewCards({
     root,
     revision: editing.revision,
@@ -539,6 +547,28 @@ export function EditWorkspace({
       removedFirst >= 0 ? removedFirst : firstKeptIndex(selection.fromIndex, selection.toIndex);
     restoreRange(selection.fromIndex, selection.toIndex);
     requestCaretAt(focusIndex);
+  }
+
+  /** The punch-in targets of the current selection, in the card path's shape. */
+  const selectionTargets =
+    selection === null
+      ? null
+      : editing.selectionTargets(selection.fromIndex, selection.toIndex);
+
+  /** Opens the punch-in panel for a recorded-word selection, or refuses a generated one. */
+  function openSelectionPunchIn() {
+    if (selectionTargets === null) {
+      return;
+    }
+    if (selectionTargets.hasGenerated) {
+      setMessage("Punch in recorded speech only. Undo the earlier punch-in instead.");
+      return;
+    }
+    setPunchRequest({
+      id: crypto.randomUUID(),
+      targets: selectionTargets.targets,
+      text: selectionTargets.text,
+    });
   }
 
   function removeAcceptedProposals() {
@@ -871,6 +901,18 @@ export function EditWorkspace({
                     >
                       Restore
                     </button>
+                    <button
+                      type="button"
+                      className="button button--ghost"
+                      onClick={openSelectionPunchIn}
+                      disabled={
+                        selectionTargets === null ||
+                        (selectionTargets.targets.length === 0 && !selectionTargets.hasGenerated)
+                      }
+                      title="Replace the selected words with your cloned voice"
+                    >
+                      Punch in
+                    </button>
                      <button
                       type="button"
                       className="button button--ghost"
@@ -963,6 +1005,51 @@ export function EditWorkspace({
                 }}
               />
             )}
+            {punchRequest !== null &&
+              editing.sequenceId !== null &&
+              editing.revision !== null &&
+              editing.transcriptVersion !== null && (
+                <PunchInPanel
+                  key={`selection-${punchRequest.id}`}
+                  root={root}
+                  language={
+                    projectLanguage === "th" || projectLanguage === "en" ? projectLanguage : null
+                  }
+                  fix={punchRequest}
+                  sequenceId={editing.sequenceId}
+                  expectedRevision={editing.revision}
+                  transcriptVersion={editing.transcriptVersion}
+                  onInsert={(op) =>
+                    (async () => {
+                      // Like the card path, wait for a queued edit first so
+                      // the Insert cannot race it into a revision refusal.
+                      await waitForQueueIdle(() => !editingRef.current.dirty);
+                      const live = editingRef.current;
+                      if (live.sequenceId === null || live.revision === null) {
+                        return {
+                          ok: false as const,
+                          status: 422 as const,
+                          code: "invalid-operation" as const,
+                          message: "The draft changed. Reload and try again.",
+                        };
+                      }
+                      return postSequenceOperation({
+                        root,
+                        opId: crypto.randomUUID(),
+                        sequenceId: live.sequenceId,
+                        expectedRevision: live.revision,
+                        op,
+                      });
+                    })()
+                  }
+                  onClose={() => setPunchRequest(null)}
+                  onInserted={() => {
+                    setPunchRequest(null);
+                    chooseSelection(null);
+                    editing.reload(root);
+                  }}
+                />
+              )}
         </section>
         <section className="inspector__section" aria-label="Preview voice">
           <h3>Preview Voice</h3>

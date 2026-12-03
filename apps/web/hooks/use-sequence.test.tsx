@@ -952,3 +952,105 @@ function stateFromView(view: TestView) {
     paragraphBreaks: [...view.paragraphBreaks],
   };
 }
+
+describe("targetsForRange", () => {
+  type Entry = {
+    wordId: string;
+    itemId: string | null;
+    start: number;
+    end: number;
+    state: "kept" | "removed";
+    origin: "source" | "generated";
+  };
+
+  function projectionOf(entries: Entry[]) {
+    return entries.map((entry, index) => ({
+      key: `${entry.wordId}@${entry.itemId ?? "none"}#${index}`,
+      wordId: entry.wordId,
+      text: entry.wordId,
+      start: entry.start,
+      end: entry.end,
+      state: entry.state,
+      itemId: entry.itemId,
+      paragraphStart: false,
+      origin: entry.origin,
+    }));
+  }
+
+  const kept = (wordId: string, itemId: string, start: number, end: number): Entry => ({
+    wordId,
+    itemId,
+    start,
+    end,
+    state: "kept",
+    origin: "source",
+  });
+
+  it("groups kept words of one clip into one target", async () => {
+    const { targetsForRange } = await import("./use-sequence");
+    const projection = projectionOf([
+      kept("a", "c0", 0, 0.4),
+      kept("b", "c0", 0.5, 0.9),
+    ]);
+
+    expect(targetsForRange(projection, 0, 1)).toEqual({
+      targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 0.9 }],
+      text: "a b",
+      hasGenerated: false,
+    });
+  });
+
+  it("splits words of two clips into ordered targets", async () => {
+    const { targetsForRange } = await import("./use-sequence");
+    const projection = projectionOf([
+      kept("a", "c0", 0, 0.4),
+      kept("b", "c1", 1, 1.4),
+    ]);
+
+    expect(targetsForRange(projection, 0, 1)).toEqual({
+      targets: [
+        { itemId: "c0", inSeconds: 0, outSeconds: 0.4 },
+        { itemId: "c1", inSeconds: 1, outSeconds: 1.4 },
+      ],
+      text: "a b",
+      hasGenerated: false,
+    });
+  });
+
+  it("flags a generated word without adding a range for it", async () => {
+    const { targetsForRange } = await import("./use-sequence");
+    const projection = projectionOf([
+      kept("a", "c0", 0, 0.4),
+      { ...kept("g", "gen-1", 0.1, 0.5), origin: "generated" },
+    ]);
+
+    expect(targetsForRange(projection, 0, 1)).toEqual({
+      targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 0.4 }],
+      text: "a",
+      hasGenerated: true,
+    });
+  });
+
+  it("skips a removed word inside one clip for the server to judge", async () => {
+    const { targetsForRange } = await import("./use-sequence");
+    const projection = projectionOf([
+      kept("a", "c0", 0, 0.4),
+      { wordId: "r", itemId: "r0", start: 0.4, end: 0.5, state: "removed", origin: "source" },
+      kept("b", "c0", 0.5, 0.9),
+    ]);
+
+    expect(targetsForRange(projection, 0, 2)).toEqual({
+      targets: [{ itemId: "c0", inSeconds: 0, outSeconds: 0.9 }],
+      text: "a b",
+      hasGenerated: false,
+    });
+  });
+
+  it("refuses an index outside the view", async () => {
+    const { targetsForRange } = await import("./use-sequence");
+    const projection = projectionOf([kept("a", "c0", 0, 0.4)]);
+
+    expect(targetsForRange(projection, 0, 5)).toBeNull();
+    expect(targetsForRange(projection, 2, 1)).toBeNull();
+  });
+});

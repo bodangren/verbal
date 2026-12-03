@@ -20,6 +20,7 @@ import {
   type ProjectedWord,
   type SequenceState,
   type SourceWord,
+  type Target,
 } from "@verbal/sequence";
 import {
   getSequence,
@@ -85,6 +86,10 @@ export type SequenceController = {
   splitAt: (key: WordKey, options?: IntentOptions) => void;
   /** Cuts the kept words in [fromIndex, toIndex]. */
   removeRange: (fromIndex: number, toIndex: number) => void;
+  /** Derives punch-in targets for the words in [fromIndex, toIndex], or null when stale. */
+  selectionTargets: (fromIndex: number, toIndex: number) => SelectionTargets | null;
+  /** The transcript version the newest acknowledged view was built from. */
+  transcriptVersion: number | null;
   /** Cuts every kept word in the ranges as one operation. */
   removeRanges: (ranges: readonly IndexRange[]) => void;
   /** Queues an operation whose targets are already fixed, such as a card choice. */
@@ -265,6 +270,75 @@ function entriesFor(snap: Snapshot, keys: readonly WordKey[]): ProjectedWord[] |
   return entries;
 }
 
+/** One punch-in target range per clip, in state order, from a word selection. */
+export type SelectionTargets = {
+  /** Kept-word ranges grouped by clip, in state order. */
+  targets: Target[];
+  /** The kept words joined for display, without generated or removed words. */
+  text: string;
+  /** True when the selection touches a generated word. */
+  hasGenerated: boolean;
+};
+
+/**
+ * Derives punch-in targets from a transcript selection, in the same shape
+ * the card path uses (spec D9).
+ *
+ * Kept source words group by clip into `[first.start, last.end]` and join
+ * into the selected text; removed words are skipped for the server to judge
+ * the passage; generated words set the flag and contribute no range or text,
+ * as asset-local times never address the source. Null when an index leaves
+ * the view.
+ */
+export function targetsForRange(
+  projection: readonly ProjectedWord[],
+  fromIndex: number,
+  toIndex: number,
+): SelectionTargets | null {
+  if (fromIndex > toIndex) {
+    return null;
+  }
+  const targets: Target[] = [];
+  const texts: string[] = [];
+  let hasGenerated = false;
+  let current: { itemId: string; inSeconds: number; outSeconds: number } | null = null;
+  const flush = () => {
+    if (current !== null) {
+      targets.push(current);
+      current = null;
+    }
+  };
+  for (let index = fromIndex; index <= toIndex; index += 1) {
+    const entry = projection[index];
+    if (entry === undefined) {
+      return null;
+    }
+    if (entry.origin === "generated") {
+      hasGenerated = true;
+      continue;
+    }
+    if (entry.state !== "kept" || entry.itemId === null) {
+      continue;
+    }
+    texts.push(entry.text);
+    if (current !== null && current.itemId === entry.itemId) {
+      current.outSeconds = entry.end;
+    } else {
+      flush();
+      current = { itemId: entry.itemId, inSeconds: entry.start, outSeconds: entry.end };
+    }
+  }
+  flush();
+  return { targets, text: joinTexts(texts), hasGenerated };
+}
+
+/** Resolves once no edit intent is queued or in flight. */
+export async function waitForQueueIdle(isIdle: () => boolean): Promise<void> {
+  while (!isIdle()) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 /** The keys in [fromIndex, toIndex] of the view, whatever their state. */
 function keysInRange(snap: Snapshot, fromIndex: number, toIndex: number): WordKey[] {
   const keys: WordKey[] = [];
@@ -296,7 +370,7 @@ const THAI_END = /\p{Script=Thai}$/u;
 const THAI_START = /^\p{Script=Thai}/u;
 
 /** Joins words with a space, except between two Thai words, which take none. */
-function joinTexts(texts: readonly string[]): string {
+export function joinTexts(texts: readonly string[]): string {
   let joined = "";
   for (const text of texts) {
     if (joined === "") {
@@ -859,6 +933,17 @@ export function useSequence(root: string | null): SequenceController {
     return snap === null ? [] : keysInRange(snap, fromIndex, toIndex);
   }, []);
 
+  const selectionTargets = useCallback(
+    (fromIndex: number, toIndex: number): SelectionTargets | null => {
+      const snap = snapshotRef.current;
+      if (snap === null) {
+        return null;
+      }
+      return targetsForRange(snap.projection, fromIndex, toIndex);
+    },
+    [],
+  );
+
   const indexRangeOf = useCallback((keys: readonly WordKey[]): IndexRange | null => {
     const snap = snapshotRef.current;
     if (snap === null || keys.length === 0) return null;
@@ -1101,8 +1186,10 @@ export function useSequence(root: string | null): SequenceController {
     undoLabel: view?.undo?.label ?? null,
     redoLabel: view?.redo?.label ?? null,
     sourceWarning: view?.sourceWarning ?? null,
+    transcriptVersion: view?.transcriptVersion ?? null,
     keysAt,
     indexRangeOf,
+    selectionTargets,
     removeKeys,
     restoreKeys,
     moveKeys,

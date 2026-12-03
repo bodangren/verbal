@@ -1523,3 +1523,187 @@ describe("POST /api/sequence/ops with a card fix", () => {
     }
   });
 });
+
+describe("POST /api/sequence/ops with a card-less punch-in", () => {
+  const CARDLESS_TEXT = "fixed words";
+  const CARDLESS_SETTINGS = "settings-hash-for-tests";
+  const CARDLESS_OP_ID = "22222222-3333-4444-8555-555555555555";
+
+  function seedTake(script: string, words: string[]): { project: TestProject } {
+    const project = makeTestProject({
+      media: { fileName: "clip.mp4", durationSeconds: 10 },
+      words: words.map((text, index) => ({ id: `w${index}`, text, start: index, end: index + 0.4 })),
+    });
+    return { project };
+  }
+
+  function writeHear(
+    root: string,
+    input: { targets: unknown; card: { takeId: string; scriptRevision: string; beatId: string } | null },
+  ): { heardId: string; assetId: string } {
+    const heardId = randomUUID();
+    const assetBytes = Buffer.from(`matched audio for ${heardId}`);
+    const assetId = createHash("sha256").update(assetBytes).digest("hex");
+    const relative = `assets/speech/${assetId}.wav`;
+    mkdirSync(path.join(root, "assets", "speech"), { recursive: true });
+    writeFileSync(path.join(root, relative), assetBytes);
+    const raw = openSpeechDatabase(root);
+    try {
+      const db = ProjectDb.open(root);
+      let projectId = "";
+      let sourceId = "";
+      let sequenceId = "";
+      let revision = 0;
+      try {
+        projectId = db.project().id;
+        const view = db.view();
+        sourceId = view.sourceId!;
+        sequenceId = view.sequenceId!;
+        revision = view.revision;
+      } finally {
+        db.close();
+      }
+      raw
+        .prepare(
+          `INSERT INTO speech_assets
+             (asset_id, provider, kind, path, media_type, duration_seconds, sample_rate,
+              channels, created_at)
+           VALUES (?, 'fake', 'matched', ?, 'audio/wav', 1.2, 48000, 2, ?)`,
+        )
+        .run(assetId, relative, new Date().toISOString());
+      raw
+        .prepare(
+          `INSERT INTO hear_records
+             (heard_id, project_id, source_id, sequence_id, transcript_version, revision,
+              targets_json, card_json, text_hash, settings_hash, asset_id, provider_asset_id,
+              duration_seconds, words_json, cover_source_seconds, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          heardId,
+          projectId,
+          sourceId,
+          sequenceId,
+          1,
+          revision,
+          canonicalJson(input.targets),
+          input.card === null ? null : canonicalJson(input.card),
+          createHash("sha256").update(CARDLESS_TEXT).digest("hex"),
+          CARDLESS_SETTINGS,
+          assetId,
+          `provider-${assetId}`,
+          1.2,
+          JSON.stringify([{ id: "heard:w1", text: CARDLESS_TEXT, start: 0, end: 0.5 }]),
+          0,
+          new Date().toISOString(),
+          new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        );
+    } finally {
+      raw.close();
+    }
+    return { heardId, assetId };
+  }
+
+  function punchBodyWithoutCard(
+    root: string,
+    view: SequenceView,
+    target: { itemId: string; inSeconds: number; outSeconds: number },
+    hear: { heardId: string; assetId: string },
+  ): Record<string, unknown> {
+    return opBody({
+      root,
+      opId: CARDLESS_OP_ID,
+      expectedRevision: view.revision,
+      sequenceId: view.sequenceId ?? undefined,
+      op: {
+        kind: "punchIn",
+        targets: [target],
+        assetId: hear.assetId,
+        heardId: hear.heardId,
+        transcriptVersion: 1,
+        heardSettingsHash: CARDLESS_SETTINGS,
+        text: CARDLESS_TEXT,
+        cover: "auto",
+      } as unknown as Operation,
+    });
+  }
+
+  it("applies with no card and binds the null Hear record", async () => {
+    const { project } = seedTake("Call 1999 now.", ["Call", "2000", "now"]);
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const db = project.open();
+      const view = db.view();
+      const clip = view.items.find((item) => item.kind === "clip");
+      if (clip === undefined || clip.kind !== "clip") throw new Error("no clip");
+      const target = { itemId: clip.id, inSeconds: 0.1, outSeconds: 0.3 };
+      db.close();
+      const hear = writeHear(project.root, { targets: [target], card: null });
+
+      const response = await api.post(punchBodyWithoutCard(project.root, view, target, hear));
+
+      expect(response.status).toBe(200);
+      const posted = (response.body as { items: { kind: string; id: string }[] }).items;
+      expect(posted.some((item) => item.kind === "generated")).toBe(true);
+      const stored = project.open();
+      try {
+        const generated = stored
+          .view()
+          .items.find((item) => item.kind === "generated");
+        if (generated === undefined || generated.kind !== "generated") {
+          throw new Error("no generated item");
+        }
+        expect(generated.text).toBe(CARDLESS_TEXT);
+      } finally {
+        stored.close();
+      }
+      const undone = await api.post(
+        opBody({ root: project.root, expectedRevision: view.revision + 1, sequenceId: view.sequenceId ?? undefined, op: { kind: "undo" } }),
+      );
+      expect(undone.status).toBe(200);
+      expect(
+        ((undone.body as { items: { kind: string }[] }).items.some((item) => item.kind === "generated")),
+      ).toBe(false);
+      const redone = await api.post(
+        opBody({ root: project.root, opId: randomUUID(), expectedRevision: view.revision + 2, sequenceId: view.sequenceId ?? undefined, op: { kind: "redo" } }),
+      );
+      expect(redone.status).toBe(200);
+      expect(
+        ((redone.body as { items: { kind: string }[] }).items.some((item) => item.kind === "generated")),
+      ).toBe(true);
+      project.cleanup();
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+
+  it("refuses when the Hear record named a card", async () => {
+    const { project } = seedTake("Call 1999 now.", ["Call", "2000", "now"]);
+    const memory = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    setJobRegistry(memory);
+    try {
+      const db = project.open();
+      const view = db.view();
+      const clip = view.items.find((item) => item.kind === "clip");
+      if (clip === undefined || clip.kind !== "clip") throw new Error("no clip");
+      const target = { itemId: clip.id, inSeconds: 0.1, outSeconds: 0.3 };
+      db.close();
+      const hear = writeHear(project.root, {
+        targets: [target],
+        card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+      });
+
+      const response = await api.post(punchBodyWithoutCard(project.root, view, target, hear));
+
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({
+        code: "heard-mismatch",
+        message: expect.stringContaining("card"),
+      });
+      project.cleanup();
+    } finally {
+      setJobRegistry(undefined);
+    }
+  });
+});
