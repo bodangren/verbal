@@ -307,7 +307,10 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
       - Evidence: on `c3e7098` (2026-12-03) `npm run check` exit 0, 3,627 tests pass (7 skipped); `npm run e2e` PASS (en and th punch-in exports video+audio 1.921 s, no console errors); `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en); UX gate PASS (clicks 5, tab stops 7, per word 1, live regions 1). Schema 5. No new Thai text.
     - [x] Sol V4 review round 3 on `c3e7098`: REJECT. Audit `~/.cache/verbal-v4-review-r3.md`. Resolved: F04, F08, F10, F13, G01-G04. Open: F01 (storyboard export work folder and renderer without the checked-directory step), F07 (the storyboard adapter passes the fragment length as `coverDurationSeconds`), F11 (the live-scope ref updates in a passive effect). Low: F06 (the cover warning lives only in the plain export job result), H01 (Insert does not repeat the 10 s limit on the transaction row).
     - Decision (orchestrator, 2026-12-03, PM-reversible): a third fix round goes beyond the two-round limit, because the three blockers are small and exact. AGENTS.md names a third round as the orchestrator's call; reported to the PM. F06: the persisted plain export job result is its provenance (plain export has never written a provenance file).
-    - [~] Fix round 3, dispatched 2026-12-03: C F01, F07; B F11; A H01.
+    - [x] Fix round 3, dispatched 2026-12-03: C F01, F07; B F11; A H01. Committed `68710c6`. Red: C 3, B 1 (+1 regression pin), A 1.
+      - Orchestrator: the new cached-frame check failed the animatic test, because its fake slide renderer wrote no frames; the fake now writes the frames its manifest names (the real renderer numbers them from 0). One `};` indent restored in `render-step.ts`.
+      - Evidence: on `68710c6` (2026-12-03) `npm run check` exit 0, 3,633 tests pass (7 skipped). On the same production code before the fixture fix: `npm run e2e` PASS (en and th punch-in exports video+audio 1.921 s, no console errors); `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en); UX gate PASS (clicks 5, tab stops 7, per word 1, live regions 1). No Thai text added.
+    - [~] Sol V4 review round 4 on `68710c6`, dispatched 2026-12-03. Audit `~/.cache/verbal-v4-review-r4.md`.
 
 ---
 
