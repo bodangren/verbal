@@ -336,11 +336,12 @@ _Story refs: all three stories_
     - Commands (heavy lock, `HEAVY_PRIORITY=p2 HEAVY_MIN_AVAIL_MB=1500`, `TMPDIR=~/.cache/verbal-tmp`, fake provider and fake ASR): `npm run check`; `npm run e2e`; `E2E_REQUIRE_ENGINE=1 npm run e2e:draft`; `node tools/e2e/ux-gates.mjs`.
     - Results on `20babba` (2026-12-03): check exit 0, 273 files, 3,667 tests pass (7 skipped); e2e PASS (preview en/th, punch-in en/th exports video+audio 1.921 s, verify.sh mechanics pass, resume th/en, no console or page errors); e2e:draft PASS (th, en); UX gate PASS (clicks 5, tab stops 7, per word 1, live regions 1). No live call, key or spend.
 
-- [~] Task V5-3: Update the `verbal-video` skill
+- [x] Task V5-3: Update the `verbal-video` skill
     - Files: `/home/daniebo/.agents/skills/verbal-video/references/narration.md` (outside this repository; owner-approved edit), `measure/lessons-learned.md`.
     - Content: the preview recipe, the punch-in recipe, the estimated batch quote rule, the live gate and the Thai check. No company-facing claim and no price.
+    - Done 2026-12-03 (orchestrator): `/home/daniebo/.agents/skills/verbal-video/references/narration.md` section "Voice preview and punch-in inside Verbal" (preview recipe, punch-in recipe, estimated batch quote, live gate, Thai check, export checks), entry in `references/changelog.md`; eight lessons in `measure/lessons-learned.md`. UI names checked against `PreviewVoicePanel.tsx`, `PunchInPanel.tsx` and `playback.ts`. No price, no company-facing claim, no new Thai text.
 
-- [ ] Task V5-4: Offline closeout
+- [~] Task V5-4: Offline closeout
     - Sol acceptance of V1–V4. Close the track on the offline criteria. Live evidence is not a prerequisite.
 
 ---

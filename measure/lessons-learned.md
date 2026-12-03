@@ -173,3 +173,14 @@
 
 - **Use the `verbal-video` skill for every video made with Verbal** (`~/.agents/skills/verbal-video/`). Add each new lesson to it after the video; it holds the narration, score, storyboard-cue, export, verification and handoff recipe.
 - **A worker route can stop mid-task even when `ra-quota` shows GO** (2026-11-29): `openai/gpt-6-luna` ended a session with "Token Plan usage limit (2056)" while `codex` showed GO. Check the working tree (nothing was written), then give the same brief to another approved route.
+
+## Voice Clone Preview and Punch-In (2026-12-03)
+
+- **Tsc finds what Vitest misses.** Vitest does not type-check. A shared cover lookup read a field that does not exist on the compiled item, and a keep-picture punch-in got the slide cover. Run `npx tsc --noEmit` (p1) before you accept a worker's "tests pass".
+- **A test fake must keep the contract of the real tool.** A new cached-frame check failed a test because its fake slide renderer wrote no frames. Make each fake write what its manifest names, with the same frame formula as `tools/remotion/render.mjs`.
+- **One filter, one rule.** Silent speech makes `loudnorm` emit NaN samples. Use the shared `loudnessFilter` in `packages/compose/src/composite.ts`; a second guard per call site assumed stereo and failed on mono.
+- **Check the spec before a schema change.** A worker added a schema 6 migration for a value the spec only says to "record". The data contract fixes schema 5, so the value went into the job result.
+- **Parallel workers need file areas.** Three workers on one fix round worked when each owned named files and named regions of shared files. Failures in another worker's half-done code are expected until all three finish; run the full gate only then.
+- **A worker can repeat an old report.** Check `git status` after each report. One worker answered a new brief with its previous report and changed no files.
+- **The fake speech is silent.** `verify.sh` cannot pass -16 LUFS on a fake export. Record loudness as not applicable there, and require every other check. `SPEECH_FAKE_FAIL_TEXT` fails a chosen text once, to rehearse a resume.
+- **A play-edit render is a file, not a client schedule.** Rendering the edit through the plain-export path gave one cover rule for export and playback, and no second timing model in the browser.
