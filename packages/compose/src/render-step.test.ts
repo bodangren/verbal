@@ -7,6 +7,7 @@ import {
   type RenderStepDeps,
 } from "./render-step";
 import type { GeneratedStepMedia, SlideManifest, SlideRenderer } from "./types";
+import { slideRequestHash } from "./slides";
 
 const MANIFEST: SlideManifest = {
   frames: 10,
@@ -17,8 +18,25 @@ const MANIFEST: SlideManifest = {
   pattern: "element-%02d.png",
 };
 
+function manifestForRequest(request: {
+  durationSeconds: number;
+  fps: number;
+  width: number;
+  height: number;
+}): SlideManifest {
+  return {
+    ...MANIFEST,
+    frames: Math.max(1, Math.round(request.durationSeconds * request.fps)),
+    fps: request.fps,
+    width: request.width,
+    height: request.height,
+  };
+}
+
 function makeDeps(overrides: Partial<RenderStepDeps> = {}) {
-  const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
+  const renderer: SlideRenderer = {
+    render: vi.fn(async (request) => manifestForRequest(request)),
+  };
   const run = vi.fn(async () => undefined);
 
   const deps: RenderStepDeps = {
@@ -574,7 +592,7 @@ describe("createStepRenderer with a generated step", () => {
     const renderer: SlideRenderer = {
       render: vi.fn(async (request) => {
         requests.push(request.durationSeconds);
-        return MANIFEST;
+        return manifestForRequest(request);
       }),
     };
     const { deps, run } = makeDeps({ renderer });
@@ -612,13 +630,38 @@ describe("createStepRenderer with a generated step", () => {
     const ensured = (deps.ensureFile as ReturnType<typeof vi.fn>).mock.calls.map(
       ([file]) => file,
     );
-    expect(ensured).toHaveLength(MANIFEST.frames);
+    expect(ensured).toHaveLength(12);
     expect(ensured.map((file) => path.basename(file))).toEqual(
-      Array.from({ length: MANIFEST.frames }, (_, frame) =>
+      Array.from({ length: 12 }, (_, frame) =>
         `element-${String(frame).padStart(2, "0")}.png`,
       ),
     );
     expect(new Set(ensured.map((file) => path.dirname(file))).size).toBe(1);
+  });
+
+  it("rejects a cached frame manifest with fewer frames than the slide plan", async () => {
+    const { deps, renderer, run } = makeDeps();
+    const step = generatedStep({
+      cover: { kind: "slide", template: "crime-a", props: { title: "Opening" } },
+      sourcePath: undefined,
+      coverDurationSeconds: 4,
+    });
+    const request = {
+      sceneId: step.stepId,
+      template: "crime-a",
+      props: { title: "Opening" },
+      durationSeconds: 4,
+      fps: 10,
+      width: 320,
+      height: 180,
+    };
+    await deps.cache.writeManifest(slideRequestHash(request), { ...MANIFEST, frames: 39 });
+
+    await expect(createStepRenderer(deps)(step, 0)).rejects.toMatchObject({
+      code: "slide-failed",
+    });
+    expect(renderer.render).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
   });
 
   it("loops a video scene asset for the run", async () => {

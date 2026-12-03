@@ -97,7 +97,11 @@ import {
 } from "./remotion-renderer";
 import { runStoryboardExport, splitSliceRuns } from "./storyboard-export";
 import { resolveStoryboardPropsWithCues } from "./generated-cover-context";
-import { ensureCheckedDirectory, ensureCheckedFile } from "./checked-work-directory";
+import {
+  checkCheckedDirectory,
+  ensureCheckedDirectory,
+  ensureCheckedFile,
+} from "./checked-work-directory";
 import type { DroppedPropCue } from "./prop-cues";
 import { chooseCover, type CoverScene } from "./cover";
 import { resolveMatchedAsset } from "./matched-asset";
@@ -1903,6 +1907,7 @@ export async function startStoryboardExport(
     const job = await deps.registry.create(options.jobKind ?? "export");
     const signal = deps.registry.signalOf(job.id);
     const workDirectory = path.join(root, "cache", "assembly", job.id);
+    let workDirectoryReady = false;
     const removeDirectory =
       deps.removeDirectory ??
       ((directory: string) => rm(directory, { recursive: true, force: true }));
@@ -1933,6 +1938,7 @@ export async function startStoryboardExport(
       unlink: (path) => deps.fs.unlink(path),
       assemble: async (steps, target, report, signal) => {
         await ensureCheckedDirectory(root, workDirectory);
+        workDirectoryReady = true;
         const total = steps.length + 1;
 
         const renderWithProgress: typeof renderStep = async (step, index) => {
@@ -2019,6 +2025,14 @@ export async function startStoryboardExport(
       ...(options.verifyRender === undefined ? {} : { verifyRender: options.verifyRender }),
       ...(options.publishedPath === undefined ? {} : { publishedPath: options.publishedPath }),
     }).finally(async () => {
+      if (!workDirectoryReady) {
+        return;
+      }
+      try {
+        await checkCheckedDirectory(root, workDirectory);
+      } catch {
+        return;
+      }
       await removeDirectory(workDirectory).catch(() => undefined);
     });
 

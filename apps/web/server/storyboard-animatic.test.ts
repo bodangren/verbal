@@ -7,6 +7,7 @@ import { hashScriptSnapshot } from "@verbal/core/project-db";
 import { STORYBOARD_SCHEMA_VERSION, type StoryboardDocument } from "@verbal/storyboard";
 import type { MediaInfo } from "@verbal/media";
 import { splitBeats } from "@verbal/takes";
+import type { SlideManifest, SlideRenderRequest } from "@verbal/compose";
 import { animaticIdFor, animaticSidecarFor, createStoryboardApi, startAnimaticRender } from "./storyboard-api";
 import { createMediaFileApi } from "./media-file";
 import { makeTestProject, type TestProject } from "./test-project";
@@ -17,7 +18,7 @@ const HASH = "a".repeat(64);
 const MEDIA_HASH = "b".repeat(64);
 const now = () => new Date("2026-11-20T00:00:00.000Z");
 const GEOMETRY = { fps: 10, width: 160, height: 120 };
-const MANIFEST = {
+const MANIFEST: SlideManifest = {
   frames: 10,
   fps: 10,
   width: 160,
@@ -30,17 +31,24 @@ const MANIFEST = {
  * renderer does, so a cached slide passes the frame check on the next render.
  */
 async function writeManifestFrames(
-  _request: unknown,
+  request: SlideRenderRequest,
   options: { outputDirectory: string },
-): Promise<typeof MANIFEST> {
+): Promise<SlideManifest> {
+  const manifest = {
+    ...MANIFEST,
+    frames: Math.max(1, Math.round(request.durationSeconds * request.fps)),
+    fps: request.fps,
+    width: request.width,
+    height: request.height,
+  };
   await mkdir(options.outputDirectory, { recursive: true });
-  for (let frame = 0; frame < MANIFEST.frames; frame += 1) {
+  for (let frame = 0; frame < manifest.frames; frame += 1) {
     await writeFile(
       path.join(options.outputDirectory, `element-${String(frame).padStart(2, "0")}.png`),
       "png",
     );
   }
-  return MANIFEST;
+  return manifest;
 }
 
 const STEREO_STEP: MediaInfo = {

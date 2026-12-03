@@ -924,14 +924,18 @@ describe("storyboard export API", () => {
     const registry = await jobRegistry();
     const renderer: SlideRenderer = {
       render: vi.fn(async (_request, options) => {
-        for (let frame = 0; frame < MANIFEST.frames; frame += 1) {
-          const file = MANIFEST.pattern.replace(
-            "%02d",
-            String(frame).padStart(2, "0"),
-          );
+        const manifest = {
+          ...MANIFEST,
+          frames: Math.max(1, Math.round(_request.durationSeconds * _request.fps)),
+          fps: _request.fps,
+          width: _request.width,
+          height: _request.height,
+        };
+        for (let frame = 0; frame < manifest.frames; frame += 1) {
+          const file = manifest.pattern.replace("%02d", String(frame).padStart(2, "0"));
           await writeFile(path.join(options.outputDirectory, file), "frame");
         }
-        return MANIFEST;
+        return manifest;
       }),
     };
     const run = vi.fn(concatWritingRun(fs));
@@ -2275,11 +2279,18 @@ describe("storyboard export API", () => {
       const registry = await jobRegistry();
       const renderer: SlideRenderer = {
         render: vi.fn(async (_request, options) => {
-          for (let frame = 0; frame < MANIFEST.frames; frame += 1) {
-            const file = MANIFEST.pattern.replace("%02d", String(frame).padStart(2, "0"));
+          const manifest = {
+            ...MANIFEST,
+            frames: Math.max(1, Math.round(_request.durationSeconds * _request.fps)),
+            fps: _request.fps,
+            width: _request.width,
+            height: _request.height,
+          };
+          for (let frame = 0; frame < manifest.frames; frame += 1) {
+            const file = manifest.pattern.replace("%02d", String(frame).padStart(2, "0"));
             await writeFile(path.join(options.outputDirectory, file), "frame");
           }
-          return MANIFEST;
+          return manifest;
         }),
       };
       const { run, concatLists } = delayedRunner(fs);
@@ -2949,6 +2960,45 @@ describe("storyboard export with a generated run", () => {
       }
     },
   );
+
+  it("does not clean a symlinked assembly path when checked setup refuses it", async () => {
+    const { fs, root, registry, renderer, run, project } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: TALK_BOARD,
+    });
+    await punchForExport(project, { cover: "auto" });
+    const cacheRoot = path.join(root, "cache");
+    await mkdir(cacheRoot, { recursive: true });
+    const outside = await mkdtemp(path.join(tmpdir(), "verbal-storyboard-cleanup-"));
+    const assemblyPath = path.join(cacheRoot, "assembly");
+    await symlink(outside, assemblyPath);
+    const sentinel = path.join(outside, "keep.txt");
+    await writeFile(sentinel, "keep");
+    const removeDirectory = vi.fn(async () => undefined);
+    try {
+      const response = await startExport(
+        {
+          fs,
+          registry,
+          renderer,
+          run,
+          now,
+          rendererReady: () => true,
+          realpath: identity,
+          removeDirectory,
+        },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+      );
+      expect(response.status).toBe(202);
+      const jobId = (response.body as { id: string }).id;
+      expect(await waitForJob(registry, jobId)).toBe("failed");
+      expect(removeDirectory).not.toHaveBeenCalled();
+      expect(await readFile(sentinel, "utf8")).toBe("keep");
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
 
   it("covers a generated item at the sequence start from the first scene", async () => {
     const { fs, root, registry, renderer, run, project } = await setup({

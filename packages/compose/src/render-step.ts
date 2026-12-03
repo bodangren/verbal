@@ -8,7 +8,8 @@ import { buildSilenceArgs, buildVideoRangeArgs } from "./video-range";
 import type { PreviewGeometry } from "./preview";
 import { renderSceneSlide, slideRequestHash } from "./slides";
 import { buildSliceMediaArgs, type SliceMediaItem } from "./slice-media";
-import type { GeneratedStepMedia, SlideManifest, SlideRenderer } from "./types";
+import { plannedFrames } from "./time";
+import type { GeneratedStepMedia, SlideManifest, SlideRenderRequest, SlideRenderer } from "./types";
 
 /** Template and props for one scene, or an already-rendered asset. */
 export type StepScene = {
@@ -84,12 +85,15 @@ async function verifySlideFrames(
   deps: RenderStepDeps,
   directory: string,
   manifest: SlideManifest,
+  request: SlideRenderRequest,
 ): Promise<void> {
   const placeholder = /%0?(\d*)d/g;
   const matches = [...manifest.pattern.matchAll(placeholder)];
   if (
-    !Number.isInteger(manifest.frames) ||
-    manifest.frames < 1 ||
+    manifest.frames !== plannedFrames(request.durationSeconds, request.fps) ||
+    manifest.fps !== request.fps ||
+    manifest.width !== request.width ||
+    manifest.height !== request.height ||
     matches.length !== 1 ||
     manifest.pattern.includes("/") ||
     manifest.pattern.includes("\\")
@@ -217,7 +221,7 @@ async function renderGeneratedStep(
     }
     await deps.ensureDirectory(outcome.directory);
     if (outcome.cached) {
-      await verifySlideFrames(deps, outcome.directory, outcome.manifest);
+      await verifySlideFrames(deps, outcome.directory, outcome.manifest, slideRequest);
     }
     coverVideo = {
       kind: "frames",
@@ -426,7 +430,7 @@ export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, i
     }
     await deps.ensureDirectory(outcome.directory);
     if (outcome.cached) {
-      await verifySlideFrames(deps, outcome.directory, outcome.manifest);
+      await verifySlideFrames(deps, outcome.directory, outcome.manifest, slideRequest);
     }
 
     const request: CompositeRequest = {
