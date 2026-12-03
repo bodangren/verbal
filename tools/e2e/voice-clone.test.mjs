@@ -10,6 +10,8 @@ import {
   assertFrameDiffersFromReference,
   assertFrameMatchesReference,
   assertRerunKeepsAssets,
+  assertRerunKeepsReadyParts,
+  assertRetryKey,
   assertSameSequence,
   assertSameWords,
   assertTranscriptCoversBeats,
@@ -21,10 +23,13 @@ import {
   compareFramesPsnr,
   expectedPlainFrames,
   extractFrameAt,
+  firstJobResults,
   generatedCoverCheck,
   generatedExportSpan,
   mergeStillSpans,
+  parseRefusedKey,
   parseVolumeDb,
+  persistedReadyPart,
   plainExportTime,
   previewCardCheck,
   previewCardSpec,
@@ -32,6 +37,7 @@ import {
   previewProvenanceCheck,
   previewStillSpans,
   readPublishedTranscriptWords,
+  readSpeechRequests,
   renderTitleStill,
   requireSpawnSuccess,
   retainedSourceWindow,
@@ -423,6 +429,243 @@ describe("assertRerunKeepsAssets", () => {
       ],
     };
     expect(assertRerunKeepsAssets("resume en", retry, filled)).toBe(2);
+  });
+});
+
+describe("assertRerunKeepsReadyParts", () => {
+  const expected = [
+    { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
+    { requestKey: "k2", assetId: "a2", durationSeconds: 3.1 },
+  ];
+  const rerun = {
+    priceCents: 0,
+    parts: [
+      { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
+      { requestKey: "k2", assetId: "a2", durationSeconds: 3.1 },
+    ],
+  };
+
+  it("accepts the first job's asset ids and durations with no price", () => {
+    expect(assertRerunKeepsReadyParts("voice en", expected, rerun)).toBe(2);
+  });
+
+  it("refuses a null asset id where the first job should have finished", () => {
+    expect(() =>
+      assertRerunKeepsReadyParts(
+        "voice en",
+        [{ requestKey: "k1", assetId: null, durationSeconds: 2.5 }],
+        {
+          priceCents: 0,
+          parts: [{ requestKey: "k1", assetId: "a1", durationSeconds: 2.5 }],
+        },
+      ),
+    ).toThrow(/no ready asset id/);
+  });
+
+  it("refuses a null duration where the first job should have finished", () => {
+    expect(() =>
+      assertRerunKeepsReadyParts(
+        "voice en",
+        [{ requestKey: "k1", assetId: "a1", durationSeconds: null }],
+        {
+          priceCents: 0,
+          parts: [{ requestKey: "k1", assetId: "a1", durationSeconds: 2.5 }],
+        },
+      ),
+    ).toThrow(/no ready duration/);
+  });
+
+  it("refuses a substituted ready asset", () => {
+    expect(() =>
+      assertRerunKeepsReadyParts("voice en", expected, {
+        priceCents: 0,
+        parts: [
+          { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
+          { requestKey: "k2", assetId: "other", durationSeconds: 3.1 },
+        ],
+      }),
+    ).toThrow(/ready asset id/);
+  });
+
+  it("refuses a changed duration", () => {
+    expect(() =>
+      assertRerunKeepsReadyParts("voice en", expected, {
+        priceCents: 0,
+        parts: [
+          { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
+          { requestKey: "k2", assetId: "a2", durationSeconds: 4.0 },
+        ],
+      }),
+    ).toThrow(/ready duration/);
+  });
+
+  it("refuses reordered keys and a nonzero price", () => {
+    expect(() =>
+      assertRerunKeepsReadyParts("voice en", expected, {
+        priceCents: 0,
+        parts: [...rerun.parts].reverse(),
+      }),
+    ).toThrow(/ordered part keys/);
+    expect(() =>
+      assertRerunKeepsReadyParts("voice en", expected, { ...rerun, priceCents: 5 }),
+    ).toThrow(/free/);
+  });
+});
+
+describe("parseRefusedKey", () => {
+  it("parses the missing key from a 409 refusal body", () => {
+    expect(
+      parseRefusedKey(
+        "resume en",
+        "These speech request keys are not ready: af06b19236. Make a new quote.",
+      ),
+    ).toBe("af06b19236");
+  });
+
+  it("parses the missing key from a 202 job failure", () => {
+    expect(parseRefusedKey("resume en", "job failed: not ready: d36d11ea11838")).toBe(
+      "d36d11ea11838",
+    );
+  });
+
+  it("fails when the refusal names no key", () => {
+    expect(() => parseRefusedKey("resume en", "speech-not-ready")).toThrow(
+      /must name the missing key/,
+    );
+    expect(() => parseRefusedKey("resume en", "")).toThrow(/must name the missing key/);
+  });
+});
+
+describe("assertRetryKey", () => {
+  it("accepts the retry that misses the refused key", () => {
+    expect(() => assertRetryKey("resume en", "af06b19236", "af06b19236")).not.toThrow();
+  });
+
+  it("refuses a retry key that differs from the refused key", () => {
+    expect(() => assertRetryKey("resume en", "other-key", "af06b19236")).toThrow(
+      /must miss the refused key af06b19236/,
+    );
+  });
+
+  it("rejects a 409 refusal whose key differs from the retry", () => {
+    const body = {
+      code: "speech-not-ready",
+      error: "These speech request keys are not ready: aaa111. Make a new quote.",
+    };
+    const missing = parseRefusedKey("resume en", body.error);
+    expect(() => assertRetryKey("resume en", "bbb222", missing)).toThrow(
+      /must miss the refused key aaa111/,
+    );
+  });
+});
+
+describe("persistedReadyPart", () => {
+  const rows = [
+    { requestKey: "k1", status: "ready", assetId: "a1", durationSeconds: 2.5 },
+    { requestKey: "k2", status: "failed", assetId: null, durationSeconds: null },
+  ];
+
+  it("returns the one ready part with its asset id and duration", () => {
+    expect(persistedReadyPart("resume en", rows, ["k1", "k2"])).toEqual({
+      requestKey: "k1",
+      assetId: "a1",
+      durationSeconds: 2.5,
+    });
+  });
+
+  it("refuses zero or two ready parts", () => {
+    expect(() => persistedReadyPart("resume en", [rows[1]], ["k1", "k2"])).toThrow(
+      /exactly one ready part/,
+    );
+    const both = [
+      { requestKey: "k1", status: "ready", assetId: "a1", durationSeconds: 2.5 },
+      { requestKey: "k2", status: "ready", assetId: "a2", durationSeconds: 3.1 },
+    ];
+    expect(() => persistedReadyPart("resume en", both, ["k1", "k2"])).toThrow(
+      /exactly one ready part/,
+    );
+  });
+
+  it("refuses a ready row without an asset id or duration", () => {
+    expect(() =>
+      persistedReadyPart(
+        "resume en",
+        [{ requestKey: "k1", status: "ready", assetId: null, durationSeconds: 2.5 }],
+        ["k1"],
+      ),
+    ).toThrow(/no ready asset id/);
+    expect(() =>
+      persistedReadyPart(
+        "resume en",
+        [{ requestKey: "k1", status: "ready", assetId: "a1", durationSeconds: null }],
+        ["k1"],
+      ),
+    ).toThrow(/no ready duration/);
+  });
+});
+
+describe("firstJobResults", () => {
+  const rows = [
+    { requestKey: "k1", status: "ready", assetId: "a1", durationSeconds: 2.5 },
+    { requestKey: "k2", status: "ready", assetId: "a2", durationSeconds: 3.1 },
+  ];
+
+  it("maps first-quote keys to persisted asset ids and durations", () => {
+    expect(firstJobResults("voice en", rows, [{ requestKey: "k1" }, { requestKey: "k2" }])).toEqual(
+      [
+        { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
+        { requestKey: "k2", assetId: "a2", durationSeconds: 3.1 },
+      ],
+    );
+  });
+
+  it("refuses a first key with no persisted row", () => {
+    expect(() =>
+      firstJobResults("voice en", [rows[0]], [{ requestKey: "k1" }, { requestKey: "zz" }]),
+    ).toThrow(/no speech request for zz/);
+  });
+});
+
+describe("readSpeechRequests", () => {
+  it("reads persisted rows with asset ids and durations", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verbal-db-"));
+    const db = path.join(dir, "project.db");
+    execFileSync("python3", [
+      "-c",
+      [
+        "import sqlite3, sys",
+        "connection = sqlite3.connect(sys.argv[1])",
+        "connection.execute('CREATE TABLE speech_requests (request_key TEXT PRIMARY KEY, status TEXT NOT NULL, asset_id TEXT, duration_seconds REAL, error_code TEXT, error_message TEXT)')",
+        "connection.execute(\"INSERT INTO speech_requests VALUES ('k1', 'ready', 'a1', 2.5, NULL, NULL)\")",
+        "connection.execute(\"INSERT INTO speech_requests VALUES ('k2', 'failed', NULL, NULL, 'request-failed', 'boom')\")",
+        "connection.commit()",
+        "connection.close()",
+      ].join("\n"),
+      db,
+    ]);
+    expect(readSpeechRequests(dir)).toEqual([
+      {
+        requestKey: "k1",
+        status: "ready",
+        assetId: "a1",
+        durationSeconds: 2.5,
+        errorCode: null,
+        errorMessage: null,
+      },
+      {
+        requestKey: "k2",
+        status: "failed",
+        assetId: null,
+        durationSeconds: null,
+        errorCode: "request-failed",
+        errorMessage: "boom",
+      },
+    ]);
+  });
+
+  it("refuses a project with no database", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verbal-db-"));
+    expect(() => readSpeechRequests(dir)).toThrow(/no project database/);
   });
 });
 
@@ -1121,31 +1364,42 @@ describe("checkRetainedLevel", () => {
 
 describe("assertTranscriptCoversBeats", () => {
   const lines = ["The harbor bell rings at dawn.", "A xylophone answers from the pier."];
+  const thaiLines = ["วันนี้อากาศดี.", "ขอบคุณที่รับชม"];
 
   it("accepts the published words holding both beats in order", () => {
-    expect(
-      assertTranscriptCoversBeats(
-        "resume en",
-        "The harbor bell rings at dawn A xylophone answers from the pier",
-        lines,
-      ),
-    ).toContain("2 beats");
+    expect(assertTranscriptCoversBeats("resume en", [...lines], lines)).toContain("2 beats");
+  });
+
+  it("accepts Thai beats with their combining marks intact", () => {
+    expect(assertTranscriptCoversBeats("resume th", [...thaiLines], thaiLines)).toContain(
+      "2 beats",
+    );
   });
 
   it("refuses a correct quote whose built transcript drops a beat", () => {
-    expect(() =>
-      assertTranscriptCoversBeats("resume en", "The harbor bell rings at dawn", lines),
-    ).toThrow(/must hold "A xylophone/);
+    expect(() => assertTranscriptCoversBeats("resume en", [lines[0]], lines)).toThrow(
+      /must hold "the harbor/,
+    );
   });
 
   it("refuses beats out of order", () => {
+    expect(() => assertTranscriptCoversBeats("resume en", [lines[1], lines[0]], lines)).toThrow(
+      /must hold/,
+    );
+  });
+
+  it("refuses a changed combining mark built from the fixture text", () => {
+    const altered = thaiLines[1].replace("ุ", "");
+    expect(altered).not.toBe(thaiLines[1]);
     expect(() =>
-      assertTranscriptCoversBeats(
-        "resume en",
-        "A xylophone answers from the pier The harbor bell rings at dawn",
-        lines,
-      ),
+      assertTranscriptCoversBeats("resume th", [thaiLines[0], altered], thaiLines),
     ).toThrow(/must hold/);
+  });
+
+  it("refuses a partial token that only matches inside a longer word", () => {
+    expect(() => assertTranscriptCoversBeats("resume en", ["hello cats"], ["hello cat"])).toThrow(
+      /must hold/,
+    );
   });
 });
 

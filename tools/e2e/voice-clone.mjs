@@ -277,9 +277,106 @@ export function cachedRerunCheck(name, quote) {
 }
 
 /**
+ * Reads the persisted speech requests for a project (`project.db`, read-only,
+ * no product change): one row per part with its status, ready asset id and
+ * duration. This is the first job's actual result, independent of any quote.
+ */
+export function readSpeechRequests(root) {
+  const db = path.join(root, "project.db");
+  if (!existsSync(db)) {
+    fail("walkthrough", `no project database at ${db}`);
+  }
+  const script = [
+    "import json, sqlite3, sys",
+    "connection = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)",
+    "rows = connection.execute(",
+    "  'SELECT request_key, status, asset_id, duration_seconds, error_code, error_message FROM speech_requests',",
+    ").fetchall()",
+    "connection.close()",
+    "print(json.dumps([{'requestKey': row[0], 'status': row[1], 'assetId': row[2], 'durationSeconds': row[3], 'errorCode': row[4], 'errorMessage': row[5]} for row in rows]))",
+  ].join("\n");
+  const done = spawnSync("python3", ["-c", script, db], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  requireSpawnSuccess("walkthrough", done, `speech request read for ${root}`);
+  let parsed;
+  try {
+    parsed = JSON.parse(String(done.stdout ?? "").trim());
+  } catch {
+    fail("walkthrough", `cannot parse the speech requests for ${root}`);
+  }
+  if (!Array.isArray(parsed)) {
+    fail("walkthrough", `the speech requests for ${root} hold no rows`);
+  }
+  return parsed;
+}
+
+/**
+ * Maps the first quote's ordered keys to the first job's persisted results.
+ * A missing speech row fails here; null asset ids or durations pass through
+ * for assertRerunKeepsReadyParts to judge once the job should be done.
+ */
+export function firstJobResults(name, rows, firstParts) {
+  return (firstParts ?? []).map((part) => {
+    const row = (rows ?? []).find((entry) => entry.requestKey === part.requestKey);
+    if (row === undefined) {
+      fail(name, `the first job recorded no speech request for ${part.requestKey}`);
+    }
+    return {
+      requestKey: part.requestKey,
+      assetId: row.assetId ?? null,
+      durationSeconds: row.durationSeconds ?? null,
+    };
+  });
+}
+
+/**
+ * Asserts an all-cached rerun keeps the first job's actual results: every
+ * expected part names a ready asset id and duration (nulls fail here — the
+ * first job finished), and the rerun keeps the same ordered keys, the same
+ * asset id for every key, the same duration, and a zero price.
+ */
+export function assertRerunKeepsReadyParts(name, expected, rerunQuote) {
+  const beforeKeys = (expected ?? []).map((part) => part.requestKey);
+  const afterParts = rerunQuote.parts ?? [];
+  const afterByKey = Object.fromEntries(afterParts.map((part) => [part.requestKey, part]));
+  const afterKeys = Object.keys(afterByKey);
+  if (JSON.stringify(afterKeys) !== JSON.stringify(beforeKeys)) {
+    fail(
+      name,
+      `the cached rerun must keep the same ordered part keys, got ${JSON.stringify(afterKeys)}`,
+    );
+  }
+  if (rerunQuote.priceCents !== 0) {
+    fail(name, `the cached rerun must be free, got ${rerunQuote.priceCents} cents`);
+  }
+  for (const part of expected ?? []) {
+    if (typeof part.assetId !== "string" || part.assetId === "") {
+      fail(name, `the first job recorded no ready asset id for ${part.requestKey}`);
+    }
+    if (typeof part.durationSeconds !== "number" || !Number.isFinite(part.durationSeconds)) {
+      fail(name, `the first job recorded no ready duration for ${part.requestKey}`);
+    }
+    if (afterByKey[part.requestKey]?.assetId !== part.assetId) {
+      fail(name, `the cached rerun must keep the ready asset id for ${part.requestKey}`);
+    }
+    if (afterByKey[part.requestKey]?.durationSeconds !== part.durationSeconds) {
+      fail(
+        name,
+        `the cached rerun must keep the ready duration for ${part.requestKey}, got ${JSON.stringify(afterByKey[part.requestKey]?.durationSeconds)}`,
+      );
+    }
+  }
+  return afterKeys.length;
+}
+
+/**
  * Asserts an all-cached rerun keeps the ordered part keys, ready asset ids and
  * durations of the build it follows. The rerun must name the same keys in the
  * same order, keep every known asset id and duration, and charge no price.
+ * Parts without a recorded asset or duration are skipped: use
+ * assertRerunKeepsReadyParts once the first job's results are known.
  */
 export function assertRerunKeepsAssets(name, beforeParts, rerunQuote) {
   const beforeKeys = (beforeParts ?? []).map((part) => part.requestKey);
@@ -1017,39 +1114,100 @@ export function readPublishedTranscriptWords(root, sourceId) {
 function normalizeTranscriptToken(token) {
   return String(token ?? "")
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
     .trim();
 }
 
+function normalizeTranscriptEntries(entries) {
+  return (entries ?? [])
+    .flatMap((entry) => String(entry ?? "").split(/\s+/))
+    .map(normalizeTranscriptToken)
+    .filter(Boolean);
+}
+
 /**
- * Requires transcript words to hold every script line in order: each line's
- * tokens must follow the previous line's tokens. A build that drops a beat
- * while keeping the pointer fails here.
+ * Requires transcript words to hold every script beat in order, compared as
+ * an exact token sequence: the expected beat tokens must appear contiguously
+ * with element-wise equality. Combining marks survive normalization, so a
+ * changed Thai vowel or tone mark fails, and a partial token can no longer
+ * match inside a longer word. A build that drops a beat while keeping the
+ * pointer fails here.
  */
 export function assertTranscriptCoversBeats(name, words, lines) {
-  const tokens = String(words ?? "")
-    .split(/\s+/)
-    .map(normalizeTranscriptToken)
-    .filter(Boolean)
-    .join(" ");
-  let cursor = 0;
-  for (const line of lines ?? []) {
-    const wanted = String(line ?? "")
-      .split(/\s+/)
-      .map(normalizeTranscriptToken)
-      .filter(Boolean)
-      .join(" ");
-    if (wanted === "") continue;
-    const found = tokens.indexOf(wanted, cursor);
-    if (found === -1) {
-      fail(
-        name,
-        `the published transcript must hold ${JSON.stringify(line)}, got ${JSON.stringify(String(words ?? "").slice(0, 200))}`,
-      );
+  const published = normalizeTranscriptEntries(Array.isArray(words) ? words : [words]);
+  const expected = normalizeTranscriptEntries(lines);
+  if (expected.length === 0) {
+    fail(name, "the expected beats hold no words to compare");
+  }
+  const run = expected.join(" ");
+  const found = published.some((_, start) => {
+    if (start + expected.length > published.length) return false;
+    for (let index = 0; index < expected.length; index += 1) {
+      if (published[start + index] !== expected[index]) return false;
     }
-    cursor = found + wanted.length;
+    return true;
+  });
+  if (!found) {
+    fail(
+      name,
+      `the published transcript must hold ${JSON.stringify(run)}, got ${JSON.stringify(published.join(" ").slice(0, 200))}`,
+    );
   }
   return `${name}: published transcript holds ${(lines ?? []).length} beats in order`;
+}
+
+/**
+ * Parses the missing speech request key out of a speech-not-ready refusal,
+ * for the 202 job-failure shape and the 409 immediate-refusal shape alike.
+ * Fails when the refusal names no key.
+ */
+export function parseRefusedKey(name, text) {
+  const key = /not ready: ([0-9a-f]+)/.exec(String(text ?? ""))?.[1] ?? null;
+  if (key === null) {
+    fail(
+      name,
+      `the speech-not-ready refusal must name the missing key, got ${JSON.stringify(String(text ?? "").slice(0, 200))}`,
+    );
+  }
+  return key;
+}
+
+/**
+ * Requires the retry to miss exactly the refused key.
+ */
+export function assertRetryKey(name, failedKey, missingKey) {
+  if (failedKey !== missingKey) {
+    fail(name, `the retry must miss the refused key ${missingKey}, got ${failedKey}`);
+  }
+}
+
+/**
+ * Reads the successful part of a partially failed first job from the
+ * persisted speech requests: exactly one of the first keys must be ready with
+ * an asset id and duration. Returns that part before the second quote runs.
+ */
+export function persistedReadyPart(name, rows, firstKeys) {
+  const ready = (rows ?? []).filter(
+    (row) => firstKeys.includes(row.requestKey) && row.status === "ready",
+  );
+  if (ready.length !== 1) {
+    fail(
+      name,
+      `the first job should leave exactly one ready part, got ${ready.length} of ${firstKeys.length}`,
+    );
+  }
+  const part = ready[0];
+  if (typeof part.assetId !== "string" || part.assetId === "") {
+    fail(name, `the first job recorded no ready asset id for ${part.requestKey}`);
+  }
+  if (typeof part.durationSeconds !== "number" || !Number.isFinite(part.durationSeconds)) {
+    fail(name, `the first job recorded no ready duration for ${part.requestKey}`);
+  }
+  return {
+    requestKey: part.requestKey,
+    assetId: part.assetId,
+    durationSeconds: part.durationSeconds,
+  };
 }
 
 /**
@@ -1172,12 +1330,13 @@ export async function runResumeJourney({
     if (!String(refused.error ?? "").includes("not ready")) {
       fail(name, `the incomplete build should refuse with speech-not-ready, got ${refused.error}`);
     }
-    missingKey = /not ready: ([0-9a-f]+)/.exec(String(refused.error ?? ""))?.[1] ?? null;
+    missingKey = parseRefusedKey(name, refused.error);
     log(`incomplete build refused as planned: ${refused.error}`);
   } else if (
     refusedBuild.status === 409 &&
     String(refusedBuild.body?.code ?? "") === "speech-not-ready"
   ) {
+    missingKey = parseRefusedKey(name, refusedBuild.body?.error);
     log(`incomplete build refused as planned: ${JSON.stringify(refusedBuild.body)}`);
   } else {
     fail(
@@ -1186,6 +1345,14 @@ export async function runResumeJourney({
     );
   }
 
+  // Read the first, partially failed job's persisted state before the second
+  // quote: the ready beat keeps its asset id and duration from that job.
+  const firstRows = readSpeechRequests(root);
+  const ready = persistedReadyPart(name, firstRows, firstKeys);
+  log(
+    `first job kept one ready beat: ${ready.requestKey} asset ${ready.assetId} duration ${ready.durationSeconds}s`,
+  );
+
   const second = await fetchJson("POST", "/api/preview/quote", { root, language });
   if (uncachedCount(second) !== 1) {
     fail(
@@ -1193,29 +1360,35 @@ export async function runResumeJourney({
       `the second resume quote should miss exactly the failed beat, got ${uncachedCount(second)} missing of ${second.parts.length}`,
     );
   }
-  // The retry key binds to the first quote and to the refused build: the
-  // missing part must be one of the two first keys, and when the refusal
-  // names the missing key it must be that same key. The ready entry is the
-  // other first key, with the asset the first job published before failing.
+  // The retry key binds to the first quote and to the refused build, and the
+  // ready entry binds to the persisted first-job state read above.
   const failedKey = second.parts.find((part) => !part.cached).requestKey;
   const readyEntry = second.parts.find((part) => part.cached);
   if (!firstKeys.includes(failedKey)) {
     fail(name, `the retry must miss a key from the first quote, got ${failedKey}`);
   }
-  if (missingKey !== null && failedKey !== missingKey) {
-    fail(name, `the retry must miss the refused key ${missingKey}, got ${failedKey}`);
+  assertRetryKey(name, failedKey, missingKey);
+  if (!readyEntry || readyEntry.requestKey !== ready.requestKey) {
+    fail(
+      name,
+      `the retry must keep the persisted ready key ${ready.requestKey}, got ${readyEntry?.requestKey}`,
+    );
   }
-  if (
-    !readyEntry ||
-    readyEntry.requestKey === failedKey ||
-    !firstKeys.includes(readyEntry.requestKey)
-  ) {
-    fail(name, "the retry must keep the other first key as its ready entry");
+  if (readyEntry.assetId !== ready.assetId) {
+    fail(
+      name,
+      `the retry must keep the persisted ready asset id for ${ready.requestKey}, got ${readyEntry.assetId}`,
+    );
   }
-  if (!readyEntry?.assetId) {
-    fail(name, "the earlier ready beat should keep a cached asset id");
+  if (readyEntry.durationSeconds !== ready.durationSeconds) {
+    fail(
+      name,
+      `the retry must keep the persisted ready duration for ${ready.requestKey}, got ${JSON.stringify(readyEntry.durationSeconds)}`,
+    );
   }
-  log(`retry misses ${failedKey} and keeps the first job's ready asset ${readyEntry.assetId}`);
+  log(
+    `retry misses ${failedKey} and keeps the first job's ready asset ${readyEntry.assetId} duration ${readyEntry.durationSeconds}s`,
+  );
   const confirm2 = await fetchJson("POST", "/api/speech/confirm", {
     root,
     quoteId: second.quoteId,
@@ -1272,7 +1445,7 @@ export async function runResumeJourney({
       `the published transcript should be version ${pointer.transcriptVersion}, got ${published.version}`,
     );
   }
-  console.log(assertTranscriptCoversBeats(name, published.words.join(" "), scriptLines));
+  console.log(assertTranscriptCoversBeats(name, published.words, scriptLines));
   log(`published transcript holds both beats in order (${published.words.length} words)`);
 
   const third = await fetchJson("POST", "/api/preview/quote", { root, language });
@@ -1281,16 +1454,29 @@ export async function runResumeJourney({
   }
   assertRerunKeepsAssets(name, second.parts, third);
   if (
-    Object.fromEntries(third.parts.map((part) => [part.requestKey, part]))[failedKey]?.assetId !==
-    assets[0].assetId
+    typeof assets[0].durationSeconds !== "number" ||
+    !Number.isFinite(assets[0].durationSeconds)
   ) {
+    fail(name, "the regenerated asset has no duration to bind");
+  }
+  const thirdByKey = Object.fromEntries(third.parts.map((part) => [part.requestKey, part]));
+  if (thirdByKey[failedKey]?.assetId !== assets[0].assetId) {
     fail(name, "the cached rerun must keep the regenerated asset id");
   }
-  if (
-    Object.fromEntries(third.parts.map((part) => [part.requestKey, part]))[readyEntry.requestKey]
-      ?.assetId !== readyEntry.assetId
-  ) {
+  if (thirdByKey[failedKey]?.durationSeconds !== assets[0].durationSeconds) {
+    fail(
+      name,
+      `the cached rerun must keep the regenerated duration, got ${JSON.stringify(thirdByKey[failedKey]?.durationSeconds)}`,
+    );
+  }
+  if (thirdByKey[readyEntry.requestKey]?.assetId !== ready.assetId) {
     fail(name, "the cached rerun must keep the earlier ready asset id");
+  }
+  if (thirdByKey[readyEntry.requestKey]?.durationSeconds !== ready.durationSeconds) {
+    fail(
+      name,
+      `the cached rerun must keep the earlier ready duration, got ${JSON.stringify(thirdByKey[readyEntry.requestKey]?.durationSeconds)}`,
+    );
   }
   log(`cached rerun keeps the same keys and assets (${third.parts.length} parts, no price)`);
   const beatCount = assertBeatsCoverScript(name, second.beats, script);
@@ -1312,7 +1498,7 @@ export async function runResumeJourney({
   }
   log("all-cached build finished with no confirmation");
   const cachedPublished = readPublishedTranscriptWords(root, cachedPointer.sourceId);
-  console.log(assertTranscriptCoversBeats(name, cachedPublished.words.join(" "), scriptLines));
+  console.log(assertTranscriptCoversBeats(name, cachedPublished.words, scriptLines));
   log(`cached build transcript holds both beats in order (${cachedPublished.words.length} words)`);
   return {
     failedJobId: confirm1.jobId,

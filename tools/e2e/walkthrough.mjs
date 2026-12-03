@@ -10,7 +10,7 @@ import {
   assertFrameCloserToCorrect,
   assertFrameDiffersFromReference,
   assertFrameMatchesReference,
-  assertRerunKeepsAssets,
+  assertRerunKeepsReadyParts,
   assertSameSequence,
   cachedRerunCheck,
   checkPunchInLoudness,
@@ -20,6 +20,7 @@ import {
   compareFramesPsnr,
   expectedPlainFrames,
   extractFrameAt,
+  firstJobResults,
   generatedCoverCheck,
   generatedExportSpan,
   parseVolumeDb,
@@ -28,6 +29,7 @@ import {
   previewCardSpec,
   previewProvenanceCheck,
   previewStillSpans,
+  readSpeechRequests,
   renderTitleStill,
   retainedSourceWindow,
   runResumeJourney,
@@ -1523,11 +1525,13 @@ try {
   console.log(`voice en: intentional stills ${JSON.stringify(enStillSpans)}`);
   previewProvenanceCheck("voice en", provenance);
   console.log("voice en: provenance carries the preview label");
+  const enSpeechRows = readSpeechRequests(voiceRoot);
+  const enFirstResults = firstJobResults("voice en", enSpeechRows, enFirstQuote.parts);
   const enQuoteAgain = await api("POST", "/api/preview/quote", { root: voiceRoot, language: "en" });
   const enCachedCount = cachedRerunCheck("voice en", enQuoteAgain);
-  assertRerunKeepsAssets("voice en", enFirstQuote.parts, enQuoteAgain);
+  assertRerunKeepsReadyParts("voice en", enFirstResults, enQuoteAgain);
   console.log(
-    `voice en: cached rerun keeps the first build's keys and durations (${enCachedCount} cached parts, no confirm)`,
+    `voice en: cached rerun keeps the first job's asset ids and durations (${enCachedCount} cached parts, no confirm)`,
   );
   const enCachedBuild = await api("POST", "/api/preview/build", {
     root: voiceRoot,
@@ -1673,11 +1677,13 @@ try {
   const thaiProvenance = JSON.parse(readFileSync(`${thaiOutputPath}.provenance.json`, "utf8"));
   previewProvenanceCheck("voice th", thaiProvenance);
   console.log("voice th: provenance carries the preview label");
+  const thaiSpeechRows = readSpeechRequests(thaiVoiceRoot);
+  const thaiFirstResults = firstJobResults("voice th", thaiSpeechRows, thaiFirstQuote.parts);
   const thaiQuoteAgain = await api("POST", "/api/preview/quote", { root: thaiVoiceRoot, language: "th" });
   const thaiCachedCount = cachedRerunCheck("voice th", thaiQuoteAgain);
-  assertRerunKeepsAssets("voice th", thaiFirstQuote.parts, thaiQuoteAgain);
+  assertRerunKeepsReadyParts("voice th", thaiFirstResults, thaiQuoteAgain);
   console.log(
-    `voice th: cached rerun keeps the first build's keys and durations (${thaiCachedCount} cached parts, no confirm)`,
+    `voice th: cached rerun keeps the first job's asset ids and durations (${thaiCachedCount} cached parts, no confirm)`,
   );
   const thaiCachedBuild = await api("POST", "/api/preview/build", {
     root: thaiVoiceRoot,
