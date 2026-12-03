@@ -1,6 +1,9 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /**
  * Shared checks for the offline voice journey (V5-1). The browser walkthrough
@@ -23,10 +26,16 @@ function assertPlanSteps(name, output) {
 }
 
 /**
- * Checks the preview plan carries exactly one PREVIEW card: first, 2.0 s.
- * Returns the expected export frame count and the plan fps.
+ * Checks the preview plan carries exactly one PREVIEW card: first, for the
+ * contract seconds, with the contract label. Returns the expected export
+ * frame count and the plan fps.
  */
-export function previewCardCheck(name, output, expectedLabel = "PREVIEW — synthetic voice") {
+export function previewCardCheck(
+  name,
+  output,
+  expectedLabel = "PREVIEW — synthetic voice",
+  expectedSeconds = 2,
+) {
   const steps = assertPlanSteps(name, output);
   const cards = steps.filter((step) => step.kind === "preview-card");
   if (cards.length !== 1) {
@@ -48,8 +57,11 @@ export function previewCardCheck(name, output, expectedLabel = "PREVIEW — synt
     fail(name, `the PREVIEW card must start at 0, got ${card.startSeconds}`);
   }
   const durationSeconds = card.endSeconds - card.startSeconds;
-  if (Math.abs(durationSeconds - 2) > 1e-6) {
-    fail(name, `the PREVIEW card must run 2.0 s, got ${durationSeconds} s`);
+  if (Math.abs(durationSeconds - expectedSeconds) > 1e-6) {
+    fail(
+      name,
+      `the PREVIEW card must run ${expectedSeconds.toFixed(1)} s, got ${durationSeconds} s`,
+    );
   }
   if (card.label !== expectedLabel) {
     fail(
@@ -64,6 +76,29 @@ export function previewCardCheck(name, output, expectedLabel = "PREVIEW — synt
     fail(name, `the preview plan has no usable fps, got ${output.fps}`);
   }
   return { totalFrames: output.totalFrames, fps: output.fps };
+}
+
+/**
+ * Reads the PREVIEW card truth from the product source: the label and the
+ * seconds in `packages/compose/src/preview.ts`. The walkthrough passes these
+ * into the plan check and the reference render, so the expected picture comes
+ * from the product contract instead of a copied literal.
+ */
+export function previewCardSpec() {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const file = path.join(root, "packages", "compose", "src", "preview.ts");
+  let source;
+  try {
+    source = readFileSync(file, "utf8");
+  } catch {
+    fail("walkthrough", `cannot read the preview card contract at ${file}`);
+  }
+  const label = /export const PREVIEW_CARD_LABEL = "((?:[^"\\]|\\.)*)"/.exec(source)?.[1];
+  const seconds = Number(/export const PREVIEW_CARD_SECONDS = ([0-9.]+)/.exec(source)?.[1]);
+  if (typeof label !== "string" || label.length === 0 || !Number.isFinite(seconds)) {
+    fail("walkthrough", `cannot parse the preview card contract in ${file}`);
+  }
+  return { label, seconds };
 }
 
 /**
@@ -210,8 +245,8 @@ export function expectedPlainFrames(items, fps) {
 
 /**
  * Asserts a cached rerun needs no payment: `state: "all-cached"`, a nonempty
- * parts list with every part cached and every ready asset id kept, no price,
- * and no quote id to confirm. Returns the number of cached parts.
+ * parts list with every part cached and every ready asset id kept, an exact
+ * zero price, and no quote id to confirm. Returns the number of cached parts.
  */
 export function cachedRerunCheck(name, quote) {
   if (quote.state !== "all-cached") {
@@ -232,8 +267,8 @@ export function cachedRerunCheck(name, quote) {
       `the cached rerun should keep every ready asset id, got ${withoutAsset.length} parts without one`,
     );
   }
-  if (quote.priceCents !== undefined && quote.priceCents !== 0) {
-    fail(name, `the cached rerun must be free, got ${quote.priceCents} cents`);
+  if (quote.priceCents !== 0) {
+    fail(name, `the cached rerun must be free, got ${JSON.stringify(quote.priceCents)} cents`);
   }
   if (quote.quoteId !== null && quote.quoteId !== undefined) {
     fail(name, "the cached rerun must offer no quote to confirm");
@@ -242,9 +277,9 @@ export function cachedRerunCheck(name, quote) {
 }
 
 /**
- * Asserts an all-cached rerun keeps the ordered part keys and ready asset ids
- * of the build it follows. The rerun must name the same keys in the same
- * order, keep every asset id, and charge no price.
+ * Asserts an all-cached rerun keeps the ordered part keys, ready asset ids and
+ * durations of the build it follows. The rerun must name the same keys in the
+ * same order, keep every known asset id and duration, and charge no price.
  */
 export function assertRerunKeepsAssets(name, beforeParts, rerunQuote) {
   const beforeKeys = (beforeParts ?? []).map((part) => part.requestKey);
@@ -261,9 +296,19 @@ export function assertRerunKeepsAssets(name, beforeParts, rerunQuote) {
     fail(name, `the cached rerun must be free, got ${rerunQuote.priceCents} cents`);
   }
   for (const part of beforeParts ?? []) {
-    if (!part.assetId) continue;
-    if (afterByKey[part.requestKey]?.assetId !== part.assetId) {
-      fail(name, `the cached rerun must keep the ready asset id for ${part.requestKey}`);
+    const after = afterByKey[part.requestKey];
+    if (part.assetId) {
+      if (after?.assetId !== part.assetId) {
+        fail(name, `the cached rerun must keep the ready asset id for ${part.requestKey}`);
+      }
+    }
+    if (part.durationSeconds !== undefined && part.durationSeconds !== null) {
+      if (after?.durationSeconds !== part.durationSeconds) {
+        fail(
+          name,
+          `the cached rerun must keep the ready duration for ${part.requestKey}, got ${JSON.stringify(after?.durationSeconds)}`,
+        );
+      }
     }
   }
   return afterKeys.length;
@@ -359,6 +404,12 @@ export function checkVerify(name, mp4, expectedFrames, verify, { stillSpans = []
   );
   if (!report.frames?.ok) {
     fail(name, `verify.sh frame mismatch: ${JSON.stringify(report.frames)}`);
+  }
+  if (report.frames?.actual !== expectedFrames || report.frames?.expected !== expectedFrames) {
+    fail(
+      name,
+      `verify.sh must report ${expectedFrames} frames, got actual=${JSON.stringify(report.frames?.actual)} expected=${JSON.stringify(report.frames?.expected)}`,
+    );
   }
   if (!report.video?.codec || !report.audio?.present || report.audio?.stereo !== true) {
     fail(
@@ -519,6 +570,19 @@ export function parseVolumeDb(text) {
   return Number.isFinite(value) ? value : null;
 }
 
+/** Refuses to parse a measurement from a failed ffmpeg run. */
+export function requireSpawnSuccess(name, done, what) {
+  if (done.error !== undefined && done.error !== null) {
+    fail(name, `${what} did not run: ${done.error.message ?? done.error}`);
+  }
+  if (done.signal !== undefined && done.signal !== null) {
+    fail(name, `${what} was killed by signal ${done.signal}`);
+  }
+  if (done.status !== 0) {
+    fail(name, `${what} exited with status ${done.status}`);
+  }
+}
+
 /** Runs ffmpeg volumedetect over one slice and returns the log text. */
 export function runVolumedetect(mp4, startSeconds, durationSeconds) {
   const done = spawnSync(
@@ -540,6 +604,7 @@ export function runVolumedetect(mp4, startSeconds, durationSeconds) {
     ],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
+  requireSpawnSuccess("walkthrough", done, `volumedetect on ${mp4}`);
   return `${done.stdout ?? ""}\n${done.stderr ?? ""}`;
 }
 
@@ -601,6 +666,7 @@ export function compareFramesPsnr(first, second) {
     ["-v", "info", "-i", first, "-i", second, "-lavfi", "psnr", "-f", "null", "-"],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
+  requireSpawnSuccess("walkthrough", done, `psnr between ${first} and ${second}`);
   const out = `${done.stdout ?? ""}\n${done.stderr ?? ""}`;
   const match = /average:\s*(-?inf(?:inity)?|[0-9.]+)/i.exec(out);
   if (match === null) {
@@ -627,6 +693,363 @@ export function assertCoverDiffers(name, psnrDb, what = "text card") {
     );
   }
   return `${name}: rendered cover differs from the source frame (psnr ${psnrDb.toFixed(1)} dB)`;
+}
+
+/**
+ * An exported frame proves the expected card only above this PSNR. Measured
+ * on the H.264 export (2026-12-04): the expected card scores 25.6-28.4 dB; a
+ * wrong-text card, a blank frame and the picture after the card score
+ * 12.8-17.6 dB. 22 dB keeps at least 3.6 dB of margin on each side.
+ */
+export const MATCH_PSNR_DB = 22;
+/** The correct reference must beat the wrong-text reference by this margin. */
+export const CLOSER_MARGIN_DB = 5;
+/** The export retained mix must track the source window within this tolerance. */
+export const RETAINED_TOLERANCE_DB = 1.5;
+
+/**
+ * Asserts an exported frame is the expected picture: the PSNR against the
+ * independently rendered reference must reach the match threshold. A blank
+ * frame or a wrong card scores far below it.
+ */
+export function assertFrameMatchesReference(name, psnrDb, what, thresholdDb = MATCH_PSNR_DB) {
+  if (!(typeof psnrDb === "number" && psnrDb >= thresholdDb)) {
+    fail(
+      name,
+      `the export must show the expected ${what} (psnr ${psnrDb} dB below ${thresholdDb} dB)`,
+    );
+  }
+  return `${name}: export shows the expected ${what} (psnr ${psnrDb.toFixed(1)} dB, threshold ${thresholdDb} dB)`;
+}
+
+/**
+ * Asserts the export frame is clearly the correct card and not the wrong one:
+ * the correct reference must outscore the wrong-text reference by the margin.
+ */
+export function assertFrameCloserToCorrect(
+  name,
+  { correctDb, wrongDb, what, marginDb = CLOSER_MARGIN_DB },
+) {
+  if (
+    !(typeof correctDb === "number" && typeof wrongDb === "number") ||
+    !(correctDb - wrongDb >= marginDb)
+  ) {
+    fail(
+      name,
+      `the export must be clearly closer to the correct ${what} than to the wrong-text card (correct ${correctDb} dB, wrong ${wrongDb} dB, margin ${marginDb} dB)`,
+    );
+  }
+  return `${name}: export matches the correct ${what} over the wrong-text card (correct ${correctDb.toFixed(1)} dB, wrong ${wrongDb.toFixed(1)} dB)`;
+}
+
+/**
+ * Asserts an exported frame is not the reference picture: the PSNR must stay
+ * below the match threshold. The frame after the PREVIEW boundary and a black
+ * frame both fail the match this way.
+ */
+export function assertFrameDiffersFromReference(name, psnrDb, what, thresholdDb = MATCH_PSNR_DB) {
+  if (typeof psnrDb === "number" && Number.isFinite(psnrDb) && psnrDb < thresholdDb) {
+    return `${name}: export is not the ${what} (psnr ${psnrDb.toFixed(1)} dB, threshold ${thresholdDb} dB)`;
+  }
+  fail(
+    name,
+    `the export must not show the ${what} (psnr ${psnrDb} dB at or above ${thresholdDb} dB)`,
+  );
+}
+
+/** Extracts one frame by frame number, so card-boundary checks are exact. */
+export function extractFrameAt(mp4, frameNumber, outPath) {
+  if (!Number.isInteger(frameNumber) || frameNumber < 0) {
+    fail("walkthrough", `cannot extract frame ${frameNumber} from ${mp4}`);
+  }
+  execFileSync(
+    "ffmpeg",
+    [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      mp4,
+      "-vf",
+      `select='eq(n\\,${frameNumber})'`,
+      "-frames:v",
+      "1",
+      outPath,
+    ],
+    { stdio: ["ignore", "ignore", "inherit"] },
+  );
+  return outPath;
+}
+
+/** Writes a black still for the must-not-be-blank check. */
+export function writeBlackFrame(outPath, width = 320, height = 180) {
+  execFileSync(
+    "ffmpeg",
+    [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=black:s=${width}x${height}:d=0.1`,
+      "-frames:v",
+      "1",
+      outPath,
+    ],
+    { stdio: ["ignore", "ignore", "inherit"] },
+  );
+  return outPath;
+}
+
+/**
+ * Renders one title still through the product's own slide renderer
+ * (`tools/remotion/render.mjs`, the same child process the server uses), so
+ * the expected card picture is independent of the export under test. The
+ * title animates in, so the frame must be a settled one at the same
+ * card-relative time as the export probe (frame 0 is blank). The still
+ * flattens onto black like the export composite before it returns.
+ */
+export function renderTitleStill({
+  title,
+  outDir,
+  width = 1280,
+  height = 720,
+  fps = 30,
+  durationSeconds = 2,
+  frame = 30,
+}) {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const renderer =
+    process.env.VERBAL_REMOTION_RENDERER && process.env.VERBAL_REMOTION_RENDERER !== ""
+      ? path.resolve(process.env.VERBAL_REMOTION_RENDERER)
+      : path.join(root, "tools", "remotion", "render.mjs");
+  if (!existsSync(renderer)) {
+    fail("walkthrough", `the slide renderer is missing at ${renderer}`);
+  }
+  const request = {
+    template: "title",
+    props: { title },
+    durationSeconds,
+    fps,
+    width,
+    height,
+    outputDirectory: outDir,
+    mode: "still",
+    frame,
+  };
+  if (
+    !Number.isInteger(frame) ||
+    frame < 0 ||
+    frame >= Math.max(1, Math.round(durationSeconds * fps))
+  ) {
+    fail("walkthrough", `the reference title frame ${frame} is outside the rendered scene`);
+  }
+  try {
+    execFileSync("node", [renderer], {
+      input: JSON.stringify(request),
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (error) {
+    fail("walkthrough", `the reference title render failed: ${error.message ?? error}`);
+  }
+  const still = path.join(outDir, "still.png");
+  if (!existsSync(still)) {
+    fail("walkthrough", `the reference title render wrote no still at ${still}`);
+  }
+  // The title template stays transparent for keying; the export composites it
+  // over black (the composite pad colour), so the reference flattens onto
+  // black at its native size before any comparison.
+  const flat = path.join(outDir, "still-flat.png");
+  execFileSync(
+    "ffmpeg",
+    [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=black:s=${width}x${height}`,
+      "-i",
+      still,
+      "-filter_complex",
+      "[0][1]overlay=0:0,format=rgb24",
+      "-frames:v",
+      "1",
+      flat,
+    ],
+    { stdio: ["ignore", "ignore", "inherit"] },
+  );
+  return flat;
+}
+
+/**
+ * Maps a source-time window into a plain (pre-punch) export timeline: the
+ * window must lie inside one retained clip, whose in/out seconds index the
+ * source. The plain export runs the same chain as the punch-in export, so
+ * the retained comparison cancels the chain instead of the source file.
+ */
+export function plainExportTime(items, sourceStart, duration) {
+  let cursor = 0;
+  for (const item of items) {
+    if (item.kind === "clip") {
+      const span = [cursor, cursor + (item.outSeconds - item.inSeconds)];
+      if (
+        sourceStart >= item.inSeconds - 1e-6 &&
+        sourceStart + duration <= item.outSeconds + 1e-6
+      ) {
+        return { start: span[0] + (sourceStart - item.inSeconds), duration };
+      }
+      cursor = span[1];
+    } else if (item.kind === "generated") {
+      cursor += item.outSeconds - item.inSeconds;
+    } else if (item.kind === "gap") {
+      cursor += item.seconds;
+    }
+  }
+  fail("walkthrough", `the source window ${sourceStart}+${duration}s is in no plain-export clip`);
+}
+
+/**
+ * Maps an export-time probe window back to the source media time: the window
+ * must lie inside one retained clip, whose in/out seconds index the source.
+ */
+export function retainedSourceWindow(items, probeStart, probeEnd) {
+  let cursor = 0;
+  for (const item of items) {
+    let span = null;
+    if (item.kind === "clip") {
+      span = [cursor, cursor + (item.outSeconds - item.inSeconds)];
+      cursor = span[1];
+    } else if (item.kind === "generated") {
+      cursor += item.outSeconds - item.inSeconds;
+    } else if (item.kind === "gap") {
+      cursor += item.seconds;
+    }
+    if (
+      item.kind === "clip" &&
+      span !== null &&
+      probeStart >= span[0] - 1e-6 &&
+      probeEnd <= span[1] + 1e-6
+    ) {
+      return {
+        sourceStart: item.inSeconds + (probeStart - span[0]),
+        duration: probeEnd - probeStart,
+      };
+    }
+  }
+  fail(
+    "walkthrough",
+    `the retained probe ${probeStart}-${probeEnd}s is not inside one retained clip`,
+  );
+}
+
+/**
+ * Checks the retained mix against the same window in the plain pre-punch
+ * export: the export level must track the plain-export level within the
+ * tolerance, not merely stay audible. Both files run the same chain, so the
+ * comparison cancels the chain instead of judging absolute loudness.
+ */
+export function checkRetainedLevel(
+  name,
+  { exportDb, sourceDb, toleranceDb = RETAINED_TOLERANCE_DB },
+) {
+  if (
+    !(typeof exportDb === "number" && Number.isFinite(exportDb)) ||
+    !(typeof sourceDb === "number" && Number.isFinite(sourceDb))
+  ) {
+    fail(
+      name,
+      `the retained comparison needs two finite levels, got export ${exportDb} dB and source ${sourceDb} dB`,
+    );
+  }
+  if (Math.abs(exportDb - sourceDb) > toleranceDb) {
+    fail(
+      name,
+      `the export retained mix must track the plain-export window within ${toleranceDb} dB, got export ${exportDb} dB and plain ${sourceDb} dB`,
+    );
+  }
+  return `${name}: retained mix tracks the plain-export window (export ${exportDb} dB, plain ${sourceDb} dB, tolerance ${toleranceDb} dB)`;
+}
+
+/**
+ * Reads the published synthetic transcript for a preview pointer from the
+ * project files (`project.db`, no product change): the words of the latest
+ * transcript row for the pointer source, with the row version.
+ */
+export function readPublishedTranscriptWords(root, sourceId) {
+  const db = path.join(root, "project.db");
+  if (!existsSync(db)) {
+    fail("walkthrough", `no project database at ${db}`);
+  }
+  const script = [
+    "import json, sqlite3, sys",
+    "connection = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)",
+    "row = connection.execute(",
+    "  'SELECT version, words_json FROM transcripts WHERE source_id = ? ORDER BY version DESC LIMIT 1',",
+    "  (sys.argv[2],),",
+    ").fetchone()",
+    "connection.close()",
+    "if row is None:",
+    "  raise SystemExit('NO_TRANSCRIPT')",
+    "words = [str(item.get('text', '')) for item in json.loads(row[1])]",
+    "print(json.dumps({'version': row[0], 'words': words}))",
+  ].join("\n");
+  const done = spawnSync("python3", ["-c", script, db, sourceId], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  requireSpawnSuccess("walkthrough", done, `transcript read for ${sourceId}`);
+  let parsed;
+  try {
+    parsed = JSON.parse(String(done.stdout ?? "").trim());
+  } catch {
+    fail("walkthrough", `cannot parse the published transcript for ${sourceId}`);
+  }
+  if (!Array.isArray(parsed.words)) {
+    fail("walkthrough", `the published transcript for ${sourceId} holds no words`);
+  }
+  return parsed;
+}
+
+function normalizeTranscriptToken(token) {
+  return String(token ?? "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+/**
+ * Requires transcript words to hold every script line in order: each line's
+ * tokens must follow the previous line's tokens. A build that drops a beat
+ * while keeping the pointer fails here.
+ */
+export function assertTranscriptCoversBeats(name, words, lines) {
+  const tokens = String(words ?? "")
+    .split(/\s+/)
+    .map(normalizeTranscriptToken)
+    .filter(Boolean)
+    .join(" ");
+  let cursor = 0;
+  for (const line of lines ?? []) {
+    const wanted = String(line ?? "")
+      .split(/\s+/)
+      .map(normalizeTranscriptToken)
+      .filter(Boolean)
+      .join(" ");
+    if (wanted === "") continue;
+    const found = tokens.indexOf(wanted, cursor);
+    if (found === -1) {
+      fail(
+        name,
+        `the published transcript must hold ${JSON.stringify(line)}, got ${JSON.stringify(String(words ?? "").slice(0, 200))}`,
+      );
+    }
+    cursor = found + wanted.length;
+  }
+  return `${name}: published transcript holds ${(lines ?? []).length} beats in order`;
 }
 
 /**
@@ -743,11 +1166,13 @@ export async function runResumeJourney({
     scriptRevision: first.scriptRevision,
     beats: first.beats,
   });
+  let missingKey = null;
   if (refusedBuild.status === 202) {
     const refused = await pollJob(refusedBuild.body.jobId, "failed");
     if (!String(refused.error ?? "").includes("not ready")) {
       fail(name, `the incomplete build should refuse with speech-not-ready, got ${refused.error}`);
     }
+    missingKey = /not ready: ([0-9a-f]+)/.exec(String(refused.error ?? ""))?.[1] ?? null;
     log(`incomplete build refused as planned: ${refused.error}`);
   } else if (
     refusedBuild.status === 409 &&
@@ -768,11 +1193,29 @@ export async function runResumeJourney({
       `the second resume quote should miss exactly the failed beat, got ${uncachedCount(second)} missing of ${second.parts.length}`,
     );
   }
+  // The retry key binds to the first quote and to the refused build: the
+  // missing part must be one of the two first keys, and when the refusal
+  // names the missing key it must be that same key. The ready entry is the
+  // other first key, with the asset the first job published before failing.
   const failedKey = second.parts.find((part) => !part.cached).requestKey;
   const readyEntry = second.parts.find((part) => part.cached);
+  if (!firstKeys.includes(failedKey)) {
+    fail(name, `the retry must miss a key from the first quote, got ${failedKey}`);
+  }
+  if (missingKey !== null && failedKey !== missingKey) {
+    fail(name, `the retry must miss the refused key ${missingKey}, got ${failedKey}`);
+  }
+  if (
+    !readyEntry ||
+    readyEntry.requestKey === failedKey ||
+    !firstKeys.includes(readyEntry.requestKey)
+  ) {
+    fail(name, "the retry must keep the other first key as its ready entry");
+  }
   if (!readyEntry?.assetId) {
     fail(name, "the earlier ready beat should keep a cached asset id");
   }
+  log(`retry misses ${failedKey} and keeps the first job's ready asset ${readyEntry.assetId}`);
   const confirm2 = await fetchJson("POST", "/api/speech/confirm", {
     root,
     quoteId: second.quoteId,
@@ -818,6 +1261,20 @@ export async function runResumeJourney({
   }
   log(`resumed preview built and published for ${pointer.sourceId}`);
 
+  const scriptLines = String(script ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const published = readPublishedTranscriptWords(root, pointer.sourceId);
+  if (published.version !== pointer.transcriptVersion) {
+    fail(
+      name,
+      `the published transcript should be version ${pointer.transcriptVersion}, got ${published.version}`,
+    );
+  }
+  console.log(assertTranscriptCoversBeats(name, published.words.join(" "), scriptLines));
+  log(`published transcript holds both beats in order (${published.words.length} words)`);
+
   const third = await fetchJson("POST", "/api/preview/quote", { root, language });
   if (uncachedCount(third) !== 0 || (third.parts ?? []).length === 0) {
     fail(name, "the resumed rerun quote should be all-cached with a nonempty parts list");
@@ -837,7 +1294,7 @@ export async function runResumeJourney({
   }
   log(`cached rerun keeps the same keys and assets (${third.parts.length} parts, no price)`);
   const beatCount = assertBeatsCoverScript(name, second.beats, script);
-  log(`finished preview transcript contains both beats (${beatCount} beats)`);
+  log(`retry quote echoes both beats (${beatCount} beats)`);
   const cachedBuild = await fetchJson("POST", "/api/preview/build", {
     root,
     quoteId: "all-cached",
@@ -854,6 +1311,9 @@ export async function runResumeJourney({
     fail(name, "the all-cached build should keep a published preview pointer");
   }
   log("all-cached build finished with no confirmation");
+  const cachedPublished = readPublishedTranscriptWords(root, cachedPointer.sourceId);
+  console.log(assertTranscriptCoversBeats(name, cachedPublished.words.join(" "), scriptLines));
+  log(`cached build transcript holds both beats in order (${cachedPublished.words.length} words)`);
   return {
     failedJobId: confirm1.jobId,
     secondJobId: confirm2.jobId,

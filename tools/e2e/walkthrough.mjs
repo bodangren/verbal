@@ -7,22 +7,29 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
 import {
-  assertCoverDiffers,
+  assertFrameCloserToCorrect,
+  assertFrameDiffersFromReference,
+  assertFrameMatchesReference,
+  assertRerunKeepsAssets,
   assertSameSequence,
   cachedRerunCheck,
   checkPunchInLoudness,
+  checkRetainedLevel,
   checkSilentPreview,
   checkVerify,
   compareFramesPsnr,
   expectedPlainFrames,
-  extractFrame,
+  extractFrameAt,
   generatedCoverCheck,
   generatedExportSpan,
   parseVolumeDb,
-  previewAfterCardAt,
+  plainExportTime,
   previewCardCheck,
+  previewCardSpec,
   previewProvenanceCheck,
   previewStillSpans,
+  renderTitleStill,
+  retainedSourceWindow,
   runResumeJourney,
   runVerifySh,
   runVolumedetect,
@@ -30,6 +37,7 @@ import {
   sourceProbeWindow,
   transcriptWords,
   wordsEqual,
+  writeBlackFrame,
 } from "./voice-clone.mjs";
 
 // The verbal-video skill's export check; VERBAL_VERIFY_SH overrides the path.
@@ -40,6 +48,9 @@ const VERIFY_SH =
 const RESUME_FAIL_TEXTS = "xylophone,ขอบคุณที่รับชม";
 // verify.sh targets collected along the journey: { name, file, expectedFrames }.
 const verifyTargets = [];
+// Every storyboard export the UI sends, in order, so a journey can replay its
+// own export request for an earlier revision through the identical chain.
+const exportPosts = [];
 
 /**
  * Browser walkthrough for the storyboard page.
@@ -111,7 +122,16 @@ async function waitForRevision(root, changedFrom, what) {
   throw new Error(`${what}: the sequence revision never advanced past ${changedFrom}`);
 }
 
-async function runSelectionPunchIn(page, openProject, name, root, targetText, correctionText, sourcePath) {
+async function runSelectionPunchIn(
+  page,
+  openProject,
+  name,
+  root,
+  targetText,
+  correctionText,
+  wrongCoverText,
+) {
+  const postsBeforeExport = exportPosts.length;
   await page.getByRole("button", { name: "Home" }).click();
   await openProject(name);
   await page.getByRole("button", { name: "Ingest", exact: true }).click();
@@ -271,7 +291,7 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type,r_frame_rate",
+        "format=duration:stream=codec_type,width,height,r_frame_rate",
         "-of",
         "json",
         outputPath,
@@ -286,6 +306,10 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
     `${name}: export must have one video and one audio stream, got ${kinds.join("+")}`,
   );
   const video = probe.streams.find((stream) => stream.codec_type === "video");
+  assert(
+    video?.width === 1280 && video?.height === 720,
+    `${name}: the punch-in export must render at 1280x720, got ${video?.width}x${video?.height}`,
+  );
   const [numerator, denominator] = String(video?.r_frame_rate ?? "30/1")
     .split("/")
     .map(Number);
@@ -298,8 +322,37 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
   const [frameNumerator, frameDenominator] = String(video?.r_frame_rate ?? "30/1").split("/").map(Number);
   const exportFps = frameNumerator > 0 && frameDenominator > 0 ? frameNumerator / frameDenominator : 30;
   const [genStart, genEnd] = generatedExportSpan(redoView.items);
-  const generatedItem = redoView.items.find((item) => item.kind === "generated");
   const [srcProbeStart, srcProbeEnd] = sourceProbeWindow(redoView.items, genStart, genEnd);
+  const srcWindow = retainedSourceWindow(redoView.items, srcProbeStart, srcProbeEnd);
+  // The plain pre-punch revision replays the journey's own storyboard export
+  // request, so the retained comparison runs the identical chain instead of
+  // judging absolute loudness.
+  assert(
+    typeof preView.sequenceId === "string" && Number.isInteger(preView.revision),
+    `${name}: the pre-punch sequence view must name its sequence and revision`,
+  );
+  const ownPosts = exportPosts.slice(postsBeforeExport);
+  assert(
+    ownPosts.length >= 1,
+    `${name}: the journey should have sent one storyboard export, got ${ownPosts.length}`,
+  );
+  const exportBody = JSON.parse(ownPosts[ownPosts.length - 1]);
+  const plainPath = path.join(root, "exports", `plain-${slug(name)}.mp4`);
+  const plainExport = await api("POST", "/api/storyboard/export", {
+    ...exportBody,
+    sequenceId: preView.sequenceId,
+    revision: preView.revision,
+    outputPath: plainPath,
+  });
+  const plainJobId = plainExport.id ?? plainExport.jobId;
+  assert(
+    typeof plainJobId === "string" && plainJobId !== "",
+    `${name}: the plain export should start a job, got ${JSON.stringify(plainExport).slice(0, 200)}`,
+  );
+  await waitForJob(plainJobId);
+  assert(existsSync(plainPath), `${name}: the plain export file is missing at ${plainPath}`);
+  console.log(`punch-in ${name}: plain pre-punch export finished for the retained baseline`);
+  const plainProbe = plainExportTime(preView.items, srcWindow.sourceStart, srcWindow.duration);
   verifyTargets.push({
     name: `punch-in ${name}`,
     kind: "punch",
@@ -308,10 +361,14 @@ async function runSelectionPunchIn(page, openProject, name, root, targetText, co
     stillSpans: [[genStart, genEnd]],
     genStart,
     genEnd,
-    srcFile: sourcePath,
-    srcTime: (generatedItem?.coverSourceSeconds ?? 0) + 0.1,
+    fps: exportFps,
     srcProbeStart,
     srcProbeEnd,
+    srcWindow,
+    plainFile: plainPath,
+    plainProbe,
+    correctText: correctionText,
+    wrongText: wrongCoverText,
   });
   console.log(
     `punch-in ${name}: ${outputPath} (${kinds.join("+")}, ${exportedSeconds.toFixed(3)}s)`,
@@ -1214,6 +1271,9 @@ try {
     if (request.url().endsWith("/api/storyboard/preview") && request.method() === "POST") {
       previewBodies.push(request.postData() ?? "<no body>");
     }
+    if (request.url().endsWith("/api/storyboard/export") && request.method() === "POST") {
+      exportPosts.push(request.postData() ?? "<no body>");
+    }
   });
 
   // The voice is the creator's own: set it in Ingest settings with the
@@ -1271,6 +1331,12 @@ try {
   await page.getByText(/Voice walkthrough-voice saved/).waitFor();
   console.log("voice: voice set through the project settings");
   console.log("voice: script, voice, and storyboard ready");
+  const cardSpec = previewCardSpec();
+  console.log(`voice: product card contract is ${JSON.stringify(cardSpec.label)} for ${cardSpec.seconds} s`);
+  const enFirstQuote = await api("POST", "/api/preview/quote", { root: voiceRoot, language: "en" });
+  console.log(
+    `voice en: first quote names ${(enFirstQuote.parts ?? []).length} parts before any confirm`,
+  );
 
   await page.getByRole("button", { name: "Edit", exact: true }).click();
 
@@ -1449,9 +1515,9 @@ try {
 
   const enPlan = previewPlans.get(voiceRoot);
   assert(enPlan !== undefined, "voice en: no preview plan was captured for the voice project");
-  const enFrames = previewCardCheck("voice en", enPlan);
+  const enFrames = previewCardCheck("voice en", enPlan, cardSpec.label, cardSpec.seconds);
   console.log(
-    `voice en: exactly one PREVIEW card first (2.0 s), plan frames ${enFrames.totalFrames} at ${enFrames.fps} fps`,
+    `voice en: exactly one PREVIEW card first (${cardSpec.seconds.toFixed(1)} s), plan frames ${enFrames.totalFrames} at ${enFrames.fps} fps`,
   );
   const enStillSpans = previewStillSpans(enPlan);
   console.log(`voice en: intentional stills ${JSON.stringify(enStillSpans)}`);
@@ -1459,7 +1525,10 @@ try {
   console.log("voice en: provenance carries the preview label");
   const enQuoteAgain = await api("POST", "/api/preview/quote", { root: voiceRoot, language: "en" });
   const enCachedCount = cachedRerunCheck("voice en", enQuoteAgain);
-  console.log(`voice en: cached rerun needs no quote (${enCachedCount} cached parts, no confirm)`);
+  assertRerunKeepsAssets("voice en", enFirstQuote.parts, enQuoteAgain);
+  console.log(
+    `voice en: cached rerun keeps the first build's keys and durations (${enCachedCount} cached parts, no confirm)`,
+  );
   const enCachedBuild = await api("POST", "/api/preview/build", {
     root: voiceRoot,
     quoteId: "all-cached",
@@ -1475,8 +1544,8 @@ try {
     file: outputPath,
     expectedFrames: enFrames.totalFrames,
     stillSpans: enStillSpans,
-    cardAt: 1.0,
-    afterCardAt: previewAfterCardAt(enPlan),
+    fps: enFrames.fps,
+    cardLabel: cardSpec.label,
   });
 
   const thaiVoiceRoot = path.join(home, "voice-th");
@@ -1521,6 +1590,13 @@ try {
     .check();
   await page.getByRole("button", { name: "Save voice" }).click();
   await page.getByText(/Voice walkthrough-thai-voice saved/).waitFor();
+  const thaiFirstQuote = await api("POST", "/api/preview/quote", {
+    root: thaiVoiceRoot,
+    language: "th",
+  });
+  console.log(
+    `voice th: first quote names ${(thaiFirstQuote.parts ?? []).length} parts before any confirm`,
+  );
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   await page.getByRole("button", { name: "Preview with my voice", exact: true }).click();
   const thaiQuote = page.getByRole("region", { name: "Preview quote" });
@@ -1588,9 +1664,9 @@ try {
 
   const thaiPlan = previewPlans.get(thaiVoiceRoot);
   assert(thaiPlan !== undefined, "voice th: no preview plan was captured for the Thai voice project");
-  const thaiFrames = previewCardCheck("voice th", thaiPlan);
+  const thaiFrames = previewCardCheck("voice th", thaiPlan, cardSpec.label, cardSpec.seconds);
   console.log(
-    `voice th: exactly one PREVIEW card first (2.0 s), plan frames ${thaiFrames.totalFrames} at ${thaiFrames.fps} fps`,
+    `voice th: exactly one PREVIEW card first (${cardSpec.seconds.toFixed(1)} s), plan frames ${thaiFrames.totalFrames} at ${thaiFrames.fps} fps`,
   );
   const thaiStillSpans = previewStillSpans(thaiPlan);
   console.log(`voice th: intentional stills ${JSON.stringify(thaiStillSpans)}`);
@@ -1599,7 +1675,10 @@ try {
   console.log("voice th: provenance carries the preview label");
   const thaiQuoteAgain = await api("POST", "/api/preview/quote", { root: thaiVoiceRoot, language: "th" });
   const thaiCachedCount = cachedRerunCheck("voice th", thaiQuoteAgain);
-  console.log(`voice th: cached rerun needs no quote (${thaiCachedCount} cached parts, no confirm)`);
+  assertRerunKeepsAssets("voice th", thaiFirstQuote.parts, thaiQuoteAgain);
+  console.log(
+    `voice th: cached rerun keeps the first build's keys and durations (${thaiCachedCount} cached parts, no confirm)`,
+  );
   const thaiCachedBuild = await api("POST", "/api/preview/build", {
     root: thaiVoiceRoot,
     quoteId: "all-cached",
@@ -1615,8 +1694,8 @@ try {
     file: thaiOutputPath,
     expectedFrames: thaiFrames.totalFrames,
     stillSpans: thaiStillSpans,
-    cardAt: 1.0,
-    afterCardAt: previewAfterCardAt(thaiPlan),
+    fps: thaiFrames.fps,
+    cardLabel: cardSpec.label,
   });
 
   await runSelectionPunchIn(
@@ -1626,7 +1705,7 @@ try {
     englishRecordingRoot,
     "hello",
     "hello again",
-    clipPath,
+    "A completely unrelated cover line",
   );
   await runSelectionPunchIn(
     page,
@@ -1635,7 +1714,8 @@ try {
     thaiRecordingRoot,
     thaiAsrWords[0].word,
     "พรุ่งนี้เราจะพบกัน",
-    clipPath,
+    // A different committed fixture sentence: the wrong-text reference.
+    thaiAsrWords[0].word,
   );
 
   await runResumeJourney({
@@ -1662,6 +1742,8 @@ try {
   assert(existsSync(VERIFY_SH), `verify: no verify.sh at ${VERIFY_SH}; set VERBAL_VERIFY_SH`);
   const frameDir = path.join(home, "voice-clone-frames");
   await mkdir(frameDir, { recursive: true });
+  const blackFrame = path.join(frameDir, "black.png");
+  writeBlackFrame(blackFrame, 1280, 720);
   for (const target of verifyTargets) {
     const verified = runVerifySh(VERIFY_SH, target.file, target.expectedFrames);
     const checked = checkVerify(target.name, target.file, target.expectedFrames, verified, {
@@ -1670,22 +1752,84 @@ try {
     for (const line of checked.lines) console.log(line);
     if (target.kind === "preview") {
       console.log(checkSilentPreview(target.name, verified.report));
+      const at = (seconds) => Math.round(seconds * target.fps);
+      // The reference comes from the product slide renderer at the same
+      // card-relative time as the 1.0 s probe; the card is static after its
+      // intro, so the 1.9 s frame must match the same reference.
+      const cardRefDir = path.join(frameDir, `${slug(target.name)}-cardref`);
+      await mkdir(cardRefDir, { recursive: true });
+      const cardRef = renderTitleStill({ title: target.cardLabel, outDir: cardRefDir, frame: at(1.0) });
       const cardFrame = path.join(frameDir, `${slug(target.name)}-card.png`);
+      const edgeFrame = path.join(frameDir, `${slug(target.name)}-edge.png`);
       const afterFrame = path.join(frameDir, `${slug(target.name)}-after.png`);
-      extractFrame(target.file, target.cardAt ?? 1.0, cardFrame);
-      extractFrame(target.file, target.afterCardAt ?? 3.0, afterFrame);
-      console.log(assertCoverDiffers(target.name, compareFramesPsnr(cardFrame, afterFrame), "PREVIEW card"));
+      extractFrameAt(target.file, at(1.0), cardFrame);
+      console.log(
+        assertFrameMatchesReference(
+          target.name,
+          compareFramesPsnr(cardFrame, cardRef),
+          "PREVIEW card",
+        ),
+      );
+      extractFrameAt(target.file, at(1.9), edgeFrame);
+      console.log(
+        assertFrameMatchesReference(
+          target.name,
+          compareFramesPsnr(edgeFrame, cardRef),
+          "PREVIEW card at 1.9 s",
+        ),
+      );
+      extractFrameAt(target.file, at(2.1), afterFrame);
+      console.log(
+        assertFrameDiffersFromReference(
+          target.name,
+          compareFramesPsnr(afterFrame, cardRef),
+          "PREVIEW card after 2.0 s",
+        ),
+      );
     } else {
-      const outside = parseVolumeDb(runVolumedetect(target.file, target.srcProbeStart, target.srcProbeEnd - target.srcProbeStart));
+      const outside = parseVolumeDb(
+        runVolumedetect(target.file, target.srcProbeStart, target.srcProbeEnd - target.srcProbeStart),
+      );
       const inside = parseVolumeDb(
         runVolumedetect(target.file, target.genStart + 0.1, Math.max(0.1, target.genEnd - target.genStart - 0.2)),
       );
+      const plain = parseVolumeDb(
+        runVolumedetect(target.plainFile, target.plainProbe.start, target.plainProbe.duration),
+      );
+      console.log(checkRetainedLevel(target.name, { exportDb: outside, sourceDb: plain }));
       console.log(checkPunchInLoudness(target.name, outside, inside));
+      const midFrame = Math.round(((target.genStart + target.genEnd) / 2) * target.fps);
+      const coverFrame = Math.round(((target.genEnd - target.genStart) / 2) * target.fps);
+      const correctDir = path.join(frameDir, `${slug(target.name)}-correct`);
+      const wrongDir = path.join(frameDir, `${slug(target.name)}-wrong`);
+      await mkdir(correctDir, { recursive: true });
+      await mkdir(wrongDir, { recursive: true });
+      // The punch-in export renders at 1280x720, so the references render
+      // at that size and every comparison is native.
+      const correctRef = renderTitleStill({
+        title: target.correctText,
+        outDir: correctDir,
+        frame: coverFrame,
+      });
+      const wrongRef = renderTitleStill({
+        title: target.wrongText,
+        outDir: wrongDir,
+        frame: coverFrame,
+      });
       const genFrame = path.join(frameDir, `${slug(target.name)}-generated.png`);
-      const srcFrame = path.join(frameDir, `${slug(target.name)}-source.png`);
-      extractFrame(target.file, (target.genStart + target.genEnd) / 2, genFrame);
-      extractFrame(target.srcFile, target.srcTime, srcFrame);
-      console.log(assertCoverDiffers(target.name, compareFramesPsnr(genFrame, srcFrame)));
+      extractFrameAt(target.file, midFrame, genFrame);
+      const correctDb = compareFramesPsnr(genFrame, correctRef);
+      const wrongDb = compareFramesPsnr(genFrame, wrongRef);
+      const blankDb = compareFramesPsnr(genFrame, blackFrame);
+      console.log(assertFrameMatchesReference(target.name, correctDb, "punch-in text card"));
+      console.log(
+        assertFrameCloserToCorrect(target.name, {
+          correctDb,
+          wrongDb,
+          what: "punch-in text card",
+        }),
+      );
+      console.log(assertFrameDiffersFromReference(target.name, blankDb, "blank frame"));
     }
   }
   console.log("verify: all walkthrough exports passed the mechanics checks");

@@ -1,28 +1,46 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   assertBeatsCoverScript,
   assertCoverDiffers,
+  assertFrameCloserToCorrect,
+  assertFrameDiffersFromReference,
+  assertFrameMatchesReference,
   assertRerunKeepsAssets,
   assertSameSequence,
   assertSameWords,
+  assertTranscriptCoversBeats,
   cachedRerunCheck,
   checkPunchInLoudness,
+  checkRetainedLevel,
   checkSilentPreview,
   checkVerify,
-  mergeStillSpans,
+  compareFramesPsnr,
   expectedPlainFrames,
+  extractFrameAt,
   generatedCoverCheck,
   generatedExportSpan,
+  mergeStillSpans,
   parseVolumeDb,
+  plainExportTime,
   previewCardCheck,
+  previewCardSpec,
+  previewAfterCardAt,
   previewProvenanceCheck,
   previewStillSpans,
-  previewAfterCardAt,
+  readPublishedTranscriptWords,
+  renderTitleStill,
+  requireSpawnSuccess,
+  retainedSourceWindow,
   sequenceSnapshot,
   slug,
   sourceProbeWindow,
   uncachedCount,
   wordsEqual,
+  writeBlackFrame,
 } from "./voice-clone.mjs";
 const previewPlan = {
   steps: [
@@ -112,6 +130,18 @@ describe("previewCardCheck", () => {
         steps: [{ ...card, endSeconds: Number.POSITIVE_INFINITY }, ...rest],
       }),
     ).toThrow(/finite/);
+  });
+
+  it("checks the duration against the contract seconds", () => {
+    expect(() => previewCardCheck("voice en", previewPlan, "PREVIEW — synthetic voice", 3)).toThrow(
+      /3\.0 s/,
+    );
+  });
+});
+
+describe("previewCardSpec", () => {
+  it("reads the label and seconds from the product contract", () => {
+    expect(previewCardSpec()).toEqual({ label: "PREVIEW — synthetic voice", seconds: 2 });
   });
 });
 
@@ -235,6 +265,7 @@ describe("cachedRerunCheck", () => {
     const quote = {
       state: "all-cached",
       quoteId: null,
+      priceCents: 0,
       parts: [
         { cached: true, priceCents: 0, assetId: "a1" },
         { cached: true, priceCents: 0, assetId: "a2" },
@@ -245,7 +276,12 @@ describe("cachedRerunCheck", () => {
 
   it("refuses an empty parts list", () => {
     expect(() =>
-      cachedRerunCheck("voice en", { state: "all-cached", quoteId: null, parts: [] }),
+      cachedRerunCheck("voice en", {
+        state: "all-cached",
+        quoteId: null,
+        priceCents: 0,
+        parts: [],
+      }),
     ).toThrow(/name its cached parts/);
   });
 
@@ -254,6 +290,7 @@ describe("cachedRerunCheck", () => {
       cachedRerunCheck("voice en", {
         state: "all-cached",
         quoteId: null,
+        priceCents: 0,
         parts: [{ cached: true, priceCents: 0, assetId: null }],
       }),
     ).toThrow(/ready asset id/);
@@ -264,6 +301,7 @@ describe("cachedRerunCheck", () => {
       cachedRerunCheck("voice en", {
         state: "quoted",
         quoteId: "q1",
+        priceCents: 60,
         parts: [
           { cached: true, priceCents: 0, assetId: "a" },
           { cached: false, priceCents: 60, assetId: null },
@@ -277,6 +315,7 @@ describe("cachedRerunCheck", () => {
       cachedRerunCheck("voice en", {
         state: "all-cached",
         quoteId: "q1",
+        priceCents: 0,
         parts: [{ cached: true, assetId: "a" }],
       }),
     ).toThrow(/no quote to confirm/);
@@ -292,23 +331,41 @@ describe("cachedRerunCheck", () => {
       }),
     ).toThrow(/free/);
   });
+
+  it("refuses a cached rerun with no exact zero price", () => {
+    expect(() =>
+      cachedRerunCheck("voice en", {
+        state: "all-cached",
+        quoteId: null,
+        parts: [{ cached: true, assetId: "a" }],
+      }),
+    ).toThrow(/free/);
+  });
 });
 
 describe("assertRerunKeepsAssets", () => {
   const before = [
-    { requestKey: "k1", assetId: "a1" },
-    { requestKey: "k2", assetId: "a2" },
+    { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
+    { requestKey: "k2", assetId: "a2", durationSeconds: 3.1 },
   ];
   const rerun = {
     priceCents: 0,
     parts: [
-      { requestKey: "k1", assetId: "a1" },
-      { requestKey: "k2", assetId: "a2" },
+      { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
+      { requestKey: "k2", assetId: "a2", durationSeconds: 3.1 },
     ],
   };
 
-  it("accepts the same ordered keys and asset ids with no price", () => {
+  it("accepts the same ordered keys, asset ids and durations with no price", () => {
     expect(assertRerunKeepsAssets("resume en", before, rerun)).toBe(2);
+  });
+
+  it("ignores a duration the first quote never stated", () => {
+    const undated = [
+      { requestKey: "k1", assetId: null },
+      { requestKey: "k2", assetId: null },
+    ];
+    expect(assertRerunKeepsAssets("voice en", undated, rerun)).toBe(2);
   });
 
   it("refuses reordered or renamed part keys", () => {
@@ -316,8 +373,8 @@ describe("assertRerunKeepsAssets", () => {
       assertRerunKeepsAssets("resume en", before, {
         priceCents: 0,
         parts: [
-          { requestKey: "k2", assetId: "a2" },
-          { requestKey: "k1", assetId: "a1" },
+          { requestKey: "k2", assetId: "a2", durationSeconds: 3.1 },
+          { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
         ],
       }),
     ).toThrow(/ordered part keys/);
@@ -328,11 +385,23 @@ describe("assertRerunKeepsAssets", () => {
       assertRerunKeepsAssets("resume en", before, {
         priceCents: 0,
         parts: [
-          { requestKey: "k1", assetId: "a1" },
-          { requestKey: "k2", assetId: "other" },
+          { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
+          { requestKey: "k2", assetId: "other", durationSeconds: 3.1 },
         ],
       }),
     ).toThrow(/ready asset id/);
+  });
+
+  it("refuses a changed ready duration", () => {
+    expect(() =>
+      assertRerunKeepsAssets("resume en", before, {
+        priceCents: 0,
+        parts: [
+          { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
+          { requestKey: "k2", assetId: "a2", durationSeconds: 4.0 },
+        ],
+      }),
+    ).toThrow(/ready duration/);
   });
 
   it("refuses a rerun that charges again", () => {
@@ -590,11 +659,20 @@ describe("checkVerify", () => {
       verifyReport({
         status: "fail",
         failures: ["integrated loudness is unavailable"],
+        frames: { actual: 59, expected: 59, ok: true },
         loudness: { integratedLufs: null, targetLufs: -16, ok: false },
         exitCode: 2,
       }),
     );
     expect(checked.ok).toBe(true);
+  });
+
+  it("refuses reported counts that differ from the expected count", () => {
+    const verify = verifyReport({
+      status: "pass",
+      frames: { actual: 345, expected: 345, ok: true },
+    });
+    expect(() => checkVerify("voice en", "out.mp4", 344, verify)).toThrow(/must report 344/);
   });
 
   it("fails loudness when other checks fail too", () => {
@@ -604,13 +682,14 @@ describe("checkVerify", () => {
       frames: { actual: 1, expected: 2, ok: false },
       loudness: { integratedLufs: null, targetLufs: -16, ok: false },
     });
-    expect(() => checkVerify("voice en", "out.mp4", 2, verify)).toThrow(/frame mismatch/);
+    expect(() => checkVerify("voice en", "out.mp4", 2, verify)).toThrow(/frame/);
   });
 
   it("keeps black and freeze findings as accepted review notes", () => {
     const verify = verifyReport({
       status: "review",
       reviews: ["freezedetect found 1 interval(s)"],
+      frames: { actual: 59, expected: 59, ok: true },
       freeze: { count: 1, review: true, intervals: [{ start: 0.5, end: 1.5, duration: 1 }] },
     });
     const checked = checkVerify("punch-in en", "out.mp4", 59, verify, {
@@ -818,5 +897,283 @@ describe("assertCoverDiffers", () => {
       /must differ/,
     );
     expect(() => assertCoverDiffers("punch-in en", 40)).toThrow(/must differ/);
+  });
+});
+
+describe("assertFrameMatchesReference", () => {
+  it("accepts the expected card above the match threshold", () => {
+    expect(assertFrameMatchesReference("voice en", 34.5, "PREVIEW card")).toContain("34.5");
+  });
+
+  it("refuses a blank frame far below the threshold", () => {
+    expect(() => assertFrameMatchesReference("voice en", 8.2, "PREVIEW card")).toThrow(
+      /must show the expected PREVIEW card/,
+    );
+  });
+
+  it("accepts the lowest measured correct card (25.6 dB)", () => {
+    expect(assertFrameMatchesReference("punch-in th", 25.6, "punch-in text card")).toContain(
+      "25.6",
+    );
+  });
+
+  it("refuses a wrong card below the threshold", () => {
+    expect(() => assertFrameMatchesReference("punch-in en", 17.3, "punch-in text card")).toThrow(
+      /must show the expected punch-in text card/,
+    );
+  });
+});
+
+describe("assertFrameDiffersFromReference", () => {
+  it("accepts the frame after the card boundary as a different picture", () => {
+    expect(assertFrameDiffersFromReference("voice en", 11.7, "PREVIEW card after 2.0 s")).toContain(
+      "is not the",
+    );
+  });
+
+  it("refuses a frame that still matches the reference", () => {
+    expect(() =>
+      assertFrameDiffersFromReference("voice en", 34.5, "PREVIEW card after 2.0 s"),
+    ).toThrow(/must not show/);
+  });
+});
+
+describe("assertFrameCloserToCorrect", () => {
+  it("accepts the export when the correct card clearly outscores the wrong one", () => {
+    expect(
+      assertFrameCloserToCorrect("punch-in en", {
+        correctDb: 34.5,
+        wrongDb: 22.1,
+        what: "punch-in text card",
+      }),
+    ).toContain("correct");
+  });
+
+  it("refuses a wrong-text card that scores within the margin", () => {
+    expect(() =>
+      assertFrameCloserToCorrect("punch-in en", {
+        correctDb: 24.0,
+        wrongDb: 22.1,
+        what: "punch-in text card",
+      }),
+    ).toThrow(/clearly closer/);
+  });
+
+  it("refuses a wrong-text card that outscores the correct one", () => {
+    expect(() =>
+      assertFrameCloserToCorrect("punch-in en", {
+        correctDb: 20.0,
+        wrongDb: 31.5,
+        what: "punch-in text card",
+      }),
+    ).toThrow(/clearly closer/);
+  });
+});
+
+describe("reference stills end to end", () => {
+  it("rejects a reference frame outside the rendered scene", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verbal-refs-"));
+    expect(() =>
+      renderTitleStill({ title: "PREVIEW — synthetic voice", outDir: dir, frame: -1 }),
+    ).toThrow(/outside the rendered scene/);
+    expect(() =>
+      renderTitleStill({ title: "PREVIEW — synthetic voice", outDir: dir, frame: 60 }),
+    ).toThrow(/outside the rendered scene/);
+  });
+
+  it("matches a still against itself and rejects a black frame", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verbal-refs-"));
+    const white = path.join(dir, "white.png");
+    const black = path.join(dir, "black.png");
+    execFileSync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=white:s=320x180:d=0.1",
+      "-frames:v",
+      "1",
+      white,
+    ]);
+    writeBlackFrame(black);
+    const same = compareFramesPsnr(white, white);
+    expect(assertFrameMatchesReference("voice en", same, "PREVIEW card")).toContain("expected");
+    const blank = compareFramesPsnr(white, black);
+    expect(() => assertFrameMatchesReference("voice en", blank, "PREVIEW card")).toThrow(
+      /must show the expected/,
+    );
+    expect(assertFrameDiffersFromReference("voice en", blank, "blank frame")).toContain(
+      "is not the",
+    );
+  });
+
+  it("extracts a frame by number", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verbal-refs-"));
+    const clip = path.join(dir, "clip.mp4");
+    execFileSync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc=size=320x180:rate=30:duration=1",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      clip,
+    ]);
+    const frame = path.join(dir, "frame-15.png");
+    expect(extractFrameAt(clip, 15, frame)).toBe(frame);
+    expect(() => extractFrameAt(clip, -1, frame)).toThrow(/frame -1/);
+  });
+});
+
+describe("requireSpawnSuccess", () => {
+  it("passes a clean status", () => {
+    expect(
+      requireSpawnSuccess("walkthrough", { status: 0, signal: null, error: null }, "probe"),
+    ).toBe(undefined);
+  });
+
+  it("refuses a nonzero status even with a valid measurement in the output", () => {
+    expect(() =>
+      requireSpawnSuccess(
+        "walkthrough",
+        { status: 1, signal: null, error: null, stdout: "mean_volume: -20 dB" },
+        "volumedetect on out.mp4",
+      ),
+    ).toThrow(/exited with status 1/);
+  });
+
+  it("refuses a spawn error and a killed signal", () => {
+    expect(() =>
+      requireSpawnSuccess(
+        "walkthrough",
+        { status: null, signal: null, error: new Error("spawn ENOENT") },
+        "volumedetect on out.mp4",
+      ),
+    ).toThrow(/did not run/);
+    expect(() =>
+      requireSpawnSuccess("walkthrough", { status: null, signal: "SIGKILL", error: null }, "psnr"),
+    ).toThrow(/signal SIGKILL/);
+  });
+});
+
+describe("plainExportTime", () => {
+  const items = [
+    { kind: "clip", id: "a", inSeconds: 0, outSeconds: 0.6 },
+    { kind: "removed", id: "r", inSeconds: 0.6, outSeconds: 0.9 },
+    { kind: "clip", id: "b", inSeconds: 0.9, outSeconds: 2 },
+  ];
+
+  it("maps a source window into the plain-export timeline", () => {
+    const window = plainExportTime(items, 0.95, 0.4);
+    expect(window.start).toBeCloseTo(0.65, 9);
+    expect(window.duration).toBe(0.4);
+  });
+
+  it("refuses a window the plain export does not play", () => {
+    expect(() => plainExportTime(items, 0.7, 0.1)).toThrow(/no plain-export clip/);
+  });
+});
+
+describe("retainedSourceWindow", () => {
+  const items = [
+    { kind: "clip", id: "a", inSeconds: 0, outSeconds: 0.7 },
+    { kind: "generated", id: "g", inSeconds: 0, outSeconds: 0.5 },
+    { kind: "clip", id: "b", inSeconds: 0.9, outSeconds: 2 },
+  ];
+
+  it("maps an export-time probe back to the source time", () => {
+    const window = retainedSourceWindow(items, 1.25, 1.65);
+    expect(window.sourceStart).toBeCloseTo(0.95, 9);
+    expect(window.duration).toBeCloseTo(0.4, 9);
+  });
+
+  it("refuses a probe that spans two clips", () => {
+    expect(() => retainedSourceWindow(items, 0.6, 0.8)).toThrow(/not inside one retained clip/);
+  });
+});
+
+describe("checkRetainedLevel", () => {
+  it("accepts an export that tracks the plain-export window", () => {
+    expect(checkRetainedLevel("punch-in en", { exportDb: -24.1, sourceDb: -23.3 })).toContain(
+      "tracks the plain-export window",
+    );
+  });
+
+  it("refuses a drifted retained mix", () => {
+    expect(() => checkRetainedLevel("punch-in en", { exportDb: -24.1, sourceDb: -30.0 })).toThrow(
+      /within 1.5 dB/,
+    );
+  });
+
+  it("refuses an unreadable level", () => {
+    expect(() => checkRetainedLevel("punch-in en", { exportDb: -24.1, sourceDb: null })).toThrow(
+      /two finite levels/,
+    );
+  });
+});
+
+describe("assertTranscriptCoversBeats", () => {
+  const lines = ["The harbor bell rings at dawn.", "A xylophone answers from the pier."];
+
+  it("accepts the published words holding both beats in order", () => {
+    expect(
+      assertTranscriptCoversBeats(
+        "resume en",
+        "The harbor bell rings at dawn A xylophone answers from the pier",
+        lines,
+      ),
+    ).toContain("2 beats");
+  });
+
+  it("refuses a correct quote whose built transcript drops a beat", () => {
+    expect(() =>
+      assertTranscriptCoversBeats("resume en", "The harbor bell rings at dawn", lines),
+    ).toThrow(/must hold "A xylophone/);
+  });
+
+  it("refuses beats out of order", () => {
+    expect(() =>
+      assertTranscriptCoversBeats(
+        "resume en",
+        "A xylophone answers from the pier The harbor bell rings at dawn",
+        lines,
+      ),
+    ).toThrow(/must hold/);
+  });
+});
+
+describe("readPublishedTranscriptWords", () => {
+  it("reads the latest transcript row for a pointer source", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verbal-db-"));
+    const db = path.join(dir, "project.db");
+    execFileSync("python3", [
+      "-c",
+      [
+        "import json, sqlite3, sys",
+        "connection = sqlite3.connect(sys.argv[1])",
+        "connection.execute('CREATE TABLE transcripts (id TEXT PRIMARY KEY, source_id TEXT NOT NULL, version INTEGER NOT NULL, engine TEXT NOT NULL, language TEXT NOT NULL, words_json TEXT NOT NULL, created_at TEXT NOT NULL)')",
+        "words = [{'text': 'hello'}, {'text': 'again'}]",
+        "connection.execute(\"INSERT INTO transcripts VALUES ('t1', 'src-1', 3, 'fake-t2a', 'en', ?, 'now')\", (json.dumps(words),))",
+        "connection.commit()",
+        "connection.close()",
+      ].join("\n"),
+      db,
+    ]);
+    expect(readPublishedTranscriptWords(dir, "src-1")).toEqual({
+      version: 3,
+      words: ["hello", "again"],
+    });
+  });
+
+  it("refuses a project with no transcript for the source", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verbal-db-"));
+    expect(() => readPublishedTranscriptWords(dir, "src-1")).toThrow(/no project database/);
   });
 });
