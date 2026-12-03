@@ -343,6 +343,7 @@ _Story refs: all three stories_
 
 - [~] Task V5-4: Offline closeout
     - Sol acceptance of V1–V4. Close the track on the offline criteria. Live evidence is not a prerequisite.
+    - Sol acceptance on record: V1 `e85a2d4`, V2 `f10b483`, V3 `d54680d`, V4 `7c5f71b`. Phase V5 changed code (fake fail switch, e2e checks), so one Sol final acceptance (`openai/gpt-6.2-sol#high`, report-only) of `3142330..1c82472` and the track-level criteria, dispatched 2026-12-03. Audit `~/.cache/verbal-track-acceptance.md`.
 
 ---
 
