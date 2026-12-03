@@ -350,6 +350,19 @@ describe("cachedRerunCheck", () => {
 });
 
 describe("assertRerunKeepsAssets", () => {
+  it("refuses a duplicate response entry that would collapse to the same keys", () => {
+    const parts = [
+      { requestKey: "k1", assetId: "a1" },
+      { requestKey: "k2", assetId: null },
+    ];
+    expect(() =>
+      assertRerunKeepsAssets("resume en", parts, {
+        priceCents: 0,
+        parts: [parts[0], parts[0], parts[1]],
+      }),
+    ).toThrow(/same ordered part keys/);
+  });
+
   const before = [
     { requestKey: "k1", assetId: "a1", durationSeconds: 2.5 },
     { requestKey: "k2", assetId: "a2", durationSeconds: 3.1 },
@@ -449,6 +462,13 @@ describe("assertRerunKeepsReadyParts", () => {
     expect(assertRerunKeepsReadyParts("voice en", expected, rerun)).toBe(2);
   });
 
+  it("refuses a duplicate response entry that would collapse to the same keys", () => {
+    const duplicated = { ...rerun, parts: [rerun.parts[0], ...rerun.parts] };
+    expect(() => assertRerunKeepsReadyParts("voice en", expected, duplicated)).toThrow(
+      /same ordered part keys/,
+    );
+  });
+
   it("refuses a null asset id where the first job should have finished", () => {
     expect(() =>
       assertRerunKeepsReadyParts(
@@ -526,6 +546,18 @@ describe("parseRefusedKey", () => {
     expect(parseRefusedKey("resume en", "job failed: not ready: d36d11ea11838")).toBe(
       "d36d11ea11838",
     );
+  });
+
+  it("parses the key from the product's ready-parts lookup message", () => {
+    expect(
+      parseRefusedKey("resume en", "The speech request 45fec2401f is not ready. Make a new quote."),
+    ).toBe("45fec2401f");
+  });
+
+  it("fails when the lookup message names no key", () => {
+    expect(() =>
+      parseRefusedKey("resume en", "The speech request is not ready. Make a new quote."),
+    ).toThrow(/must name the missing key/);
   });
 
   it("fails when the refusal names no key", () => {

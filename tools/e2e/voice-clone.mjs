@@ -340,8 +340,10 @@ export function firstJobResults(name, rows, firstParts) {
 export function assertRerunKeepsReadyParts(name, expected, rerunQuote) {
   const beforeKeys = (expected ?? []).map((part) => part.requestKey);
   const afterParts = rerunQuote.parts ?? [];
+  // Compare the response's own key list first: a duplicate entry must fail,
+  // not collapse into the lookup object.
+  const afterKeys = afterParts.map((part) => part.requestKey);
   const afterByKey = Object.fromEntries(afterParts.map((part) => [part.requestKey, part]));
-  const afterKeys = Object.keys(afterByKey);
   if (JSON.stringify(afterKeys) !== JSON.stringify(beforeKeys)) {
     fail(
       name,
@@ -381,8 +383,10 @@ export function assertRerunKeepsReadyParts(name, expected, rerunQuote) {
 export function assertRerunKeepsAssets(name, beforeParts, rerunQuote) {
   const beforeKeys = (beforeParts ?? []).map((part) => part.requestKey);
   const afterParts = rerunQuote.parts ?? [];
+  // Compare the response's own key list first: a duplicate entry must fail,
+  // not collapse into the lookup object.
+  const afterKeys = afterParts.map((part) => part.requestKey);
   const afterByKey = Object.fromEntries(afterParts.map((part) => [part.requestKey, part]));
-  const afterKeys = Object.keys(afterByKey);
   if (JSON.stringify(afterKeys) !== JSON.stringify(beforeKeys)) {
     fail(
       name,
@@ -1162,11 +1166,17 @@ export function assertTranscriptCoversBeats(name, words, lines) {
  * Fails when the refusal names no key.
  */
 export function parseRefusedKey(name, text) {
-  const key = /not ready: ([0-9a-f]+)/.exec(String(text ?? ""))?.[1] ?? null;
+  // Two product shapes: "keys are not ready: <key>" (the build refusal) and
+  // "The speech request <key> is not ready." (the ready-parts lookup).
+  const body = String(text ?? "");
+  const key =
+    /not ready: ([0-9a-f]+)/.exec(body)?.[1] ??
+    /speech request ([0-9a-f]+) is not ready/.exec(body)?.[1] ??
+    null;
   if (key === null) {
     fail(
       name,
-      `the speech-not-ready refusal must name the missing key, got ${JSON.stringify(String(text ?? "").slice(0, 200))}`,
+      `the speech-not-ready refusal must name the missing key, got ${JSON.stringify(body.slice(0, 200))}`,
     );
   }
   return key;
