@@ -310,7 +310,8 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - [x] Fix round 3, dispatched 2026-12-03: C F01, F07; B F11; A H01. Committed `68710c6`. Red: C 3, B 1 (+1 regression pin), A 1.
       - Orchestrator: the new cached-frame check failed the animatic test, because its fake slide renderer wrote no frames; the fake now writes the frames its manifest names (the real renderer numbers them from 0). One `};` indent restored in `render-step.ts`.
       - Evidence: on `68710c6` (2026-12-03) `npm run check` exit 0, 3,633 tests pass (7 skipped). On the same production code before the fixture fix: `npm run e2e` PASS (en and th punch-in exports video+audio 1.921 s, no console errors); `E2E_REQUIRE_ENGINE=1 npm run e2e:draft` PASS (th, en); UX gate PASS (clicks 5, tab stops 7, per word 1, live regions 1). No Thai text added.
-    - [~] Sol V4 review round 4 on `68710c6`, dispatched 2026-12-03. Audit `~/.cache/verbal-v4-review-r4.md`.
+    - [x] Sol V4 review round 4 on `68710c6`: REJECT. Audit `~/.cache/verbal-v4-review-r4.md`. F01, F07, F11, H01 resolved; the F06 decision accepted. New: J01 Medium (a refused storyboard work folder still reaches the recursive cleanup); J02 Low (the cached frame check does not compare the manifest with the slide request).
+    - [~] Fix round 4 (J01, J02) to worker C, dispatched 2026-12-03.
 
 ---
 
