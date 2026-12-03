@@ -295,6 +295,8 @@ _Story ref: spec.md#story-v3-punch-in-a-word-or-phrase_
     - Measure - User Manual Verification 'Phase V4'.
 - [~] Task V4-9: Sol review of Phase V4 (with V3-6)
     - Range `cdd75ef..bd42ffe` (V3 checkpoint to V4-6). One combined reviewer on `openai/gpt-6.2-sol#high` (correctness, security, UX/API), report-only, dispatched 2026-12-03. Audit `~/.cache/verbal-v4-review-r1.md`.
+    - [x] Sol V4 review round 1 on `bd42ffe`: REJECT. 15 findings. High: F01 matched audio paths lack one containment check; F02 the matched asset is not checked by kind, provider and bytes in every consumer. Medium: F03 a repeat Hear of the same bytes fails; F04 Insert replay and the Hear binding sit outside the transaction; F05 the source coverage validator rejects legal moves and has no caller; F06 Play edit and plain export pass no scene to the cover resolver; F07 split covers restart and storyboard export normalizes the matched clip again; F08 sound match windows, room tone, fade and peak checks; F09 sequence duration and transcript origin omit generated items; F10 the panel has no client limit check or long-clip recovery and a short quote view; F11 Play edit state is not scoped to root, sequence and transcript version, and rejections bypass the error state; F12 plain export with generated items awaits the whole render in the handler; F13 Card Fix uses the decided attempt, not the playing one. Low: F14 prune serialization; F15 server-owned fields validated before the route drops them.
+    - [~] Fix round 1, three workers by file area, dispatched 2026-12-03: A (`openai/gpt-6-luna#high`, new session) F01-F04, F08, F14, F15; C (`openai/gpt-6-luna#high`, V4-6 session) F06, F07, F12; B (`opencode-go/muse-spark-1.3-contributor#high`, V4-8 session) F05, F09-F11, F13.
 
 ---
 
