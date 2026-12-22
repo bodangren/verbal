@@ -1,5 +1,6 @@
 import { ProjectError } from "@verbal/core";
 import type { JobRegistry } from "@verbal/core";
+import { detectProposals } from "@verbal/cleanup";
 import {
   OLD_PROJECT_MESSAGE,
   ProjectDb,
@@ -8,9 +9,29 @@ import {
   type HearOperationRow,
   type SequenceView,
 } from "@verbal/core/project-db";
-import type { Operation, PunchInOperation, SourceWord, StoredPunchInOperation, Target } from "@verbal/sequence";
+import type {
+  CleanupBinding,
+  CutOperation,
+  InspectorPresentation,
+  JumpRequest,
+  Operation,
+  Point,
+  ProjectedWord,
+  PunchInOperation,
+  SequenceState,
+  SourceWord,
+  StoredPunchInOperation,
+  Target,
+} from "@verbal/sequence";
 import { canonicalJson } from "@verbal/storyboard/hash";
-import { validateRequest } from "@verbal/sequence";
+import {
+  apply,
+  inspectorLabel,
+  recordedCutInput,
+  resolveCut,
+  validateJumpRequest,
+  validateRequest,
+} from "@verbal/sequence";
 import { failure } from "./api-errors";
 import { checkCardFix } from "./card-fix";
 import { hearDurationSentence, HEAR_MAX_CLIP_SECONDS, textHashFor } from "./hear-job";
@@ -43,9 +64,19 @@ function stripClientPunchInFacts(body: unknown): unknown {
 /** The number of word texts a label shows before it ends with an ellipsis. */
 const LABEL_WORD_LIMIT = 3;
 
-/** The midpoint of a word in source seconds, as the projection rule uses it. */
-function wordMidpoint(word: { start: number; end: number }): number {
-  return (word.start + word.end) / 2;
+/**
+ * True when a word's midpoint lies in `[inSeconds, outSeconds)`, by the whole
+ * microsecond rule of the cut: a word belongs when `2·in <= start + end < 2·out`,
+ * with every time in whole microseconds (`project()` in the sequence package).
+ */
+function wordInRange(
+  word: { start: number; end: number },
+  inSeconds: number,
+  outSeconds: number,
+): boolean {
+  const micro = (seconds: number): number => Math.round(seconds * 1_000_000);
+  const midpoint = micro(word.start) + micro(word.end);
+  return midpoint >= 2 * micro(inSeconds) && midpoint < 2 * micro(outSeconds);
 }
 
 /** The texts of the kept words whose midpoint lies inside one target range. */
@@ -56,8 +87,7 @@ function targetWords(view: SequenceView, target: Target): string[] {
       (word) =>
         word.state === "kept" &&
         word.itemId === target.itemId &&
-        wordMidpoint(word) >= target.inSeconds &&
-        wordMidpoint(word) < target.outSeconds,
+        wordInRange(word, target.inSeconds, target.outSeconds),
     )
     .map((word) => word.text);
 }
@@ -69,8 +99,7 @@ function restoreWords(view: SequenceView, targets: readonly Target[]): string[] 
       .filter((word) => {
         if (word.state !== "removed" || word.itemId !== target.itemId) return false;
         if (!("inSeconds" in target)) return true;
-        const at = wordMidpoint(word);
-        return at >= target.inSeconds && at < target.outSeconds;
+        return wordInRange(word, target.inSeconds, target.outSeconds);
       })
       .map((word) => word.text),
   );
@@ -261,6 +290,55 @@ export function withoutServerFacts(op: PunchInOperation): PunchInOperation {
   return client;
 }
 
+type CleanupCheck = { ok: true } | { ok: false; message: string };
+
+/**
+ * Recomputes the cleanup proposals and their cut targets inside the write
+ * transaction (spec F3). Only the recorded occurrences enter the detector and
+ * `resolveCut`; a stale, unknown, removed or altered target writes nothing.
+ */
+function checkCleanupBindingInTransaction(
+  db: ProjectDb,
+  op: CutOperation & { cleanup: CleanupBinding },
+  sequenceId: string,
+): CleanupCheck {
+  const refuse = (message: string): CleanupCheck => ({ ok: false, message });
+  const view = db.currentViewInTransaction();
+  if (view.sequenceId === null || view.sequenceId !== sequenceId) {
+    return refuse("The cleanup belongs to another sequence.");
+  }
+  const transcript = db.readSourceTranscriptView();
+  if (transcript === null) return refuse("The transcript is missing.");
+  const input = recordedCutInput(view.items, view.projection);
+  const detected = new Map(detectProposals(transcript).map((proposal) => [proposal.id, proposal]));
+  const keys: string[] = [];
+  for (const id of op.cleanup.proposalIds) {
+    const proposal = detected.get(id);
+    if (proposal === undefined) return refuse(`The cleanup proposal ${id} is unknown.`);
+    for (let index = proposal.fromIndex; index <= proposal.toIndex; index += 1) {
+      const entry = input.recorded[index];
+      if (entry === undefined || entry.state !== "kept") {
+        return refuse(`The cleanup proposal ${id} is no longer available.`);
+      }
+      keys.push(entry.key);
+    }
+  }
+  const state: SequenceState = {
+    sequenceId: view.sequenceId,
+    sourceId: view.sourceId ?? "",
+    sourceDurationSeconds: input.sourceDurationSeconds,
+    items: view.items,
+    paragraphBreaks: view.paragraphBreaks,
+  };
+  const targets = resolveCut(state, input.recorded, input.words, keys);
+  if (Array.isArray(targets)) {
+    return canonicalJson(targets) === canonicalJson(op.targets)
+      ? { ok: true }
+      : refuse("The cleanup targets changed.");
+  }
+  return refuse(targets.message);
+}
+
 function checkPunchInBindingInTransaction(
   db: ProjectDb,
   op: PunchInOperation,
@@ -401,6 +479,184 @@ export function describeOperation(view: SequenceView, op: Operation): string | n
   }
 }
 
+/** The kept or removed projected words inside the target ranges, in display order. */
+function projectedWordsInTargets(
+  view: SequenceView,
+  targets: readonly Target[],
+  state: "kept" | "removed",
+): ProjectedWord[] {
+  const seen = new Set<string>();
+  const result: ProjectedWord[] = [];
+  for (const word of view.projection) {
+    if (word.state !== state) continue;
+    const hit = targets.some((target) => {
+      if (word.itemId !== target.itemId) return false;
+      if (!("inSeconds" in target)) return true;
+      return wordInRange(word, target.inSeconds, target.outSeconds);
+    });
+    if (hit && !seen.has(word.key)) {
+      seen.add(word.key);
+      result.push(word);
+    }
+  }
+  return result;
+}
+
+/**
+ * The source start of the first recorded word in display order, or null when
+ * every word is generated (spec F7: generated words carry asset times only).
+ */
+function firstRecordedStart(words: readonly ProjectedWord[]): number | null {
+  for (const word of words) {
+    if (word.origin === "source") return word.start;
+  }
+  return null;
+}
+
+/** The source duration covered by the clips and removed ranges of a view. */
+function sourceDurationOf(view: SequenceView): number {
+  let max = 0;
+  for (const item of view.items) {
+    if (item.kind === "clip" || item.kind === "removed") {
+      max = Math.max(max, item.outSeconds);
+    }
+  }
+  return max;
+}
+
+/** The source time of one insert point in the pre-edit view. */
+function pointSeconds(view: SequenceView, point: Point): number {
+  if (point === null) return sourceDurationOf(view);
+  if ("atSeconds" in point && point.atSeconds !== undefined) return point.atSeconds;
+  const index = view.items.findIndex((item) => item.id === point.itemId);
+  if (index < 0) return sourceDurationOf(view);
+  const item = view.items[index];
+  if (item !== undefined && (item.kind === "clip" || item.kind === "removed")) {
+    return item.inSeconds;
+  }
+  for (let next = index + 1; next < view.items.length; next += 1) {
+    const candidate = view.items[next];
+    if (candidate !== undefined && (candidate.kind === "clip" || candidate.kind === "removed")) {
+      return candidate.inSeconds;
+    }
+  }
+  return sourceDurationOf(view);
+}
+
+/**
+ * Earlier when the first moved kept word sits at a lower display index after
+ * the move than before it, Later when it sits at a higher one (spec F7), and
+ * no direction when it keeps its index or cannot be found. The direction comes
+ * from the real projection of the resulting state, never from a source time or
+ * a destination formula.
+ */
+function moveDirection(
+  view: SequenceView,
+  state: SequenceState,
+  projectState: (state: SequenceState) => ProjectedWord[],
+  op: Extract<Operation, { kind: "move" }>,
+  opId: string,
+): "earlier" | "later" | undefined {
+  const first = projectedWordsInTargets(view, op.targets, "kept")[0];
+  if (first === undefined) return undefined;
+  const from = view.projection.findIndex((word) => word.key === first.key);
+  const applied = apply(state, op, opId);
+  if (!applied.ok) return undefined;
+  const next = projectState(applied.state).findIndex(
+    (word) => word.wordId === first.wordId && word.state === "kept",
+  );
+  if (next < 0 || next === from) return undefined;
+  return next < from ? "earlier" : "later";
+}
+
+/**
+ * Computes the server-only history presentation of one edit from the pre-edit
+ * view and the verified operation (spec F7). Never reads client metadata.
+ */
+function inspectorPresentationFor(
+  view: SequenceView,
+  op: Operation,
+  storedLabel: string | null,
+  opId: string,
+  state: SequenceState,
+  projectState: (state: SequenceState) => ProjectedWord[],
+): InspectorPresentation | null {
+  switch (op.kind) {
+    case "undo":
+    case "redo":
+      return null;
+    case "cut": {
+      const affected = projectedWordsInTargets(view, op.targets, "kept");
+      const words = affected.map((word) => word.text);
+      const first = firstRecordedStart(affected);
+      if (op.cleanup !== undefined) {
+        return {
+          label: inspectorLabel({
+            op,
+            words,
+            cleanupWordCount: affected.length,
+            storedLabel,
+          }),
+          atSeconds: first,
+          cleanupWordCount: affected.length,
+        };
+      }
+      return {
+        label: inspectorLabel({ op, words, storedLabel }),
+        atSeconds: first,
+      };
+    }
+    case "restore": {
+      const affected = projectedWordsInTargets(view, op.targets, "removed");
+      return {
+        label: inspectorLabel({ op, words: affected.map((word) => word.text), storedLabel }),
+        atSeconds: firstRecordedStart(affected),
+      };
+    }
+    case "swap": {
+      const cut = projectedWordsInTargets(view, op.cut, "kept");
+      const restored = projectedWordsInTargets(view, op.restore, "removed");
+      const first = firstRecordedStart(cut) ?? firstRecordedStart(restored);
+      const words = [...cut, ...restored].map((word) => word.text);
+      return {
+        label: inspectorLabel({ op, words, storedLabel }),
+        atSeconds: first,
+      };
+    }
+    case "move": {
+      const affected = projectedWordsInTargets(view, op.targets, "kept");
+      const words = affected.map((word) => word.text);
+      const direction = moveDirection(view, state, projectState, op, opId);
+      return {
+        label: inspectorLabel({ op, words, direction, storedLabel }),
+        atSeconds: firstRecordedStart(affected),
+        ...(direction === undefined ? {} : { direction }),
+      };
+    }
+    case "insertGap":
+      return {
+        label: inspectorLabel({ op, words: [], storedLabel }),
+        atSeconds: pointSeconds(view, op.at),
+      };
+    case "setParagraphBreak":
+      return {
+        label: inspectorLabel({ op, words: [], storedLabel }),
+        atSeconds: op.atSeconds,
+      };
+    case "punchIn": {
+      const affected = projectedWordsInTargets(view, op.targets, "kept");
+      return {
+        label: inspectorLabel({
+          op,
+          words: affected.map((word) => word.text),
+          storedLabel,
+        }),
+        atSeconds: firstRecordedStart(affected),
+      };
+    }
+  }
+}
+
 /** Maps a failed ProjectDb.open to its HTTP answer, or null for other errors. */
 function openFailure(error: unknown): ApiResponse | null {
   if (!(error instanceof ProjectError)) return null;
@@ -466,7 +722,39 @@ export function createSequenceApi() {
     /** Applies one operation to the project at `body.root`, one writer at a time. */
     async post(body: unknown): Promise<ApiResponse> {
       try {
-        const root = requireAbsolutePath(asRecord(body).root, "root");
+        const record = asRecord(body);
+        const root = requireAbsolutePath(record.root, "root");
+        const rawOp = record.op;
+        const isJump =
+          typeof rawOp === "object" &&
+          rawOp !== null &&
+          !Array.isArray(rawOp) &&
+          (rawOp as Record<string, unknown>).kind === "jump";
+        if (isJump) {
+          const checkedJump = validateJumpRequest(body);
+          if (!checkedJump.ok) {
+            return {
+              status: 422,
+              body: { code: checkedJump.code, message: checkedJump.message },
+            };
+          }
+          const request: JumpRequest = checkedJump.request;
+          const { outcome, sourceWarning } = await withProjectLock(root, async () => {
+            const db = ProjectDb.open(root);
+            try {
+              const outcome = db.applyJump(request);
+              if (outcome.status !== 200) return { outcome, sourceWarning: null };
+              const source =
+                outcome.view.sourceId === null ? null : db.source(outcome.view.sourceId);
+              const check =
+                source === null ? { ok: true as const } : await checkLinkedSource(root, source);
+              return { outcome, sourceWarning: check.ok ? null : check.message };
+            } finally {
+              db.close();
+            }
+          });
+          return applyResponse(outcome, sourceWarning);
+        }
         const checked = validateRequest(stripClientPunchInFacts(body));
         if (!checked.ok) {
           return { status: 422, body: { code: checked.code, message: checked.message } };
@@ -524,8 +812,20 @@ export function createSequenceApi() {
                 : op.kind === "swap"
                   ? { kind: "swap" as const, restore: op.restore, cut: op.cut }
                   : null;
-            const decisionCheck = card !== null || op.kind === "punchIn"
+            const cleanup =
+              op.kind === "cut" && op.cleanup !== undefined
+                ? { ...op, cleanup: op.cleanup }
+                : null;
+            const decisionCheck = card !== null || cleanup !== null || op.kind === "punchIn"
               ? (transaction: ProjectDb) => {
+                  if (cleanup !== null) {
+                    const checkedCleanup = checkCleanupBindingInTransaction(
+                      transaction,
+                      cleanup,
+                      checked.request.sequenceId,
+                    );
+                    if (!checkedCleanup.ok) return checkedCleanup.message;
+                  }
                   if (op.kind === "punchIn") {
                     const binding = checkPunchInBindingInTransaction(
                       transaction,
@@ -580,6 +880,8 @@ export function createSequenceApi() {
               label,
               undefined,
               decisionCheck,
+              (preEdit, state, projectState) =>
+                inspectorPresentationFor(preEdit, checked.request.op, label, checked.request.opId, state, projectState),
             );
             if (outcome.status !== 200) return { outcome, sourceWarning: null };
             const source =

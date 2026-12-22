@@ -4,6 +4,7 @@ import {
   type Point,
   type ProjectedWord,
   type Refusal,
+  type SequenceItem,
   type SequenceState,
   type SourceWord,
   type Target,
@@ -475,4 +476,58 @@ export function gapPointAfterWord(
   }
   const next = state.items[index + 1];
   return { ok: true, point: next === undefined ? null : { itemId: next.id } };
+}
+
+/** The input shared by the client and the server for one cleanup cut (spec F2). */
+export type RecordedCutInput = {
+  /** Recorded occurrences of the view, in display order, removed ones included. */
+  recorded: ProjectedWord[];
+  /** The full display index of each recorded occurrence, in the same order. */
+  displayIndices: number[];
+  /** One source word per recorded word id, sorted by source start then end. */
+  words: SourceWord[];
+  /** The greatest clip or removed end, ignoring generated and gap length. */
+  sourceDurationSeconds: number;
+};
+
+/**
+ * Builds the recorded-only input for Cleanup (spec F2). Generated occurrences
+ * are dropped from the detection order and from the index map, so a proposal
+ * index names the same word on both sides. Removed occurrences keep their
+ * index but are refused as cut targets by `resolveCut`.
+ */
+export function recordedCutInput(
+  items: readonly SequenceItem[],
+  projection: readonly ProjectedWord[],
+): RecordedCutInput {
+  const recorded: ProjectedWord[] = [];
+  const displayIndices: number[] = [];
+  projection.forEach((entry, index) => {
+    if (entry.origin === "generated") return;
+    recorded.push(entry);
+    displayIndices.push(index);
+  });
+
+  const firstByWordId = new Map<string, SourceWord>();
+  for (const entry of recorded) {
+    if (!firstByWordId.has(entry.wordId)) {
+      firstByWordId.set(entry.wordId, {
+        id: entry.wordId,
+        text: entry.text,
+        start: entry.start,
+        end: entry.end,
+      });
+    }
+  }
+  const words = [...firstByWordId.values()].sort(
+    (a, b) => toMicro(a.start) - toMicro(b.start) || toMicro(a.end) - toMicro(b.end),
+  );
+
+  let sourceDurationSeconds = 0;
+  for (const item of items) {
+    if (item.kind !== "clip" && item.kind !== "removed") continue;
+    sourceDurationSeconds = Math.max(sourceDurationSeconds, item.outSeconds);
+  }
+
+  return { recorded, displayIndices, words, sourceDurationSeconds };
 }

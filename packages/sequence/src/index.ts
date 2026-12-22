@@ -1,6 +1,7 @@
 export * from "./adapter";
 export * from "./apply";
 export * from "./compile";
+export * from "./edit-summary";
 export * from "./history";
 export * from "./project";
 export * from "./select";

@@ -2344,7 +2344,10 @@ describe("storyboard export API", () => {
       await waitForJob(registry, jobId);
 
       expect(registry.get(jobId)?.status).toBe("done");
-      expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`);
+      // The job removes its directory after it sets the final status.
+      await vi.waitFor(() =>
+        expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`),
+      );
       expect(fs.directories.has(`${root}/cache/assembly/${jobId}`)).toBe(false);
     });
 
@@ -2366,7 +2369,10 @@ describe("storyboard export API", () => {
       await waitForJob(registry, jobId);
 
       expect(registry.get(jobId)?.status).toBe("failed");
-      expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`);
+      // The job removes its directory after it sets the final status.
+      await vi.waitFor(() =>
+        expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`),
+      );
       expect(fs.directories.has(`${root}/cache/assembly/${jobId}`)).toBe(false);
     });
   });

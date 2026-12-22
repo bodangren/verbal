@@ -1,7 +1,9 @@
 import {
   MAX_GAP_SECONDS,
   type CardIdentity,
+  type CleanupBinding,
   type Generated,
+  type JumpRequest,
   type Operation,
   type OperationRequest,
   type Point,
@@ -118,6 +120,33 @@ function card(value: unknown): Checked<CardIdentity | undefined> {
   return { ok: true, value: { takeId, scriptRevision, beatId, attemptIndex } };
 }
 
+/** Checks the optional cleanup binding of a cut (spec F3). */
+function cleanupBinding(value: unknown, hasCard: boolean): Checked<CleanupBinding | undefined> {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (!isRecord(value)) return refuse("cleanup must be an object");
+  const transcriptVersion = value.transcriptVersion;
+  if (
+    typeof transcriptVersion !== "number" ||
+    !Number.isInteger(transcriptVersion) ||
+    transcriptVersion < 1
+  ) {
+    return refuse("cleanup.transcriptVersion must be a positive integer");
+  }
+  const proposalIds = value.proposalIds;
+  if (!Array.isArray(proposalIds) || proposalIds.length === 0) {
+    return refuse("cleanup.proposalIds must be a nonempty array");
+  }
+  const ids: string[] = [];
+  for (const id of proposalIds) {
+    if (!isText(id) || ids.includes(id)) {
+      return refuse("cleanup.proposalIds must be distinct nonempty strings");
+    }
+    ids.push(id);
+  }
+  if (hasCard) return refuse("cleanup must not be used with a card");
+  return { ok: true, value: { transcriptVersion, proposalIds: ids } };
+}
+
 function point(value: unknown, field: string): Checked<Point> {
   if (value === null) return { ok: true, value: null };
   if (!isRecord(value)) return refuse(`${field} must be null or a point`);
@@ -143,12 +172,15 @@ export function validateOperation(value: unknown): { ok: true; op: Operation } |
       if (!list.ok) return list;
       const identity = card(value.card);
       if (!identity.ok) return identity;
+      const cleanup = cleanupBinding(value.cleanup, identity.value !== undefined);
+      if (!cleanup.ok) return cleanup;
       return {
         ok: true,
         op: {
           kind: "cut",
           targets: list.value,
           ...(identity.value === undefined ? {} : { card: identity.value }),
+          ...(cleanup.value === undefined ? {} : { cleanup: cleanup.value }),
         },
       };
     }
@@ -532,4 +564,41 @@ export function validateRequest(value: unknown): { ok: true; request: OperationR
   const op = validateOperation(value.op);
   if (!op.ok) return op;
   return { ok: true, request: { opId, sequenceId, expectedRevision, op: op.op } };
+}
+
+/**
+ * Checks the structure of one jump request body and returns a flat clean copy
+ * (spec F6). A jump is never a stored `Operation`, so it has its own branch.
+ * @param value The parsed JSON body of a request.
+ * @returns The clean jump request, or a refusal that names the bad field.
+ */
+export function validateJumpRequest(value: unknown): { ok: true; request: JumpRequest } | Refusal {
+  if (!isRecord(value)) return refuse("request must be an object");
+  const opId = value.opId;
+  if (typeof opId !== "string" || !OP_ID_PATTERN.test(opId)) {
+    return refuse("opId must be a UUID");
+  }
+  const sequenceId = value.sequenceId;
+  if (!isText(sequenceId)) return refuse("sequenceId must be a non-empty string");
+  const expectedRevision = value.expectedRevision;
+  if (
+    typeof expectedRevision !== "number" ||
+    !Number.isInteger(expectedRevision) ||
+    expectedRevision < 0
+  ) {
+    return refuse("expectedRevision must be a non-negative integer");
+  }
+  const op = value.op;
+  if (!isRecord(op) || op.kind !== "jump") {
+    return refuse("op must be a jump operation");
+  }
+  const targetSeq = op.targetSeq;
+  if (
+    typeof targetSeq !== "number" ||
+    !Number.isSafeInteger(targetSeq) ||
+    targetSeq < 1
+  ) {
+    return refuse("targetSeq must be a positive safe integer");
+  }
+  return { ok: true, request: { opId, sequenceId, expectedRevision, targetSeq } };
 }

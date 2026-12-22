@@ -11,10 +11,12 @@ import {
 } from "./fixtures/thai";
 import { apply } from "./apply";
 import { project } from "./project";
+import { isNormalized } from "./words";
 import {
   boundaryAfter,
   boundaryBefore,
   gapPointAfterWord,
+  recordedCutInput,
   resolveCut,
   resolveMove,
   resolveRestoreKeys,
@@ -702,5 +704,168 @@ describe("boundaryAfter breaks a half-microsecond tie toward the earlier positio
       { id: "b", text: "second", start: 1.000001, end: 1.5 },
     ];
     expect(boundaryAfter(words, 0, 2)).toBe(1);
+  });
+});
+
+describe("recordedCutInput", () => {
+  /** Source words, including a removed second "um". The generated clip reuses their times. */
+  const SOURCE: SourceWord[] = [
+    { id: "s0", text: "so", start: 0, end: 0.4 },
+    { id: "s1", text: "um", start: 0.5, end: 0.9 },
+    { id: "s2", text: "the", start: 1, end: 1.4 },
+    { id: "s3", text: "um", start: 1.5, end: 1.9 },
+    { id: "s4", text: "end", start: 9.5, end: 9.98 },
+  ];
+
+  /** Asset-local words that overlap the source times above and one long word. */
+  const GENERATED_WORDS: SourceWord[] = [
+    { id: "g1:w1", text: "um", start: 0.5, end: 0.9 },
+    { id: "g1:w2", text: "long", start: 1, end: 25 },
+  ];
+
+  const items: SequenceItem[] = [
+    clip("c0", 0, 1.5),
+    {
+      kind: "generated",
+      id: "g1",
+      assetId: "asset-1",
+      assetDurationSeconds: 40,
+      inSeconds: 0,
+      outSeconds: 30,
+      punchInId: "p1",
+      words: GENERATED_WORDS,
+      text: "um long",
+      cover: "auto",
+      coverSourceSeconds: 0.5,
+    },
+    removed("r0", 1.5, 2),
+    gapItem("gap1", 30),
+    clip("c1", 2, 10),
+  ];
+
+  const state = makeState(items);
+  const projection = project(state, SOURCE);
+
+  it("keeps recorded occurrences in display order with their full display indices", () => {
+    expect(projection.map((entry) => entry.key)).toEqual([
+      "s0@c0",
+      "s1@c0",
+      "s2@c0",
+      "g1:w1@g1",
+      "g1:w2@g1",
+      "s3@r0",
+      "s4@c1",
+    ]);
+
+    const input = recordedCutInput(items, projection);
+
+    expect(input.recorded.map((entry) => entry.key)).toEqual([
+      "s0@c0",
+      "s1@c0",
+      "s2@c0",
+      "s3@r0",
+      "s4@c1",
+    ]);
+    expect(input.displayIndices).toEqual([0, 1, 2, 5, 6]);
+    expect(input.recorded.every((entry) => entry.origin !== "generated")).toBe(true);
+  });
+
+  it("lists each source word once, removed words included, and no generated word", () => {
+    const input = recordedCutInput(items, projection);
+
+    expect(input.words.map((word) => word.id)).toEqual(["s0", "s1", "s2", "s3", "s4"]);
+    expect(input.words[3]).toEqual({ id: "s3", text: "um", start: 1.5, end: 1.9 });
+    expect(isNormalized(input.words)).toBe(true);
+    // The mixed word list of the whole view would overlap, which resolveCut refuses.
+    const mixed = [...SOURCE, ...GENERATED_WORDS];
+    expect(isNormalized(mixed)).toBe(false);
+  });
+
+  it("takes the source duration from clips and removed ranges, not from generated or gap time", () => {
+    expect(recordedCutInput(items, projection).sourceDurationSeconds).toBe(10);
+    expect(
+      recordedCutInput([clip("c0", 0, 3), removed("r0", 3, 4.5), gapItem("gap", 60)], []).sourceDurationSeconds,
+    ).toBe(4.5);
+  });
+
+  it("returns a zero duration and no words for an empty view", () => {
+    expect(recordedCutInput([], [])).toEqual({
+      recorded: [],
+      displayIndices: [],
+      words: [],
+      sourceDurationSeconds: 0,
+    });
+  });
+
+  it("keeps the first occurrence of a word that shows twice", () => {
+    const doubled: SequenceItem[] = [clip("c0", 0, 0.45), clip("c2", 0, 0.45)];
+    const view = project(makeState(doubled), SOURCE.slice(0, 1));
+    expect(view.map((entry) => entry.key)).toEqual(["s0@c0", "s0@c2"]);
+
+    const input = recordedCutInput(doubled, view);
+
+    expect(input.words).toEqual([{ id: "s0", text: "so", start: 0, end: 0.4 }]);
+    expect(input.displayIndices).toEqual([0, 1]);
+  });
+
+  it("sorts words by source start then end when the view order differs", () => {
+    const moved: SequenceItem[] = [clip("c1", 1, 1.5), clip("c0", 0, 0.45)];
+    const view = project(makeState(moved), [SOURCE[0]!, SOURCE[2]!]);
+    expect(view.map((entry) => entry.wordId)).toEqual(["s2", "s0"]);
+
+    const input = recordedCutInput(moved, view);
+
+    expect(input.words.map((word) => word.id)).toEqual(["s0", "s2"]);
+    expect(input.recorded.map((entry) => entry.wordId)).toEqual(["s2", "s0"]);
+  });
+
+  it("gives the same cut targets as the explicit source ranges and ignores generated words", () => {
+    const input = recordedCutInput(items, projection);
+    const cutState = { ...state, sourceDurationSeconds: input.sourceDurationSeconds };
+
+    const targets = resolveCut(cutState, input.recorded, input.words, ["s1@c0"]);
+
+    expect(targets).toEqual([{ itemId: "c0", inSeconds: 0.45, outSeconds: 0.95 }]);
+  });
+
+  it("cuts across clips in sequence order from mapped keys only", () => {
+    const input = recordedCutInput(items, projection);
+    const cutState = { ...state, sourceDurationSeconds: input.sourceDurationSeconds };
+
+    const targets = asTargets(resolveCut(cutState, input.recorded, input.words, ["s4@c1", "s0@c0"]));
+
+    expect(targets.map((target) => target.itemId)).toEqual(["c0", "c1"]);
+    expect(targets).toEqual([
+      { itemId: "c0", inSeconds: 0, outSeconds: 0.45 },
+      { itemId: "c1", inSeconds: 2, outSeconds: 10 },
+    ]);
+  });
+
+  it("refuses a removed or unmapped key instead of cutting it", () => {
+    const input = recordedCutInput(items, projection);
+    const cutState = { ...state, sourceDurationSeconds: input.sourceDurationSeconds };
+
+    expectRefusal(resolveCut(cutState, input.recorded, input.words, ["s3@r0"]));
+    expectRefusal(resolveCut(cutState, input.recorded, input.words, ["g1:w1@g1"]));
+  });
+
+  it("refuses overlapping source words rather than merging distinct ids", () => {
+    const overlapping: SourceWord[] = [
+      { id: "x1", text: "one", start: 0, end: 1 },
+      { id: "x2", text: "two", start: 0.2, end: 0.8 },
+    ];
+    const list: SequenceItem[] = [clip("c0", 0, 2)];
+    const view = project(makeState(list), overlapping);
+    const input = recordedCutInput(list, view);
+
+    expect(input.words.map((word) => word.id)).toEqual(["x1", "x2"]);
+    expectRefusal(
+      resolveCut(
+        { ...makeState(list), sourceDurationSeconds: input.sourceDurationSeconds },
+        input.recorded,
+        input.words,
+        ["x1@c0"],
+      ),
+    );
   });
 });

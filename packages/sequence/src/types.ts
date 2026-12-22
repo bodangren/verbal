@@ -103,7 +103,22 @@ export type CardIdentity = {
   attemptIndex?: number;
 };
 
-export type CutOperation = { kind: "cut"; targets: Target[]; card?: CardIdentity };
+/**
+ * The binding of a cleanup cut to the reviewed transcript view (spec F3).
+ * The server recomputes the proposals and targets in the write transaction and
+ * refuses a stale version or an altered target.
+ */
+export type CleanupBinding = {
+  transcriptVersion: number;
+  proposalIds: string[];
+};
+
+export type CutOperation = {
+  kind: "cut";
+  targets: Target[];
+  card?: CardIdentity;
+  cleanup?: CleanupBinding;
+};
 
 /** One operation that turns removed ranges back into clips, as one undo step. */
 export type RestoreOperation = { kind: "restore"; targets: Target[] };
@@ -185,6 +200,14 @@ export type Refusal = { ok: false; code: RefusalCode; message: string };
 export type Applied = { ok: true; state: SequenceState };
 export type ApplyResult = Applied | Refusal;
 
+/** Server-only presentation of one edit for the Undo history (spec F7). */
+export type InspectorPresentation = {
+  label: string;
+  atSeconds: number | null;
+  direction?: "earlier" | "later";
+  cleanupWordCount?: number;
+};
+
 /** One accepted operation in the log, in log order. */
 export type LogEntry = {
   seq: number;
@@ -192,6 +215,26 @@ export type LogEntry = {
   op: Operation;
   /** Short name for Undo and Redo, for example `cut "very"`; null for undo and redo entries. */
   label: string | null;
+  /** Sequence-local revision, set by the database log mapper. */
+  revision?: number;
+  /** Server-only presentation read from `payload_json`, when present. */
+  inspector?: InspectorPresentation;
+};
+
+/** One row of the Undo history view (spec F6): the newest 20 edits, newest first. */
+export type HistoryEntry = {
+  seq: number;
+  label: string;
+  atSeconds: number | null;
+  state: "current" | "past" | "redo";
+};
+
+/** A request to move the cursor to the state right after one edit (spec F6). */
+export type JumpRequest = {
+  opId: string;
+  sequenceId: string;
+  expectedRevision: number;
+  targetSeq: number;
 };
 
 /** The result of folding a log: the state and the next Undo and Redo, if any. */
