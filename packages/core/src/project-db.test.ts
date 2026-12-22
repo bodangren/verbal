@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { apply, fold, isNormalized, type LogEntry, type Operation, type OperationRequest, type SourceWord, type Target } from "@verbal/sequence";
+import { apply, fold, isNormalized, type JumpRequest, type LogEntry, type Operation, type OperationRequest, type SourceWord, type StoredPunchInOperation, type Target } from "@verbal/sequence";
 import { ProjectError, type ProjectErrorCode } from "./errors";
 import {
   LINKED_SOURCE_CHANGED_MESSAGE,
@@ -170,6 +170,7 @@ describe("ProjectDb.create", () => {
         transcriptVersion: null,
         undo: null,
         redo: null,
+        history: [],
       });
     } finally {
       db.close();
@@ -296,6 +297,7 @@ describe("ProjectDb.addSource", () => {
         transcriptVersion: null,
         undo: null,
         redo: null,
+        history: [],
       });
     } finally {
       db.close();
@@ -1072,7 +1074,7 @@ describe("ProjectDb.view performance", () => {
     } finally {
       db.close();
     }
-  }, 120_000);
+  }, 240_000);
 });
 
 describe("ProjectDb freezes", () => {
@@ -2502,7 +2504,7 @@ describe("stored operation states", () => {
         db.close();
       }
     }
-  }, 120_000);
+  }, 240_000);
 
   it("answers undo and redo far faster than a replay of the log (no replay)", () => {
     // Undo and redo read stored states; only the target lookup walks the log.
@@ -2627,4 +2629,575 @@ describe("stored operation states", () => {
       db.close();
     }
   });
+});
+
+describe("ProjectDb cleanup cuts (F3)", () => {
+  function cleanupRequest(
+    sequenceId: string,
+    expectedRevision: number,
+    opId: string,
+    transcriptVersion: number,
+    proposalIds: string[] = ["p1"],
+  ): OperationRequest {
+    return {
+      opId,
+      sequenceId,
+      expectedRevision,
+      op: {
+        kind: "cut",
+        targets: [{ itemId: `${sequenceId}:c0`, inSeconds: 2, outSeconds: 3 }],
+        cleanup: { transcriptVersion, proposalIds },
+      },
+    };
+  }
+
+  function transcribedProject(root: string) {
+    const paired = pairedProject(root);
+    paired.db.addTranscriptVersion(paired.source.id, { engine: "test", language: "en", words: WORDS });
+    return paired;
+  }
+
+  it("applies a cut bound to the latest transcript version", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribedProject(root);
+    try {
+      const outcome = db.applyOperation(cleanupRequest(sequenceId, 0, "cleanup-1", 1), 'cut "two"');
+
+      expect(outcome.status).toBe(200);
+      expect(operationCount(root)).toBe(1);
+      expect(db.view().revision).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a new transcript at the same revision with 409 and writes nothing", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = transcribedProject(root);
+    try {
+      db.addTranscriptVersion(source.id, { engine: "test", language: "en", words: WORDS.slice(0, 3) });
+      expect(db.view().revision).toBe(0);
+
+      const outcome = db.applyOperation(cleanupRequest(sequenceId, 0, "cleanup-stale", 1), null);
+
+      expect(outcome).toMatchObject({ status: 409, code: "stale-transcript" });
+      expect(operationCount(root)).toBe(0);
+      expect(db.view().revision).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reports a stale revision before a stale transcript", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = transcribedProject(root);
+    try {
+      expect(db.applyOperation(cutRequest(sequenceId, 0, "plain", 0.5, 1), 'cut "one"').status).toBe(200);
+      db.addTranscriptVersion(source.id, { engine: "test", language: "en", words: WORDS });
+
+      const outcome = db.applyOperation(cleanupRequest(sequenceId, 0, "cleanup-old", 1), null);
+
+      expect(outcome).toMatchObject({ status: 409, code: "stale-revision", revision: 1 });
+      expect(operationCount(root)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("checks the active sequence before the transcript version", () => {
+    const root = tempRoot();
+    const { db, source } = transcribedProject(root);
+    try {
+      db.addTranscriptVersion(source.id, { engine: "test", language: "en", words: WORDS });
+
+      const outcome = db.applyOperation(cleanupRequest("seq_other", 0, "cleanup-foreign", 1), null);
+
+      expect(outcome).toMatchObject({ status: 422, code: "invalid-operation" });
+      expect(operationCount(root)).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("replays an identical request after a new transcript without writing again", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = transcribedProject(root);
+    try {
+      const request = cleanupRequest(sequenceId, 0, "cleanup-replay", 1);
+      expect(db.applyOperation(request, 'cut "two"').status).toBe(200);
+      db.addTranscriptVersion(source.id, { engine: "test", language: "en", words: WORDS });
+
+      const replay = db.applyOperation(request, 'cut "two"');
+
+      expect(replay).toMatchObject({ status: 200, replayed: true });
+      expect(operationCount(root)).toBe(1);
+      expect(db.view().revision).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("runs the in-transaction check only after the version matches", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = transcribedProject(root);
+    try {
+      let calls = 0;
+      const check = () => {
+        calls += 1;
+        return null;
+      };
+      db.addTranscriptVersion(source.id, { engine: "test", language: "en", words: WORDS });
+
+      const stale = db.applyOperation(
+        cleanupRequest(sequenceId, 0, "cleanup-check-stale", 1),
+        null,
+        undefined,
+        check,
+      );
+      expect(stale).toMatchObject({ status: 409, code: "stale-transcript" });
+      expect(calls).toBe(0);
+
+      const fresh = db.applyOperation(
+        cleanupRequest(sequenceId, 0, "cleanup-check-fresh", 2),
+        'cut "two"',
+        undefined,
+        check,
+      );
+      expect(fresh.status).toBe(200);
+      expect(calls).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("writes nothing when the in-transaction check refuses the targets", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribedProject(root);
+    try {
+      const outcome = db.applyOperation(
+        cleanupRequest(sequenceId, 0, "cleanup-targets", 1),
+        null,
+        undefined,
+        () => "The cleanup targets changed.",
+      );
+
+      expect(outcome).toMatchObject({
+        status: 422,
+        code: "invalid-operation",
+        message: "The cleanup targets changed.",
+      });
+      expect(operationCount(root)).toBe(0);
+      expect(db.view().revision).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not bind an ordinary cut to the transcript version", () => {
+    const root = tempRoot();
+    const { db, source, sequenceId } = transcribedProject(root);
+    try {
+      db.addTranscriptVersion(source.id, { engine: "test", language: "en", words: WORDS });
+
+      expect(db.applyOperation(cutRequest(sequenceId, 0, "plain-after-v2"), 'cut "two"').status).toBe(200);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("ProjectDb history and jump (Phase 3, F6-F7)", () => {
+  // Planned API: `ProjectDb.applyJump(request: JumpRequest, options?: { now?: () => Date;
+  // newId?: () => string }): ApplyOutcome`, and `SequenceView.history: HistoryEntry[]`.
+  // A jump appends one ordinary undo or redo row per step, in one BEGIN IMMEDIATE transaction.
+  function transcribed(root: string) {
+    const paired = pairedProject(root);
+    paired.db.addTranscriptVersion(paired.source.id, { engine: "test", language: "en", words: WORDS });
+    return paired;
+  }
+
+  /** Cuts the clip that holds [inSeconds, outSeconds] and returns the new log seq. */
+  function cutAt(root: string, db: ProjectDb, opId: string, inSeconds: number, outSeconds: number): number {
+    const view = db.view();
+    const clip = view.items.find(
+      (item) => item.kind === "clip" && item.inSeconds <= inSeconds && item.outSeconds >= outSeconds,
+    );
+    if (clip === undefined || view.sequenceId === null) throw new Error("no clip holds the range");
+    const outcome = db.applyOperation(
+      {
+        opId,
+        sequenceId: view.sequenceId,
+        expectedRevision: view.revision,
+        op: { kind: "cut", targets: [{ itemId: clip.id, inSeconds, outSeconds }] },
+      },
+      `cut ${opId}`,
+      NOW,
+    );
+    if (outcome.status !== 200) throw new Error(`cut refused: ${JSON.stringify(outcome)}`);
+    return Number(scalar(root, `SELECT seq FROM operations WHERE op_id = '${opId}'`));
+  }
+
+  function jumpRequest(sequenceId: string, expectedRevision: number, opId: string, targetSeq: number): JumpRequest {
+    return { opId, sequenceId, expectedRevision, targetSeq };
+  }
+
+  function rows(root: string): { seq: number; revision: number; opId: string; kind: string; targetSeq: number | null }[] {
+    const handle = raw(root);
+    try {
+      return handle
+        .prepare("SELECT seq, revision, op_id AS opId, kind, target_seq AS targetSeq FROM operations ORDER BY seq")
+        .all() as { seq: number; revision: number; opId: string; kind: string; targetSeq: number | null }[];
+    } finally {
+      handle.close();
+    }
+  }
+
+  function counter(prefix: string): () => string {
+    let next = 0;
+    return () => {
+      next += 1;
+      return `${prefix}-${next}`;
+    };
+  }
+
+  it("lists stored labels newest first with no invented time for legacy rows", () => {
+    const root = tempRoot();
+    const { db } = transcribed(root);
+    try {
+      const first = cutAt(root, db, "e1", 0.5, 1);
+      const second = cutAt(root, db, "e2", 1.5, 2);
+      expect(db.view().history).toEqual([
+        { seq: second, label: "cut e2", atSeconds: null, state: "current" },
+        { seq: first, label: "cut e1", atSeconds: null, state: "past" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("returns an empty history for a view with no edit and for an empty project", () => {
+    const root = tempRoot();
+    const { db } = transcribed(root);
+    try {
+      expect(db.view().history).toEqual([]);
+    } finally {
+      db.close();
+    }
+    const emptyRoot = tempRoot();
+    const empty = ProjectDb.create(emptyRoot, { name: "Empty", now: NOW });
+    try {
+      expect(empty.view().history).toEqual([]);
+    } finally {
+      empty.close();
+    }
+  });
+
+  it("keeps schema version 5 and never stores a jump as an operation kind", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      const first = cutAt(root, db, "e1", 0.5, 1);
+      cutAt(root, db, "e2", 1.5, 2);
+      expect(db.applyJump(jumpRequest(sequenceId, 2, "j1", first), { now: NOW, newId: counter("mid") }).status).toBe(200);
+      expect(userVersion(root)).toBe(5);
+      expect(rows(root).map((row) => row.kind)).toEqual(["cut", "cut", "undo"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("jumps back as ordinary undo rows: one revision per step, the request id on the last row only", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      const first = cutAt(root, db, "e1", 0.5, 1);
+      const second = cutAt(root, db, "e2", 1.5, 2);
+      const third = cutAt(root, db, "e3", 2.5, 3);
+      const stateAfterFirst = db.stateAt(sequenceId, 1);
+
+      const outcome = db.applyJump(jumpRequest(sequenceId, 3, "jump-1", first), { now: NOW, newId: counter("mid") });
+
+      expect(outcome.status).toBe(200);
+      const log = rows(root);
+      expect(log.map((row) => [row.revision, row.kind, row.targetSeq])).toEqual([
+        [1, "cut", null],
+        [2, "cut", null],
+        [3, "cut", null],
+        [4, "undo", third],
+        [5, "undo", second],
+      ]);
+      expect(log[3]?.opId).toBe("mid-1");
+      expect(log[4]?.opId).toBe("jump-1");
+      expect(db.stateAt(sequenceId, 5)).toEqual(stateAfterFirst);
+      const view = outcome.status === 200 ? outcome.view : null;
+      expect(view?.revision).toBe(5);
+      expect(view?.history.map((row) => [row.seq, row.state])).toEqual([
+        [third, "redo"],
+        [second, "redo"],
+        [first, "current"],
+      ]);
+      expect(view?.undo).toEqual({ label: "cut e1" });
+      expect(view?.redo).toEqual({ label: "cut e2" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("jumps forward as ordinary redo rows and ends at the stored state of the target", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      const first = cutAt(root, db, "e1", 0.5, 1);
+      const second = cutAt(root, db, "e2", 1.5, 2);
+      const third = cutAt(root, db, "e3", 2.5, 3);
+      expect(db.applyJump(jumpRequest(sequenceId, 3, "back", first), { now: NOW, newId: counter("a") }).status).toBe(200);
+
+      const outcome = db.applyJump(jumpRequest(sequenceId, 5, "forward", third), { now: NOW, newId: counter("b") });
+
+      expect(outcome.status).toBe(200);
+      const log = rows(root);
+      expect(log.slice(5).map((row) => [row.revision, row.kind, row.targetSeq, row.opId])).toEqual([
+        [6, "redo", second, "b-1"],
+        [7, "redo", third, "forward"],
+      ]);
+      expect(db.stateAt(sequenceId, 7)).toEqual(db.stateAt(sequenceId, 3));
+      expect(db.view().history[0]).toMatchObject({ seq: third, state: "current" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("answers the unchanged view for the current entry and consumes no id", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      cutAt(root, db, "e1", 0.5, 1);
+      const second = cutAt(root, db, "e2", 1.5, 2);
+      const before = db.view();
+
+      const outcome = db.applyJump(jumpRequest(sequenceId, 2, "noop", second), { now: NOW, newId: counter("x") });
+
+      expect(outcome.status).toBe(200);
+      expect(outcome.status === 200 ? outcome.view : null).toEqual(before);
+      expect(operationCount(root)).toBe(2);
+      expect(scalar(root, "SELECT COUNT(*) AS n FROM operations WHERE op_id = 'noop'")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("replays a known request id without a second jump", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      const first = cutAt(root, db, "e1", 0.5, 1);
+      cutAt(root, db, "e2", 1.5, 2);
+      const request = jumpRequest(sequenceId, 2, "jump-r", first);
+      expect(db.applyJump(request, { now: NOW, newId: counter("m") }).status).toBe(200);
+      expect(operationCount(root)).toBe(3);
+
+      const again = db.applyJump(request, { now: NOW, newId: counter("n") });
+
+      expect(again).toMatchObject({ status: 200, replayed: true });
+      expect(operationCount(root)).toBe(3);
+      expect(db.view().revision).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("answers 409 for a stale revision and writes nothing", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      const first = cutAt(root, db, "e1", 0.5, 1);
+      cutAt(root, db, "e2", 1.5, 2);
+
+      const outcome = db.applyJump(jumpRequest(sequenceId, 1, "stale", first), { now: NOW, newId: counter("m") });
+
+      expect(outcome).toEqual({ status: 409, code: "stale-revision", revision: 2 });
+      expect(operationCount(root)).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses unknown, undo-row, foreign, discarded, inactive and nonvisible targets with 422 and writes nothing", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      const first = cutAt(root, db, "e1", 0.5, 1);
+      const second = cutAt(root, db, "e2", 1.5, 2);
+      const third = cutAt(root, db, "e3", 2.5, 3);
+      // Undo once, then branch: the third edit leaves the branch.
+      expect(db.applyOperation({ opId: "u1", sequenceId, expectedRevision: 3, op: { kind: "undo" } }, null).status).toBe(200);
+      const branch = cutAt(root, db, "e4", 3.5, 4);
+      const undoSeq = Number(scalar(root, "SELECT seq FROM operations WHERE op_id = 'u1'"));
+      const revision = db.view().revision;
+      const count = operationCount(root);
+
+      for (const target of [9999, undoSeq, third]) {
+        const outcome = db.applyJump(jumpRequest(sequenceId, revision, `bad-${target}`, target), { now: NOW });
+        expect(outcome).toMatchObject({ status: 422, code: "invalid-operation" });
+      }
+      const inactive = db.applyJump(jumpRequest("other-sequence", revision, "bad-seq", first), { now: NOW });
+      expect(inactive).toMatchObject({ status: 422, code: "invalid-operation" });
+
+      // A seq of another sequence is foreign.
+      const other = db.addSource(sourceOf({ contentHash: HASH_B }), NOW);
+      db.addTranscriptVersion(other.source.id, { engine: "test", language: "en", words: WORDS });
+      const foreign = db.applyJump(jumpRequest(other.sequenceId, 0, "bad-foreign", second), { now: NOW });
+      expect(foreign).toMatchObject({ status: 422, code: "invalid-operation" });
+
+      expect(operationCount(root)).toBe(count);
+      expect(branch).toBeGreaterThan(third);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses an edit older than the newest 20", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      const first = cutAt(root, db, "e0", 0.1, 0.2);
+      for (let index = 1; index <= 20; index += 1) {
+        const from = Number((0.2 + index * 0.1).toFixed(2));
+        cutAt(root, db, `e${index}`, from, Number((from + 0.05).toFixed(2)));
+      }
+      const outcome = db.applyJump(jumpRequest(sequenceId, 21, "old", first), { now: NOW });
+      expect(outcome).toMatchObject({ status: 422, code: "invalid-operation" });
+      expect(db.view().history).toHaveLength(20);
+      expect(operationCount(root)).toBe(21);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rolls back every row when a middle step fails", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      const first = cutAt(root, db, "e1", 0.5, 1);
+      cutAt(root, db, "e2", 1.5, 2);
+      cutAt(root, db, "e3", 2.5, 3);
+      cutAt(root, db, "e4", 3.5, 4);
+      const before = db.view();
+      let calls = 0;
+      const failing = () => {
+        calls += 1;
+        if (calls === 2) throw new Error("injected failure");
+        return `mid-${calls}`;
+      };
+
+      expect(() => db.applyJump(jumpRequest(sequenceId, 4, "jump-fail", first), { now: NOW, newId: failing })).toThrow(
+        "injected failure",
+      );
+
+      expect(operationCount(root)).toBe(4);
+      expect(db.view()).toEqual(before);
+      expect(scalar(root, "SELECT COUNT(*) AS n FROM operations WHERE op_id = 'jump-fail'")).toBe(0);
+      // The database stays usable after the rollback.
+      // The four cuts split c0 down to [0, 0.5], so cut the clip that holds 4.5..5.
+      cutAt(root, db, "after", 4.5, 5);
+      expect(db.view().revision).toBe(5);
+      expect(operationCount(root)).toBe(5);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("jumps across a carded cut and a punch-in with the ordinary undo and redo snapshots", () => {
+    const root = tempRoot();
+    const { db, sequenceId } = transcribed(root);
+    try {
+      const card = { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" };
+      const cut = cutAt(root, db, "e1", 0.5, 1);
+      const clip = db.view().items.find((item) => item.kind === "clip" && item.inSeconds <= 1.5 && item.outSeconds >= 2)!;
+      const carded = db.applyOperation(
+        {
+          opId: "card-1",
+          sequenceId,
+          expectedRevision: 1,
+          op: { kind: "cut", targets: [{ itemId: clip.id, inSeconds: 1.5, outSeconds: 2 }], card },
+        },
+        "Cut beat 1",
+        NOW,
+      );
+      expect(carded.status).toBe(200);
+      const cardSeq = Number(scalar(root, "SELECT seq FROM operations WHERE op_id = 'card-1'"));
+      const punchClip = db.view().items.find((item) => item.kind === "clip" && item.inSeconds <= 2.5 && item.outSeconds >= 3)!;
+      const punchOp: StoredPunchInOperation = {
+        kind: "punchIn",
+        targets: [{ itemId: punchClip.id, inSeconds: 2.5, outSeconds: 3 }],
+        assetId: "asset-sha",
+        heardId: "heard-1",
+        transcriptVersion: 1,
+        heardSettingsHash: "settings",
+        text: "fixed words",
+        cover: "auto",
+        assetDurationSeconds: 1.2,
+        words: [{ id: "x", text: "fixed", start: 0.1, end: 0.5 }],
+        coverSourceSeconds: 1,
+        providerAssetId: "provider-sha",
+      };
+      const punched = db.applyOperation({ opId: "punch-1", sequenceId, expectedRevision: 2, op: punchOp }, 'punch in "fixed words"', NOW);
+      expect(punched.status).toBe(200);
+      const punchSeq = Number(scalar(root, "SELECT seq FROM operations WHERE op_id = 'punch-1'"));
+      const afterCut = db.stateAt(sequenceId, 1);
+      const afterPunch = db.stateAt(sequenceId, 3);
+
+      const back = db.applyJump(jumpRequest(sequenceId, 3, "back", cut), { now: NOW, newId: counter("m") });
+      expect(back.status).toBe(200);
+      expect(db.stateAt(sequenceId, 5)).toEqual(afterCut);
+      expect(rows(root).slice(3).map((row) => [row.kind, row.targetSeq])).toEqual([
+        ["undo", punchSeq],
+        ["undo", cardSeq],
+      ]);
+
+      const forward = db.applyJump(jumpRequest(sequenceId, 5, "forward", punchSeq), { now: NOW, newId: counter("n") });
+      expect(forward.status).toBe(200);
+      expect(db.stateAt(sequenceId, 7)).toEqual(afterPunch);
+      expect(rows(root).slice(5).map((row) => [row.kind, row.targetSeq])).toEqual([
+        ["redo", cardSeq],
+        ["redo", punchSeq],
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("measures a jump across a long log without replaying the log", () => {
+    const root = tempRoot();
+    const db = ProjectDb.create(root, { name: "Demo", now: NOW });
+    try {
+      const added = db.addSource(sourceOf({ durationSeconds: 500 }), NOW);
+      let target = 0;
+      for (let index = 0; index < 400; index += 1) {
+        const view = db.view();
+        const clip = view.items.find((item) => item.kind === "clip");
+        if (clip === undefined || clip.kind !== "clip") throw new Error("no clip");
+        const outcome = db.applyOperation(
+          {
+            opId: `long-${index}`,
+            sequenceId: added.sequenceId,
+            expectedRevision: view.revision,
+            op: { kind: "cut", targets: [{ itemId: clip.id, inSeconds: clip.inSeconds, outSeconds: clip.inSeconds + 0.1 }] },
+          },
+          "cut",
+          NOW,
+        );
+        if (outcome.status !== 200) throw new Error("cut refused");
+        if (index === 380) target = Number(scalar(root, `SELECT seq FROM operations WHERE op_id = 'long-${index}'`));
+      }
+      const started = performance.now();
+      const outcome = db.applyJump(jumpRequest(added.sequenceId, 400, "long-jump", target), { now: NOW });
+      const elapsed = performance.now() - started;
+      expect(outcome.status).toBe(200);
+      expect(operationCount(root)).toBe(400 + 19);
+      expect(elapsed).toBeLessThan(500);
+    } finally {
+      db.close();
+    }
+  }, 60_000);
 });

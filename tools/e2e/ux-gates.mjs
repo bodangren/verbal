@@ -564,7 +564,8 @@ try {
     }
 
     // The edit toolbar must stay reachable without scrolling the stage: the
-    // Delete, Restore and Undo buttons sit inside the viewport at both sizes.
+    // Delete and Restore buttons sit inside the viewport at both sizes. Undo
+    // and Redo live in the scrolled inspector and must also stay reachable.
     if (key === "1024x700" || key === "360x740") {
       await modeButton(page, "Edit").click();
       await page.waitForTimeout(250);
@@ -595,7 +596,6 @@ try {
         return {
           delete: boxOf(buttonByName("Delete")),
           restore: boxOf(buttonByName("Restore")),
-          undo: boxOf(buttonByName("Undo")),
           innerWidth: window.innerWidth,
           innerHeight: window.innerHeight,
         };
@@ -604,7 +604,7 @@ try {
       if (toolbar === null) {
         editToolbar[editToolbar.length - 1].failure = `${key}: no edit toolbar`;
       } else {
-        for (const name of ["delete", "restore", "undo"]) {
+        for (const name of ["delete", "restore"]) {
           const box = toolbar[name];
           if (box === null) {
             editToolbar.push({
@@ -629,6 +629,97 @@ try {
           }
         }
       }
+
+      // Undo and Redo sit in the inspector. Scroll the inspector to its history
+      // region and require both buttons inside the viewport and uncovered.
+      await page.locator('[aria-label="Undo history"]').scrollIntoViewIfNeeded();
+      await page.waitForTimeout(100);
+      const history = await page.evaluate(() => {
+        const region = document.querySelector('[aria-label="Undo history"]');
+        if (region === null) {
+          return null;
+        }
+        const boxOf = (element) => {
+          if (element === null) {
+            return null;
+          }
+          const rect = element.getBoundingClientRect();
+          return {
+            left: Math.round(rect.left),
+            top: Math.round(rect.top),
+            right: Math.round(rect.right),
+            bottom: Math.round(rect.bottom),
+          };
+        };
+        const buttonByName = (name) =>
+          [...region.querySelectorAll("button")].find(
+            (button) => (button.textContent ?? "").trim() === name,
+          ) ?? null;
+        const hit = (element) => {
+          if (element === null) {
+            return false;
+          }
+          const rect = element.getBoundingClientRect();
+          const target = document.elementFromPoint(
+            rect.left + rect.width / 2,
+            rect.top + rect.height / 2,
+          );
+          return target !== null && (target === element || element.contains(target));
+        };
+        const undo = buttonByName("Undo");
+        const redo = buttonByName("Redo");
+        return {
+          undo: boxOf(undo),
+          redo: boxOf(redo),
+          undoHit: hit(undo),
+          redoHit: hit(redo),
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+        };
+      });
+      editToolbar.push({ viewport: key, check: "history controls", box: history });
+      if (history === null) {
+        editToolbar[editToolbar.length - 1].failure = `${key}: no Undo history region in the inspector`;
+      } else {
+        for (const name of ["undo", "redo"]) {
+          const box = history[name];
+          if (box === null) {
+            editToolbar.push({
+              viewport: key,
+              check: name,
+              failure: `${key}: no ${name} button in the Undo history region`,
+            });
+          } else if (
+            box.left < 0 ||
+            box.top < 0 ||
+            box.right > history.innerWidth ||
+            box.bottom > history.innerHeight
+          ) {
+            editToolbar.push({
+              viewport: key,
+              check: name,
+              failure:
+                `${key}: inspector ${name} ${box.left},${box.top} to ` +
+                `${box.right},${box.bottom} leaves the ` +
+                `${history.innerWidth}x${history.innerHeight} viewport`,
+            });
+          } else if (!history[`${name}Hit`]) {
+            editToolbar.push({
+              viewport: key,
+              check: name,
+              failure: `${key}: inspector ${name} is covered at its centre`,
+            });
+          }
+        }
+      }
+      await page.evaluate(() => {
+        for (const element of document.querySelectorAll(
+          ".workspace, .stage__scroll, .stage__scroll--edit, .inspector",
+        )) {
+          element.scrollTop = 0;
+        }
+        window.scrollTo(0, 0);
+      });
     }
 
     // After End the caret word must clear the sticky footer at stacked widths.

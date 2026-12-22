@@ -60,6 +60,8 @@ const transcript: TranscriptDocument = {
 function editingOf(overrides: Partial<SequenceController> = {}): SequenceController {
   return {
     document: null,
+    projection: [],
+    editSummary: null,
     sequenceId: "seq_1",
     revision: 2,
     dirty: false,
@@ -69,6 +71,8 @@ function editingOf(overrides: Partial<SequenceController> = {}): SequenceControl
     canRedo: false,
     undoLabel: null,
     redoLabel: null,
+    history: [],
+    jumpTo: () => undefined,
     sourceWarning: null,
     keysAt: () => [],
     indexRangeOf: () => null,
@@ -90,6 +94,8 @@ function editingOf(overrides: Partial<SequenceController> = {}): SequenceControl
     redo: () => undefined,
     dismissSaveMessage: () => undefined,
     reload: () => Promise.resolve(),
+    cleanupInput: null,
+    reloadForCleanup: () => Promise.resolve("superseded"),
     ...overrides,
   };
 }

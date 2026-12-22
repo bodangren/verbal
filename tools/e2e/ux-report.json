@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-03T13:24:57.049Z",
+  "generatedAt": "2026-12-22T07:22:57.227Z",
   "steps": {
     "editableTranscript": {
       "clicks": 5,
@@ -38,8 +38,8 @@
     "tabStopsPerWord": 1
   },
   "targets": {
-    "checked": 53,
-    "under44": 52,
+    "checked": 28,
+    "under44": 27,
     "under24": [],
     "tabsOrSummariesUnder32": []
   },
@@ -116,7 +116,22 @@
       {
         "mode": "Edit",
         "level": 3,
+        "text": "Selection"
+      },
+      {
+        "mode": "Edit",
+        "level": 3,
+        "text": "Edit summary"
+      },
+      {
+        "mode": "Edit",
+        "level": 3,
         "text": "Review"
+      },
+      {
+        "mode": "Edit",
+        "level": 3,
+        "text": "History"
       },
       {
         "mode": "Edit",
@@ -136,7 +151,7 @@
       {
         "mode": "Edit",
         "level": 4,
-        "text": "Filler"
+        "text": "Filler Words · 25 Found"
       },
       {
         "mode": "Export",
@@ -314,21 +329,37 @@
         "delete": {
           "left": 81,
           "top": 601,
-          "right": 191,
+          "right": 221,
           "bottom": 629
         },
         "restore": {
-          "left": 199,
+          "left": 229,
           "top": 601,
-          "right": 309,
+          "right": 368,
           "bottom": 629
         },
+        "innerWidth": 1024,
+        "innerHeight": 700
+      }
+    },
+    {
+      "viewport": "1024x700",
+      "check": "history controls",
+      "box": {
         "undo": {
-          "left": 435,
-          "top": 601,
-          "right": 545,
-          "bottom": 629
+          "left": 721,
+          "top": 349,
+          "right": 861,
+          "bottom": 381
         },
+        "redo": {
+          "left": 869,
+          "top": 349,
+          "right": 1008,
+          "bottom": 381
+        },
+        "undoHit": true,
+        "redoHit": true,
         "innerWidth": 1024,
         "innerHeight": 700
       }
@@ -346,22 +377,38 @@
       "box": {
         "delete": {
           "left": 184,
-          "top": 616,
+          "top": 648,
           "right": 319,
-          "bottom": 644
+          "bottom": 676
         },
         "restore": {
           "left": 41,
-          "top": 648,
+          "top": 680,
           "right": 128,
-          "bottom": 676
+          "bottom": 708
         },
+        "innerWidth": 360,
+        "innerHeight": 740
+      }
+    },
+    {
+      "viewport": "360x740",
+      "check": "history controls",
+      "box": {
         "undo": {
-          "left": 232,
-          "top": 648,
-          "right": 319,
-          "bottom": 676
+          "left": 16,
+          "top": 337,
+          "right": 176,
+          "bottom": 369
         },
+        "redo": {
+          "left": 184,
+          "top": 337,
+          "right": 344,
+          "bottom": 369
+        },
+        "undoHit": true,
+        "redoHit": true,
         "innerWidth": 360,
         "innerHeight": 740
       }
@@ -370,8 +417,8 @@
       "viewport": "360x740",
       "check": "caret above toolbar",
       "box": {
-        "wordBottom": 535,
-        "toolbarTop": 543
+        "wordBottom": 567,
+        "toolbarTop": 575
       }
     }
   ],
@@ -379,8 +426,8 @@
     {
       "viewport": "360x740",
       "box": {
-        "lines": 2,
-        "footerTop": 543,
+        "lines": 3,
+        "footerTop": 575,
         "stageTop": 188
       }
     },
@@ -410,9 +457,7 @@
       {
         "top": 618,
         "widths": [
-          241,
-          241,
-          241
+          365
         ]
       }
     ]

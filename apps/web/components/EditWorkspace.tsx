@@ -10,12 +10,13 @@ import {
 import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
 import type { ProjectLanguage } from "@verbal/core/project-db";
 import { searchTranscript } from "@verbal/core/browser";
-import { resolveAccepted, type Acceptance, type CleanupProposal } from "@verbal/cleanup";
+import type { Acceptance, CleanupProposal } from "@verbal/cleanup";
 import type { SequenceController, WordKey } from "../hooks/use-sequence";
+import type { CleanupReviewController } from "../hooks/use-cleanup-review";
 import { waitForQueueIdle } from "../hooks/use-sequence";
 import type { PaneId } from "../hooks/use-studio";
 import type { ErrorCopy } from "../lib/error-copy";
-import { freezeMaster as freezeMasterApi, getCleanup, postSequenceOperation } from "../lib/api-client";
+import { freezeMaster as freezeMasterApi, postSequenceOperation } from "../lib/api-client";
 import { useJob } from "../hooks/use-job";
 import { usePlayEdit } from "../hooks/use-play-edit";
 import { useReviewCards } from "../hooks/use-review-cards";
@@ -25,7 +26,10 @@ import { PlayEditControl } from "./PlayEditControl";
 import { PreviewVoicePanel } from "./PreviewVoicePanel";
 import { PlaybackScreen } from "./PlaybackScreen";
 import { TranscriptEditor, type WordSelection } from "./TranscriptEditor";
+import { SelectionCard } from "./SelectionCard";
+import { EditSummary } from "./EditSummary";
 import { CleanupReview } from "./CleanupReview";
+import { UndoHistory } from "./UndoHistory";
 
 /**
  * Names one search match for the creator, carrying the generated label when
@@ -171,6 +175,8 @@ export type EditWorkspaceProps = {
   acceptance: Acceptance;
   setProposals: Dispatch<SetStateAction<CleanupProposal[]>>;
   setAcceptance: (acceptance: Acceptance) => void;
+  /** The review bound to the acknowledged view. Omitted in isolated fixtures. */
+  cleanup?: CleanupReviewController;
   setMessage: (message: string | null) => void;
   guard: (run: () => Promise<void>, pane?: PaneId) => Promise<void>;  paneError: { pane: PaneId; copy: ErrorCopy } | null;
   onDismissPaneError: () => void;
@@ -222,9 +228,9 @@ export function EditWorkspace({
   editing,
   proposals,
   acceptance,
-  setProposals,
   setAcceptance,
   setMessage,
+  cleanup,
   guard,
   paneError,
   onDismissPaneError,
@@ -248,6 +254,7 @@ export function EditWorkspace({
   const playerCollapsed = playerCollapsedOverride ?? defaultPlayerCollapsed;
   const [activeWordId, setActiveWordId] = useState<string | null>(null);
   const [dismissedWarning, setDismissedWarning] = useState<string | null>(null);
+  const [freezeResult, setFreezeResult] = useState<string | null>(null);
   const [fixRequest, setFixRequest] = useState<{
     card: { takeId: string; scriptRevision: string; beatId: string };
     fix: PunchInFix;
@@ -299,6 +306,14 @@ export function EditWorkspace({
   const [focusRequest, setFocusRequest] = useState<{ index: number; token: number } | undefined>(
     undefined,
   );
+  const [displayedCaret, setDisplayedCaret] = useState(0);
+  const editorKey = `${root}:${editing.sequenceId ?? ""}`;
+  const caretOwner = active ? editorKey : "";
+  const [trackedCaretOwner, setTrackedCaretOwner] = useState(caretOwner);
+  if (trackedCaretOwner !== caretOwner) {
+    setTrackedCaretOwner(caretOwner);
+    setDisplayedCaret(0);
+  }
 
   const hasMedia = project?.media !== undefined;
   const liveWords =
@@ -343,8 +358,6 @@ export function EditWorkspace({
     transcript.words
       .slice(selection.fromIndex, selection.toIndex + 1)
       .some((word) => transcript.removedWordIds.includes(word.id));
-
-  const acceptedProposals = resolveAccepted(proposals, acceptance);
 
   const transcribing =
     job !== null &&
@@ -593,42 +606,27 @@ export function EditWorkspace({
     });
   }
 
-  function removeAcceptedProposals() {
-    if (acceptedProposals.length === 0) {
+  /** Selects the mapped words of one review row and seeks to its first word. */
+  function selectCleanupRow(id: string) {
+    const range = cleanup?.rowRange(id);
+    if (range === undefined || range === null) return;
+    chooseSelection({ fromIndex: range.fromIndex, toIndex: range.toIndex });
+    if (playEdit.playingEdit) {
+      playEdit.backToSource();
+      pendingSeekRef.current = range.startSeconds;
       return;
     }
-
-    // One edit, so a single undo puts every accepted word back. The proposals
-    // leave the list only when the server acknowledges the edit.
-    const keys = acceptedProposals.flatMap(({ fromIndex, toIndex }) =>
-      editing.keysAt(fromIndex, toIndex),
-    );
-    const removed = new Set(acceptedProposals.map((proposal) => proposal.id));
-    editing.removeKeys(keys, {
-      onAck: () => {
-        setProposals((current) => current.filter((proposal) => !removed.has(proposal.id)));
-        setMessage(
-          `Removed ${acceptedProposals.length} cleanup ${
-            acceptedProposals.length === 1 ? "proposal" : "proposals"
-          }.`,
-        );
-      },
-      onFail: () => {
-        void getCleanup(root)
-          .then((cleanup) => setProposals(cleanup.proposals))
-          .catch(() => undefined);
-      },
-    });
+    if (playerRef.current !== null) playerRef.current.currentTime = range.startSeconds;
   }
 
   function freezeMaster() {
     return guard(async () => {
       const { master } = await freezeMasterApi(root);
-
-      setMessage(
+      const result =
         `Frozen master: ${master.masterDurationSeconds.toFixed(2)}s · ` +
-          `${master.anchorWords.length} anchors · ${master.fingerprint.slice(0, 8)}`,
-      );
+        `${master.anchorWords.length} anchors · ${master.fingerprint.slice(0, 8)}`;
+      setFreezeResult(result);
+      setMessage(result);
     });
   }
 
@@ -837,8 +835,10 @@ export function EditWorkspace({
                   </div>
 
                   <TranscriptEditor
+                    key={editorKey}
                     transcript={transcript}
                     selectedRange={selection}
+                    onCaretChange={setDisplayedCaret}
                     matchedRanges={matches}
                     activeWordId={playEdit.playingEdit ? null : activeWordId}
                     onWordClick={(_wordId, index) => {
@@ -942,32 +942,6 @@ export function EditWorkspace({
                     >
                       Punch in
                     </button>
-                     <button
-                      type="button"
-                      className="button button--ghost"
-                      onClick={() => {
-                        editing.undo();
-                        focusTranscript();
-                      }}
-                      disabled={!editing.canUndo}
-                      aria-label={editing.undoLabel ? `Undo ${editing.undoLabel}` : "Undo"}
-                      title={editing.undoLabel ? `Undo ${editing.undoLabel}` : "Undo"}
-                    >
-                      Undo
-                    </button>
-                    <button
-                      type="button"
-                      className="button button--ghost"
-                      onClick={() => {
-                        editing.redo();
-                        focusTranscript();
-                      }}
-                      disabled={!editing.canRedo}
-                      aria-label={editing.redoLabel ? `Redo ${editing.redoLabel}` : "Redo"}
-                      title={editing.redoLabel ? `Redo ${editing.redoLabel}` : "Redo"}
-                    >
-                      Redo
-                    </button>
                   </div>
                 </div>
               )}
@@ -977,6 +951,14 @@ export function EditWorkspace({
       </section>
 
       <aside className="inspector" aria-label="Inspector">
+        {transcript !== null && (
+          <SelectionCard
+            projection={editing.projection}
+            selection={selection}
+            caretIndex={displayedCaret}
+          />
+        )}
+        {transcript !== null && <EditSummary summary={editing.editSummary} />}
         <section className="inspector__section" aria-label="Review cards">
           <h3>Review</h3>
           <ReviewCards
@@ -1080,6 +1062,25 @@ export function EditWorkspace({
                 />
               )}
         </section>
+        <UndoHistory
+          history={editing.history}
+          canUndo={editing.canUndo}
+          canRedo={editing.canRedo}
+          undoLabel={editing.undoLabel}
+          redoLabel={editing.redoLabel}
+          onUndo={() => {
+            editing.undo();
+            focusTranscript();
+          }}
+          onRedo={() => {
+            editing.redo();
+            focusTranscript();
+          }}
+          onJump={(seq) => {
+            editing.jumpTo(seq);
+            focusTranscript();
+          }}
+        />
         <section className="inspector__section" aria-label="Preview voice">
           <h3>Preview Voice</h3>
           <PreviewVoicePanel root={root} projectLanguage={projectLanguage} />
@@ -1089,35 +1090,37 @@ export function EditWorkspace({
           {transcript === null ? (
             <p className="muted">Nothing to clean yet.</p>
           ) : (
-            <>
-              {proposals.length === 0 ? (
-                <p className="muted">No filler words, stutters, or repetitions found.</p>
-              ) : (
-                <>
-                  <p className="muted">
-                    {acceptedProposals.length} of {proposals.length} proposals accepted
-                  </p>
-                  <button
-                    type="button"
-                    className="button button--primary"
-                    onClick={removeAcceptedProposals}
-                    disabled={acceptedProposals.length === 0}
-                  >
-                    Remove Accepted
-                  </button>
-                </>
-              )}
-              <CleanupReview
-                transcript={transcript}
-                proposals={proposals}
-                audioFixes={[]}
-                acceptance={acceptance}
-                onAcceptanceChange={setAcceptance}
-                onFreeze={freezeMaster}
-              />
-            </>
+            <CleanupReview
+              proposals={proposals}
+              rows={cleanup?.rows ?? []}
+              audioFixes={cleanup?.audioFixes ?? []}
+              acceptance={acceptance}
+              onAcceptanceChange={setAcceptance}
+              removeCount={cleanup?.removeCount ?? 0}
+              onRemove={cleanup?.onRemove ?? (() => undefined)}
+              onSelectRow={selectCleanupRow}
+              busy={cleanup?.busy}
+              refreshFailed={cleanup?.refreshFailed}
+              pending={cleanup?.pending ?? true}
+              onRetry={cleanup?.onRetry}
+            />
           )}
         </section>
+        <details className="advanced">
+          <summary>Advanced</summary>
+          <p id="advanced-freeze-description" className="advanced__description">
+            Saves a snapshot of the current cut list in this project.
+          </p>
+          <button
+            type="button"
+            className="button"
+            onClick={freezeMaster}
+            aria-describedby="advanced-freeze-description"
+          >
+            Freeze Master
+          </button>
+          {freezeResult !== null && <p className="advanced__result">{freezeResult}</p>}
+        </details>
       </aside>
     </>
   );
