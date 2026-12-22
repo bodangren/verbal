@@ -170,6 +170,14 @@ function doneExportJob() {
   return { ...exportJobRecord(), status: "done", progress: 1 };
 }
 
+/**
+ * A reply that arrives on a later task than the click, as a server reply does.
+ * A reply inside the task of the click can precede the player reset of the new plan.
+ */
+function replyLater<T>(value: T): () => Promise<T> {
+  return () => new Promise<T>((resolve) => setTimeout(() => resolve(value), 0));
+}
+
 beforeEach(() => {
   for (const fn of Object.values(api)) fn.mockReset();
   api.getStoryboard.mockResolvedValue({
@@ -472,10 +480,10 @@ describe("Deliver preview source", () => {
   });
 
   it("shows the cached animatic without starting a job", async () => {
-    api.requestAnimatic.mockResolvedValue({
+    api.requestAnimatic.mockImplementation(replyLater({
       ready: true,
       animaticId: "b".repeat(64),
-    });
+    }));
     renderDeliver();
     await screen.findByRole("group", { name: "Preview source" });
     fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
@@ -490,7 +498,7 @@ describe("Deliver preview source", () => {
 
   it("does not request the previous project's animatic after a project switch", async () => {
     const oldAnimaticId = "c".repeat(64);
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: oldAnimaticId });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: oldAnimaticId }));
     const view = renderDeliver();
     await screen.findByRole("group", { name: "Preview source" });
     fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));

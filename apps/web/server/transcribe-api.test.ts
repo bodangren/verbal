@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -11,6 +12,17 @@ const WORDS = [
   { word: "um", start: 0.4, end: 0.6 },
   { word: "today", start: 0.7, end: 1.2 },
 ];
+
+function hasBinary(name: string): boolean {
+  try {
+    execFileSync(name, ["-version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const ffmpegAvailable = hasBinary("ffmpeg") && hasBinary("ffprobe");
 
 /** A valid mono 16 kHz 16-bit WAV of silence, so ffmpeg can read it. */
 function silentWav(seconds: number): Buffer {
@@ -134,7 +146,7 @@ describe("POST /api/transcribe", () => {
     setJobRegistry(undefined);
   });
 
-  it("transcribes through the provider and stores the words", async () => {
+  it.skipIf(!ffmpegAvailable)("transcribes through the provider and stores the words", async () => {
     const response = await fetch(`${base}/api/transcribe`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

@@ -7,8 +7,8 @@ export type MatchRange = {
 };
 
 /**
- * Lowercases and reduces every run of non-letter, non-mark and non-digit
- * characters to one space.
+ * Lowercases, composes to the NFC form and reduces every run of non-letter,
+ * non-mark and non-digit characters to one space.
  *
  * Both the transcript words and the query go through this, so punctuation and
  * incidental spacing never decide whether something matches. Thai letters and
@@ -17,6 +17,7 @@ export type MatchRange = {
 function normalise(text: string): string {
   return text
     .toLowerCase()
+    .normalize("NFC")
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
     .trim();
 }
