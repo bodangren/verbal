@@ -564,7 +564,8 @@ try {
     }
 
     // The edit toolbar must stay reachable without scrolling the stage: the
-    // Delete, Restore and Undo buttons sit inside the viewport at both sizes.
+    // Delete and Restore buttons sit inside the viewport at both sizes. Undo
+    // and Redo live in the scrolled inspector and must also stay reachable.
     if (key === "1024x700" || key === "360x740") {
       await modeButton(page, "Edit").click();
       await page.waitForTimeout(250);
@@ -595,7 +596,6 @@ try {
         return {
           delete: boxOf(buttonByName("Delete")),
           restore: boxOf(buttonByName("Restore")),
-          undo: boxOf(buttonByName("Undo")),
           innerWidth: window.innerWidth,
           innerHeight: window.innerHeight,
         };
@@ -604,7 +604,7 @@ try {
       if (toolbar === null) {
         editToolbar[editToolbar.length - 1].failure = `${key}: no edit toolbar`;
       } else {
-        for (const name of ["delete", "restore", "undo"]) {
+        for (const name of ["delete", "restore"]) {
           const box = toolbar[name];
           if (box === null) {
             editToolbar.push({
@@ -629,6 +629,97 @@ try {
           }
         }
       }
+
+      // Undo and Redo sit in the inspector. Scroll the inspector to its history
+      // region and require both buttons inside the viewport and uncovered.
+      await page.locator('[aria-label="Undo history"]').scrollIntoViewIfNeeded();
+      await page.waitForTimeout(100);
+      const history = await page.evaluate(() => {
+        const region = document.querySelector('[aria-label="Undo history"]');
+        if (region === null) {
+          return null;
+        }
+        const boxOf = (element) => {
+          if (element === null) {
+            return null;
+          }
+          const rect = element.getBoundingClientRect();
+          return {
+            left: Math.round(rect.left),
+            top: Math.round(rect.top),
+            right: Math.round(rect.right),
+            bottom: Math.round(rect.bottom),
+          };
+        };
+        const buttonByName = (name) =>
+          [...region.querySelectorAll("button")].find(
+            (button) => (button.textContent ?? "").trim() === name,
+          ) ?? null;
+        const hit = (element) => {
+          if (element === null) {
+            return false;
+          }
+          const rect = element.getBoundingClientRect();
+          const target = document.elementFromPoint(
+            rect.left + rect.width / 2,
+            rect.top + rect.height / 2,
+          );
+          return target !== null && (target === element || element.contains(target));
+        };
+        const undo = buttonByName("Undo");
+        const redo = buttonByName("Redo");
+        return {
+          undo: boxOf(undo),
+          redo: boxOf(redo),
+          undoHit: hit(undo),
+          redoHit: hit(redo),
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+        };
+      });
+      editToolbar.push({ viewport: key, check: "history controls", box: history });
+      if (history === null) {
+        editToolbar[editToolbar.length - 1].failure = `${key}: no Undo history region in the inspector`;
+      } else {
+        for (const name of ["undo", "redo"]) {
+          const box = history[name];
+          if (box === null) {
+            editToolbar.push({
+              viewport: key,
+              check: name,
+              failure: `${key}: no ${name} button in the Undo history region`,
+            });
+          } else if (
+            box.left < 0 ||
+            box.top < 0 ||
+            box.right > history.innerWidth ||
+            box.bottom > history.innerHeight
+          ) {
+            editToolbar.push({
+              viewport: key,
+              check: name,
+              failure:
+                `${key}: inspector ${name} ${box.left},${box.top} to ` +
+                `${box.right},${box.bottom} leaves the ` +
+                `${history.innerWidth}x${history.innerHeight} viewport`,
+            });
+          } else if (!history[`${name}Hit`]) {
+            editToolbar.push({
+              viewport: key,
+              check: name,
+              failure: `${key}: inspector ${name} is covered at its centre`,
+            });
+          }
+        }
+      }
+      await page.evaluate(() => {
+        for (const element of document.querySelectorAll(
+          ".workspace, .stage__scroll, .stage__scroll--edit, .inspector",
+        )) {
+          element.scrollTop = 0;
+        }
+        window.scrollTo(0, 0);
+      });
     }
 
     // After End the caret word must clear the sticky footer at stacked widths.
@@ -801,11 +892,106 @@ try {
           `${footerButtons.footerWidth} px row while other buttons sit on another row`,
       );
     }
+    // The buttons of one footer row share the width within 1 px.
+    for (const row of footerButtons.rows) {
+      if (row.widths.length < 2) {
+        continue;
+      }
+      const narrowest = Math.min(...row.widths);
+      const widest = Math.max(...row.widths);
+      if (widest - narrowest > 1) {
+        footerButtonFailures.push(
+          `1440x700: footer buttons on row ${row.top} are ${row.widths.join(", ")} px wide ` +
+            "(needs equal within 1)",
+        );
+      }
+    }
   }
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await modeButton(page, "Edit").click();
   await page.waitForTimeout(300);
+
+  // Open one cleanup review, so the target rule below measures its row
+  // checkboxes, and check the exact wrapping rules at 1440x900.
+  const cleanupFailures = [];
+  const wrappingFailures = [];
+  const reviewToggle = page.getByRole("button", { name: /^Review / }).first();
+  if ((await reviewToggle.count()) > 0) {
+    await reviewToggle.click();
+    await page.waitForTimeout(200);
+  } else {
+    cleanupFailures.push("1440x900: no cleanup category to open");
+  }
+  const cleanupRowTargets = await page.evaluate(() => {
+    const inputs = [...document.querySelectorAll(".cleanup__row-check input[type='checkbox']")];
+    return inputs.map((input) => {
+      const label = input.closest("label") ?? input;
+      const rect = label.getBoundingClientRect();
+      return {
+        name: (input.getAttribute("aria-label") ?? "").slice(0, 40),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      };
+    });
+  });
+  if (cleanupRowTargets.length === 0) {
+    cleanupFailures.push("1440x900: the cleanup review shows no row checkbox");
+  }
+  for (const target of cleanupRowTargets) {
+    if (target.width < 24 || target.height < 24) {
+      cleanupFailures.push(
+        `cleanup target "${target.name}" is ${target.width}x${target.height} px (needs 24x24)`,
+      );
+    }
+  }
+  const wrappingCheck = await page.evaluate(() => {
+    const lineCount = (element) => {
+      if (element === null) {
+        return 0;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const tops = new Set(
+        [...range.getClientRects()]
+          .filter((rect) => rect.width > 0)
+          .map((rect) => Math.round(rect.top)),
+      );
+      return tops.size;
+    };
+    const advanced = document.querySelector("details.advanced");
+    if (advanced !== null && !advanced.open) {
+      advanced.open = true;
+    }
+    const freeze = document.getElementById("advanced-freeze-description");
+    return {
+      headings: [...document.querySelectorAll(".cleanup__card-header h4")].map((heading) => ({
+        text: (heading.textContent ?? "").trim(),
+        lines: lineCount(heading),
+      })),
+      freeze:
+        freeze === null
+          ? null
+          : { text: (freeze.textContent ?? "").trim().slice(0, 40), lines: lineCount(freeze) },
+    };
+  });
+  if (wrappingCheck.headings.length === 0) {
+    wrappingFailures.push("1440x900: no cleanup card heading to measure");
+  }
+  for (const heading of wrappingCheck.headings) {
+    if (heading.lines !== 1) {
+      wrappingFailures.push(
+        `1440x900: card heading "${heading.text}" takes ${heading.lines} lines (needs 1)`,
+      );
+    }
+  }
+  if (wrappingCheck.freeze === null) {
+    wrappingFailures.push("1440x900: no Freeze description to measure");
+  } else if (wrappingCheck.freeze.lines !== 1) {
+    wrappingFailures.push(
+      `1440x900: the Freeze description takes ${wrappingCheck.freeze.lines} lines (needs 1)`,
+    );
+  }
 
   // Fine pointer: tabs and summaries reach 32 px, nothing falls under 24 px.
   const targetSizes = await page.evaluate(() =>
@@ -1011,6 +1197,8 @@ try {
     editToolbar,
     firstEditView,
     footerButtons,
+    cleanup: { rowTargets: cleanupRowTargets },
+    wrapping: wrappingCheck,
     freshBrowser,
     narrowShell,
     pageErrors,
@@ -1066,6 +1254,8 @@ try {
     ...editToolbar.filter((item) => item.failure !== undefined).map((item) => item.failure),
     ...firstEditView.filter((item) => item.failure !== undefined).map((item) => item.failure),
     ...footerButtonFailures,
+    ...cleanupFailures,
+    ...wrappingFailures,
     ...freshBrowser.filter((item) => item.failure !== undefined).map((item) => item.failure),
     ...narrowShell.filter((item) => item.failure !== undefined).map((item) => item.failure),
     ...report.contrast

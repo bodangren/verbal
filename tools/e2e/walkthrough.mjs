@@ -41,6 +41,7 @@ import {
   wordsEqual,
   writeBlackFrame,
 } from "./voice-clone.mjs";
+import { checkBodyLimits } from "./body-limit.mjs";
 
 // The verbal-video skill's export check; VERBAL_VERIFY_SH overrides the path.
 const VERIFY_SH =
@@ -145,6 +146,7 @@ async function runSelectionPunchIn(
   await page.getByRole("button", { name: "Edit", exact: true }).click();
 
   const editor = page.getByRole("region", { name: "Transcript editor", exact: true });
+  const historyPanel = page.getByRole("region", { name: "Undo history", exact: true });
   await editor.getByRole("option", { name: targetText, exact: true }).click();
   await editor.getByRole("button", { name: "Punch in", exact: true }).click();
   const panel = page.getByRole("region", { name: "Punch in", exact: true });
@@ -195,7 +197,7 @@ async function runSelectionPunchIn(
   console.log(`${name}: one generated item, D12 cover is ${cover}`);
 
   // V5-1: exact undo restores the transcript and the sequence; redo brings the fix back.
-  await editor.getByRole("button", { name: /^Undo/ }).click();
+  await historyPanel.getByRole("button", { name: /^Undo/ }).click();
   await page.waitForFunction(
     () => document.querySelectorAll('.transcript__word[data-generated="true"]').length === 0,
   );
@@ -205,7 +207,7 @@ async function runSelectionPunchIn(
   assertSameSequence(name, undoView, preView, "Undo");
   console.log(`${name}: undo restored the transcript and the sequence exactly`);
 
-  await editor.getByRole("button", { name: /^Redo/ }).click();
+  await historyPanel.getByRole("button", { name: /^Redo/ }).click();
   await page.waitForFunction(
     () => document.querySelectorAll('.transcript__word[data-generated="true"]').length > 0,
   );
@@ -462,6 +464,7 @@ let browser;
 try {
   await waitForServer();
   console.log("server: ready");
+  await checkBodyLimits(BASE);
 
   await api("POST", "/api/projects", { root: projectRoot, name: "Walkthrough" });
   const emptyStoryboard = await api(
@@ -706,6 +709,26 @@ try {
     }
   });
 
+  // A reload aborts each open request, and the listener above reports it. The
+  // API reads that follow an edit can still be open, so wait for a quiet 500 ms.
+  const openApiRequests = new Set();
+  page.on("request", (request) => {
+    if (request.resourceType() === "fetch" && new URL(request.url()).pathname.startsWith("/api/")) {
+      openApiRequests.add(request);
+    }
+  });
+  page.on("requestfinished", (request) => openApiRequests.delete(request));
+  page.on("requestfailed", (request) => openApiRequests.delete(request));
+  const waitForQuietApi = async () => {
+    let quiet = 0;
+    for (let attempt = 0; attempt < 100 && quiet < 5; attempt += 1) {
+      await page.waitForTimeout(100);
+      quiet = openApiRequests.size === 0 ? quiet + 1 : 0;
+    }
+    const open = [...openApiRequests].map((request) => request.url()).join(" ");
+    assert(quiet === 5, `API requests stayed open: ${open}`);
+  };
+
   await page.goto(BASE, { waitUntil: "networkidle" });
   console.log("page: loaded");
 
@@ -733,6 +756,7 @@ try {
   console.log("shell: switched to Edit");
 
   const editorPanel = page.getByRole("region", { name: "Transcript editor", exact: true });
+  const historyPanel = page.getByRole("region", { name: "Undo history", exact: true });
   const waitForSaved = () =>
     page.waitForFunction(
       () => document.querySelector(".bar__save")?.textContent === "Saved",
@@ -792,8 +816,8 @@ try {
   await editorPanel.getByRole("button", { name: "Insert Silence" }).click();
   await waitForSaved();
 
-  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
-  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
+  await historyPanel.getByRole("button", { name: /^Undo/ }).click();
+  await historyPanel.getByRole("button", { name: /^Undo/ }).click();
   await page.waitForFunction(
     (expected) =>
       document.querySelectorAll('[aria-label="Transcript"] .transcript__segment').length ===
@@ -812,7 +836,7 @@ try {
         .map((word) => word.textContent)
         .join(" ") === "hello world um",
   );
-  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
+  await historyPanel.getByRole("button", { name: /^Undo/ }).click();
   await page.waitForFunction(
     () =>
       [...document.querySelectorAll('[aria-label="Transcript"] .transcript__word')]
@@ -821,6 +845,164 @@ try {
   );
   assert((await words()).join(" ") === "hello um world", "undo should restore the order");
   console.log("reorder: moved a word and undid it");
+
+  // Selection card and edit summary: three words, then two separate cuts.
+  const TIMECODE = /(\d+):(\d{2}):(\d{2})\.(\d{2})/g;
+  const toCentiseconds = (timecode) => {
+    const [hours, minutes, seconds, centiseconds] = timecode.split(/[:.]/).map(Number);
+    return ((hours * 60 + minutes) * 60 + seconds) * 100 + centiseconds;
+  };
+  const selectionCard = page.getByRole("region", { name: "Selection", exact: true });
+  const summaryCard = page.getByRole("region", { name: "Edit summary", exact: true });
+  const summaryText = async () => (await summaryCard.textContent()) ?? "";
+  const summaryTimes = async () => {
+    const text = await summaryText();
+    const removed = text.match(/Removed · Source time\s*(\d+:\d{2}:\d{2}\.\d{2})/);
+    const kept = text.match(/Kept · Edit time\s*(\d+:\d{2}:\d{2}\.\d{2})/);
+    assert(
+      removed !== null && kept !== null,
+      `the edit summary should show labeled Removed · Source time and Kept · Edit time timecodes, got ${JSON.stringify(text)}`,
+    );
+    return { removed: toCentiseconds(removed[1]), kept: toCentiseconds(kept[1]) };
+  };
+
+  await editorPanel.getByRole("option", { name: "hello", exact: true }).click();
+  await editorPanel
+    .getByRole("option", { name: "world", exact: true })
+    .click({ modifiers: ["Shift"] });
+  await selectionCard.waitFor({ timeout: 10000 });
+  await until(
+    async () => ((await selectionCard.textContent()) ?? "").includes("3 words"),
+    "the selection card should count 3 words",
+  );
+  const selectionText = (await selectionCard.textContent()) ?? "";
+  const selectionTimes = [...selectionText.matchAll(TIMECODE)].map((match) => match[0]);
+  assert(
+    selectionTimes[0] === "00:00:00.00",
+    `the selection should start at 00:00:00.00, got ${JSON.stringify(selectionText)}`,
+  );
+  assert(
+    selectionTimes.filter((time) => time === "00:00:02.00").length >= 2,
+    `the selection should end at 00:00:02.00 and last 00:00:02.00, got ${JSON.stringify(selectionText)}`,
+  );
+
+  await summaryCard.waitFor({ timeout: 10000 });
+  await until(
+    async () => (await summaryText()).includes("0 Cuts"),
+    "the edit summary should show 0 Cuts before any cut",
+  );
+  const summaryBefore = await summaryTimes();
+  assert(
+    summaryBefore.removed === 0,
+    `nothing is removed yet, but the summary shows ${summaryBefore.removed} cs removed`,
+  );
+
+  // "um" stays between the two cuts, so they are two runs.
+  await editorPanel.getByRole("option", { name: "hello", exact: true }).click();
+  await editorPanel.press("Delete");
+  await until(() => wordDisabled("hello"), "the first cut should disable hello");
+  await waitForSaved();
+  await editorPanel.getByRole("option", { name: "world", exact: true }).click();
+  await editorPanel.press("Delete");
+  await until(() => wordDisabled("world"), "the second cut should disable world");
+  await waitForSaved();
+  await until(
+    async () => (await summaryText()).includes("2 Cuts"),
+    "two separate cuts should show 2 Cuts in the edit summary",
+  );
+  const summaryCut = await summaryTimes();
+  assert(
+    summaryCut.removed > 0,
+    `two cuts should remove time, but the summary shows ${summaryCut.removed} cs removed`,
+  );
+  assert(
+    Math.abs(summaryBefore.kept - summaryCut.kept - summaryCut.removed) <= 1,
+    `Kept should fall by the Removed time: ${summaryBefore.kept} cs to ${summaryCut.kept} cs with ${summaryCut.removed} cs removed`,
+  );
+
+  await historyPanel.getByRole("button", { name: /^Undo/ }).click();
+  await until(
+    async () => !(await wordDisabled("world")),
+    "the first undo should restore world",
+  );
+  await historyPanel.getByRole("button", { name: /^Undo/ }).click();
+  await until(
+    async () => !(await wordDisabled("hello")),
+    "the second undo should restore hello",
+  );
+  await waitForSaved();
+  await until(
+    async () => (await summaryText()).includes("0 Cuts"),
+    "undoing both cuts should show 0 Cuts in the edit summary",
+  );
+  const summaryUndone = await summaryTimes();
+  assert(
+    summaryUndone.removed === 0 && summaryUndone.kept === summaryBefore.kept,
+    `undo should restore Kept to ${summaryBefore.kept} cs with 0 removed, got ${summaryUndone.kept} cs and ${summaryUndone.removed} cs removed`,
+  );
+  console.log("selection: three words, two cuts, undone");
+
+  // Undo history: three cuts, then a click on the third entry (newest first) shows the document
+  // right after the first of them, in one request. Ordinary Undo still moves one step.
+  const historyRegion = page.getByRole("region", { name: "Undo history", exact: true });
+  for (const word of ["hello", "world", "um"]) {
+    await editorPanel.getByRole("option", { name: word, exact: true }).click();
+    await editorPanel.press("Delete");
+    await until(() => wordDisabled(word), `the ${word} cut should disable ${word}`);
+    await waitForSaved();
+  }
+  const historyItems = historyRegion.getByRole("listitem");
+  assert(
+    (await historyItems.count()) >= 3,
+    `the history should list the three cuts, got ${await historyItems.count()} entries`,
+  );
+  const thirdEntry = historyItems.nth(2);
+  const thirdText = await thirdEntry.innerText();
+  assert(
+    /hello/.test(thirdText),
+    `the third entry should name the hello cut, got ${JSON.stringify(thirdText)}`,
+  );
+  assert(
+    (await historyItems.nth(0).getAttribute("data-state")) === "current",
+    "the newest history entry should be the current one",
+  );
+  const jumpBodies = [];
+  const onJumpRequest = (request) => {
+    if (request.method() === "POST" && request.url().includes("/api/sequence/ops")) {
+      jumpBodies.push(request.postData() ?? "");
+    }
+  };
+  page.on("request", onJumpRequest);
+  await thirdEntry.getByRole("button").click();
+  await until(
+    async () =>
+      (await wordDisabled("hello")) &&
+      !(await wordDisabled("world")) &&
+      !(await wordDisabled("um")),
+    "the third entry should show the document right after the hello cut",
+  );
+  await waitForSaved();
+  page.off("request", onJumpRequest);
+  assert(
+    jumpBodies.length === 1 && JSON.parse(jumpBodies[0]).op.kind === "jump",
+    `the jump should be one jump request, got ${JSON.stringify(jumpBodies)}`,
+  );
+  assert(
+    (await historyItems.nth(2).getAttribute("data-state")) === "current" &&
+      (await historyItems.nth(2).getByRole("button").isDisabled()),
+    "the clicked entry should become the disabled current entry",
+  );
+  assert(
+    (await historyItems.nth(0).getAttribute("data-state")) === "redo",
+    "the later entries should show as undone",
+  );
+  await historyRegion.getByRole("button", { name: /^Undo/ }).click();
+  await until(
+    async () => !(await wordDisabled("hello")),
+    "Undo after a jump should still move one step and restore hello",
+  );
+  await waitForSaved();
+  console.log("history: jumped to the third entry in one request");
 
   if (mediaImported) {
     const playback = page.getByRole("region", { name: "Playback", exact: true });
@@ -893,26 +1075,118 @@ try {
     console.log("playback: keyboard scrub");
   }
 
-  // The fixture's "um" is the only proposal the detector should find.
+  // The fixture's "um" is the only proposal the detector should find. Review
+  // it as a card and a row: the row selects the word, scrolls to it and seeks.
   const cleanup = page.getByRole("region", { name: "Cleanup", exact: true });
   await cleanup.waitFor();
-  await cleanup.getByText("0 of 1 proposals accepted").waitFor();
+  await cleanup.getByRole("heading", { name: "Filler Words · 1 Found" }).waitFor();
+  assert(
+    (await cleanup.getByText(/proposals accepted/).count()) === 0 &&
+      (await cleanup.getByRole("button", { name: "Remove Accepted" }).count()) === 0,
+    "the old accepted-proposals count and button should be gone",
+  );
+  await cleanup.getByRole("button", { name: "Review Filler Words", exact: true }).click();
 
-  await cleanup.getByLabel("Accept All filler").check();
-  await cleanup.getByText("1 of 1 proposals accepted").waitFor();
-
-  await cleanup.getByRole("button", { name: "Remove Accepted" }).click();
-  await page.getByText(/Removed 1 cleanup proposal/).waitFor();
-  await until(
-    () => wordDisabled("um"),
-    "the accepted filler should be removed from the document",
+  const fillerName = "Remove “um” at 0:00";
+  const fillerCheckbox = cleanup.getByRole("checkbox", { name: fillerName, exact: true });
+  await fillerCheckbox.waitFor();
+  assert(!(await fillerCheckbox.isChecked()), "the filler row should start unchecked");
+  const fillerRow = fillerCheckbox.locator("xpath=ancestor::li");
+  assert(
+    /High/.test((await fillerRow.textContent()) ?? "") &&
+      !/%/.test((await fillerRow.textContent()) ?? ""),
+    "the filler row should show its confidence as a word",
+  );
+  const aggressiveness = cleanup.getByRole("slider", { name: /aggressiveness/i });
+  assert(
+    (await aggressiveness.getAttribute("aria-valuetext")) === "50%",
+    "the aggressiveness slider should read 50%",
   );
 
-  await waitForSaved();
-  console.log("cleanup: reviewed, removed, and saved");
+  if (mediaImported) {
+    // Click the filler while the edit plays: the player returns to the source.
+    const playbackRegion = page.getByRole("region", { name: "Playback", exact: true });
+    await playbackRegion.getByRole("button", { name: "Play edit", exact: true }).click();
+    await playbackRegion.getByText("Playing the edit", { exact: false }).waitFor({ timeout: 30000 });
+  }
+  await fillerRow.getByText("um", { exact: true }).click();
+  await until(
+    async () =>
+      (await editorPanel.getByRole("option", { name: "um" }).getAttribute("data-selected")) ===
+      "true",
+    "clicking the filler row should select its word in the transcript",
+  );
+  const fillerBox = await editorPanel.getByRole("option", { name: "um" }).boundingBox();
+  const viewportHeight = page.viewportSize()?.height ?? 0;
+  assert(
+    fillerBox !== null && fillerBox.y >= 0 && fillerBox.y + fillerBox.height <= viewportHeight,
+    "the selected filler should be scrolled into view",
+  );
+  if (mediaImported) {
+    await until(
+      async () => {
+        const state = await page.evaluate(() => {
+          const media = document.querySelector("video[aria-label='Media preview']");
+          return media === null
+            ? null
+            : { time: media.currentTime, source: media.getAttribute("src") };
+        });
+        return (
+          state !== null &&
+          Math.abs(state.time - 0.6) < 0.1 &&
+          state.source !== null &&
+          new URL(state.source, BASE).pathname !== "/api/media/playback"
+        );
+      },
+      "clicking the filler row should seek the source player to 0.6 s",
+    );
+  }
+  console.log("cleanup: a row selected the filler and seeked the player");
 
-  await cleanup.getByRole("button", { name: "Freeze Master" }).click();
-  await page.getByText(/Frozen master: \d+\.\d{2}s · \d+ anchors/).waitFor();
+  // Remove everything the category offers, then undo that one step.
+  await cleanup.getByRole("checkbox", { name: /^select all filler words$/i }).check();
+  await cleanup.getByRole("button", { name: "Remove 1", exact: true }).click();
+  await page.getByText("Removed 1 word", { exact: true }).waitFor();
+  assert(
+    !(await page.locator("body").innerText()).includes("Save the transcript to keep it"),
+    "no text should say to save the transcript",
+  );
+  await until(
+    () => wordDisabled("um"),
+    "the removed filler should be struck in the document",
+  );
+  await waitForSaved();
+
+  await historyRegion.getByRole("button", { name: /^Undo/ }).click();
+  await until(
+    async () => !(await wordDisabled("um")),
+    "one undo should bring every filler back",
+  );
+  await waitForSaved();
+  console.log("cleanup: reviewed a filler, removed all, undone once");
+
+  // Remove the filler again for the freeze and reload steps below.
+  await cleanup.getByRole("heading", { name: "Filler Words · 1 Found" }).waitFor();
+  if (!(await fillerCheckbox.isVisible())) {
+    await cleanup.getByRole("button", { name: "Review Filler Words", exact: true }).click();
+  }
+  assert(
+    !(await fillerCheckbox.isChecked()),
+    "the refreshed review should list the filler unchecked",
+  );
+  await cleanup.getByRole("checkbox", { name: /^select all filler words$/i }).check();
+  await cleanup.getByRole("button", { name: "Remove 1", exact: true }).click();
+  await until(
+    () => wordDisabled("um"),
+    "the filler should be removed again before the freeze",
+  );
+  await waitForSaved();
+  console.log("cleanup: removed the filler again");
+
+  const advanced = page.locator("details.advanced");
+  await advanced.locator("summary").click();
+  await advanced.getByRole("button", { name: "Freeze Master" }).click();
+  await advanced.getByText(/Frozen master: \d+\.\d{2}s · \d+ anchors/).waitFor();
   console.log("cleanup: froze the master");
 
   // Select a range, delete it with the keyboard, undo, redo, and save.
@@ -933,16 +1207,16 @@ try {
     () => wordDisabled("world"),
     "the deleted word should stay in the document, disabled",
   );
-  await editorPanel.getByRole("button", { name: /^Undo cut .*world/ }).waitFor();
+  await historyRegion.getByRole("button", { name: /^Undo cut .*world/ }).waitFor();
   console.log("transcript: deleted the selection with the keyboard");
 
-  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
+  await historyRegion.getByRole("button", { name: /^Undo/ }).click();
   await until(
     async () => !(await wordDisabled("world")),
     "undo should restore the deleted word",
   );
 
-  await editorPanel.getByRole("button", { name: /^Redo/ }).click();
+  await historyRegion.getByRole("button", { name: /^Redo/ }).click();
   await until(() => wordDisabled("world"), "redo should re-apply the deletion");
 
   // No Save click: the settled edit must reach Saved on its own.
@@ -959,7 +1233,7 @@ try {
     await heldOperation;
     await route.continue();
   });
-  await editorPanel.getByRole("button", { name: /^Undo/ }).click();
+  await historyRegion.getByRole("button", { name: /^Undo/ }).click();
   await page.waitForFunction(
     () => document.querySelector(".bar__save")?.textContent === "Saving…",
     undefined,
@@ -976,11 +1250,12 @@ try {
   await waitForSaved();
   await page.unroute("**/api/sequence/ops");
 
-  await editorPanel.getByRole("button", { name: /^Redo/ }).click();
+  await historyRegion.getByRole("button", { name: /^Redo/ }).click();
   await waitForSaved();
   console.log("errors: an unsaved edit warns before unload");
 
   // Session memory reopens the project in Edit without a click.
+  await waitForQuietApi();
   await page.reload({ waitUntil: "networkidle" });
   await page
     .locator(".bar__document-name")
@@ -1002,7 +1277,26 @@ try {
   assert(
     (await editorPanel.getByRole("option", { name: "um" }).getAttribute("data-removed")) ===
       "true",
-    "the accepted filler should stay removed after a reload",
+    "the removed filler should stay removed after a reload",
+  );
+  const reloadedCleanup = await api(
+    "GET",
+    `/api/cleanup?root=${encodeURIComponent(projectRoot)}`,
+  );
+  const reloadedView = await api("GET", `/api/sequence?root=${encodeURIComponent(projectRoot)}`);
+  assert(
+    reloadedCleanup.proposals.length === 0 &&
+      reloadedCleanup.revision === reloadedView.revision &&
+      reloadedCleanup.transcriptVersion === reloadedView.transcriptVersion &&
+      reloadedCleanup.sequenceId === reloadedView.sequenceId,
+    "after a reload the cleanup read should match the view and offer no filler",
+  );
+  assert(
+    (await page
+      .getByRole("region", { name: "Cleanup", exact: true })
+      .getByRole("heading", { name: /Filler Words/ })
+      .count()) === 0,
+    "after a reload the review should show no Filler Words card",
   );
   console.log("transcript: saved edit survives a reload");
 
@@ -1089,10 +1383,10 @@ try {
     await transcribedWords.getByRole("option", { name: "hello" }).waitFor();
     assert(asrCalls >= 1, "the fake ASR server should have been called");
 
-    // The fake transcript contains a filler, so cleanup offers to remove it.
+    // The fake transcript contains a filler, so cleanup offers a card for it.
     await page
       .getByRole("region", { name: "Cleanup", exact: true })
-      .getByText("0 of 1 proposals accepted")
+      .getByRole("heading", { name: "Filler Words · 1 Found" })
       .waitFor();
     console.log("transcription: transcribed the clip from the page");
   }

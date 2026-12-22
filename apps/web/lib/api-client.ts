@@ -1,7 +1,7 @@
 import type { JobRecord, ProjectDocument } from "@verbal/core/browser";
 import type { ProjectLanguage, SequenceView } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
-import type { CleanupProposal } from "@verbal/cleanup";
+import type { AudioFix, CleanupProposal } from "@verbal/cleanup";
 import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose";
 import type { MediaInfo } from "@verbal/media";
 import type { ExportPresetId } from "@verbal/media/presets";
@@ -89,13 +89,19 @@ export function probeMedia(path: string): Promise<MediaInfo> {
   return postJson<MediaInfo>("/api/media/probe", { path });
 }
 
+/** A jump to the state right after one edit (spec F6). Never a stored Operation. */
+export type JumpOperation = { kind: "jump"; targetSeq: number };
+
+/** The operation body of one POST /api/sequence/ops request. */
+export type SequenceOperationBody = Operation | JumpOperation;
+
 /** The body of one operation request for POST /api/sequence/ops. */
 export type SequenceOperationRequest = {
   root: string;
   opId: string;
   sequenceId: string;
   expectedRevision: number;
-  op: Operation;
+  op: SequenceOperationBody;
 };
 
 /** The codes a refused operation request can carry. */
@@ -191,10 +197,31 @@ export async function postSequenceOperation(
   return { ok: false, status: response.status, message };
 }
 
-export function getCleanup(root: string): Promise<{ proposals: CleanupProposal[] }> {
-  return request<{ proposals: CleanupProposal[] }>(
+/** The proposals and the view they were detected from, in one answer. */
+export type CleanupAnswer = {
+  sequenceId: string;
+  revision: number;
+  transcriptVersion: number;
+  proposals: CleanupProposal[];
+  audioFixes: AudioFix[];
+};
+
+export async function getCleanup(root: string): Promise<CleanupAnswer> {
+  const data: unknown = await request<unknown>(
     `/api/cleanup?root=${encodeURIComponent(root)}`,
   );
+  const record = bodyRecord(data);
+  const bindsView =
+    typeof record.sequenceId === "string" &&
+    record.sequenceId.length > 0 &&
+    typeof record.revision === "number" &&
+    Number.isFinite(record.revision) &&
+    typeof record.transcriptVersion === "number" &&
+    Number.isFinite(record.transcriptVersion);
+  if (!bindsView) {
+    throw new Error("The cleanup answer is missing its view binding.");
+  }
+  return data as CleanupAnswer;
 }
 
 export function freezeMaster(root: string): Promise<{

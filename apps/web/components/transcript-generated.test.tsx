@@ -25,7 +25,8 @@ describe("generated marker", () => {
 
     const word = screen.getByText("fixed").closest("[data-generated]");
     expect(word?.getAttribute("data-generated")).toBe("true");
-    expect(screen.getByText("fixed").textContent).toContain("(generated)");
+    expect(screen.getByText("fixed").getAttribute("aria-label")).toContain("(generated)");
+    expect(screen.getByText("fixed").textContent).toBe("fixed");
   });
 
   it("leaves a source word unmarked", () => {
@@ -33,6 +34,7 @@ describe("generated marker", () => {
 
     expect(screen.getByText("alpha").closest("[data-generated]")).toBeNull();
     expect(screen.getByText("alpha").textContent).not.toContain("(generated)");
+    expect(screen.getByText("alpha").getAttribute("aria-label")).toBeNull();
   });
 });
 

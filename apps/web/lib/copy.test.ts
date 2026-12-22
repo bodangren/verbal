@@ -54,7 +54,6 @@ const sentenceCase = [
 
 const titleCase = [
   "Import Media",
-  "Remove Accepted",
   "Start Preview",
   "Stop Preview",
   "Stop Recording",
