@@ -1,7 +1,7 @@
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore } from "@verbal/core";
 import { ExportError } from "@verbal/media";
 import type { TimelineItem } from "@verbal/media";
@@ -10,6 +10,13 @@ import {
   planPlainGeneratedSteps,
   runPlainGeneratedExport,
 } from "./plain-generated-export";
+
+/** The sound frames that the join reads, when a test sets them. */
+const sound = vi.hoisted(() => ({ frames: null as null | { time: number; samples: number }[] }));
+vi.mock("@verbal/media", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@verbal/media")>();
+  return { ...real, readSoundFrames: async (file: string) => sound.frames ?? real.readSoundFrames(file) };
+});
 
 const MATCHED = { "asset-sha": "/media/matched.wav" };
 
@@ -87,6 +94,187 @@ describe("planPlainGeneratedSteps", () => {
     expect(() => planPlainGeneratedSteps([], MATCHED, "/media/source.mp4", 6)).toThrow(
       ExportError,
     );
+  });
+});
+
+describe("runPlainGeneratedExport progress", () => {
+  it("moves during the sound pass and keeps a part for the join", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "verbal-export-progress-"));
+    const matchedPath = path.join(root, "matched.wav");
+    await writeFile(matchedPath, "matched");
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    const job = await registry.create("export");
+    const keep: TimelineItem = {
+      kind: "generated",
+      itemId: "generated-1",
+      assetId: "asset-sha",
+      inSeconds: 0,
+      durationSeconds: 1,
+      cover: { kind: "source-video", sourceSeconds: 0, mute: true, freezeLastFrame: true },
+      visualOffsetSeconds: 0,
+    };
+    const sound: number[] = [];
+    let join = -1;
+    try {
+      await runPlainGeneratedExport({
+        projectRoot: root,
+        mediaPath: path.join(root, "source.mp4"),
+        outputPath: path.join(root, "output.mp4"),
+        presetId: "default",
+        sequenceId: "sequence",
+        revision: 1,
+        items: [video(0, 1), keep, video(1, 2)],
+        generated: { "asset-sha": matchedPath },
+        hasAudio: true,
+        geometry: { width: 320, height: 180, fps: 30 },
+        codecs: { videoCodec: "mpeg4", audioCodec: "aac" },
+        sourceDurationSeconds: 10,
+        registry,
+        jobId: job.id,
+        run: async (_file, args) => {
+          // The job writes its progress on a queue; wait for it.
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          const target = args.at(-1)!;
+          const progress = registry.get(job.id)?.progress ?? -1;
+          if (target.endsWith(".wav")) sound.push(progress);
+          if (args.includes("concat")) join = progress;
+          await writeFile(target, "rendered");
+        },
+        probeOutput: async () => ({ durationSeconds: 3 }),
+      });
+
+      expect(registry.get(job.id)?.status).toBe("done");
+      expect(sound).toHaveLength(3);
+      expect(sound[1]).toBeGreaterThan(sound[0]!);
+      expect(sound[2]).toBeGreaterThan(sound[1]!);
+      expect(join).toBeGreaterThan(sound[2]!);
+      expect(join, "a part is left for the join and the publish").toBeLessThanOrEqual(0.95);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("runPlainGeneratedExport step sound", () => {
+  it("writes silence only for a source step that has no sound stream", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "verbal-export-soundless-"));
+    const matchedPath = path.join(root, "matched.wav");
+    await writeFile(matchedPath, "matched");
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    const job = await registry.create("export");
+    const keep: TimelineItem = {
+      kind: "generated",
+      itemId: "generated-1",
+      assetId: "asset-sha",
+      inSeconds: 0,
+      durationSeconds: 1,
+      cover: { kind: "source-video", sourceSeconds: 0, mute: true, freezeLastFrame: true },
+      visualOffsetSeconds: 0,
+    };
+    const soundCalls: (readonly string[])[] = [];
+    try {
+      await runPlainGeneratedExport({
+        projectRoot: root,
+        mediaPath: path.join(root, "source.mp4"),
+        outputPath: path.join(root, "output.mp4"),
+        presetId: "default",
+        sequenceId: "sequence",
+        revision: 1,
+        items: [video(0, 1), keep, video(1, 2)],
+        generated: { "asset-sha": matchedPath },
+        hasAudio: true,
+        geometry: { width: 320, height: 180, fps: 30 },
+        codecs: { videoCodec: "mpeg4", audioCodec: "aac" },
+        sourceDurationSeconds: 10,
+        registry,
+        jobId: job.id,
+        run: async (_file, args) => {
+          const target = args.at(-1)!;
+          if (target.endsWith(".wav")) soundCalls.push(args);
+          await writeFile(target, "rendered");
+        },
+        // Every step file reports a picture and no sound, the generated one too.
+        probeStep: async () => ({
+          durationSeconds: 1,
+          formatName: "mp4",
+          sizeBytes: 1,
+          streams: [{ index: 0, kind: "video", codec: "h264" }],
+        }),
+        probeOutput: async () => ({ durationSeconds: 3 }),
+      });
+
+      expect(registry.get(job.id)?.status).toBe("done");
+      expect(soundCalls.map((args) => args.includes("anullsrc=r=48000:cl=stereo"))).toEqual([
+        true,
+        false,
+        true,
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("warns in the job when a step keeps holes of its sound closed", async () => {
+    // 2,099 holes of 10 ms: 99 more than one step fills.
+    sound.frames = Array.from({ length: 2100 * 20 }, (_value, index) => ({
+      time: (index * 1024 + Math.floor(index / 20) * 480) / 48_000,
+      samples: 1024,
+    }));
+    const root = await mkdtemp(path.join(tmpdir(), "verbal-export-holes-"));
+    const matchedPath = path.join(root, "matched.wav");
+    await writeFile(matchedPath, "matched");
+    const registry = await JobRegistry.open(createMemoryJobStore(), () => new Date());
+    const job = await registry.create("export");
+    const keep: TimelineItem = {
+      kind: "generated",
+      itemId: "generated-1",
+      assetId: "asset-sha",
+      inSeconds: 0,
+      durationSeconds: 1,
+      cover: { kind: "source-video", sourceSeconds: 0, mute: true, freezeLastFrame: true },
+      visualOffsetSeconds: 0,
+    };
+    try {
+      await runPlainGeneratedExport({
+        projectRoot: root,
+        mediaPath: path.join(root, "source.mp4"),
+        outputPath: path.join(root, "output.mp4"),
+        presetId: "default",
+        sequenceId: "sequence",
+        revision: 1,
+        items: [video(0, 1), keep, video(1, 2)],
+        generated: { "asset-sha": matchedPath },
+        hasAudio: true,
+        geometry: { width: 320, height: 180, fps: 30 },
+        codecs: { videoCodec: "mpeg4", audioCodec: "aac" },
+        sourceDurationSeconds: 10,
+        registry,
+        jobId: job.id,
+        run: async (_file, args) => {
+          await writeFile(args.at(-1)!, "rendered");
+        },
+        // Every step file reports a picture and no sound, the generated one too.
+        probeStep: async () => ({
+          durationSeconds: 1,
+          formatName: "mp4",
+          sizeBytes: 1,
+          streams: [{ index: 0, kind: "video", codec: "h264" }],
+        }),
+        probeOutput: async () => ({ durationSeconds: 3 }),
+      });
+
+      expect(registry.get(job.id)?.status).toBe("done");
+      // Only the generated step has sound. The two source steps have none, and
+      // this fixture has no source to check that against.
+      expect((registry.get(job.id)?.result as { warnings?: string[] }).warnings).toEqual([
+        expect.stringContaining("Step 1 has no sound"),
+        expect.stringContaining("Step 3 has no sound"),
+        expect.stringContaining("Step 2: 99 holes in its sound stay closed, 990 ms in total."),
+      ]);
+    } finally {
+      sound.frames = null;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 

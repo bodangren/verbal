@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { statSync, utimesSync } from "node:fs";
+import { existsSync, readdirSync, statSync, utimesSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -27,7 +27,7 @@ import {
   type StoryboardDocument,
 } from "@verbal/storyboard";
 
-import { ExportError, type MediaInfo } from "@verbal/media";
+import { ExportError, spawnProcess, type MediaInfo } from "@verbal/media";
 import {
   createStoryboardApi,
   sliceAudioItems,
@@ -1224,6 +1224,82 @@ describe("storyboard export API", () => {
     expect(joined).toBe(false);
   });
 
+  // Steps of this export: the title card, the source scene, the outro card.
+  for (const [name, soundless, status] of [
+    ["writes silence for a source step", 2, "done"],
+    ["refuses a title card", 1, "failed"],
+  ] as const) {
+    it(`${name} that has no sound stream`, async () => {
+      const { fs, root, registry, renderer, run } = await setup({ media: true });
+      let probed = 0;
+      const probeStep = async (): Promise<MediaInfo> => {
+        probed += 1;
+        return probed === soundless ? { ...STEREO_STEP, streams: [] } : STEREO_STEP;
+      };
+
+      const response = await startExport(
+        { fs, registry, renderer, run, now, rendererReady: () => true, probeStep },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND },
+      );
+      const jobId = (response.body as { id: string }).id;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const current = registry.get(jobId)?.status;
+        if (current === "done" || current === "failed") {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      expect(registry.get(jobId)?.status).toBe(status);
+      const silences = run.mock.calls.filter((call) => {
+        const args = (call as unknown[])[1];
+        return (
+          Array.isArray(args) &&
+          args.includes("anullsrc=r=48000:cl=stereo") &&
+          String(args.at(-1)).endsWith(".wav")
+        );
+      });
+      expect(silences).toHaveLength(status === "done" ? 1 : 0);
+      if (status === "done") {
+        // The source media of this fixture cannot be probed, so nothing proves
+        // that the step is rightly silent: the job says so.
+        const result = registry.get(jobId)?.result as { warnings?: string[] };
+        expect(result.warnings).toEqual([expect.stringContaining("Step 2 has no sound")]);
+      }
+    });
+  }
+
+  it("warns in the job when a step keeps holes of its sound closed", async () => {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+    // 2,099 holes of 10 ms: 99 more than one step fills.
+    const soundFrames = async () =>
+      Array.from({ length: 2100 * 20 }, (_value, index) => ({
+        time: (index * 1024 + Math.floor(index / 20) * 480) / 48_000,
+        samples: 1024,
+      }));
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, soundFrames },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
+    );
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      const current = registry.get(jobId)?.status;
+      if (current === "done" || current === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(registry.get(jobId)?.status).toBe("done");
+    const result = registry.get(jobId)?.result as { warnings?: string[] };
+    expect(result.warnings).toEqual(
+      [1, 2, 3].map((step) =>
+        expect.stringContaining(`Step ${step}: 99 holes in its sound stay closed, 990 ms in total.`),
+      ),
+    );
+  }, 60_000);
+
   it("applies transcript deletions to talk ranges", async () => {
     const { fs, root, registry, renderer, run, project } = await setup({
       media: true,
@@ -2344,7 +2420,10 @@ describe("storyboard export API", () => {
       await waitForJob(registry, jobId);
 
       expect(registry.get(jobId)?.status).toBe("done");
-      expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`);
+      // The job removes its directory after it sets the final status.
+      await vi.waitFor(() =>
+        expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`),
+      );
       expect(fs.directories.has(`${root}/cache/assembly/${jobId}`)).toBe(false);
     });
 
@@ -2366,7 +2445,10 @@ describe("storyboard export API", () => {
       await waitForJob(registry, jobId);
 
       expect(registry.get(jobId)?.status).toBe("failed");
-      expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`);
+      // The job removes its directory after it sets the final status.
+      await vi.waitFor(() =>
+        expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`),
+      );
       expect(fs.directories.has(`${root}/cache/assembly/${jobId}`)).toBe(false);
     });
   });
@@ -2411,6 +2493,91 @@ describe("storyboard export API", () => {
         deps: { fs, registry, renderer, run, now, rendererReady: () => true, removeDirectory },
         removeDirectory,
       };
+    }
+
+    /** The sound pass of the join writes one `.wav` file for each step. */
+    function isSoundPass(args: readonly string[]): boolean {
+      return args.at(-1)?.endsWith(".wav") === true;
+    }
+
+    it("moves the progress during the sound pass and keeps a part for the join", async () => {
+      const { fs, root } = await seedExport();
+      const registry = await jobRegistry();
+      const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
+      const seen: { sound: boolean; progress: number }[] = [];
+      let jobId = "";
+      const run = vi.fn(async (_file: string, args: readonly string[]) => {
+        // The job writes its progress on a queue; wait for it.
+        await delay(20);
+        if (isSoundPass(args) || isConcat(args)) {
+          seen.push({ sound: isSoundPass(args), progress: registry.get(jobId)?.progress ?? -1 });
+        }
+      });
+
+      const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
+      const response = await startExport(deps, {
+        root,
+        outputPath: out(root, "final.mp4"),
+        brand: BRAND,
+        geometry: { fps: 10, width: 320, height: 180 },
+      });
+      jobId = (response.body as { id: string }).id;
+      await waitUntil(() => removeDirectory.mock.calls.length > 0);
+
+      const sound = seen.filter((entry) => entry.sound).map((entry) => entry.progress);
+      const join = seen.find((entry) => !entry.sound)?.progress ?? -1;
+      expect(sound).toHaveLength(3);
+      expect(sound[1]).toBeGreaterThan(sound[0]!);
+      expect(sound[2]).toBeGreaterThan(sound[1]!);
+      expect(join).toBeGreaterThan(sound[2]!);
+      expect(join, "a part is left for the join and the publish").toBeLessThanOrEqual(0.95);
+    });
+
+    for (const ending of ["cancel", "failure"] as const) {
+      it(`ends the child and leaves no file after a ${ending} in the sound pass`, async () => {
+        const { fs, root } = await seedExport();
+        const registry = await jobRegistry();
+        const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
+        const pidFile = path.join(root, "child.pid");
+        const run = async (
+          _file: string,
+          args: readonly string[],
+          options?: { signal?: AbortSignal },
+        ) => {
+          if (!isSoundPass(args)) return;
+          // A real child writes a part of the work file, then hangs or fails.
+          const script = [
+            'const fs = require("node:fs");',
+            `fs.writeFileSync(${JSON.stringify(args.at(-1))}, "partial");`,
+            `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+            ending === "cancel" ? "setInterval(() => {}, 1000);" : "process.exit(1);",
+          ].join("");
+          await spawnProcess(process.execPath, ["-e", script], { signal: options?.signal });
+        };
+
+        const response = await startExport(
+          { fs, registry, renderer, run, now, rendererReady: () => true },
+          {
+            root,
+            outputPath: out(root, "final.mp4"),
+            brand: BRAND,
+            geometry: { fps: 10, width: 320, height: 180 },
+          },
+        );
+        const jobId = (response.body as { id: string }).id;
+        if (ending === "cancel") {
+          await waitUntil(() => existsSync(pidFile));
+          await registry.cancel(jobId);
+        }
+        const work = path.join(root, "cache", "assembly", jobId);
+        await waitUntil(() => registry.get(jobId)?.status !== "running" && !existsSync(work));
+
+        expect(registry.get(jobId)?.status).toBe(ending === "cancel" ? "cancelled" : "failed");
+        const pid = Number(await readFile(pidFile, "utf8"));
+        expect(() => process.kill(pid, 0), "the child ended").toThrow();
+        expect(existsSync(work), "work files").toBe(false);
+        expect(existsSync(path.join(root, "exports")) ? readdirSync(path.join(root, "exports")) : []).toEqual([]);
+      });
     }
 
     it("kills a hanging concat and publishes nothing on cancel", async () => {

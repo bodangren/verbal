@@ -65,6 +65,22 @@ afterAll(async () => {
 });
 
 describe("GET /api/system", () => {
+  it("answers 405 to another method", async () => {
+    const headers: Record<string, string> = {};
+    const response = {
+      statusCode: 0,
+      setHeader(name: string, value: string) {
+        headers[name] = value;
+      },
+      end() {},
+    };
+
+    await handler({ method: "POST" } as IncomingMessage, response as unknown as ServerResponse);
+
+    expect(response.statusCode).toBe(405);
+    expect(headers.Allow).toBe("GET");
+  });
+
   it("reports the cloud provider in cloud mode", async () => {
     process.env.VERBAL_ASR = "cloud";
 

@@ -39,13 +39,14 @@ import {
 import {
   assembleStoryboard,
   audioFromBrand,
-  buildConcatArgs,
-  buildConcatListContent,
   describeStepAudioMismatch,
   buildProvenanceManifest,
   createFileSlideCache,
   createStepRenderer,
+  joinSteps,
+  type JoinStepsDeps,
   planAssembly,
+  plannedFrames,
   planPreview,
   serializeProvenance,
   validateBrandKit,
@@ -64,6 +65,7 @@ import {
 import {
   ExportError,
   probeMedia,
+  readSoundFrames,
   resolveExportDestination,
   resolvePreset,
   runCommand,
@@ -95,6 +97,8 @@ import {
   rendererDependenciesInstalled,
   resolveRendererPath,
 } from "./remotion-renderer";
+import { renderFraction, reportJoin } from "./export-job";
+import { lostSoundWarnings } from "./lost-sound";
 import { runStoryboardExport, splitSliceRuns } from "./storyboard-export";
 import { resolveStoryboardPropsWithCues } from "./generated-cover-context";
 import {
@@ -1253,6 +1257,8 @@ export type StartStoryboardExportDeps = {
   probe?: (file: string) => Promise<MediaInfo>;
   /** Reads a rendered step's streams before the join. Defaults to ffprobe. */
   probeStep?: (file: string) => Promise<MediaInfo>;
+  /** Reads a rendered step's sound frames for the join. Defaults to ffprobe. */
+  soundFrames?: JoinStepsDeps["soundFrames"];
 };
 
 /** The source timing facts every media reader uses for frame rounding (A09). */
@@ -1939,19 +1945,18 @@ export async function startStoryboardExport(
       assemble: async (steps, target, report, signal) => {
         await ensureCheckedDirectory(root, workDirectory);
         workDirectoryReady = true;
-        const total = steps.length + 1;
-
         const renderWithProgress: typeof renderStep = async (step, index) => {
           if (signal.aborted) {
             throw new ExportError("cancelled", "export cancelled");
           }
 
-          report(index / total, `Rendering step ${index + 1} of ${steps.length}`);
+          report(renderFraction(index, steps.length), `Rendering step ${index + 1} of ${steps.length}`);
           const file = await renderStep(step, index);
-          report((index + 1) / total, `Rendered step ${index + 1} of ${steps.length}`);
+          report(renderFraction(index + 1, steps.length), `Rendered step ${index + 1} of ${steps.length}`);
           return file;
         };
 
+        let warnings: string[] = [];
         const result = await assembleStoryboard(
           {
             renderStep: renderWithProgress,
@@ -1975,15 +1980,40 @@ export async function startStoryboardExport(
                   };
                 }),
               );
-              const mismatch = describeStepAudioMismatch(formats);
+              // A step from the source has no sound stream when the source
+              // sound starts after the step ends. The join writes its silence.
+              const fromSource = (index: number) => steps[index]?.kind === "scene";
+              const mismatch = describeStepAudioMismatch(formats, fromSource);
               if (mismatch !== null) {
                 throw new ExportError("output-failed", mismatch);
               }
 
-              report(steps.length / total, "Concatenating segments");
-              const listPath = path.join(workDirectory, "concat.txt");
-              await writeFileAtomic(deps.fs, listPath, buildConcatListContent(files));
-              await deps.run("ffmpeg", buildConcatArgs(listPath, out), { signal });
+              warnings = await lostSoundWarnings(
+                steps,
+                scenes,
+                formats.map((format) => format.codec === null),
+              );
+              const joined = await joinSteps(
+                {
+                  run: deps.run,
+                  writeFile: (file, content) => writeFileAtomic(deps.fs, file, content),
+                  soundFrames: deps.soundFrames ?? readSoundFrames,
+                },
+                {
+                  steps: files.map((file, index) => ({
+                    file,
+                    durationSeconds:
+                      plannedFrames(steps[index]!.durationSeconds, geometry.fps) / geometry.fps,
+                    silent: formats[index]!.codec === null && fromSource(index),
+                  })),
+                  listPath: path.join(workDirectory, "concat.txt"),
+                  outputPath: out,
+                  codecs: preset.codecs,
+                  signal,
+                  onSound: reportJoin(report),
+                },
+              );
+              warnings = [...warnings, ...joined.warnings];
             },
           },
           steps,
@@ -1991,7 +2021,7 @@ export async function startStoryboardExport(
         );
 
         report(1, "Export complete");
-        return { files: result.files };
+        return { files: result.files, warnings };
       },
       writeProvenance: async (out) => {
         const manifest = {
@@ -2049,7 +2079,7 @@ const ANIMATIC_DIR = "animatic";
 export const ANIMATIC_PRESET_ID = "web-h264";
 
 /** The renderer pipeline version. Bump when the renderer changes. */
-export const ANIMATIC_RENDERER_VERSION = "1";
+export const ANIMATIC_RENDERER_VERSION = "2";
 
 /** The cache file of one animatic render, named by the hash of its inputs. */
 export function animaticFileFor(root: string, animaticId: string): string {

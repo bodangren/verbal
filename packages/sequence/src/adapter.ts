@@ -83,30 +83,22 @@ export function toTranscriptDocument(
     segments.push({ id: `s${segments.length}`, wordIds: current });
   }
 
-  const keptIndexById = new Map<string, number>();
-  state.items.forEach((item, index) => {
-    if (item.kind === "clip" || item.kind === "generated") {
-      keptIndexById.set(item.id, index);
-    }
-  });
+  // The occurrences come in view order, so the last one of an item wins.
+  const lastOfItem = new Map(keptOccurrences.map((occurrence) => [occurrence.itemId, occurrence]));
 
   // Sums run in whole microseconds, so 0.1 + 0.2 stays 0.3 (S2-28).
   const silenceMicro = new Map<string, number>();
   let droppedLeadingGapMicro = 0;
 
-  state.items.forEach((item, gapIndex) => {
+  // The last kept word in view order of the items before the present one.
+  let anchor: KeptOccurrence | undefined;
+  state.items.forEach((item) => {
     if (item.kind !== "gap") {
-      return;
-    }
-
-    let anchor: KeptOccurrence | undefined;
-    for (const occurrence of keptOccurrences) {
-      const keptIndex = keptIndexById.get(occurrence.itemId);
-      if (keptIndex !== undefined && keptIndex < gapIndex) {
-        if (anchor === undefined || occurrence.viewIndex > anchor.viewIndex) {
-          anchor = occurrence;
-        }
+      const last = lastOfItem.get(item.id);
+      if (last !== undefined && (anchor === undefined || last.viewIndex > anchor.viewIndex)) {
+        anchor = last;
       }
+      return;
     }
 
     if (anchor === undefined) {

@@ -9,14 +9,18 @@ import {
 import type { TranscriptDocument } from "@verbal/core/browser";
 import type { SequenceView } from "@verbal/core/project-db";
 import {
-  boundaryBefore,
+  editSummary as summarizeSequence,
   gapPointAfterWord,
+  moveDestination,
+  recordedCutInput,
   resolveCut,
   resolveMove,
   resolveRestoreKeys,
   toTranscriptDocument,
+  type EditTotals,
+  type HistoryEntry,
   type Operation,
-  type Point,
+  type RecordedCutInput,
   type ProjectedWord,
   type SequenceState,
   type SourceWord,
@@ -25,6 +29,7 @@ import {
 import {
   getSequence,
   postSequenceOperation,
+  type SequenceOperationBody,
   type SequenceOperationResult,
 } from "../lib/api-client";
 
@@ -52,10 +57,19 @@ export type IntentOptions = {
 
 export type SequenceSaveState = "idle" | "saving" | "retrying" | "saved" | "error";
 
+/** The recorded-only cut input of the acknowledged view, plus its state. */
+export type CleanupInput = RecordedCutInput & { state: SequenceState };
+
 /** The editable transcript, saved as sequence operations. */
 export type SequenceController = {
   /** The current document, or null when no project is open. */
   document: TranscriptDocument | null;
+  /** True while the current root's first read has not ended. */
+  loading: boolean;
+  /** The projected words of the newest acknowledged view, in display order. */
+  projection: readonly ProjectedWord[];
+  /** The cuts, removed time and kept time of the newest acknowledged view. */
+  editSummary: EditTotals | null;
   /** The active sequence id, or null when no project is open. */
   sequenceId: string | null;
   /** The newest acknowledged revision, or null when no project is open. */
@@ -69,6 +83,8 @@ export type SequenceController = {
   canRedo: boolean;
   undoLabel: string | null;
   redoLabel: string | null;
+  /** The newest 20 edits of the current branch, newest first (spec F6). */
+  history: readonly HistoryEntry[];
   sourceWarning: string | null;
   /** The word keys in [fromIndex, toIndex] of the newest acknowledged view. */
   keysAt: (fromIndex: number, toIndex: number) => WordKey[];
@@ -106,10 +122,19 @@ export type SequenceController = {
   undo: () => void;
   /** Redoes the newest undone edit. Does nothing without redo history. */
   redo: () => void;
+  /** Moves the cursor to the state right after one history entry, in one request. */
+  jumpTo: (seq: number) => void;
   /** Clears the failure message. */
   dismissSaveMessage: () => void;
   /** Reloads the newest acknowledged view, dropping queued intents. */
   reload: (root?: string) => Promise<void>;
+  /** The recorded-only input for Cleanup from the acknowledged view. */
+  cleanupInput: CleanupInput | null;
+  /**
+   * Reloads for a mismatched Cleanup read without dropping queued edits.
+   * Only the latest request for the current root adopts a view.
+   */
+  reloadForCleanup: (root?: string) => Promise<"loaded" | "absent" | "failed" | "superseded">;
 };
 
 /** The Edit view plus the linked-source warning. */
@@ -127,6 +152,12 @@ const RETRY_DELAYS_MS = [200, 400, 800];
 const RETRY_HINT = "Check the transcript and try again.";
 const CHANGED_REASON = `The project changed in another window. ${RETRY_HINT}`;
 const UNREACHABLE_REASON = `The server did not answer. ${RETRY_HINT}`;
+const JUMP_SUBJECT = "Could not move to that edit";
+/** Shared empty projection, so an absent view keeps one array identity. */
+const EMPTY_PROJECTION: readonly ProjectedWord[] = [];
+/** Shared empty history, so an absent view keeps one array identity. */
+const EMPTY_HISTORY: readonly HistoryEntry[] = [];
+
 /** The message when a reload fails and the last acknowledged view stays. */
 const LOAD_FAILED_MESSAGE =
   "Could not load the transcript. The server did not answer. Check the connection and try again.";
@@ -146,6 +177,7 @@ type IntentBody =
   | { kind: "split"; word: WordKey }
   | { kind: "undo" }
   | { kind: "redo" }
+  | { kind: "jump"; targetSeq: number }
   | {
       kind: "prepared";
       op: Operation;
@@ -156,7 +188,7 @@ type IntentBody =
 
 /** The operation of an intent, resolved against one acknowledged view. */
 type Resolved = {
-  op: Operation;
+  op: SequenceOperationBody;
   /** The named start of the failure message, such as `Could not cut "world"`. */
   subject: string;
   /** The word ids the operation acts on, used to check a retry. */
@@ -434,6 +466,8 @@ function subjectOf(body: IntentBody, snap: Snapshot): string {
       return snap.view.undo ? `Could not undo ${snap.view.undo.label}` : "Could not undo";
     case "redo":
       return snap.view.redo ? `Could not redo ${snap.view.redo.label}` : "Could not redo";
+    case "jump":
+      return JUMP_SUBJECT;
     case "prepared":
       return body.subject;
   }
@@ -442,31 +476,6 @@ function subjectOf(body: IntentBody, snap: Snapshot): string {
 /** The position of an entry in the view. */
 function indexOfEntry(snap: Snapshot, entry: ProjectedWord): number {
   return snap.projection.indexOf(entry);
-}
-
-/** The destination of a move, as a point, or null when it is gone from the view. */
-function moveTarget(
-  snap: Snapshot,
-  dest: WordKey | null,
-  words: readonly SourceWord[],
-): { to: Point } | null {
-  if (dest === null) return { to: null };
-  const entry = findEntry(snap.projection, dest);
-  if (!entry || entry.itemId === null) return null;
-  const item = snap.state.items.find((candidate) => candidate.id === entry.itemId);
-  if (!item) return null;
-  if (entry.state === "kept" && item.kind === "clip") {
-    const sourceIndex = words.findIndex((word) => word.id === entry.wordId);
-    if (sourceIndex < 0) return null;
-    const at = boundaryBefore(words, sourceIndex, snap.state.sourceDurationSeconds);
-    return {
-      to:
-        Math.round(at * 1_000_000) > Math.round(item.inSeconds * 1_000_000)
-          ? { itemId: item.id, atSeconds: at }
-          : { itemId: item.id },
-    };
-  }
-  return { to: { itemId: item.id } };
 }
 
 /** Resolves one intent against one acknowledged view. */
@@ -541,7 +550,8 @@ function resolveIntent(body: IntentBody, snap: Snapshot): Outcome {
         dest = body.to.dest;
       }
 
-      const destination = moveTarget(snap, dest, words);
+      const destKey = dest === null ? null : findEntry(snap.projection, dest)?.key;
+      const destination = destKey === undefined ? null : moveDestination(snap, destKey, words);
       if (destination === null) return gone;
       return {
         op: { kind: "move", targets, to: destination.to },
@@ -575,6 +585,12 @@ function resolveIntent(body: IntentBody, snap: Snapshot): Outcome {
     case "redo":
       if (snap.view.redo == null) return silent;
       return { op: { kind: "redo" }, subject, wordIds: [] };
+    case "jump": {
+      const row = snap.view.history?.find((entry) => entry.seq === body.targetSeq);
+      if (row === undefined) return gone;
+      if (row.state === "current") return silent;
+      return { op: { kind: "jump", targetSeq: body.targetSeq }, subject, wordIds: [] };
+    }
     case "prepared":
       return { op: body.op, subject, wordIds: body.wordIds };
   }
@@ -611,6 +627,8 @@ function sleep(ms: number): Promise<void> {
  */
 export function useSequence(root: string | null): SequenceController {
   const [view, setView] = useState<SequenceViewWithWarning | null>(null);
+  // The root whose first read has ended. A root that differs is still loading.
+  const [loadedRoot, setLoadedRoot] = useState<string | null>(null);
   const [pending, setPending] = useState(0);
   const [saveState, setSaveState] = useState<SequenceSaveState>("idle");
   const [failure, setFailure] = useState<string | null>(null);
@@ -622,6 +640,7 @@ export function useSequence(root: string | null): SequenceController {
   const inFlightRef = useRef<Promise<void> | null>(null);
   const epochRef = useRef(0);
   const rootRef = useRef(root);
+  const viewRootRef = useRef<string | null>(null);
   const failureRef = useRef<string | null>(null);
   const drainRef = useRef<() => Promise<void>>(async () => undefined);
   const reloadRef = useRef<(nextRoot?: string) => Promise<void>>(async () => undefined);
@@ -629,6 +648,8 @@ export function useSequence(root: string | null): SequenceController {
   const viewVersionRef = useRef(0);
   const retryLoadRef = useRef<() => Promise<boolean>>(async () => false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The reload read in flight: its root and epoch. It owns that root's loading state.
+  const fetchingRef = useRef<{ root: string; epoch: number } | null>(null);
 
   const setFailureText = useCallback((text: string | null) => {
     failureRef.current = text;
@@ -638,8 +659,10 @@ export function useSequence(root: string | null): SequenceController {
   /** Adopts a view when no newer reload has started since. A missing warning keeps the last one. */
   const adopt = useCallback((next: unknown, epoch: number) => {
     if (epoch !== epochRef.current) return;
+    setLoadedRoot(rootRef.current);
     if (!isSequenceView(next)) {
       viewRef.current = null;
+      viewRootRef.current = rootRef.current;
       setView(null);
       return;
     }
@@ -649,6 +672,7 @@ export function useSequence(root: string | null): SequenceController {
         : next.sourceWarning;
     const merged: SequenceViewWithWarning = { ...next, sourceWarning: warning };
     viewRef.current = merged;
+    viewRootRef.current = rootRef.current;
     viewVersionRef.current += 1;
     setView(merged);
   }, []);
@@ -658,6 +682,19 @@ export function useSequence(root: string | null): SequenceController {
   const document = useMemo(() => {
     if (snapshot === null || snapshot.view.transcriptVersion === null) return null;
     return toTranscriptDocument(snapshot.state, snapshot.projection).document;
+  }, [snapshot]);
+  const projection = useMemo(() => snapshot?.projection ?? EMPTY_PROJECTION, [snapshot]);
+  const totals = useMemo(
+    () => (snapshot === null ? null : summarizeSequence(snapshot.state)),
+    [snapshot],
+  );
+  const cleanupInput = useMemo<CleanupInput | null>(() => {
+    if (snapshot === null) return null;
+    const input = recordedCutInput(snapshot.state.items, snapshot.projection);
+    return {
+      ...input,
+      state: { ...snapshot.state, sourceDurationSeconds: input.sourceDurationSeconds },
+    };
   }, [snapshot]);
 
   // A layout effect, not a passive one: the Edit view's selection follow is a
@@ -673,20 +710,39 @@ export function useSequence(root: string | null): SequenceController {
     rootRef.current = root;
   });
 
+  // A new project must not inherit the previous projection, totals or caret
+  // while its own view is still loading.
+  useLayoutEffect(() => {
+    if (root !== viewRootRef.current && viewRef.current !== null) {
+      viewRef.current = null;
+      setView(null);
+    }
+  }, [root]);
+
   // Loads the view for the current root; every project open also calls
   // reload(), which wins ties through the epoch.
   useEffect(() => {
     if (!root) return;
     const epoch = epochRef.current;
+    const version = viewVersionRef.current;
     let cancelled = false;
     void (async () => {
       try {
-        const fresh = (await getSequence(root)) as SequenceViewWithWarning;
+        const fresh: unknown = await getSequence(root);
         if (cancelled || epoch !== epochRef.current) return;
+        // A reload read of this root owns the view: it ends the loading state.
+        const fetching = fetchingRef.current;
+        if (fetching !== null && fetching.root === root && fetching.epoch === epoch) return;
+        if (!isSequenceView(fresh)) {
+          setLoadedRoot(root);
+          return;
+        }
         adopt(fresh, epoch);
         setSaveState("saved");
       } catch {
-        if (cancelled || epoch !== epochRef.current) return;
+        // A newer load or acknowledgement already owns this root's view.
+        if (cancelled || epoch !== epochRef.current || viewVersionRef.current !== version) return;
+        setLoadedRoot(root);
         viewRef.current = null;
         setView(null);
       }
@@ -723,9 +779,14 @@ export function useSequence(root: string | null): SequenceController {
     if (queueRef.current.length > 0) return false;
     const epoch = epochRef.current;
     const version = viewVersionRef.current;
-    const fresh = await fetchView(rootRef.current);
+    const rootAtStart = rootRef.current;
+    const fresh = await fetchView(rootAtStart);
     // A newer view arrived meanwhile (an acknowledgement): this read is older.
-    if (epoch !== epochRef.current || fresh === null || viewVersionRef.current !== version) {
+    if (epoch !== epochRef.current || viewVersionRef.current !== version) {
+      return false;
+    }
+    if (fresh === null) {
+      setLoadedRoot(rootAtStart);
       return false;
     }
     loadFailedRef.current = false;
@@ -801,6 +862,9 @@ export function useSequence(root: string | null): SequenceController {
           inFlightRef.current = null;
         }
 
+        // A switch owns the queue, the failure text and the save state now.
+        if (epoch !== epochRef.current) return;
+
         if (outcome === null) {
           // Transport failure: resend the same request, with the same opId.
           intent.attempts += 1;
@@ -823,8 +887,6 @@ export function useSequence(root: string | null): SequenceController {
           void reloadRef.current();
           return;
         }
-
-        if (epoch !== epochRef.current) return;
 
         if (outcome.ok) {
           takeHead();
@@ -852,7 +914,10 @@ export function useSequence(root: string | null): SequenceController {
           if (epoch !== epochRef.current) return;
           if (fresh !== null) adopt(fresh, epoch);
           const retry = fresh === null ? null : snapshotOf(viewRef.current);
-          const isHistory = intent.body.kind === "undo" || intent.body.kind === "redo";
+          const isHistory =
+            intent.body.kind === "undo" ||
+            intent.body.kind === "redo" ||
+            intent.body.kind === "jump";
           if (isHistory || intent.body.kind === "prepared" || intent.retried || retry === null) {
             takeHead();
             failWith(messageFor(prepared.subject, CHANGED_REASON), intent.options);
@@ -891,8 +956,12 @@ export function useSequence(root: string | null): SequenceController {
       }
     } finally {
       busyRef.current = false;
-      // A reload owns the state of a newer epoch, and finishes the queue itself.
-      if (epoch === epochRef.current && !loadingRef.current) settle();
+      if (epoch !== epochRef.current) {
+        // The switch's reload may have ended while this drain still held the queue.
+        if (!loadingRef.current && queueRef.current.length > 0) void drainRef.current();
+      } else if (!loadingRef.current) {
+        settle();
+      }
     }
   }, [adopt, failWith, setFailureText, settle, takeHead]);
 
@@ -1108,6 +1177,21 @@ export function useSequence(root: string | null): SequenceController {
     enqueue({ kind: "redo" });
   }, [enqueue]);
 
+  const jumpTo = useCallback(
+    (seq: number) => {
+      const current = viewRef.current;
+      if (current === null || !Number.isSafeInteger(seq) || seq < 1) return;
+      const row = current.history?.find((entry) => entry.seq === seq);
+      if (row === undefined) {
+        failWith(messageFor(JUMP_SUBJECT, CHANGED_REASON), {});
+        return;
+      }
+      if (row.state === "current") return;
+      enqueue({ kind: "jump", targetSeq: seq });
+    },
+    [enqueue, failWith],
+  );
+
   const dismissSaveMessage = useCallback(() => {
     setFailureText(null);
     if (queueRef.current.length === 0) settle();
@@ -1117,8 +1201,13 @@ export function useSequence(root: string | null): SequenceController {
     async (nextRoot?: string) => {
       const target = nextRoot ?? rootRef.current;
       if (nextRoot !== undefined) {
+        const previousRoot = rootRef.current;
         rootRef.current = nextRoot;
         setFailureText(null);
+        if (nextRoot !== previousRoot && viewRootRef.current !== nextRoot) {
+          viewRef.current = null;
+          setView(null);
+        }
       }
       const epoch = epochRef.current + 1;
       epochRef.current = epoch;
@@ -1136,15 +1225,20 @@ export function useSequence(root: string | null): SequenceController {
       const inFlight = inFlightRef.current;
       if (inFlight !== null) await inFlight;
       if (epoch !== epochRef.current) return;
+      fetchingRef.current = { root: target, epoch };
       const fresh = await fetchView(target);
+      if (fetchingRef.current?.epoch === epoch) fetchingRef.current = null;
       if (epoch !== epochRef.current) return;
       loadingRef.current = false;
+      // The read for target has ended, whatever it found.
+      if (target === rootRef.current) setLoadedRoot(target);
       if (fresh !== null) {
         loadFailedRef.current = false;
         adopt(fresh, epoch);
         if (failureRef.current === LOAD_FAILED_MESSAGE) setFailureText(null);
-      } else if (nextRoot !== undefined || viewRef.current === null) {
-        // Another project, or nothing to keep: the transcript goes.
+      } else if (viewRootRef.current !== target || viewRef.current === null) {
+        // Another project, or nothing to keep: the transcript goes. A view
+        // already adopted for this root stays, even when this read failed.
         viewRef.current = null;
         setView(null);
       } else {
@@ -1163,6 +1257,44 @@ export function useSequence(root: string | null): SequenceController {
     reloadRef.current = reload;
   }, [reload]);
 
+  /**
+   * Reloads for Cleanup without clearing queued edits. A null read keeps the
+   * last view; only the latest request for the current root adopts a new one.
+   */
+  const reloadForCleanup = useCallback(
+    async (nextRoot?: string): Promise<"loaded" | "absent" | "failed" | "superseded"> => {
+      const target = nextRoot ?? rootRef.current;
+      if (!target || target !== rootRef.current) return "superseded";
+      if (
+        busyRef.current ||
+        loadingRef.current ||
+        queueRef.current.length > 0 ||
+        inFlightRef.current !== null
+      ) {
+        return "superseded";
+      }
+      const epoch = epochRef.current;
+      const version = viewVersionRef.current;
+      const rootAtStart = rootRef.current;
+      const fresh = await fetchView(target);
+      if (fresh === null) return "failed";
+      if (
+        rootRef.current !== rootAtStart ||
+        epoch !== epochRef.current ||
+        viewVersionRef.current !== version ||
+        busyRef.current ||
+        loadingRef.current ||
+        queueRef.current.length > 0 ||
+        inFlightRef.current !== null
+      ) {
+        return "superseded";
+      }
+      adopt(fresh, epoch);
+      return fresh.sequenceId === null || fresh.transcriptVersion === null ? "absent" : "loaded";
+    },
+    [adopt],
+  );
+
   useEffect(() => {
     retryLoadRef.current = retryLoad;
   }, [retryLoad]);
@@ -1176,6 +1308,9 @@ export function useSequence(root: string | null): SequenceController {
 
   return {
     document,
+    loading: root !== null && root !== "" && loadedRoot !== root,
+    projection,
+    editSummary: totals,
     sequenceId: view?.sequenceId ?? null,
     revision: view?.revision ?? null,
     dirty: pending > 0,
@@ -1185,6 +1320,7 @@ export function useSequence(root: string | null): SequenceController {
     canRedo: view?.redo != null,
     undoLabel: view?.undo?.label ?? null,
     redoLabel: view?.redo?.label ?? null,
+    history: view?.history ?? EMPTY_HISTORY,
     sourceWarning: view?.sourceWarning ?? null,
     transcriptVersion: view?.transcriptVersion ?? null,
     keysAt,
@@ -1204,7 +1340,10 @@ export function useSequence(root: string | null): SequenceController {
     moveRange,
     undo,
     redo,
+    jumpTo,
     dismissSaveMessage,
     reload,
+    cleanupInput,
+    reloadForCleanup,
   };
 }

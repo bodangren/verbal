@@ -58,7 +58,15 @@ Reviews (Daniel via the PM, 2026-11-29):
 
 Tests (Vitest 5.1, PM 2026-11-29):
 - Red and Green inner loops: run `npx vitest run --changed HEAD~1` (or `npx vitest run --since-last-run`) while iterating.
-- Gates (phase checks, review, acceptance, the pre-push check): still run the full suite (`npm run check`).
+- Gates (phase checks, review, acceptance, the pre-push check): run the full check. A green GitHub run of the workflow `check` for the commit under test counts as the full check, when `tools/ci/prepare-ci-commit.mjs` proves that the code is equal.
+  - The workflow has two jobs. The job `check` runs `npm run check`. The job `media` runs `npm run test:media`, `npm run build` and `npm run e2e`, with FFmpeg and Chrome.
+  - Prepare: `node tools/ci/prepare-ci-commit.mjs --branch ci/<track_id> <commit>`. It sets the local branch `ci/<track_id>`. Without `--branch`, it sets `ci/check`.
+  - Push: `git push --force-with-lease=refs/heads/ci/<track_id>:<old sha> origin <new sha>:refs/heads/ci/<track_id>`. Read `<old sha>` with `git ls-remote origin refs/heads/ci/<track_id>`. It is empty for a new branch.
+  - Push only `ci/check` or your own `ci/<track_id>`. Never push `master` or a track branch.
+  - One role at a time pushes one branch.
+  - Never push a commit that tests or describes an open security fault before its fix. Such a test stays local until its fix is in the same push.
+  - The tests that need a real speech engine or the Typhoon model run only on this machine. The allowlist in `tools/ci/media-tests.mjs` names those of the job `media`.
+  - When GitHub is not available, run `npm run check` on this machine.
 
 The repository also carries `pnpm-workspace.yaml`, so pnpm works if it is available; the npm workspace definition in `package.json` is the source of truth.
 

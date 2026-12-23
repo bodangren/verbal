@@ -1,4 +1,4 @@
-import { floorSeconds, plannedFrames, preciseSeconds } from "./time";
+import { floorSeconds, plannedFrames, preciseSeconds, stepAudioTrim } from "./time";
 
 export type VideoRangeRequest = {
   /** Source media file. */
@@ -73,13 +73,24 @@ export function buildVideoRangeArgs(request: VideoRangeRequest): string[] {
     "-i",
     request.input,
     ...(silentAudio ? ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"] : []),
-    "-t",
-    preciseSeconds(duration),
-    ...(silentAudio ? ["-map", "0:v:0", "-map", "1:a:0"] : []),
+    // The silent input never ends. An output -t would stop the muxer at that
+    // audio, before the last picture frame: -frames:v and atrim bound the step.
+    // The 48 kHz movie clock keeps the step's sound length exact: the default
+    // millisecond clock rounds an Opus step up, past its picture.
+    ...(silentAudio
+      ? ["-map", "0:v:0", "-map", "1:a:0", "-movie_timescale", "48000"]
+      : ["-t", preciseSeconds(duration)]),
     "-vf",
-    `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration=${preciseSeconds(1 / request.fps)}`,
+    // Without source sound, a cut between two source frames would start the
+    // picture one frame late, and the step would be one frame too long.
+    `${silentAudio ? "setpts=PTS-STARTPTS," : ""}scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration=${preciseSeconds(1 / request.fps)}`,
     "-af",
-    `apad=pad_dur=${preciseSeconds(duration)},atrim=duration=${preciseSeconds(duration)}`,
+    // A step without source sound holds only silence: nothing is lost there.
+    `apad=pad_dur=${preciseSeconds(duration)},${
+      silentAudio
+        ? `atrim=duration=${preciseSeconds(duration)}`
+        : stepAudioTrim(frames, request.fps)
+    }`,
     "-frames:v",
     String(frames),
     "-r",

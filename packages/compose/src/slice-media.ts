@@ -1,4 +1,10 @@
-import { ceilSeconds, floorSeconds, plannedFrames, preciseSeconds } from "./time";
+import {
+  ceilSeconds,
+  floorSeconds,
+  plannedFrames,
+  preciseSeconds,
+  stepAudioTrim,
+} from "./time";
 import { escapeFiltergraphValue } from "./filtergraph";
 import { loudnessFilter } from "./composite";
 
@@ -131,7 +137,7 @@ export function buildSliceMediaArgs(request: SliceMediaRequest): string[] {
 
   filters.push(`${labels.join("")}concat=n=${request.items.length}:v=1:a=1[vout][aout]`);
   filters.push(`[vout]tpad=stop_mode=clone:stop_duration=${pad}[vpad]`);
-  filters.push(`[aout]apad=pad_dur=${duration},atrim=duration=${duration}[aoutpad]`);
+  filters.push(`[aout]apad=pad_dur=${duration},${stepAudioTrim(frames, request.fps)}[aoutpad]`);
 
   return [
     "-y",
@@ -337,7 +343,7 @@ export function buildGeneratedStepArgs(request: GeneratedStepRequest): string[] 
   args.push(
     "-filter_complex",
     `${video};${audio};[vout]tpad=stop_mode=clone:stop_duration=${esc(pad)}[vpad];` +
-      `[aout]apad=pad_dur=${esc(duration)},atrim=duration=${esc(duration)}[aoutpad]`,
+      `[aout]apad=pad_dur=${esc(duration)},${stepAudioTrim(frames, request.fps)}[aoutpad]`,
     "-map",
     "[vpad]",
     "-map",

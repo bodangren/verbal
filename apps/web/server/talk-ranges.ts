@@ -6,6 +6,7 @@ import {
   type CompiledItem,
   type Generated,
   type ProjectedWord,
+  type SequenceItem,
   type SequenceState,
   type SourceWord,
 } from "@verbal/sequence";
@@ -108,17 +109,22 @@ function itemOffsets(state: SequenceState): Map<string, number> {
   return offsets;
 }
 
+/** The items by id, so that one word costs one lookup in place of a scan. */
+function itemsById(state: SequenceState): Map<string, SequenceItem> {
+  return new Map(state.items.map((item) => [item.id, item]));
+}
+
 /** The sequence position of one kept or removed word occurrence, in microseconds. */
 function wordPosition(
   entry: ProjectedWord,
-  state: SequenceState,
+  items: ReadonlyMap<string, SequenceItem>,
   offsets: ReadonlyMap<string, number>,
 ): number {
   const base = entry.itemId === null ? 0 : (offsets.get(entry.itemId) ?? 0);
   if (entry.state !== "kept" || entry.itemId === null) {
     return base;
   }
-  const item = state.items.find((candidate) => candidate.id === entry.itemId);
+  const item = items.get(entry.itemId);
   if (item === undefined) {
     return base;
   }
@@ -143,9 +149,10 @@ export function wordPositions(
   projection: readonly ProjectedWord[],
 ): WordPosition[] {
   const offsets = itemOffsets(state);
+  const items = itemsById(state);
   return projection.map((entry) => ({
     entry,
-    positionUs: wordPosition(entry, state, offsets),
+    positionUs: wordPosition(entry, items, offsets),
   }));
 }
 
@@ -386,6 +393,7 @@ export function computeSceneSlices(input: SceneSlicesInput): SceneSlice[] {
   const documentWords = toTranscriptDocument(input.state, projection).document.words;
   const indexById = new Map(documentWords.map((word, index) => [word.id, index] as const));
   const offsets = itemOffsets(input.state);
+  const items = itemsById(input.state);
 
   const starts = input.scenes.map((scene) => {
     const anchors = `${scene.startWordId}..${scene.endWordId ?? scene.startWordId}`;
@@ -398,7 +406,7 @@ export function computeSceneSlices(input: SceneSlicesInput): SceneSlice[] {
     const entry = projection[index];
     return {
       id: scene.id,
-      startUs: entry === undefined ? 0 : wordPosition(entry, input.state, offsets),
+      startUs: entry === undefined ? 0 : wordPosition(entry, items, offsets),
     };
   });
 

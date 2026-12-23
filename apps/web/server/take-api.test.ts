@@ -452,7 +452,7 @@ describe("take api", () => {
   });
 
   it("stores the take, its snapshot, language and markers in project.db", async () => {
-    const { api, root } = await setup();
+    const { api, root, registry } = await setup();
     const markers = [
       { kind: "start", beatId: "b0", attempt: 1, recordedSeconds: 0 },
       { kind: "next", beatId: "b1", attempt: 1, recordedSeconds: 3 },
@@ -470,7 +470,7 @@ describe("take api", () => {
     });
 
     expect(response.status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForJob(registry, (response.body as JobRecord).id);
 
     const db = ProjectDb.open(root);
     try {
@@ -500,7 +500,7 @@ describe("take api", () => {
   });
 
   it("resolves a migrated project's language through the D4 policy", async () => {
-    const { api, root } = await setup({ env: { VERBAL_ASR_LANGUAGE: "th" } });
+    const { api, root, registry } = await setup({ env: { VERBAL_ASR_LANGUAGE: "th" } });
     const raw = new DatabaseSync(path.join(root, "project.db"));
     try {
       raw.exec("UPDATE project SET language = NULL");
@@ -515,7 +515,7 @@ describe("take api", () => {
     });
 
     expect(response.status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForJob(registry, (response.body as JobRecord).id);
 
     const db = ProjectDb.open(root);
     try {
@@ -816,7 +816,7 @@ describe("take api", () => {
   });
 
   it("keeps the upload when normalization fails", async () => {
-    const { api, root } = await setup({ runNormalize: async () => undefined });
+    const { api, root, registry } = await setup({ runNormalize: async () => undefined });
 
     const response = await api.upload({
       root,
@@ -825,7 +825,7 @@ describe("take api", () => {
     });
 
     expect(response.status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForJob(registry, (response.body as JobRecord).id);
     expect(await readFile(uploadPathOf(root, "take-1"), "utf8")).toBe("kept bytes");
     await expect(readFile(path.join(root, "takes", "take-1.mp4"))).rejects.toMatchObject({
       code: "ENOENT",
@@ -1034,8 +1034,9 @@ describe("take api", () => {
     const { root } = await setup();
     const bytes = Buffer.alloc(5 * 1024 * 1024 + 7, 0x5a);
     let seen: Buffer | undefined;
+    const registry = await JobRegistry.open(createMemoryJobStore(), NOW);
     const api = createTakeApi({
-      registry: await JobRegistry.open(createMemoryJobStore(), NOW),
+      registry,
       runNormalize: async (input) => {
         seen = await readFile(input.inputPath);
       },
@@ -1048,7 +1049,7 @@ describe("take api", () => {
     });
 
     expect(response.status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForJob(registry, (response.body as JobRecord).id);
     expect(seen?.equals(bytes)).toBe(true);
     const leftovers = (await readdir(path.join(root, "takes"))).filter((name) =>
       name.endsWith(".part"),
