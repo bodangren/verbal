@@ -564,7 +564,7 @@ describe("GET /api/resolve", () => {
     const query = new URLSearchParams({ root: project.root, scene: "s1" });
     const response = fakeResponse();
 
-    await handler({ method: "GET", url: `/api/resolve?${query}` } as IncomingMessage, response);
+    await handler({ method: "GET", url: `/api/resolve?${query}`, headers: { host: "127.0.0.1" } } as unknown as IncomingMessage, response);
 
     expect(response.statusCode).toBe(200);
     expect(JSON.parse(response.body)).toMatchObject({ sceneId: "s1", sceneIndex: 1 });
@@ -579,7 +579,7 @@ describe("GET /api/resolve", () => {
     ]);
     const response = fakeResponse();
 
-    await handler({ method: "GET", url: `/api/resolve?${query}` } as IncomingMessage, response);
+    await handler({ method: "GET", url: `/api/resolve?${query}`, headers: { host: "127.0.0.1" } } as unknown as IncomingMessage, response);
 
     expect(response.statusCode).toBe(400);
   });
@@ -587,7 +587,7 @@ describe("GET /api/resolve", () => {
   it("answers 405 for another method", async () => {
     const response = fakeResponse();
 
-    await handler({ method: "POST", url: "/api/resolve" } as IncomingMessage, response);
+    await handler({ method: "POST", url: "/api/resolve", headers: { host: "127.0.0.1" } } as unknown as IncomingMessage, response);
 
     expect(response.statusCode).toBe(405);
     expect(response.headers.Allow).toBe("GET");

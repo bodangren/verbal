@@ -27,6 +27,7 @@ import { resolveMatchedAsset } from "../../server/matched-asset";
 import { createSpeechRuntime } from "../../server/speech-provider";
 import { resolveGeneratedCoverContext } from "../../server/generated-cover-context";
 import { asRecord, requireAbsolutePath, requireString } from "../../server/validation";
+import { withLocalRequest } from "../../server/local-request";
 
 /** Reads the revision of one request; every export names a whole revision at or above zero. */
 function requireRevision(value: unknown): number {
@@ -60,7 +61,7 @@ async function resolveGeneratedInputs(
   return { missing: null, paths };
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -326,3 +327,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

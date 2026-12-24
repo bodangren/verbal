@@ -71,6 +71,21 @@ function filterOf(run: ReturnType<typeof vi.fn>): string {
 }
 
 describe("createStepRenderer", () => {
+  it("writes lossless step sound, whatever the preset's codec is", async () => {
+    const { deps, run } = makeDeps({
+      codecs: { videoCodec: "mpeg4", audioCodec: "libopus", audioArgs: ["-b:a", "128k"] },
+    });
+
+    await createStepRenderer(deps)({ kind: "scene", sceneId: "s1", durationSeconds: 1 }, 0);
+
+    const args = argsOf(run);
+    expect(args[args.indexOf("-c:a") + 1]).toBe("flac");
+    expect(args[args.indexOf("-frame_size") + 1]).toBe("1024");
+    expect(args).not.toContain("128k");
+    expect(args).not.toContain("192k");
+    expect(args[args.indexOf("-c:v") + 1]).toBe("mpeg4");
+  });
+
   it("renders a brand step as a full-frame title", async () => {
     const { deps, renderer, run } = makeDeps();
     const render = createStepRenderer(deps);

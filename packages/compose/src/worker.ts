@@ -13,13 +13,16 @@ import {
 export type ProcessRunner = (
   file: string,
   args: readonly string[],
-  options: { input: string; signal?: AbortSignal },
+  options: { input: string; signal?: AbortSignal; env?: Readonly<Record<string, string>> },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 /** Production runner: no shell, stdin written once, SIGKILL on abort. */
 export const nodeProcessRunner: ProcessRunner = (file, args, options) =>
   new Promise((resolve, reject) => {
-    const child = spawn(file, [...args], { stdio: ["pipe", "pipe", "pipe"] });
+    // Without `env` the child inherits the whole environment of this process. With it,
+    // Node still adds its own NODE_V8_COVERAGE unless the name is present here.
+    const env = options.env && { NODE_V8_COVERAGE: undefined, ...options.env };
+    const child = spawn(file, [...args], { stdio: ["pipe", "pipe", "pipe"], env });
 
     let stdout = "";
     let stderr = "";
@@ -69,6 +72,8 @@ export type ProcessRendererConfig = {
   command: string;
   args?: string[];
   run: ProcessRunner;
+  /** The whole environment of the child; omitted means it inherits this one. */
+  env?: Readonly<Record<string, string>>;
   timeoutMs?: number;
 };
 
@@ -183,6 +188,7 @@ async function runProcess(
     const { stdout } = await config.run(config.command, config.args ?? [], {
       input: JSON.stringify(payload),
       signal: controller.signal,
+      ...(config.env === undefined ? {} : { env: config.env }),
     });
     return stdout;
   } catch (error) {

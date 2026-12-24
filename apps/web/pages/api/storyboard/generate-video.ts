@@ -9,8 +9,9 @@ import { getJobRegistry } from "../../../server/registry";
 import { asRecord, requireAbsolutePath } from "../../../server/validation";
 import { generateSceneVideo } from "../../../server/video-api";
 import { runVideoJob } from "../../../server/video-job";
+import { withLocalRequest } from "../../../server/local-request";
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -80,3 +81,5 @@ export default async function handler(
 
   sendJson(response, result);
 }
+
+export default withLocalRequest(handler);

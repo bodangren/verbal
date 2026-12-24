@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { createProcessRenderer, nodeProcessRunner, type SlideRenderer } from "@verbal/compose";
+import { rendererEnvironment } from "../../../tools/remotion/environment.mjs";
+
+export { rendererEnvironment };
 
 /** Locates the Remotion renderer relative to the server's working directory. */
 export function resolveRendererPath(): string {
@@ -73,6 +76,7 @@ export function createStoryboardRenderer(): SlideRenderer {
     command: process.execPath,
     args: [resolveRendererPath()],
     run: nodeProcessRunner,
+    env: rendererEnvironment(),
     timeoutMs: 300_000,
   });
 }

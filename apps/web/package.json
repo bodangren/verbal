@@ -4,10 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite dev",
+    "dev": "vite dev --host 127.0.0.1",
     "build": "vite build",
-    "start": "vinext start",
-    "start:standalone": "node dist/standalone/server.js"
+    "start": "vinext start --hostname 127.0.0.1",
+    "start:standalone": "HOST=127.0.0.1 node dist/standalone/server.js"
   },
   "dependencies": {
     "@verbal/ai": "*",

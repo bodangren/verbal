@@ -93,7 +93,7 @@ function raw(project: TestProject): DatabaseSync {
 }
 
 function fakeRequest(body: unknown, method = "POST"): IncomingMessage {
-  return { method, url: "/api/preview", headers: {}, body } as unknown as IncomingMessage;
+  return { method, url: "/api/preview", headers: { host: "127.0.0.1" }, body } as unknown as IncomingMessage;
 }
 
 function fakeResponse() {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { JobRecord } from "@verbal/core/browser";
 import { getSequence, openTakeDraft, retryTakeDraft, type TakeDraftState } from "../lib/api-client";
 
@@ -224,7 +224,8 @@ export function useDraft(deps: UseDraftDeps) {
   const originsRef = useRef<Record<string, DraftOrigin>>({});
   const pendingRef = useRef<Record<string, boolean>>({});
   const statusesRef = useRef(statuses);
-  useEffect(() => {
+  // In the commit itself: "Retry draft" shows with the failure, and its click reads this.
+  useLayoutEffect(() => {
     statusesRef.current = statuses;
   }, [statuses]);
 

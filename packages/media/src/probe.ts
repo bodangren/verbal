@@ -1,4 +1,5 @@
-import type { CommandRunner } from "./exec";
+import { existsSync } from "node:fs";
+import { runCommand, type CommandRunner } from "./exec";
 
 export type StreamKind = "video" | "audio" | "subtitle" | "data";
 
@@ -290,4 +291,44 @@ export async function probeMedia(runner: CommandRunner, file: string): Promise<M
   }
 
   return parseProbeOutput(stdout);
+}
+
+/** Errors after which FFmpeg cannot read the file either. */
+const UNREADABLE = /Invalid data found|moov atom not found/;
+
+/**
+ * The time and sample count of each decoded frame of the first sound stream.
+ *
+ * A file that is not there or cannot be read, or a missing ffprobe, gives no
+ * frames: the FFmpeg call that reads the same file then fails. Every other
+ * error is thrown, so a probe that was stopped never passes for "no holes".
+ */
+export async function readSoundFrames(
+  file: string,
+  runner: CommandRunner = runCommand,
+): Promise<{ time: number; samples: number }[]> {
+  if (!existsSync(file)) return [];
+  let stdout: string;
+  try {
+    ({ stdout } = await runner("ffprobe", [
+      "-v",
+      "error",
+      "-select_streams",
+      "a:0",
+      "-show_entries",
+      "frame=pts_time,nb_samples",
+      "-of",
+      "csv=p=0",
+      file,
+    ]));
+  } catch (error) {
+    const missing = (error as { code?: unknown }).code === "ENOENT";
+    const stderr = extractStderr(error);
+    if (missing || UNREADABLE.test(stderr)) return [];
+    throw new ProbeError(`ffprobe failed for ${file}${stderr ? `: ${stderr}` : ""}`, stderr);
+  }
+  return stdout.split("\n").flatMap((line) => {
+    const [time, samples] = line.split(",").map((value) => Number.parseFloat(value));
+    return Number.isFinite(time) && Number.isFinite(samples) ? [{ time: time!, samples: samples! }] : [];
+  });
 }

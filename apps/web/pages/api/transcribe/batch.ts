@@ -8,6 +8,7 @@ import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
 import { getJobRegistry } from "../../../server/registry";
 import { createTranscribeService } from "../../../server/transcribe-service";
 import { asRecord, requireAbsolutePath } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
 function unreadableReason(error: unknown): "old-project" | "not-a-project" {
   return error instanceof ProjectError && error.code === "old-project"
@@ -29,7 +30,7 @@ async function hasTranscript(root: string): Promise<boolean> {
   }
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -109,3 +110,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

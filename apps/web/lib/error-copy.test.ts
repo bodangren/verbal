@@ -74,4 +74,17 @@ describe("errorCopyFor", () => {
       "Something went wrong. Try again, or check the server log.",
     );
   });
+
+  it("shows the text of a body that is too large", () => {
+    for (const [raw, next] of [
+      ["The recording is too large to save. Record a shorter take.", /shorter take/],
+      ["The storyboard is too large to save. Remove scenes or shorten their text.", /Remove scenes/],
+    ] as const) {
+      const copy = errorCopyFor(new Error(raw));
+
+      expect(copy.message).toBe(raw);
+      expect(copy.message).toMatch(next);
+      expect(copy.detail).toBe(raw);
+    }
+  });
 });

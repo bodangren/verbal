@@ -12,6 +12,7 @@ import {
   type SpeechQuotePunchInInput,
 } from "../../../server/speech-store";
 import { asRecord, requireAbsolutePath, requireString } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
 function invalid(message: string): SpeechStoreError {
   return new SpeechStoreError("invalid-request", message, 422);
@@ -77,7 +78,7 @@ function parseQuoteInput(value: unknown): SpeechQuoteInput {
   throw invalid('purpose must be "preview" or "punch-in".');
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -102,3 +103,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

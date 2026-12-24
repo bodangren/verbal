@@ -57,6 +57,11 @@ export function errorCopyFor(cause: unknown): ErrorCopy {
     };
   }
 
+  // The server names the problem and the next step already.
+  if (text.includes("is too large to save")) {
+    return { message: detail, detail };
+  }
+
   if (text.includes("no speech engine") || text.includes("openai_api_key is not set")) {
     return {
       message:

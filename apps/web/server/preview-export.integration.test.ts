@@ -49,6 +49,8 @@ const pngRenderer: SlideRenderer = {
       `color=c=0x222222:s=${request.width}x${request.height}:r=${request.fps}:d=${request.durationSeconds}`,
       "-frames:v",
       String(frames),
+      "-start_number",
+      "0",
       path.join(options.outputDirectory, PATTERN),
     ]);
     return {
@@ -230,15 +232,20 @@ describe.skipIf(!ffmpegAvailable)("preview export through a real ffmpeg join (V3
     );
     expect(response.status).toBe(202);
     const jobId = (response.body as { id: string }).id;
-    const result = (await vi.waitFor(
+    const finished = await vi.waitFor(
       () => {
         const job = registry.get(jobId);
-        if (job?.status === "done") return job.result as { outputPath: string };
-        if (job?.status === "failed") throw new Error(`export failed: ${job.error}`);
+        if (job?.status === "done" || job?.status === "failed" || job?.status === "cancelled") {
+          return job;
+        }
         throw new Error("export not done yet");
       },
       { timeout: 240_000, interval: 100 },
-    )) as { outputPath: string };
+    );
+    if (finished.status !== "done") {
+      throw new Error(`export failed: ${finished.error ?? finished.status}`);
+    }
+    const result = finished.result as { outputPath: string };
 
     expect(await frameCount(result.outputPath)).toBe(plannedFrames);
 

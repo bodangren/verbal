@@ -2,17 +2,24 @@ import { promises as nodeFs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { failure } from "../../server/api-errors";
 import { spawnCapture } from "../../server/capture-spawn";
-import { methodNotAllowed, PayloadTooLargeError, readJsonBody, sendJson } from "../../server/http";
+import {
+  hasJsonContentType,
+  JSON_BODY_REQUIRED,
+  methodNotAllowed,
+  PayloadTooLargeError,
+  readJsonBody,
+  sendJson,
+} from "../../server/http";
 import { runNormalizeJob } from "../../server/normalize-job";
 import { getJobRegistry } from "../../server/registry";
 import { createTakeApi, MAX_UPLOAD_BODY_BYTES } from "../../server/take-api";
 import { asRecord } from "../../server/validation";
+import { withLocalRequest } from "../../server/local-request";
 
-export const config = {
-  api: { bodyParser: { sizeLimit: MAX_UPLOAD_BODY_BYTES } },
-};
+// The route reads its own body, after the guard: see `withLocalRequest`.
+export const config = { api: { bodyParser: false } };
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -40,8 +47,11 @@ export default async function handler(
     }
 
     if (method === "POST") {
-      // vinext parses JSON bodies safely; a binary body arrives as a string and
-      // corrupts the WebM. Base64 keeps the bytes intact.
+      if (!hasJsonContentType(request)) {
+        sendJson(response, { status: 400, body: { error: JSON_BODY_REQUIRED } });
+        return;
+      }
+      // The recording arrives as base64 in JSON, which keeps its bytes intact.
       const body = asRecord(await readJsonBody(request, MAX_UPLOAD_BODY_BYTES));
       const dataBase64 = body.dataBase64;
       if (typeof dataBase64 !== "string") {
@@ -68,10 +78,14 @@ export default async function handler(
     methodNotAllowed(response, "GET, POST");
   } catch (error) {
     if (error instanceof PayloadTooLargeError) {
-      response.setHeader("Connection", "close");
-      sendJson(response, { status: 413, body: { error: error.message } });
+      sendJson(response, {
+        status: 413,
+        body: { error: "The recording is too large to save. Record a shorter take." },
+      });
       return;
     }
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

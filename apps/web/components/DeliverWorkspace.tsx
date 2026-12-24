@@ -441,9 +441,7 @@ export function DeliverWorkspace({
   }, [root, transcript, plan]);
 
   // A new project resets the title card to the project name, keeping the other
-  // card fields. Reopening the same project keeps any edited title. The
-  // initialization is part of opening the project, not a creator edit, so a
-  // recording snapshot taken before it keeps matching the initialized title.
+  // card fields. Reopening the same project keeps any edited title.
   useEffect(() => {
     if (project === null) {
       return;
@@ -453,21 +451,7 @@ export function DeliverWorkspace({
       const nextTitle = project.name;
       setBrand((current) => ({ ...current, title: nextTitle }));
     }
-    queueMicrotask(() => {
-      setPlanSnapshot((snapshot) => {
-        if (snapshot === null || snapshot.context !== null) {
-          return snapshot;
-        }
-        if (snapshot.brand.title.text !== "") {
-          return snapshot;
-        }
-        return {
-          ...snapshot,
-          brand: { ...snapshot.brand, title: { text: project.name } },
-        };
-      });
-    });
-  }, [root, project, planSnapshot]);
+  }, [root, project]);
 
   // A new project resets the export destination to its default path. A preset
   // change swaps the extension instead, so the typed path is kept.
@@ -564,6 +548,19 @@ export function DeliverWorkspace({
       lowerThird: { name: brand.contact },
       loudnessLufs: brand.loudness,
     };
+  }
+
+  /**
+   * The brand that the shown plan stands for. The first plan of a project can be
+   * read before the form holds the title, so its snapshot holds none. That is
+   * not a creator edit: while the form shows the project name, an empty snapshot
+   * title means that name.
+   */
+  function snapshotBrand(snapshot: { brand: StoryboardBrand }): StoryboardBrand {
+    const liveTitle = exportBrand().title.text;
+    return snapshot.brand.title.text === "" && project !== null && liveTitle === project.name
+      ? { ...snapshot.brand, title: { text: liveTitle } }
+      : snapshot.brand;
   }
 
   function preview(nextTier: PreviewTier, choice: PreviewSourceChoice = previewChoice) {
@@ -679,7 +676,7 @@ export function DeliverWorkspace({
         });
         return;
       }
-      const brand = snapshot?.brand ?? exportBrand();
+      const brand = snapshot === null ? exportBrand() : snapshotBrand(snapshot);
       const include = snapshot?.includeBrand ?? includeBrand;
       setAnimaticId(null);
       setAnimaticJobId(null);
@@ -825,26 +822,13 @@ export function DeliverWorkspace({
    * True while the brand or the context changed after the shown plan was
    * read. The player hides and the animatic and export actions stay
    * disabled until the preview is reloaded; changing the settings back
-   * clears the mark at once. The project title initializes after the first
-   * plan loads; that initialization is not a creator edit.
+   * clears the mark at once.
    */
-  const planStale = (() => {
-    if (planSnapshot === null) {
-      return false;
-    }
-    const liveBrand = exportBrand();
-    const snapshotBrand =
-      planSnapshot.brand.title.text === "" &&
-      project !== null &&
-      liveBrand.title.text === project.name
-        ? { ...planSnapshot.brand, title: { text: liveBrand.title.text } }
-        : planSnapshot.brand;
-    return (
-      planSnapshot.includeBrand !== includeBrand ||
-      !sameBrand(snapshotBrand, liveBrand) ||
-      !sameContext(planSnapshot.context, previewExportContext() ?? null)
-    );
-  })();
+  const planStale =
+    planSnapshot !== null &&
+    (planSnapshot.includeBrand !== includeBrand ||
+      !sameBrand(snapshotBrand(planSnapshot), exportBrand()) ||
+      !sameContext(planSnapshot.context, previewExportContext() ?? null));
 
   function exportStoryboard() {
     return guard(async () => {
@@ -882,7 +866,7 @@ export function DeliverWorkspace({
           outputPath,
           preset: presetId,
           includeBrand: snapshot?.includeBrand ?? includeBrand,
-          brand: snapshot?.brand ?? exportBrand(),
+          brand: snapshot === null ? exportBrand() : snapshotBrand(snapshot),
           geometry: GEOMETRY,
         },
         context,

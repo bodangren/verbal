@@ -113,7 +113,7 @@ import handler from "../pages/api/export";
 function request(body: unknown): IncomingMessage {
   const request = new EventEmitter() as IncomingMessage;
   request.method = "POST";
-  request.headers = {};
+  request.headers = { host: "127.0.0.1" };
   (request as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
     yield Buffer.from(JSON.stringify(body));
   };

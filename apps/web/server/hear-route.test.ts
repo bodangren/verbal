@@ -42,7 +42,7 @@ afterEach(() => {
 function request(body: unknown): IncomingMessage {
   const req = new EventEmitter() as IncomingMessage;
   req.method = "POST";
-  req.headers = {};
+  req.headers = { host: "127.0.0.1" };
   (req as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
     yield Buffer.from(JSON.stringify(body));
   };

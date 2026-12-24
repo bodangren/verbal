@@ -39,7 +39,7 @@ export type StoryboardExportAssemble = (
   outputPath: string,
   report: (fraction: number, message?: string) => void,
   signal: AbortSignal,
-) => Promise<{ files: string[] }>;
+) => Promise<{ files: string[]; warnings?: string[] }>;
 
 export type StoryboardExportInput = {
   registry: JobRegistry;
@@ -72,6 +72,7 @@ export type StoryboardExportInput = {
 export async function runStoryboardExport(input: StoryboardExportInput): Promise<void> {
   await runExportJob(input.registry, input.jobId, async (report, signal) => {
     let files: string[] = [];
+    let warnings: string[] = [];
     let manifestPath = "";
 
     await publishAtomically({
@@ -80,6 +81,7 @@ export async function runStoryboardExport(input: StoryboardExportInput): Promise
       write: async (partialPath) => {
         const assembled = await input.assemble(input.plan, partialPath, report, signal);
         files = assembled.files;
+        warnings = assembled.warnings ?? [];
       },
       rename: input.rename,
       unlink: input.unlink,
@@ -101,6 +103,7 @@ export async function runStoryboardExport(input: StoryboardExportInput): Promise
       files: files.length,
       sequenceId: input.sequenceId,
       revision: input.revision,
+      ...(warnings.length === 0 ? {} : { warnings }),
     };
   });
 }
