@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -43,6 +44,8 @@ export type TranscriptEditorProps = {
   onDeleteSelection?: () => void;
   onRestore?: (fromIndex: number, toIndex: number) => void;
   caretIndex?: number;
+  /** Called after the effective listbox caret index changes. */
+  onCaretChange?: (index: number) => void;
   /** Moves the caret to `index` once, when `token` changes. */
   focusRequest?: FocusRequest;
   /** Test-only: reports a render of the word at `index`. */
@@ -183,10 +186,10 @@ const Word = memo(function Word({
         data-caret={caret ? "true" : undefined}
         data-match={matchSet.has(index) ? "true" : undefined}
         aria-current={active ? "true" : undefined}
+        aria-label={generated ? `${word.text} (generated)` : undefined}
         onClick={(event) => onActivate(index, event.shiftKey)}
       >
         {word.text}
-        {generated ? <span className="sr-only"> (generated)</span> : null}
       </span>
       {silenceSeconds !== undefined && (
         <span
@@ -212,6 +215,7 @@ export function TranscriptEditor({
   onDeleteSelection,
   onRestore,
   caretIndex,
+  onCaretChange,
   focusRequest,
   onWordRender,
 }: TranscriptEditorProps) {
@@ -290,6 +294,14 @@ export function TranscriptEditor({
   }, [transcript.words]);
 
   const activeCaret = caretIndex ?? state.caret;
+  const lastCaretRef = useRef(activeCaret);
+  useEffect(() => {
+    if (lastCaretRef.current === activeCaret) {
+      return;
+    }
+    lastCaretRef.current = activeCaret;
+    onCaretChange?.(activeCaret);
+  }, [activeCaret, onCaretChange]);
 
   const nextKeptWordIndex = (range: WordSelection): number | null => {
     for (let index = range.toIndex + 1; index < transcript.words.length; index += 1) {
@@ -308,8 +320,10 @@ export function TranscriptEditor({
   };
 
   // Stable per-word handler; reads the latest state and props through a ref.
+  // A layout effect sets the ref in the commit itself, so a click never gets the
+  // handler of the commit before.
   const activateRef = useRef<(index: number, shiftKey: boolean) => void>(() => {});
-  useEffect(() => {
+  useLayoutEffect(() => {
     activateRef.current = (index, shiftKey) => {
       if (shiftKey) {
         const anchor = state.anchor ?? state.caret;

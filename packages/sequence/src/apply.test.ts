@@ -572,3 +572,40 @@ describe("review S2 findings", () => {
     expect(apply(base(), moveOf(targets, null), "mv")).toMatchObject({ ok: false, code: "invalid-operation" });
   });
 });
+
+describe("move keeps the punch-in mark of removed ranges", () => {
+  const replaced = (): Removed => ({ ...removed("r", 1, 2), punchInId: "p" });
+  const punched = () =>
+    sequence([
+      clip("a", 0, 1),
+      {
+        kind: "generated",
+        id: "g",
+        assetId: "sha",
+        assetDurationSeconds: 1,
+        inSeconds: 0,
+        outSeconds: 1,
+        punchInId: "p",
+        words: [],
+        text: "fixed",
+        cover: "auto",
+        coverSourceSeconds: 1,
+      },
+      replaced(),
+      clip("b", 2, 10),
+    ]);
+
+  it.each<[string, Target[]]>([
+    ["another word", [{ itemId: "b", inSeconds: 2.2, outSeconds: 2.5 }]],
+    ["a part of the removed range", [{ itemId: "r", inSeconds: 1.5, outSeconds: 2 }]],
+  ])("after a move of %s", (_name, targets) => {
+    const moved = accepted(apply(punched(), moveOf(targets, { itemId: "a" }), "op"));
+
+    const marks = moved.items.filter((item): item is Removed => item.kind === "removed");
+    expect(marks.length).toBeGreaterThan(0);
+    for (const mark of marks) {
+      expect(mark.punchInId).toBe("p");
+      expect(apply(moved, restoreOf([{ itemId: mark.id }]), "op2")).toMatchObject({ ok: false });
+    }
+  });
+});

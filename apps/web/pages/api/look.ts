@@ -10,8 +10,9 @@ import {
   resolveRendererPath,
 } from "../../server/remotion-renderer";
 import { getJobRegistry } from "../../server/registry";
+import { withLocalRequest } from "../../server/local-request";
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -35,3 +36,5 @@ export default async function handler(
     ),
   );
 }
+
+export default withLocalRequest(handler);

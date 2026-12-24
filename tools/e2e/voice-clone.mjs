@@ -211,6 +211,8 @@ export function sequenceSnapshot(view) {
   delete rest.revision;
   delete rest.undo;
   delete rest.redo;
+  // The history list is derived from the log, so Undo and Redo change it.
+  delete rest.history;
   return rest;
 }
 

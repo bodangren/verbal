@@ -6,6 +6,7 @@ import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
 import { getJobRegistry } from "../../../server/registry";
 import { normalizeTakeId } from "../../../server/take-api";
 import { asRecord, requireAbsolutePath } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
 /** Makes the take's stored source active without registering anything (spec S4). */
 function activateTakeSource(
@@ -21,7 +22,7 @@ function activateTakeSource(
   }
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -67,3 +68,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

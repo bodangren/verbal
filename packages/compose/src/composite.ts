@@ -34,7 +34,7 @@ export type CompositeCodecs = {
   audioArgs?: string[];
 };
 
-import { floorSeconds, plannedFrames, preciseSeconds } from "./time";
+import { floorSeconds, plannedFrames, preciseSeconds, stepAudioTrim } from "./time";
 
 export type CompositeRequest = {
   outputPath: string;
@@ -222,7 +222,7 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
 
   // Pad the last picture frame and bound both streams to the planned count.
   filters.push(`[vout]tpad=stop_mode=clone:stop_duration=${pad}[vpad]`);
-  filters.push(`[aout]apad=pad_dur=${duration},atrim=duration=${duration}[aoutpad]`);
+  filters.push(`[aout]apad=pad_dur=${duration},${stepAudioTrim(frames, request.fps)}[aoutpad]`);
 
   const codecs = request.codecs ?? {};
 

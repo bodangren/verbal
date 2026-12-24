@@ -336,7 +336,7 @@ describe("comments route", () => {
     const query = new URLSearchParams({ root: project.root });
     const response = fakeResponse();
 
-    await handler({ method: "GET", url: `/api/comments?${query}` } as IncomingMessage, response);
+    await handler({ method: "GET", url: `/api/comments?${query}`, headers: { host: "127.0.0.1" } } as unknown as IncomingMessage, response);
 
     expect(response.statusCode).toBe(200);
     expect(JSON.parse(response.body)).toMatchObject({ comments: [{ id: "c1" }] });
@@ -345,7 +345,7 @@ describe("comments route", () => {
   it("answers 405 for another method", async () => {
     const response = fakeResponse();
 
-    await handler({ method: "POST", url: "/api/comments" } as IncomingMessage, response);
+    await handler({ method: "POST", url: "/api/comments", headers: { host: "127.0.0.1" } } as unknown as IncomingMessage, response);
 
     expect(response.statusCode).toBe(405);
     expect(response.headers.Allow).toBe("GET");

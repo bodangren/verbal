@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTranscript } from "@verbal/core/browser";
+import { useLayoutEffect } from "react";
 import { TranscriptEditor } from "./TranscriptEditor";
 
 afterEach(cleanup);
@@ -36,6 +37,25 @@ describe("TranscriptEditor", () => {
     fireEvent.click(screen.getByRole("option", { name: "world" }));
 
     expect(onWordClick).toHaveBeenCalledWith("w1", 1);
+  });
+
+  // The page gives a new handler with a new state, for example when the edit plays.
+  it("calls the new word handler for a click in the commit that changes it", () => {
+    const before = vi.fn();
+    const after = vi.fn();
+    function Parent({ onWordClick }: { onWordClick: (id: string, index: number) => void }) {
+      // Runs in that commit, before React runs the passive effects.
+      useLayoutEffect(() => {
+        if (onWordClick === after) screen.getByRole("option", { name: "world" }).click();
+      }, [onWordClick]);
+      return <TranscriptEditor transcript={transcript} onWordClick={onWordClick} />;
+    }
+    const view = render(<Parent onWordClick={before} />);
+
+    view.rerender(<Parent onWordClick={after} />);
+
+    expect(before).not.toHaveBeenCalled();
+    expect(after).toHaveBeenCalledWith("w1", 1);
   });
 
   it("reports a selection when a second word is shift-clicked", () => {

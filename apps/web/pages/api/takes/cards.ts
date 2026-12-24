@@ -1,10 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
 import { createReviewCardsApi } from "../../../server/review-cards";
+import { withLocalRequest } from "../../../server/local-request";
 
 const api = createReviewCardsApi();
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -26,3 +27,5 @@ export default async function handler(
 
   methodNotAllowed(response, "GET, POST");
 }
+
+export default withLocalRequest(handler);

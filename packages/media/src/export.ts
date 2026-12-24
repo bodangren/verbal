@@ -376,6 +376,8 @@ export type SpawnOptions = {
   signal?: AbortSignal;
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
+  /** Takes stdout as bytes, for sample streams. `onStdout` then gets no call. */
+  onStdoutBytes?: (chunk: Buffer) => void;
 };
 
 /** Runs a process to completion, supporting cancellation and streamed output. */
@@ -408,6 +410,10 @@ export const spawnProcess: Spawner = (file, args, options) =>
     }
 
     child.stdout?.on("data", (chunk: Buffer) => {
+      if (options.onStdoutBytes !== undefined) {
+        options.onStdoutBytes(chunk);
+        return;
+      }
       options.onStdout?.(chunk.toString());
     });
 

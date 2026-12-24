@@ -6,8 +6,9 @@ import { nodeFileSystem } from "@verbal/core";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
 import { generateSceneImage } from "../../../server/image-api";
 import { asRecord, requireAbsolutePath } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -57,3 +58,5 @@ export default async function handler(
 
   sendJson(response, result);
 }
+
+export default withLocalRequest(handler);

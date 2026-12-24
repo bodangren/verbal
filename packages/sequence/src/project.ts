@@ -6,6 +6,18 @@ function micro(seconds: number): number {
   return Math.round(seconds * 1_000_000);
 }
 
+/** The first index of a sorted list whose entry passes `reached`, or its length. */
+function firstIndex<T>(list: readonly T[], reached: (entry: T) => boolean): number {
+  let low = 0;
+  let high = list.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (reached(list[middle]!)) high = middle;
+    else low = middle + 1;
+  }
+  return low;
+}
+
 /**
  * Projects the transcript view of a sequence state (spec D7, D9).
  *
@@ -29,6 +41,11 @@ export function project(
   const keptIds = new Set<string>();
   const lastOccurrence = new Map<string, number>();
   const view: ProjectedWord[] = [];
+  // The words by their doubled midpoint, so that each item reads only its own
+  // words. `order` is the place of the word in `sorted`.
+  const byMidpoint = sorted
+    .map((word, order) => ({ order, midpoint: micro(word.start) + micro(word.end) }))
+    .sort((a, b) => a.midpoint - b.midpoint);
 
   for (const item of state.items) {
     if (item.kind === "generated") {
@@ -40,9 +57,16 @@ export function project(
     // stays exact: a word belongs to [in, out) when 2·in <= start + end < 2·out.
     const inDoubled = 2 * micro(item.inSeconds);
     const outDoubled = 2 * micro(item.outSeconds);
-    for (const word of sorted) {
-      const midpointDoubled = micro(word.start) + micro(word.end);
-      if (midpointDoubled < inDoubled || midpointDoubled >= outDoubled) continue;
+    const orders: number[] = [];
+    for (
+      let index = firstIndex(byMidpoint, (entry) => entry.midpoint >= inDoubled);
+      index < byMidpoint.length && byMidpoint[index]!.midpoint < outDoubled;
+      index += 1
+    ) {
+      orders.push(byMidpoint[index]!.order);
+    }
+    for (const order of orders.sort((a, b) => a - b)) {
+      const word = sorted[order]!;
       view.push({
         key: `${word.id}@${item.id}`,
         wordId: word.id,
@@ -181,12 +205,15 @@ function markParagraphs(
 ): void {
   const first = view.find(isSource);
   if (first) first.paragraphStart = true;
+  if (paragraphBreaks.length === 0) return;
+  const firstKept = new Map<string, ProjectedWord>();
+  for (const entry of view) {
+    if (entry.state === "kept" && !firstKept.has(entry.wordId)) firstKept.set(entry.wordId, entry);
+  }
   for (const breakTime of paragraphBreaks) {
-    const word = keptInSource.find((candidate) => candidate.start >= breakTime);
+    const word = keptInSource[firstIndex(keptInSource, (candidate) => candidate.start >= breakTime)];
     if (!word) continue;
-    const occurrence = view.find(
-      (entry) => entry.state === "kept" && entry.wordId === word.id,
-    );
+    const occurrence = firstKept.get(word.id);
     if (occurrence) occurrence.paragraphStart = true;
   }
 }

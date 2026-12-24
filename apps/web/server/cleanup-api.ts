@@ -6,23 +6,56 @@ import {
   type CleanupProposal,
 } from "@verbal/cleanup";
 
-/** What the review surface needs: what to cut, and what to fix in the audio. */
-export type CleanupResult = {
+/** The three fields that bind one proposal answer to one acknowledged view. */
+export type CleanupBinding = {
+  sequenceId: string;
+  revision: number;
+  transcriptVersion: number;
+};
+
+/** What the review surface needs: the view binding, the proposals and fixes. */
+export type CleanupResult = CleanupBinding & {
   proposals: CleanupProposal[];
   audioFixes: AudioFix[];
 };
 
+/** The recorded transcript of one view plus the binding read with it. */
+export type CleanupView = {
+  transcript: TranscriptDocument;
+  binding: CleanupBinding;
+};
+
 export type CleanupApiDeps = {
-  /** Reads the adapter view of the active source. Null when there is no transcript. */
-  readTranscriptView: (root: string) => TranscriptDocument | null;
+  /** Reads the recorded transcript and its view binding at once. */
+  readView: (root: string) => CleanupView | null;
   detect: (transcript: TranscriptDocument) => CleanupProposal[];
 };
 
 /** Reads the recorded-source transcript, without generated words, for Cleanup. */
 export function readProjectSourceTranscriptView(root: string): TranscriptDocument | null {
+  return readProjectCleanupView(root)?.transcript ?? null;
+}
+
+/** Reads the recorded transcript and the sequence version that produced it. */
+export function readProjectCleanupView(root: string): CleanupView | null {
   const db = ProjectDb.open(root);
   try {
-    return db.readSourceTranscriptView();
+    const read = db.readCleanupView();
+    if (
+      read === null ||
+      read.view.sequenceId === null ||
+      read.view.transcriptVersion === null
+    ) {
+      return null;
+    }
+    return {
+      transcript: read.transcript,
+      binding: {
+        sequenceId: read.view.sequenceId,
+        revision: read.view.revision,
+        transcriptVersion: read.view.transcriptVersion,
+      },
+    };
   } finally {
     db.close();
   }
@@ -36,20 +69,21 @@ export function readProjectSourceTranscriptView(root: string): TranscriptDocumen
  */
 export function createCleanupApi(overrides: Partial<CleanupApiDeps> = {}) {
   const deps: CleanupApiDeps = {
-    readTranscriptView: readProjectSourceTranscriptView,
+    readView: readProjectCleanupView,
     detect: (transcript) => detectProposals(transcript),
     ...overrides,
   };
 
   return {
     async proposals(root: string): Promise<CleanupResult> {
-      const transcript = deps.readTranscriptView(root);
-      if (transcript === null) {
+      const view = deps.readView(root);
+      if (view === null) {
         throw new ProjectError("not-found", `no transcript at ${root}`);
       }
 
       return {
-        proposals: deps.detect(transcript),
+        ...view.binding,
+        proposals: deps.detect(view.transcript),
         // Hum/rumble/level analysis needs the audio spectrum, which this build
         // does not analyse yet. The review renders the list when it is non-empty.
         audioFixes: [],

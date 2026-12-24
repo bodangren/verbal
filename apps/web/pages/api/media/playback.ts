@@ -7,6 +7,7 @@ import { createMediaFileApi } from "../../../server/media-file";
 import { startPlaybackRender } from "../../../server/playback";
 import { getJobRegistry } from "../../../server/registry";
 import { requireAbsolutePath, requireString } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
 async function start(
   request: IncomingMessage,
@@ -45,7 +46,7 @@ async function serve(
   }
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -63,3 +64,5 @@ export default async function handler(
 
   methodNotAllowed(response, "GET, HEAD, POST");
 }
+
+export default withLocalRequest(handler);

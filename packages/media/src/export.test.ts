@@ -8,6 +8,7 @@ import {
   ExportError,
   runExport,
   resolveExportDestination,
+  spawnProcess,
   type Spawner,
 } from "./export";
 
@@ -530,5 +531,114 @@ describe("buildExportArgs with a generated piece", () => {
         video: { width: 1280, height: 720, fps: 30 },
       }),
     ).toThrow("The generated clip in op-1:2 is missing. Undo the punch-in.");
+  });
+});
+
+describe("spawnProcess", () => {
+  it("delivers binary stdout to onStdoutBytes and no text to onStdout", async () => {
+    const chunks: Buffer[] = [];
+    const text: string[] = [];
+    const options = {
+      onStdoutBytes: (chunk: Buffer) => chunks.push(chunk),
+      onStdout: (chunk: string) => text.push(chunk),
+    };
+
+    await spawnProcess(
+      process.execPath,
+      ["-e", "process.stdout.write(Buffer.from([0x00, 0x80, 0xFF]))"],
+      options,
+    );
+
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from([0x00, 0x80, 0xff]));
+    expect(text).toEqual([]);
+  });
+
+  it("keeps the text stdout callback when onStdoutBytes is not set", async () => {
+    let text = "";
+
+    await spawnProcess(process.execPath, ["-e", 'process.stdout.write("hello")'], {
+      onStdout: (chunk) => {
+        text += chunk;
+      },
+    });
+
+    expect(text).toBe("hello");
+  });
+
+  it("keeps stderr as text when onStdoutBytes is set", async () => {
+    let stderr = "";
+    const options = {
+      onStdoutBytes: () => undefined,
+      onStderr: (chunk: string) => {
+        stderr += chunk;
+      },
+    };
+
+    await spawnProcess(process.execPath, ["-e", 'process.stderr.write("boom")'], options);
+
+    expect(stderr).toBe("boom");
+  });
+
+  it("rejects a cancelled child after it delivered its bytes", async () => {
+    const controller = new AbortController();
+    const chunks: Buffer[] = [];
+    let ready!: () => void;
+    const started = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    // onStdout only wakes the test on the present code; the bytes are the assertion.
+    const options = {
+      signal: controller.signal,
+      onStdoutBytes: (chunk: Buffer) => {
+        chunks.push(chunk);
+        ready();
+      },
+      onStdout: () => ready(),
+    };
+
+    const running = spawnProcess(
+      process.execPath,
+      ["-e", "process.stdout.write(Buffer.from([0x7F])); setInterval(() => {}, 1000)"],
+      options,
+    );
+    await started;
+    controller.abort();
+
+    await expect(running).rejects.toMatchObject({ code: "cancelled" });
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from([0x7f]));
+  });
+
+  it("rejects a non-zero exit with the bytes delivered and the stderr text", async () => {
+    const chunks: Buffer[] = [];
+    let stderr = "";
+    const options = {
+      onStdoutBytes: (chunk: Buffer) => chunks.push(chunk),
+      onStderr: (chunk: string) => {
+        stderr += chunk;
+      },
+    };
+
+    let error: unknown;
+    try {
+      await spawnProcess(
+        process.execPath,
+        [
+          "-e",
+          "process.stdout.write(Buffer.from([0xFF])); process.stderr.write('bad'); process.exitCode = 3",
+        ],
+        options,
+      );
+      throw new Error("spawnProcess resolved");
+    } catch (reason) {
+      error = reason;
+    }
+
+    expect(error).toBeInstanceOf(ExportError);
+    const exportError = error as ExportError;
+    expect(exportError.code).toBe("output-failed");
+    expect(exportError.message).toContain("exited with code 3");
+    expect(exportError.message).toContain("bad");
+    expect(stderr).toBe("bad");
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from([0xff]));
   });
 });

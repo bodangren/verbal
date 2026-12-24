@@ -670,3 +670,78 @@ describe("computeSceneSlices with a replaced removed range", () => {
     expect(replaced?.positionUs).toBe(2_000_000);
   });
 });
+
+describe("output positions after edits", () => {
+  const WORDS: SourceWord[] = [
+    { id: "w0", text: "one", start: 0.1, end: 0.4 },
+    { id: "w1", text: "two", start: 1.1, end: 1.4 },
+    { id: "w2", text: "three", start: 4.1, end: 4.4 },
+  ];
+  const generated = {
+    kind: "generated" as const,
+    id: "g",
+    assetId: "asset-sha",
+    assetDurationSeconds: 1,
+    inSeconds: 0.45,
+    outSeconds: 1,
+    punchInId: "p",
+    words: [
+      { id: "p:w1", text: "say", start: 0.1, end: 0.4 },
+      { id: "p:w2", text: "this", start: 0.5, end: 0.8 },
+    ],
+    text: "say this",
+    cover: "auto" as const,
+    coverSourceSeconds: 1,
+  };
+
+  it("keeps a generated fragment and a gap after a reordered clip without words", async () => {
+    const { wordPositions } = await import("./talk-ranges");
+    const { project: projectView, toTranscriptDocument } = await import("@verbal/sequence");
+    // "three" moved to the front. A clip without words and a gap follow "one".
+    const state = stateWith(
+      [
+        { kind: "clip", id: "late", inSeconds: 4, outSeconds: 5 },
+        { kind: "clip", id: "first", inSeconds: 0, outSeconds: 1 },
+        { kind: "clip", id: "silent", inSeconds: 8, outSeconds: 9 },
+        { kind: "gap", id: "gap", seconds: 0.5 },
+        generated,
+        { kind: "clip", id: "second", inSeconds: 1, outSeconds: 2 },
+      ],
+      10,
+    );
+    const view = projectView(state, WORDS);
+
+    expect(view.map((word) => word.key)).toEqual(["w2@late", "w0@first", "p:w2@g", "w1@second"]);
+    expect(wordPositions(state, view).map((word) => word.positionUs)).toEqual([
+      100_000, 1_100_000, 3_550_000, 4_150_000,
+    ]);
+    expect(toTranscriptDocument(state, view).document.silences).toEqual([
+      { afterWordId: "w0", seconds: 0.5 },
+    ]);
+  });
+
+  it("anchors a replaced word at its replacement after a move of another word", async () => {
+    const { wordPositions } = await import("./talk-ranges");
+    const { apply, project: projectView } = await import("@verbal/sequence");
+    const moved = apply(
+      stateWith(
+        [
+          { kind: "clip", id: "c0", inSeconds: 0, outSeconds: 1 },
+          { ...generated, inSeconds: 0 },
+          { kind: "removed", id: "r", inSeconds: 1, outSeconds: 2, punchInId: "p" },
+          { kind: "clip", id: "c1", inSeconds: 2, outSeconds: 5 },
+        ],
+        5,
+      ),
+      { kind: "move", targets: [{ itemId: "c1", inSeconds: 4, outSeconds: 4.5 }], to: { itemId: "c0" } },
+      "op",
+    );
+    if (!moved.ok) throw new Error(moved.message);
+
+    const view = projectView(moved.state, WORDS);
+    const positions = wordPositions(moved.state, view);
+
+    // 0.5 s of the moved word and 1 s of the first clip play before the replacement.
+    expect(positions.find((word) => word.entry.wordId === "w1")?.positionUs).toBe(1_500_000);
+  });
+});

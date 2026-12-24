@@ -120,6 +120,30 @@ export function frameRoundItems(
   return frameRoundTimeline(items, fps, source).map((entry) => entry.item);
 }
 
+/** The part of a step export that renders the steps; the sound pass follows. */
+const RENDER_SHARE = 0.6;
+/** Where the final join starts; the rest is the join and the publish. */
+const JOIN_START = 0.9;
+
+/** The job progress after `done` of `count` steps are rendered. */
+export function renderFraction(done: number, count: number): number {
+  return (done / count) * RENDER_SHARE;
+}
+
+/** Reports the sound pass of `joinSteps`, then the start of the final join. */
+export function reportJoin(report: JobReport): (done: number, count: number) => void {
+  return (done, count) => {
+    if (done === count) {
+      report(JOIN_START, "Concatenating segments");
+      return;
+    }
+    report(
+      RENDER_SHARE + (done / count) * (JOIN_START - RENDER_SHARE),
+      `Preparing the sound of step ${done + 1} of ${count}`,
+    );
+  };
+}
+
 /**
  * Runs a unit of work against a job's lifecycle.
  *

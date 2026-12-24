@@ -5,6 +5,7 @@ import { methodNotAllowed, sendJson } from "../../../../server/http";
 import { createMediaFileApi } from "../../../../server/media-file";
 import { configuredSpeechProviderId } from "../../../../server/speech-provider";
 import { requireAbsolutePath } from "../../../../server/validation";
+import { withLocalRequest } from "../../../../server/local-request";
 
 function assetIdFromUrl(url: string | undefined): string {
   const pathname = (url ?? "").split("?")[0] ?? "";
@@ -12,7 +13,7 @@ function assetIdFromUrl(url: string | undefined): string {
   return decodeURIComponent(segments.at(-1) ?? "");
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -44,3 +45,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);
