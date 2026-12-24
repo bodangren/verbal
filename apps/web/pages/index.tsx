@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ProjectDocument } from "@verbal/core/browser";
-import { DEFAULT_ACCEPTANCE, type Acceptance, type CleanupProposal } from "@verbal/cleanup";
 import { countWords, formatReadTime, readTimeSeconds } from "@verbal/takes";
 import type { FsEntry } from "../server/fs-api";
 import { errorCopyFor, type ErrorCopy } from "../lib/error-copy";
@@ -19,10 +18,10 @@ import { JobProvider, useJob, useJobActions } from "../hooks/use-job";
 import { clearFinishedJob, jobStatusText } from "../components/job-status";
 import { clearSession, loadSession, saveSession } from "../lib/session";
 import { NOT_SAVED_RETRY_MESSAGE, useSequence } from "../hooks/use-sequence";
+import { useCleanupReview } from "../hooks/use-cleanup-review";
 import type { PaneId } from "../hooks/use-studio";
 import {
   createProject as createProjectApi,
-  getCleanup,
   getProject,
   getScript,
   importMedia as importMediaApi,
@@ -145,13 +144,16 @@ function HomePage() {
   const [root, setRoot] = useState("");
   const projectLanguage = useProjectLanguage();
   const openRequestRef = useRef(0);
+  const rootRef = useRef(root);
+  useEffect(() => {
+    rootRef.current = root;
+  }, [root]);
   const [project, setProject] = useState<ProjectDocument | null>(null);
   const editing = useSequence(root === "" ? null : root);
   const { undo: undoEdit, redo: redoEdit } = editing;
   const transcript = editing.document;
   const revision = editing.revision;
   const [selection, setSelection] = useState<WordSelection | null>(null);
-  const [proposals, setProposals] = useState<CleanupProposal[]>([]);
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchSelected, setBatchSelected] = useState<string[]>([]);
   const [batchRunning, setBatchRunning] = useState(false);
@@ -173,7 +175,6 @@ function HomePage() {
   const [batchOutcomes, setBatchOutcomes] = useState<
     { root: string; status: string; detail?: string }[]
   >([]);
-  const [acceptance, setAcceptance] = useState<Acceptance>(DEFAULT_ACCEPTANCE);
   const [transcribeFailure, setTranscribeFailure] = useState<string | null>(null);
   const [studioOpen, setStudioOpen] = useState(false);
   const [mode, setMode] = useState<WorkspaceMode>("ingest");
@@ -183,6 +184,7 @@ function HomePage() {
     copy: ErrorCopy;
   } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const cleanup = useCleanupReview(root === "" ? null : root, editing, setMessage);
 
   /** Reset handle the Studio assigns, so a script change stops the prompter. */
   const resetPrompterRef = useRef<() => void>(() => {});
@@ -211,18 +213,10 @@ function HomePage() {
     }
   }
 
-  /** Reloads the saved sequence and the proposals that describe it. */
+  /** Reloads the saved sequence. The bound review fetches its own proposals. */
   async function loadTranscriptState(cleanupRoot: string) {
     await editing.reload(cleanupRoot);
     setSelection(null);
-
-    try {
-      const cleanup = await getCleanup(cleanupRoot);
-      setProposals(cleanup.proposals);
-    } catch {
-      setProposals([]);
-    }
-    setAcceptance(DEFAULT_ACCEPTANCE);
   }
 
   // The root is passed in, not read from state: a caller that just set it would
@@ -477,8 +471,13 @@ function HomePage() {
         throw new Error(detail);
       }
 
-      await loadTranscriptState(root);
       void refreshBrowser();
+      // A switch keeps the new project's transcript and mode.
+      if (rootRef.current === root) await loadTranscriptState(root);
+      if (rootRef.current !== root) {
+        setMessage("Transcription finished");
+        return;
+      }
 
       const result = finished.result as { words?: number } | null;
       setMessage(
@@ -513,8 +512,8 @@ function HomePage() {
         const outcomes = result?.outcomes ?? [];
         setBatchOutcomes(outcomes);
 
-        // The open project may be one of the batch, so refresh what the page shows.
-        await loadTranscriptState(root);
+        const currentRoot = rootRef.current;
+        if (currentRoot !== "") await loadTranscriptState(currentRoot);
 
         setMessage(
           `Batch ${finished.status}: ${
@@ -572,16 +571,12 @@ function HomePage() {
       }
 
       const key = event.key.toLowerCase();
+      const redo = (key === "z" && event.shiftKey) || key === "y";
 
-      if (key === "z" && !event.shiftKey) {
+      if (redo || key === "z") {
         event.preventDefault();
-        undoEdit();
-        return;
-      }
-
-      if ((key === "z" && event.shiftKey) || key === "y") {
-        event.preventDefault();
-        redoEdit();
+        setMessage(null);
+        (redo ? redoEdit : undoEdit)();
       }
     }
 
@@ -689,10 +684,11 @@ function HomePage() {
             selection={selection}
             setSelection={setSelection}
             editing={editing}
-            proposals={proposals}
-            acceptance={acceptance}
-            setProposals={setProposals}
-            setAcceptance={setAcceptance}
+            proposals={cleanup.proposals}
+            acceptance={cleanup.acceptance}
+            setProposals={() => undefined}
+            setAcceptance={cleanup.setAcceptance}
+            cleanup={cleanup}
             setMessage={setMessage}
             guard={guard}
             paneError={paneError}

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobRegistry, createMemoryJobStore, nodeFileSystem } from "@verbal/core";
 import { hashScriptSnapshot, ProjectDb } from "@verbal/core/project-db";
 import { STORYBOARD_SCHEMA_VERSION, type StoryboardDocument } from "@verbal/storyboard";
+import { isVerbalProvenance } from "@verbal/compose";
 import type { MediaInfo } from "@verbal/media";
 import { splitBeats } from "@verbal/takes";
 import { createStoryboardApi, startStoryboardExport } from "./storyboard-api";
@@ -157,6 +158,8 @@ async function runExport(
   });
   const registry = await JobRegistry.open(createMemoryJobStore(), now);
   const outputPath = path.join(seed.root, "exports", "recording.mp4");
+  // Task S8b: the check of the rendered file reads the duration of the plan.
+  const planned = { seconds: 0 };
   const response = await startStoryboardExport(
     {
       fs: nodeFileSystem,
@@ -166,6 +169,13 @@ async function runExport(
       now,
       rendererReady: () => true,
       probeStep: async () => STEREO_STEP,
+      ...{
+        probeOutput: async () => ({
+          durationSeconds: planned.seconds,
+          videoSeconds: planned.seconds,
+          frameCount: Math.round(planned.seconds * GEOMETRY.fps),
+        }),
+      },
     },
     {
       root: seed.root,
@@ -176,6 +186,11 @@ async function runExport(
       context: options.ctx ?? context(seed, version),
       sequenceId: seed.sequenceId,
       revision: 0,
+    },
+    {
+      onPlanned: (durationSeconds) => {
+        planned.seconds = durationSeconds;
+      },
     },
   );
   return { response, registry, rendererRender, run, outputPath };
@@ -252,6 +267,7 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
       pointerIdentity: HASH,
       storyboardVersion: version,
     });
+    expect(isVerbalProvenance(await readFile(manifestPath, "utf8"))).toBe(true);
   });
 
   it("renders a talk scene as the camera placeholder", async () => {
@@ -378,6 +394,7 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
     const version = await save(project.root, doc);
     const outputPath = path.join(project.root, "exports", "final.mp4");
     const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const planned = { seconds: 0 };
     const response = await startStoryboardExport(
       {
         fs: nodeFileSystem,
@@ -402,6 +419,13 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
           ],
         }),
         probeStep: async () => STEREO_STEP,
+        ...{
+          probeOutput: async () => ({
+            durationSeconds: planned.seconds,
+            videoSeconds: planned.seconds,
+            frameCount: Math.round(planned.seconds * GEOMETRY.fps),
+          }),
+        },
       },
       {
         root: project.root,
@@ -418,6 +442,11 @@ describe("preview export with the PREVIEW card (Red: V3-3)", () => {
           transcriptVersion: 1,
           scriptRevision: HASH,
           storyboardVersion: version,
+        },
+      },
+      {
+        onPlanned: (durationSeconds) => {
+          planned.seconds = durationSeconds;
         },
       },
     );
@@ -446,6 +475,7 @@ describe("preview output naming (V3-B03)", () => {
       }
     });
     const registry = await JobRegistry.open(createMemoryJobStore(), now);
+    const planned = { seconds: 0 };
     const response = await startStoryboardExport(
       {
         fs: nodeFileSystem,
@@ -455,6 +485,13 @@ describe("preview output naming (V3-B03)", () => {
         now,
         rendererReady: () => true,
         probeStep: async () => STEREO_STEP,
+        ...{
+          probeOutput: async () => ({
+            durationSeconds: planned.seconds,
+            videoSeconds: planned.seconds,
+            frameCount: Math.round(planned.seconds * GEOMETRY.fps),
+          }),
+        },
       },
       {
         root,
@@ -465,6 +502,11 @@ describe("preview output naming (V3-B03)", () => {
         sequenceId,
         revision: 0,
         ...extraBody,
+      },
+      {
+        onPlanned: (durationSeconds) => {
+          planned.seconds = durationSeconds;
+        },
       },
     );
     return { response, registry };
@@ -536,5 +578,75 @@ describe("preview output naming (V3-B03)", () => {
     await done(registry, jobId);
     const result = registry.get(jobId)?.result as { outputPath: string };
     expect(result.outputPath).toBe(outputPath);
+  });
+
+  it("never writes its provenance file over a recording of the project", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const written = path.join(seed.root, "exports", `preview-${seed.sourceId.slice(4, 12)}.mp4`);
+    const recording = `${written}.provenance.json`;
+    await mkdir(path.dirname(written), { recursive: true });
+    await writeFile(recording, "a recording");
+    const db = ProjectDb.open(seed.root);
+    try {
+      db.addSource(
+        {
+          contentHash: "c".repeat(64),
+          path: recording,
+          mode: "external",
+          sizeBytes: 11,
+          mtimeMs: 0,
+          durationSeconds: 5,
+          hasVideo: true,
+          hasAudio: true,
+        },
+        undefined,
+        { activate: false },
+      );
+    } finally {
+      db.close();
+    }
+
+    const { response, registry } = await runWithBody(
+      seed.root,
+      path.join(seed.root, "exports", "recording.mp4"),
+      context(seed, version),
+      seed.sequenceId,
+    );
+
+    expect(response).toEqual({
+      status: 400,
+      body: { error: "This file is a recording of this project. Choose another name." },
+    });
+    expect(registry.list()).toEqual([]);
+    expect(await readFile(recording, "utf8")).toBe("a recording");
+  });
+
+  it("refuses to replace an existing preview destination without replaceToken (S8a)", async () => {
+    const seed = seedPreview();
+    const version = await save(seed.root, document(seed));
+    const outputPath = path.join(seed.root, "exports", "recording.mp4");
+    const effective = path.join(seed.root, "exports", `preview-${seed.sourceId.slice(4, 12)}.mp4`);
+    await mkdir(path.dirname(effective), { recursive: true });
+    await writeFile(effective, "old-bytes");
+
+    const { response, registry } = await runWithBody(
+      seed.root,
+      outputPath,
+      context(seed, version),
+      seed.sequenceId,
+    );
+
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    const body = response.body as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(["code", "error", "outputPath", "token"]);
+    expect(body.code).toBe("destination-exists");
+    expect(body.outputPath).toBe(effective);
+    expect(typeof body.error).toBe("string");
+    expect(String(body.error).toLowerCase()).not.toContain("already exists");
+    expect(typeof body.token).toBe("string");
+    expect((body.token as string).length).toBeGreaterThan(0);
+    expect(registry.list()).toEqual([]);
+    expect(await readFile(effective, "utf8")).toBe("old-bytes");
   });
 });

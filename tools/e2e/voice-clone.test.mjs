@@ -48,6 +48,18 @@ import {
   wordsEqual,
   writeBlackFrame,
 } from "./voice-clone.mjs";
+
+function hasBinary(name) {
+  try {
+    execFileSync(name, ["-version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const ffmpegAvailable = hasBinary("ffmpeg") && hasBinary("ffprobe");
+
 const previewPlan = {
   steps: [
     {
@@ -824,6 +836,37 @@ describe("sequenceSnapshot", () => {
     expect(snapshot.projection).toHaveLength(2);
   });
 
+  // Phase 3: `history` is derived from the log, so Undo and Redo change it. Only it joins the
+  // list of excluded fields; every other field still has to match exactly.
+  it("excludes the derived undo history from the comparison", () => {
+    const withHistory = {
+      ...structuredClone(view),
+      history: [{ seq: 5, label: "Inserted 1.0 s Silence", atSeconds: null, state: "current" }],
+    };
+    const afterUndo = structuredClone(withHistory);
+    afterUndo.revision = 9;
+    afterUndo.undo = null;
+    afterUndo.redo = { label: "punch in" };
+    afterUndo.history = [{ seq: 5, label: "Inserted 1.0 s Silence", atSeconds: null, state: "redo" }];
+    expect(() => assertSameSequence("punch-in en", withHistory, afterUndo, "Undo")).not.toThrow();
+    expect(sequenceSnapshot(withHistory).history).toBe(undefined);
+  });
+
+  it("still refuses one changed item or projected word when history is present", () => {
+    const history = [{ seq: 5, label: "Deleted “hello”", atSeconds: 0, state: "current" }];
+    const base = { ...structuredClone(view), history };
+    const item = structuredClone(base);
+    item.items[0].outSeconds = 2;
+    expect(() => assertSameSequence("punch-in en", base, item, "Undo")).toThrow(/Undo/);
+    const word = structuredClone(base);
+    word.projection[0].text = "hullo";
+    expect(() => assertSameSequence("punch-in en", base, word, "Undo")).toThrow(/Undo/);
+    const other = structuredClone(base);
+    other.history = [];
+    other.projection[1].end = 0.9;
+    expect(() => assertSameSequence("punch-in en", base, other, "Undo")).toThrow(/Undo/);
+  });
+
   it("refuses a changed paragraph break", () => {
     const changed = structuredClone(view);
     changed.paragraphBreaks = [2];
@@ -1256,7 +1299,7 @@ describe("reference stills end to end", () => {
     ).toThrow(/outside the rendered scene/);
   });
 
-  it("matches a still against itself and rejects a black frame", () => {
+  it.skipIf(!ffmpegAvailable)("matches a still against itself and rejects a black frame", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "verbal-refs-"));
     const white = path.join(dir, "white.png");
     const black = path.join(dir, "black.png");
@@ -1284,7 +1327,7 @@ describe("reference stills end to end", () => {
     );
   });
 
-  it("extracts a frame by number", () => {
+  it.skipIf(!ffmpegAvailable)("extracts a frame by number", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "verbal-refs-"));
     const clip = path.join(dir, "clip.mp4");
     execFileSync("ffmpeg", [

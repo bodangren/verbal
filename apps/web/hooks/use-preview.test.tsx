@@ -626,7 +626,7 @@ describe("usePreview", () => {
     });
   });
 
-  it("ends an unfinished speech job in an error without building", async () => {
+  it("waits for a speech job that is still queued after five minutes", async () => {
     api.quotePreview.mockResolvedValue(quote());
     api.confirmSpeech.mockResolvedValue({
       jobId: "speech-1",
@@ -653,6 +653,16 @@ describe("usePreview", () => {
       });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(300_000);
+      });
+      // The watch has no count of reads, so the flow is not in an error.
+      expect(result.current.state.stage).not.toBe("error");
+      expect(api.buildPreview).not.toHaveBeenCalled();
+
+      api.getJob.mockResolvedValue(
+        jobRecord({ id: "speech-1", kind: "speech", status: "failed", error: "no voice" }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
         await confirmed;
       });
     } finally {
@@ -663,7 +673,7 @@ describe("usePreview", () => {
     expect(api.buildPreview).not.toHaveBeenCalled();
     expect(result.current.state).toMatchObject({
       stage: "error",
-      message: "Speech generation did not finish.",
+      detail: "no voice",
       confirmedPriceCents: 60,
       recordedPriceCents: null,
     });

@@ -152,6 +152,7 @@ it(
       const sorted = [...samples].sort((a, b) => a - b);
       const median = (sorted[24]! + sorted[25]!) / 2;
       const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1]!;
+      console.log(`operation times: median ${median.toFixed(1)} ms, p95 ${p95.toFixed(1)} ms`);
       expect(median).toBeLessThanOrEqual(100);
       expect(p95).toBeLessThanOrEqual(150);
     } finally {

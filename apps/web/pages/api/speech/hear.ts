@@ -8,6 +8,7 @@ import { recoverSpeechClaimsOnce } from "../../../server/speech-db";
 import { createSpeechRuntime } from "../../../server/speech-provider";
 import { SpeechStoreError } from "../../../server/speech-store";
 import { asRecord, requireAbsolutePath, requireString } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
 export type HearStarter = (input: HearJobDeps & { jobId: string; request: HearJobRequest }) => Promise<{
   run: Promise<void>;
@@ -77,7 +78,7 @@ function requireVersion(value: unknown): number {
   return value;
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -143,3 +144,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

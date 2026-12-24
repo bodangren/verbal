@@ -71,6 +71,14 @@ const ATTEMPT_ITEMS = [
 
 const INITIAL_ITEMS = [{ kind: "clip", start: 0, end: 4 }];
 
+/**
+ * The test projects go on the RAM disk where there is one. A test here spends
+ * most of its time in the disk syncs of its SQLite commits (24 in the marker
+ * test), so a slow runner disk took one test past its 5 s limit. No test here
+ * checks what stays on a disk after a power loss.
+ */
+const TEMP = existsSync("/dev/shm") ? "/dev/shm" : (process.env.TMPDIR ?? os.tmpdir());
+
 afterEach(async () => {
   await Promise.all(roots.map((root) => rm(root, { recursive: true, force: true })));
   roots.length = 0;
@@ -91,7 +99,7 @@ async function makeProject(
     fs?: DraftJobDeps["fs"];
   } = {},
 ): Promise<Project> {
-  const parent = await mkdtemp(path.join(process.env.TMPDIR ?? os.tmpdir(), "verbal-draft-job-"));
+  const parent = await mkdtemp(path.join(TEMP, "verbal-draft-job-"));
   roots.push(parent);
   const root = makeTestProject({ parent, name: "Draft" }).root;
   const registry = await JobRegistry.open(createMemoryJobStore(), NOW);

@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { methodNotAllowed, sendJson } from "../../server/http";
 import { createResolveApi } from "../../server/resolve-api";
+import { withLocalRequest } from "../../server/local-request";
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -35,3 +36,5 @@ export default async function handler(
     }),
   );
 }
+
+export default withLocalRequest(handler);

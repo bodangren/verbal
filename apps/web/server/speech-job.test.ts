@@ -1201,7 +1201,7 @@ describe("speech job", () => {
 });
 
 function fakeRequest(body: unknown, method = "POST", url = "/api/speech/quote"): IncomingMessage {
-  return { method, url, headers: {}, body } as unknown as IncomingMessage;
+  return { method, url, headers: { host: "127.0.0.1" }, body } as unknown as IncomingMessage;
 }
 
 function fakeResponse() {

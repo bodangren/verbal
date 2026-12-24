@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { JobRecord } from "@verbal/core/browser";
+import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readDraftResult, useDraft, type UseDraftDeps } from "./use-draft";
 import type { DraftAnnouncement } from "./use-draft";
@@ -837,5 +838,50 @@ describe("useDraft", () => {
     await waitFor(() =>
       expect(result.current.statuses["take-1"]).toMatchObject({ state: "drafted" }),
     );
+  });
+});
+
+describe("useDraft retry", () => {
+  // The take list shows "Retry draft" in the commit that holds the failure.
+  it("retries on a click in the commit that first shows the failed draft", async () => {
+    api.getSequence.mockResolvedValue({ sourceId: null });
+    api.retryTakeDraft.mockResolvedValue(done(drafted()));
+    const deps = makeDeps();
+    let clicked = false;
+    const { result } = renderHook(() => {
+      const draft = useDraft(deps);
+      // Runs in that commit, before React runs the passive effects.
+      useLayoutEffect(() => {
+        if (!clicked && draft.statuses["take-1"]?.state === "failed") {
+          clicked = true;
+          void draft.retry("take-1");
+        }
+      });
+      return draft;
+    });
+    act(() => {
+      result.current.syncStored([
+        {
+          id: "take-1",
+          draft: { step: "uploaded", error: null, code: null, sourceId: null, running: true },
+        },
+      ]);
+    });
+
+    await act(async () => {
+      await result.current.handleResult(
+        "take-1",
+        done({
+          status: "failed",
+          step: "uploaded",
+          message: "Normalization failed, so retry the take.",
+          reason: "normalize",
+          retryable: true,
+        }),
+      );
+    });
+
+    expect(clicked).toBe(true);
+    await waitFor(() => expect(api.retryTakeDraft).toHaveBeenCalledWith("/p", "take-1"));
   });
 });

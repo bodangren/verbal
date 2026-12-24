@@ -1,10 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
 import { createProjectVoiceApi } from "../../../server/project-voice";
+import { withLocalRequest } from "../../../server/local-request";
 
 const api = createProjectVoiceApi();
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -23,3 +24,5 @@ export default async function handler(
 
   methodNotAllowed(response, "GET, PUT");
 }
+
+export default withLocalRequest(handler);

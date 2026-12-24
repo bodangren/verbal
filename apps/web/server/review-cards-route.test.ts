@@ -19,7 +19,7 @@ function request(
   const result = new EventEmitter() as IncomingMessage;
   result.method = method;
   result.url = url;
-  result.headers = {};
+  result.headers = { host: "127.0.0.1" };
   (result as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
     yield Buffer.from(JSON.stringify(body));
   };

@@ -7,6 +7,7 @@ import {
   gapPointAfterWord,
   project as projectSequence,
   createSequence,
+  type HistoryEntry,
   type SequenceState,
   type SourceWord,
   type Target,
@@ -65,6 +66,7 @@ function viewFor(
     transcriptVersion: 1,
     undo,
     redo,
+    history: [],
     sourceWarning: null,
   };
 }
@@ -343,6 +345,49 @@ describe("useSequence", () => {
       await result.current.reload();
     });
     expect(result.current.document?.removedWordIds).toEqual(["c"]);
+  });
+
+  it("drops the old project's view until the next project's view arrives", async () => {
+    const initial = applyCut(viewFor(stateFor(), ENGLISH, 0), ENGLISH, ["a"]).next;
+    getMock.mockResolvedValueOnce(initial);
+
+    const { result, rerender } = renderHook(({ root }) => useSequence(root), {
+      initialProps: { root: "/projects/one" },
+    });
+    await waitFor(() => expect(result.current.document?.removedWordIds).toEqual(["a"]));
+    expect(result.current.editSummary).toMatchObject({ cuts: 1 });
+    expect(result.current.projection).not.toHaveLength(0);
+
+    type View = SequenceView & { sourceWarning: string | null };
+    const releases: Array<(value: View) => void> = [];
+    getMock.mockImplementation(
+      () =>
+        new Promise<View>((resolve) => {
+          releases.push(resolve);
+        }),
+    );
+
+    let reloaded: Promise<void> = Promise.resolve();
+    act(() => {
+      rerender({ root: "/projects/two" });
+      reloaded = result.current.reload("/projects/two");
+    });
+
+    // The destination's sequence is still open. No old range, totals or words.
+    expect(releases.length).toBeGreaterThan(0);
+    expect(result.current.document).toBeNull();
+    expect(result.current.projection).toEqual([]);
+    expect(result.current.editSummary).toBeNull();
+    expect(result.current.sequenceId).toBeNull();
+
+    const destination: View = viewFor(stateFor(), ENGLISH, 0);
+    await act(async () => {
+      for (const release of releases) release(destination);
+      await reloaded;
+    });
+
+    await waitFor(() => expect(result.current.document?.words.map((word) => word.id)).toEqual(["a", "b", "c"]));
+    expect(result.current.editSummary).toMatchObject({ cuts: 0 });
   });
 
   it("moves a block with a point before the destination word", async () => {
@@ -1052,5 +1097,499 @@ describe("targetsForRange", () => {
 
     expect(targetsForRange(projection, 0, 5)).toBeNull();
     expect(targetsForRange(projection, 2, 1)).toBeNull();
+  });
+});
+
+describe("useSequence reloadForCleanup (F3)", () => {
+  type CleanupView = SequenceView & { sourceWarning: string | null };
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  /** A GET the test settles by hand, so a read can overlap an edit or a reload. */
+  function deferredGet() {
+    let resolve: (view: CleanupView) => void = () => undefined;
+    let reject: (reason: unknown) => void = () => undefined;
+    const promise = new Promise<CleanupView>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    getMock.mockImplementationOnce(() => promise);
+    return { resolve, reject };
+  }
+
+  function emptyView(): CleanupView {
+    return {
+      sequenceId: null,
+      sourceId: null,
+      revision: 0,
+      items: [],
+      paragraphBreaks: [],
+      projection: [],
+      transcriptVersion: null,
+      undo: null,
+      redo: null,
+      history: [],
+      sourceWarning: null,
+    };
+  }
+
+  async function loaded() {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    const hook = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(hook.result.current.document).not.toBeNull());
+    return { ...hook, initial };
+  }
+
+  it("returns loaded and adopts the view it read once", async () => {
+    const { result, initial } = await loaded();
+    const changed = { ...applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["b"]).next, revision: 7 };
+    getMock.mockResolvedValueOnce(changed);
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.reloadForCleanup("/p");
+    });
+
+    expect(outcome).toBe("loaded");
+    expect(getMock).toHaveBeenCalledTimes(2);
+    expect(result.current.revision).toBe(7);
+    expect(result.current.document?.removedWordIds).toEqual(["b"]);
+  });
+
+  it("returns loaded even when the view matches the local one", async () => {
+    const { result, initial } = await loaded();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.reloadForCleanup("/p");
+    });
+
+    expect(outcome).toBe("loaded");
+    expect(getMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns absent for a valid view without a sequence and clears the document", async () => {
+    const { result } = await loaded();
+    getMock.mockResolvedValueOnce(emptyView());
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.reloadForCleanup("/p");
+    });
+
+    expect(outcome).toBe("absent");
+    expect(result.current.document).toBeNull();
+    expect(result.current.sequenceId).toBeNull();
+  });
+
+  it("returns absent for a valid view without a transcript version", async () => {
+    const { result, initial } = await loaded();
+    getMock.mockResolvedValueOnce({ ...viewFor(initial, ENGLISH, 2), transcriptVersion: null });
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.reloadForCleanup("/p");
+    });
+
+    expect(outcome).toBe("absent");
+    expect(result.current.document).toBeNull();
+  });
+
+  it("returns failed for a failed or invalid read and keeps the last view", async () => {
+    const { result } = await loaded();
+    const before = result.current.projection;
+
+    getMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    let failed: string | undefined;
+    await act(async () => {
+      failed = await result.current.reloadForCleanup("/p");
+    });
+    expect(failed).toBe("failed");
+    expect(result.current.document?.words.map((word) => word.id)).toEqual(["a", "b", "c"]);
+    expect(result.current.projection).toBe(before);
+
+    getMock.mockResolvedValueOnce({ unexpected: true } as unknown as CleanupView);
+    let invalid: string | undefined;
+    await act(async () => {
+      invalid = await result.current.reloadForCleanup("/p");
+    });
+    expect(invalid).toBe("failed");
+    expect(result.current.document?.words.map((word) => word.id)).toEqual(["a", "b", "c"]);
+    expect(result.current.projection).toBe(before);
+  });
+
+  it("keeps a queued edit when the read fails", async () => {
+    const { result, initial } = await loaded();
+    const afterA = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["a"]).next;
+    postMock.mockResolvedValueOnce({ ok: true, view: afterA });
+    const read = deferredGet();
+
+    let outcome: string | undefined;
+    let pendingRead: Promise<string> = Promise.resolve("");
+    act(() => {
+      pendingRead = result.current.reloadForCleanup("/p");
+    });
+    await act(async () => undefined);
+    act(() => result.current.removeRange(0, 0));
+    await act(async () => {
+      read.reject(new TypeError("Failed to fetch"));
+      outcome = await pendingRead;
+    });
+
+    // The failed read adopts nothing, discards nothing, and the edit still lands.
+    expect(["failed", "superseded"]).toContain(outcome);
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(postMock).toHaveBeenCalledTimes(1);
+    expect(result.current.document?.removedWordIds).toEqual(["a"]);
+  });
+
+  it("returns superseded when an acknowledged edit changed the view during the read", async () => {
+    const { result, initial } = await loaded();
+    const afterA = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["a"]).next;
+    postMock.mockResolvedValueOnce({ ok: true, view: afterA });
+    const read = deferredGet();
+
+    let outcome: string | undefined;
+    let pendingRead: Promise<string> = Promise.resolve("");
+    act(() => {
+      pendingRead = result.current.reloadForCleanup("/p");
+    });
+    await act(async () => undefined);
+    act(() => result.current.removeRange(0, 0));
+    await act(async () => {
+      read.resolve(viewFor(initial, ENGLISH, 0));
+      outcome = await pendingRead;
+    });
+
+    expect(outcome).toBe("superseded");
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    // The older read never replaces the newer acknowledgement.
+    expect(result.current.document?.removedWordIds).toEqual(["a"]);
+    expect(result.current.revision).toBe(1);
+  });
+
+  it("returns superseded without adopting when another load started", async () => {
+    const { result, initial } = await loaded();
+    const stale = deferredGet();
+    const newer = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["c"]).next;
+
+    let outcome: string | undefined;
+    let pendingRead: Promise<string> = Promise.resolve("");
+    act(() => {
+      pendingRead = result.current.reloadForCleanup("/p");
+    });
+    await act(async () => undefined);
+    getMock.mockResolvedValueOnce({ ...newer, revision: 4 });
+    await act(async () => {
+      await result.current.reload();
+    });
+    await act(async () => {
+      stale.resolve(viewFor(initial, ENGLISH, 0));
+      outcome = await pendingRead;
+    });
+
+    expect(outcome).toBe("superseded");
+    expect(result.current.revision).toBe(4);
+    expect(result.current.document?.removedWordIds).toEqual(["c"]);
+  });
+
+  it("returns superseded for another root and reads nothing for it", async () => {
+    const { result } = await loaded();
+    const reads = getMock.mock.calls.length;
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.reloadForCleanup("/other");
+    });
+
+    expect(outcome).toBe("superseded");
+    expect(getMock.mock.calls.slice(reads).filter((call) => call[0] === "/other")).toEqual([]);
+    expect(result.current.document?.words.map((word) => word.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("returns superseded when the project switches during the read", async () => {
+    const initial = stateFor();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+    const { result, rerender } = renderHook(({ root }) => useSequence(root), {
+      initialProps: { root: "/projects/one" },
+    });
+    await waitFor(() => expect(result.current.document).not.toBeNull());
+    const stale = deferredGet();
+
+    let outcome: string | undefined;
+    let pendingRead: Promise<string> = Promise.resolve("");
+    act(() => {
+      pendingRead = result.current.reloadForCleanup("/projects/one");
+    });
+    await act(async () => undefined);
+    getMock.mockResolvedValueOnce(viewFor(stateFor(), THAI, 0));
+    await act(async () => {
+      rerender({ root: "/projects/two" });
+      await result.current.reload("/projects/two");
+    });
+    await act(async () => {
+      stale.resolve(viewFor(initial, ENGLISH, 0));
+      outcome = await pendingRead;
+    });
+
+    expect(outcome).toBe("superseded");
+    expect(result.current.document?.words.map((word) => word.id)).toEqual(["t1", "t2"]);
+  });
+
+  it("returns superseded while an edit is in flight and keeps that edit", async () => {
+    const { result, initial } = await loaded();
+    const afterA = applyCut(viewFor(initial, ENGLISH, 0), ENGLISH, ["a"]).next;
+    let release: (answer: SequenceOperationResult) => void = () => undefined;
+    postMock.mockImplementationOnce(
+      () =>
+        new Promise<SequenceOperationResult>((resolve) => {
+          release = resolve;
+        }),
+    );
+    act(() => result.current.removeRange(0, 0));
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(1));
+    getMock.mockResolvedValue(viewFor(initial, ENGLISH, 0));
+
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await result.current.reloadForCleanup("/p");
+    });
+
+    expect(outcome).toBe("superseded");
+    await act(async () => {
+      release({ ok: true, view: afterA });
+    });
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.document?.removedWordIds).toEqual(["a"]);
+  });
+
+  it("leaves ordinary reload unchanged: it still drops queued edits", async () => {
+    const { result, initial } = await loaded();
+    getMock.mockResolvedValueOnce(viewFor(initial, ENGLISH, 0));
+
+    await act(async () => {
+      await result.current.reload();
+    });
+
+    expect(result.current.dirty).toBe(false);
+    expect(typeof result.current.reloadForCleanup).toBe("function");
+  });
+});
+
+describe("useSequence history and jump (Phase 3, F6)", () => {
+  // Planned API: `history: readonly HistoryEntry[]` and `jumpTo(seq: number): void` on the
+  // controller. A jump sends `{op: {kind: "jump", targetSeq}}` once, bound to the displayed
+  // revision, and adopts the one final view. A conflict reloads and needs a fresh choice.
+  const ENTRIES: HistoryEntry[] = [
+    { seq: 9, label: "Deleted “charlie”", atSeconds: 1, state: "current" },
+    { seq: 6, label: "Deleted “bravo”", atSeconds: 0.5, state: "past" },
+    { seq: 3, label: "Deleted “alpha”", atSeconds: 0, state: "past" },
+  ];
+
+  function withHistory(view: TestView, history: HistoryEntry[], revision = view.revision): TestView {
+    return { ...view, revision, history } as TestView;
+  }
+
+  async function loadedWithHistory(history: HistoryEntry[] = ENTRIES, revision = 3) {
+    const initial = stateFor();
+    const base = withHistory(viewFor(initial, ENGLISH, revision, { label: 'cut "charlie"' }), history);
+    getMock.mockResolvedValueOnce(base);
+    const hook = renderHook(() => useSequence("/p"));
+    await waitFor(() => expect(hook.result.current.document).not.toBeNull());
+    return { ...hook, initial, base };
+  }
+
+  function jumped(base: TestView, history: HistoryEntry[], revision: number): TestView {
+    return withHistory(base, history, revision);
+  }
+
+  it("exposes no history before the first load and the server history after it", async () => {
+    getMock.mockImplementationOnce(() => new Promise(() => undefined));
+    const pending = renderHook(() => useSequence("/p"));
+    expect(pending.result.current.history).toEqual([]);
+    pending.unmount();
+
+    vi.resetAllMocks();
+    const { result } = await loadedWithHistory();
+    expect(result.current.history).toEqual(ENTRIES);
+  });
+
+  it("follows the acknowledged view after an edit and after a reload", async () => {
+    const { result, base, initial } = await loadedWithHistory();
+    const edited = withHistory(
+      applyCut(viewFor(initial, ENGLISH, 3), ENGLISH, ["a"]).next,
+      [{ seq: 12, label: "Deleted “alpha”", atSeconds: 0, state: "current" }, ...ENTRIES.map((row) => ({ ...row, state: "past" as const }))],
+      4,
+    );
+    postMock.mockResolvedValueOnce({ ok: true, view: edited });
+
+    act(() => result.current.removeRange(0, 0));
+
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.history[0]).toEqual({ seq: 12, label: "Deleted “alpha”", atSeconds: 0, state: "current" });
+    expect(result.current.history).toHaveLength(4);
+
+    getMock.mockResolvedValueOnce(base);
+    await act(async () => {
+      await result.current.reload();
+    });
+    expect(result.current.history).toEqual(ENTRIES);
+  });
+
+  it("clears the history when the project changes", async () => {
+    const { result, rerender, base } = await (async () => {
+      const initial = stateFor();
+      const first = withHistory(viewFor(initial, ENGLISH, 3), ENTRIES);
+      getMock.mockResolvedValueOnce(first);
+      const hook = renderHook(({ root }) => useSequence(root), { initialProps: { root: "/p" } });
+      await waitFor(() => expect(hook.result.current.document).not.toBeNull());
+      return { ...hook, base: first };
+    })();
+    expect(result.current.history).toEqual(ENTRIES);
+    getMock.mockResolvedValueOnce(withHistory(base, [], 0));
+
+    rerender({ root: "/q" });
+
+    await waitFor(() => expect(result.current.history).toEqual([]));
+  });
+
+  it("sends one jump request bound to the displayed revision and adopts the final view", async () => {
+    const { result, base } = await loadedWithHistory();
+    const finalHistory: HistoryEntry[] = [
+      { seq: 9, label: "Deleted “charlie”", atSeconds: 1, state: "redo" },
+      { seq: 6, label: "Deleted “bravo”", atSeconds: 0.5, state: "redo" },
+      { seq: 3, label: "Deleted “alpha”", atSeconds: 0, state: "current" },
+    ];
+    postMock.mockResolvedValueOnce({ ok: true, view: jumped(base, finalHistory, 5) });
+
+    act(() => result.current.jumpTo(3));
+    expect(result.current.dirty).toBe(true);
+
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(postMock).toHaveBeenCalledTimes(1);
+    expect(postMock.mock.calls[0]?.[0]).toMatchObject({
+      root: "/p",
+      sequenceId: "seq-1",
+      expectedRevision: 3,
+      op: { kind: "jump", targetSeq: 3 },
+    });
+    expect(typeof postMock.mock.calls[0]?.[0].opId).toBe("string");
+    expect(result.current.revision).toBe(5);
+    expect(result.current.history).toEqual(finalHistory);
+    expect(result.current.saveState).toBe("saved");
+    expect(result.current.saveMessage).toBeNull();
+  });
+
+  it("sends no request for the current entry and consumes no id", async () => {
+    const { result } = await loadedWithHistory();
+
+    act(() => result.current.jumpTo(9));
+
+    expect(postMock).not.toHaveBeenCalled();
+    expect(result.current.dirty).toBe(false);
+  });
+
+  it("sends no request for a seq that the displayed history does not list", async () => {
+    const { result } = await loadedWithHistory();
+
+    act(() => result.current.jumpTo(4));
+    act(() => result.current.jumpTo(0));
+    act(() => result.current.jumpTo(Number.NaN));
+
+    expect(postMock).not.toHaveBeenCalled();
+    expect(result.current.dirty).toBe(false);
+  });
+
+  it("reloads on a conflict, does not retry the jump and asks for a fresh choice", async () => {
+    const { result, base } = await loadedWithHistory();
+    const fresh = withHistory(base, [{ seq: 15, label: "Deleted “delta”", atSeconds: 2, state: "current" }, ...ENTRIES], 4);
+    postMock.mockResolvedValueOnce({ ok: false, status: 409, code: "stale-revision", revision: 4 });
+    getMock.mockResolvedValueOnce(fresh);
+
+    act(() => result.current.jumpTo(3));
+
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(postMock).toHaveBeenCalledTimes(1);
+    expect(getMock).toHaveBeenCalledTimes(2);
+    expect(result.current.history[0]?.seq).toBe(15);
+    expect(result.current.revision).toBe(4);
+    expect(result.current.saveMessage).toContain("changed");
+  });
+
+  it("reloads on a refusal and shows the server message", async () => {
+    const { result, base } = await loadedWithHistory();
+    postMock.mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      code: "invalid-operation",
+      message: "That edit is not in the history.",
+    });
+    getMock.mockResolvedValueOnce(base);
+
+    act(() => result.current.jumpTo(3));
+
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(postMock).toHaveBeenCalledTimes(1);
+    expect(result.current.saveMessage).toContain("That edit is not in the history.");
+    expect(result.current.history).toEqual(ENTRIES);
+  });
+
+  it("retries a transport failure with the identical request", async () => {
+    const { result, base } = await loadedWithHistory();
+    const finalHistory: HistoryEntry[] = [
+      { seq: 9, label: "Deleted “charlie”", atSeconds: 1, state: "redo" },
+      { seq: 6, label: "Deleted “bravo”", atSeconds: 0.5, state: "current" },
+      { seq: 3, label: "Deleted “alpha”", atSeconds: 0, state: "past" },
+    ];
+    postMock
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce({ ok: true, view: jumped(base, finalHistory, 4) });
+
+    act(() => result.current.jumpTo(6));
+
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+    expect(postMock.mock.calls[1]?.[0]).toEqual(postMock.mock.calls[0]?.[0]);
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(result.current.history).toEqual(finalHistory);
+    expect(result.current.saveMessage).toBeNull();
+  }, 10_000);
+
+  it("sends a jump after queued edits with the revision those edits acknowledged", async () => {
+    const { result, initial, base } = await loadedWithHistory();
+    const edited = withHistory(
+      applyCut(viewFor(initial, ENGLISH, 3), ENGLISH, ["a"]).next,
+      [{ seq: 12, label: "Deleted “alpha”", atSeconds: 0, state: "current" }, ...ENTRIES.map((row) => ({ ...row, state: "past" as const }))],
+      4,
+    );
+    postMock
+      .mockResolvedValueOnce({ ok: true, view: edited })
+      .mockResolvedValueOnce({ ok: true, view: jumped(base, ENTRIES, 5) });
+
+    act(() => {
+      result.current.removeRange(0, 0);
+      result.current.jumpTo(6);
+    });
+
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2));
+    expect(postMock.mock.calls[0]?.[0].expectedRevision).toBe(3);
+    expect(postMock.mock.calls[1]?.[0]).toMatchObject({ expectedRevision: 4, op: { kind: "jump", targetSeq: 6 } });
+  });
+
+  it("keeps ordinary Undo and Redo as single steps beside the history", async () => {
+    const { result, base } = await loadedWithHistory();
+    postMock.mockResolvedValueOnce({
+      ok: true,
+      view: withHistory(base, ENTRIES.map((row, index) => ({ ...row, state: index === 0 ? ("redo" as const) : index === 1 ? ("current" as const) : ("past" as const) })), 4),
+    });
+
+    act(() => result.current.undo());
+
+    await waitFor(() => expect(result.current.dirty).toBe(false));
+    expect(postMock.mock.calls[0]?.[0].op).toEqual({ kind: "undo" });
+    expect(result.current.history.map((row) => row.state)).toEqual(["redo", "current", "past"]);
   });
 });

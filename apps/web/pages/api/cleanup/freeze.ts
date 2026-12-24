@@ -3,8 +3,9 @@ import { failure } from "../../../server/api-errors";
 import { createFreezeApi } from "../../../server/freeze-api";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
 import { asRecord, requireAbsolutePath } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -22,3 +23,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

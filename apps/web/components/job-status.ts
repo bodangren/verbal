@@ -42,6 +42,15 @@ export function jobOutputPath(job: JobRecord): string | null {
     : null;
 }
 
+/** The warnings a done job reports, in their order. */
+export function jobWarnings(job: JobRecord | null): string[] {
+  const result = job?.status === "done" ? (job.result as { warnings?: unknown } | null) : null;
+  const warnings = result?.warnings;
+  return Array.isArray(warnings)
+    ? warnings.filter((warning): warning is string => typeof warning === "string" && warning !== "")
+    : [];
+}
+
 /** Words for the live region when a job settles, or null while it runs. */
 export function jobResultText(job: JobRecord | null): string | null {
   if (job === null) {

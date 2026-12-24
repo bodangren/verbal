@@ -64,6 +64,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return { ...actual, realpath };
 });
+// The output of these tests is the probe of `probeMedia`, not a packet list.
+vi.mock("./render-probe", () => ({
+  probeRenderedVideo: async () => ({
+    durationSeconds: (await probeMedia())?.durationSeconds ?? null,
+    frameCount: 0,
+  }),
+  checkRenderedVideo: () => undefined,
+}));
 vi.mock("./registry", () => ({
   getJobRegistry: async () => ({ create, beginPublish: async () => undefined }),
 }));
@@ -113,7 +121,7 @@ import handler from "../pages/api/export";
 function request(body: unknown): IncomingMessage {
   const request = new EventEmitter() as IncomingMessage;
   request.method = "POST";
-  request.headers = {};
+  request.headers = { host: "127.0.0.1" };
   (request as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
     yield Buffer.from(JSON.stringify(body));
   };

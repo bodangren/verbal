@@ -1,10 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { methodNotAllowed, sendJson } from "../../../server/http";
 import { createSpeechRecordedApi } from "../../../server/speech-recorded";
+import { withLocalRequest } from "../../../server/local-request";
 
 const api = createSpeechRecordedApi();
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -19,3 +20,5 @@ export default async function handler(
     await api.read({ root: url.searchParams.get("root"), jobId: url.searchParams.get("jobId") }),
   );
 }
+
+export default withLocalRequest(handler);

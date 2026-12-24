@@ -12,6 +12,8 @@ export type DialogProps = {
   initialFocus?: RefObject<HTMLElement | null>;
   /** Action row under the scrolling body. */
   footer?: ReactNode;
+  /** As high as its content, for a short question. */
+  compact?: boolean;
 };
 
 const FOCUSABLE_SELECTOR =
@@ -30,7 +32,15 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
  * `cancel` event. Tests run without `showModal`, so that path falls back to
  * the `open` attribute with a small Tab and Escape trap on the window.
  */
-export function Dialog({ open, title, onClose, children, initialFocus, footer }: DialogProps) {
+export function Dialog({
+  open,
+  title,
+  onClose,
+  children,
+  initialFocus,
+  footer,
+  compact = false,
+}: DialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
@@ -126,7 +136,7 @@ export function Dialog({ open, title, onClose, children, initialFocus, footer }:
   return (
     <dialog
       ref={dialogRef}
-      className="dialog"
+      className={compact ? "dialog dialog--compact" : "dialog"}
       aria-labelledby={titleId}
       onCancel={handleCancel}
       onMouseDown={handleBackdrop}

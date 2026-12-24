@@ -3,8 +3,9 @@ import { failure } from "../../server/api-errors";
 import { createCleanupApi } from "../../server/cleanup-api";
 import { methodNotAllowed, sendJson } from "../../server/http";
 import { requireAbsolutePath } from "../../server/validation";
+import { withLocalRequest } from "../../server/local-request";
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -24,3 +25,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

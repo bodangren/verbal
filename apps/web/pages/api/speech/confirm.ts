@@ -6,8 +6,9 @@ import { recoverSpeechClaimsOnce } from "../../../server/speech-db";
 import { startSpeechConfirmation } from "../../../server/speech-job";
 import { createSpeechRuntime } from "../../../server/speech-provider";
 import { asRecord, requireAbsolutePath, requireString } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -46,3 +47,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

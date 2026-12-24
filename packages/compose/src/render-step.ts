@@ -269,13 +269,30 @@ async function renderGeneratedStep(
 }
 
 /**
+ * The sound of a step file is lossless. The join encodes the sound of all
+ * steps once, with the preset's codec. A lossy step file would add a second
+ * encode, and AAC distorts the first samples of each file, which the joined
+ * sound then carries at every join. FLAC keeps the time of each packet, so a
+ * late start or a gap of the source stays in the step file.
+ *
+ * With `-frames:v`, FFmpeg drops a last sound packet that ends after the
+ * picture. A packet of 1,024 samples, as in AAC, keeps that loss inside the
+ * step rule; the FLAC default is 4,608 samples.
+ */
+export const STEP_SOUND_CODEC: { audioCodec: string; audioArgs: string[] } = {
+  audioCodec: "flac",
+  audioArgs: ["-frame_size", "1024"],
+};
+
+/**
  * Builds the concrete step renderer used by assembly.
  *
  * Brand steps render a Remotion title full-frame; storyboard scenes render
  * their template and composite the keyed speaker over it. Slides go through
  * the content-addressed cache, so repeat exports reuse frames.
  */
-export function createStepRenderer(deps: RenderStepDeps): (step: AssemblyStep, index: number) => Promise<string> {
+export function createStepRenderer(given: RenderStepDeps): (step: AssemblyStep, index: number) => Promise<string> {
+  const deps = { ...given, codecs: { ...given.codecs, ...STEP_SOUND_CODEC } };
   return async (step, index) => {
     await deps.ensureDirectory(deps.workDirectory);
     const outputPath = path.join(

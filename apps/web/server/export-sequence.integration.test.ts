@@ -203,7 +203,7 @@ async function videoFrameCount(file: string): Promise<number> {
 function request(body: unknown): IncomingMessage {
   const message = new EventEmitter() as IncomingMessage;
   message.method = "POST";
-  message.headers = {};
+  message.headers = { host: "127.0.0.1" };
   (message as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
     yield Buffer.from(JSON.stringify(body));
   };
@@ -505,10 +505,15 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     const laterRevision = edit({ kind: "cut", targets: cutTargets(later.state, "w0") });
     expect(laterRevision).toBeGreaterThan(start.revision);
 
-    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
-      timeout: 120_000,
-      interval: 50,
-    });
+    await vi.waitFor(
+      () => {
+        const status = registry.get(jobId)?.status;
+        if (status === "done" || status === "failed" || status === "cancelled") return status;
+        throw new Error("export not finished yet");
+      },
+      { timeout: 120_000, interval: 50 },
+    );
+    expect(registry.get(jobId)?.status).toBe("done");
 
     expect(registry.get(jobId)?.result).toMatchObject({ revision: start.revision });
     expect(exportItems(laterRevision)).not.toEqual(exportItems(start.revision));
@@ -710,10 +715,15 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     );
     expect(response.status).toBe(202);
     const jobId = (response.body as { id: string }).id;
-    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
-      timeout: 120_000,
-      interval: 50,
-    });
+    await vi.waitFor(
+      () => {
+        const status = registry.get(jobId)?.status;
+        if (status === "done" || status === "failed" || status === "cancelled") return status;
+        throw new Error("export not finished yet");
+      },
+      { timeout: 120_000, interval: 50 },
+    );
+    expect(registry.get(jobId)?.status).toBe("done");
 
     const storyInfo = await probeMedia(runCommand, storyOutput);
     expect(storyInfo.streams.some((stream) => stream.kind === "video")).toBe(true);
@@ -809,10 +819,15 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     );
     expect(response.status).toBe(202);
     const jobId = (response.body as { id: string }).id;
-    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
-      timeout: 300_000,
-      interval: 100,
-    });
+    await vi.waitFor(
+      () => {
+        const status = registry.get(jobId)?.status;
+        if (status === "done" || status === "failed" || status === "cancelled") return status;
+        throw new Error("export not finished yet");
+      },
+      { timeout: 300_000, interval: 100 },
+    );
+    expect(registry.get(jobId)?.status).toBe("done");
 
     const info = await probeMedia(runCommand, output);
     expect(info.streams.some((stream) => stream.kind === "video")).toBe(true);
@@ -911,10 +926,15 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     );
     expect(plainResponse.statusCode).toBe(202);
     const plainJob = (plainResponse.body as { id: string }).id;
-    await vi.waitFor(() => expect(plainRegistry.get(plainJob)?.status).toBe("done"), {
-      timeout: 60_000,
-      interval: 50,
-    });
+    await vi.waitFor(
+      () => {
+        const status = plainRegistry.get(plainJob)?.status;
+        if (status === "done" || status === "failed" || status === "cancelled") return status;
+        throw new Error("export not finished yet");
+      },
+      { timeout: 60_000, interval: 50 },
+    );
+    expect(plainRegistry.get(plainJob)?.status).toBe("done");
     setJobRegistry(undefined);
     const plainInfo = await probeMedia(runCommand, plainOutput);
     expect(plainInfo.streams.some((stream) => stream.kind === "video")).toBe(true);
@@ -967,10 +987,15 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     );
     expect(storyResponse.status).toBe(202);
     const storyJob = (storyResponse.body as { id: string }).id;
-    await vi.waitFor(() => expect(storyRegistry.get(storyJob)?.status).toBe("done"), {
-      timeout: 60_000,
-      interval: 50,
-    });
+    await vi.waitFor(
+      () => {
+        const status = storyRegistry.get(storyJob)?.status;
+        if (status === "done" || status === "failed" || status === "cancelled") return status;
+        throw new Error("export not finished yet");
+      },
+      { timeout: 60_000, interval: 50 },
+    );
+    expect(storyRegistry.get(storyJob)?.status).toBe("done");
     const storyInfo = await probeMedia(runCommand, storyOutput);
     expect(storyInfo.streams.some((stream) => stream.kind === "video")).toBe(true);
     expect(storyInfo.streams.some((stream) => stream.kind === "audio")).toBe(true);
@@ -1056,6 +1081,8 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
           `color=c=0x3366FF:s=${request.width}x${request.height}:r=${request.fps}:d=${request.durationSeconds}`,
           "-frames:v",
           String(frames),
+          "-start_number",
+          "0",
           path.join(options.outputDirectory, "frame-%04d.png"),
         ]);
         return {
@@ -1098,10 +1125,15 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     );
     expect(response.status).toBe(202);
     const jobId = (response.body as { id: string }).id;
-    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
-      timeout: 180_000,
-      interval: 50,
-    });
+    await vi.waitFor(
+      () => {
+        const status = registry.get(jobId)?.status;
+        if (status === "done" || status === "failed" || status === "cancelled") return status;
+        throw new Error("export not finished yet");
+      },
+      { timeout: 180_000, interval: 50 },
+    );
+    expect(registry.get(jobId)?.status).toBe("done");
 
     const info = await probeMedia(runCommand, output);
     expect(info.streams.some((stream) => stream.kind === "video")).toBe(true);
@@ -1195,6 +1227,8 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
           `color=c=0x3366FF:s=${request.width}x${request.height}:r=${request.fps}`,
           "-frames:v",
           String(frames),
+          "-start_number",
+          "0",
           path.join(options.outputDirectory, "frame-%04d.png"),
         ]);
         return {
@@ -1231,10 +1265,15 @@ describe.skipIf(!ffmpegAvailable)("export the sequence revision", () => {
     );
     expect(response.status).toBe(202);
     const jobId = (response.body as { id: string }).id;
-    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"), {
-      timeout: 180_000,
-      interval: 50,
-    });
+    await vi.waitFor(
+      () => {
+        const status = registry.get(jobId)?.status;
+        if (status === "done" || status === "failed" || status === "cancelled") return status;
+        throw new Error("export not finished yet");
+      },
+      { timeout: 180_000, interval: 50 },
+    );
+    expect(registry.get(jobId)?.status).toBe("done");
 
     // The plan is what the Edit preview shows: each scene's play time, plus
     // the two brand cards of three seconds each. The export must match it.

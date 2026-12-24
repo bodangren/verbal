@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { statSync, utimesSync } from "node:fs";
+import { existsSync, readdirSync, statSync, utimesSync } from "node:fs";
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -19,7 +20,7 @@ import { JobRegistry, createMemoryJobStore, type FileSystem } from "@verbal/core
 import { hashScriptSnapshot, LINKED_SOURCE_CHANGED_MESSAGE, ProjectDb } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
 import { openSpeechDatabase } from "./speech-db";
-import type { SlideManifest, SlideRenderer } from "@verbal/compose";
+import { isVerbalProvenance, type ProvenanceManifest, type SlideManifest, type SlideRenderer } from "@verbal/compose";
 import { splitBeats } from "@verbal/takes";
 import {
   STORYBOARD_SCHEMA_VERSION,
@@ -27,7 +28,7 @@ import {
   type StoryboardDocument,
 } from "@verbal/storyboard";
 
-import { ExportError, type MediaInfo } from "@verbal/media";
+import { ExportError, spawnProcess, type MediaInfo } from "@verbal/media";
 import {
   createStoryboardApi,
   sliceAudioItems,
@@ -207,6 +208,35 @@ function sourcePath(project: TestProject): string {
   } finally {
     db.close();
   }
+}
+
+/**
+ * `lstat` for a fixture that mixes the in-memory fs with the real disk: a path
+ * in the fake fs answers from its bytes, every other path from the real disk.
+ * A real error keeps its code (ENOENT, ENOTDIR, ...), so the fake and the disk
+ * agree.
+ */
+function fsOverDiskLstat(fs: DiskFs) {
+  return async (target: string) => {
+    const bytes = fs.files.get(target);
+    if (bytes !== undefined) {
+      return {
+        dev: 1,
+        ino: 1,
+        size: Buffer.byteLength(bytes),
+        mtimeMs: 1,
+        isSymbolicLink: () => false,
+      };
+    }
+    const info = await lstat(target);
+    return {
+      dev: info.dev,
+      ino: info.ino,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      isSymbolicLink: () => info.isSymbolicLink(),
+    };
+  };
 }
 
 /** The active sequence id and revision of a fixture. */
@@ -888,14 +918,53 @@ const STEREO_STEP: MediaInfo = {
   streams: [{ index: 1, kind: "audio", codec: "aac", sampleRate: 48_000, channels: 2 }],
 };
 
-/** Fills the revision that the current view shows unless the test names one. */
+/** The rendered-file probe that task S8b adds to the export deps (FR9). */
+type PlannedProbeOutput = (file: string) => Promise<{
+  durationSeconds: number | null;
+  videoSeconds: number | null;
+  frameCount: number;
+}>;
+
+type ExportDeps = Parameters<typeof startStoryboardExport>[0] & {
+  probeOutput?: PlannedProbeOutput;
+};
+
+/** The options of an export start. */
+type ExportOptions = NonNullable<Parameters<typeof startStoryboardExport>[2]>;
+
+/**
+ * Fills the revision that the current view shows unless the test names one.
+ *
+ * The planned duration of the export plan is kept, so a default `probeOutput`
+ * answers the plan itself. A test that names its own probe reads the plan from
+ * `options.onPlanned`.
+ */
 async function startExport(
-  givenDeps: Parameters<typeof startStoryboardExport>[0],
+  givenDeps: ExportDeps,
   body: Record<string, unknown>,
+  options: ExportOptions = {},
 ): Promise<Awaited<ReturnType<typeof startStoryboardExport>>> {
-  const deps = { probeStep: async () => STEREO_STEP, ...givenDeps };
+  const planned = { seconds: 0 };
+  const geometry = body.geometry as { fps?: number } | undefined;
+  const fps = geometry?.fps ?? 30;
+  const deps: ExportDeps = {
+    probeStep: async () => STEREO_STEP,
+    probeOutput: async () => ({
+      durationSeconds: planned.seconds,
+      videoSeconds: planned.seconds,
+      frameCount: Math.round(planned.seconds * fps),
+    }),
+    ...givenDeps,
+  };
+  const withPlanned: ExportOptions = {
+    ...options,
+    onPlanned: (durationSeconds: number) => {
+      planned.seconds = durationSeconds;
+      options.onPlanned?.(durationSeconds);
+    },
+  };
   if (body.sequenceId !== undefined || body.revision !== undefined) {
-    return startStoryboardExport(deps, body);
+    return startStoryboardExport(deps, body, withPlanned);
   }
   const db = ProjectDb.open(String(body.root));
   let sequenceId: string;
@@ -907,7 +976,7 @@ async function startExport(
   } finally {
     db.close();
   }
-  return startStoryboardExport(deps, { ...body, sequenceId, revision });
+  return startStoryboardExport(deps, { ...body, sequenceId, revision }, withPlanned);
 }
 
 describe("storyboard export API", () => {
@@ -1223,6 +1292,82 @@ describe("storyboard export API", () => {
     });
     expect(joined).toBe(false);
   });
+
+  // Steps of this export: the title card, the source scene, the outro card.
+  for (const [name, soundless, status] of [
+    ["writes silence for a source step", 2, "done"],
+    ["refuses a title card", 1, "failed"],
+  ] as const) {
+    it(`${name} that has no sound stream`, async () => {
+      const { fs, root, registry, renderer, run } = await setup({ media: true });
+      let probed = 0;
+      const probeStep = async (): Promise<MediaInfo> => {
+        probed += 1;
+        return probed === soundless ? { ...STEREO_STEP, streams: [] } : STEREO_STEP;
+      };
+
+      const response = await startExport(
+        { fs, registry, renderer, run, now, rendererReady: () => true, probeStep },
+        { root, outputPath: out(root, "final.mp4"), brand: BRAND },
+      );
+      const jobId = (response.body as { id: string }).id;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const current = registry.get(jobId)?.status;
+        if (current === "done" || current === "failed") {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      expect(registry.get(jobId)?.status).toBe(status);
+      const silences = run.mock.calls.filter((call) => {
+        const args = (call as unknown[])[1];
+        return (
+          Array.isArray(args) &&
+          args.includes("anullsrc=r=48000:cl=stereo") &&
+          String(args.at(-1)).endsWith(".wav")
+        );
+      });
+      expect(silences).toHaveLength(status === "done" ? 1 : 0);
+      if (status === "done") {
+        // The source media of this fixture cannot be probed, so nothing proves
+        // that the step is rightly silent: the job says so.
+        const result = registry.get(jobId)?.result as { warnings?: string[] };
+        expect(result.warnings).toEqual([expect.stringContaining("Step 2 has no sound")]);
+      }
+    });
+  }
+
+  it("warns in the job when a step keeps holes of its sound closed", async () => {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+    // 2,099 holes of 10 ms: 99 more than one step fills.
+    const soundFrames = async () =>
+      Array.from({ length: 2100 * 20 }, (_value, index) => ({
+        time: (index * 1024 + Math.floor(index / 20) * 480) / 48_000,
+        samples: 1024,
+      }));
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, soundFrames },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
+    );
+    const jobId = (response.body as { id: string }).id;
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      const current = registry.get(jobId)?.status;
+      if (current === "done" || current === "failed") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(registry.get(jobId)?.status).toBe("done");
+    const result = registry.get(jobId)?.result as { warnings?: string[] };
+    expect(result.warnings).toEqual(
+      [1, 2, 3].map((step) =>
+        expect.stringContaining(`Step ${step}: 99 holes in its sound stay closed, 990 ms in total.`),
+      ),
+    );
+  }, 60_000);
 
   it("applies transcript deletions to talk ranges", async () => {
     const { fs, root, registry, renderer, run, project } = await setup({
@@ -1780,6 +1925,32 @@ describe("storyboard export API", () => {
       },
     });
     expect(fs.files.has(out(root, "final.mp4.provenance.json"))).toBe(true);
+  });
+
+  it("says no complete before the files have their names", async () => {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+    const messages: (string | null | undefined)[] = [];
+    let jobId = "";
+    const rename = fs.rename.bind(fs);
+    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      // The export and then its provenance file get their names here.
+      if (to.startsWith(out(root, "final.mp4"))) {
+        // A progress write is queued; let it land before the read.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        messages.push(registry.get(jobId)?.message);
+      }
+      return rename(from, to);
+    });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
+    );
+    jobId = (response.body as { id: string }).id;
+    await vi.waitFor(() => expect(registry.get(jobId)?.status).toBe("done"));
+
+    expect(messages).toEqual(["Saving the export", "Saving the export"]);
+    expect(registry.get(jobId)?.message).toBe("Export complete");
   });
 
   it("omits the brand bookends when includeBrand is false", async () => {
@@ -2344,7 +2515,10 @@ describe("storyboard export API", () => {
       await waitForJob(registry, jobId);
 
       expect(registry.get(jobId)?.status).toBe("done");
-      expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`);
+      // The job removes its directory after it sets the final status.
+      await vi.waitFor(() =>
+        expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`),
+      );
       expect(fs.directories.has(`${root}/cache/assembly/${jobId}`)).toBe(false);
     });
 
@@ -2366,7 +2540,10 @@ describe("storyboard export API", () => {
       await waitForJob(registry, jobId);
 
       expect(registry.get(jobId)?.status).toBe("failed");
-      expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`);
+      // The job removes its directory after it sets the final status.
+      await vi.waitFor(() =>
+        expect(removeDirectory).toHaveBeenCalledWith(`${root}/cache/assembly/${jobId}`),
+      );
       expect(fs.directories.has(`${root}/cache/assembly/${jobId}`)).toBe(false);
     });
   });
@@ -2411,6 +2588,91 @@ describe("storyboard export API", () => {
         deps: { fs, registry, renderer, run, now, rendererReady: () => true, removeDirectory },
         removeDirectory,
       };
+    }
+
+    /** The sound pass of the join writes one `.wav` file for each step. */
+    function isSoundPass(args: readonly string[]): boolean {
+      return args.at(-1)?.endsWith(".wav") === true;
+    }
+
+    it("moves the progress during the sound pass and keeps a part for the join", async () => {
+      const { fs, root } = await seedExport();
+      const registry = await jobRegistry();
+      const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
+      const seen: { sound: boolean; progress: number }[] = [];
+      let jobId = "";
+      const run = vi.fn(async (_file: string, args: readonly string[]) => {
+        // The job writes its progress on a queue; wait for it.
+        await delay(20);
+        if (isSoundPass(args) || isConcat(args)) {
+          seen.push({ sound: isSoundPass(args), progress: registry.get(jobId)?.progress ?? -1 });
+        }
+      });
+
+      const { deps, removeDirectory } = exportDeps(fs, registry, renderer, run);
+      const response = await startExport(deps, {
+        root,
+        outputPath: out(root, "final.mp4"),
+        brand: BRAND,
+        geometry: { fps: 10, width: 320, height: 180 },
+      });
+      jobId = (response.body as { id: string }).id;
+      await waitUntil(() => removeDirectory.mock.calls.length > 0);
+
+      const sound = seen.filter((entry) => entry.sound).map((entry) => entry.progress);
+      const join = seen.find((entry) => !entry.sound)?.progress ?? -1;
+      expect(sound).toHaveLength(3);
+      expect(sound[1]).toBeGreaterThan(sound[0]!);
+      expect(sound[2]).toBeGreaterThan(sound[1]!);
+      expect(join).toBeGreaterThan(sound[2]!);
+      expect(join, "a part is left for the join and the publish").toBeLessThanOrEqual(0.95);
+    });
+
+    for (const ending of ["cancel", "failure"] as const) {
+      it(`ends the child and leaves no file after a ${ending} in the sound pass`, async () => {
+        const { fs, root } = await seedExport();
+        const registry = await jobRegistry();
+        const renderer: SlideRenderer = { render: vi.fn(async () => MANIFEST) };
+        const pidFile = path.join(root, "child.pid");
+        const run = async (
+          _file: string,
+          args: readonly string[],
+          options?: { signal?: AbortSignal },
+        ) => {
+          if (!isSoundPass(args)) return;
+          // A real child writes a part of the work file, then hangs or fails.
+          const script = [
+            'const fs = require("node:fs");',
+            `fs.writeFileSync(${JSON.stringify(args.at(-1))}, "partial");`,
+            `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+            ending === "cancel" ? "setInterval(() => {}, 1000);" : "process.exit(1);",
+          ].join("");
+          await spawnProcess(process.execPath, ["-e", script], { signal: options?.signal });
+        };
+
+        const response = await startExport(
+          { fs, registry, renderer, run, now, rendererReady: () => true },
+          {
+            root,
+            outputPath: out(root, "final.mp4"),
+            brand: BRAND,
+            geometry: { fps: 10, width: 320, height: 180 },
+          },
+        );
+        const jobId = (response.body as { id: string }).id;
+        if (ending === "cancel") {
+          await waitUntil(() => existsSync(pidFile));
+          await registry.cancel(jobId);
+        }
+        const work = path.join(root, "cache", "assembly", jobId);
+        await waitUntil(() => registry.get(jobId)?.status !== "running" && !existsSync(work));
+
+        expect(registry.get(jobId)?.status).toBe(ending === "cancel" ? "cancelled" : "failed");
+        const pid = Number(await readFile(pidFile, "utf8"));
+        expect(() => process.kill(pid, 0), "the child ended").toThrow();
+        expect(existsSync(work), "work files").toBe(false);
+        expect(existsSync(path.join(root, "exports")) ? readdirSync(path.join(root, "exports")) : []).toEqual([]);
+      });
     }
 
     it("kills a hanging concat and publishes nothing on cancel", async () => {
@@ -2681,6 +2943,90 @@ describe("storyboard export API", () => {
       expect(create).not.toHaveBeenCalled();
       expect(run).not.toHaveBeenCalled();
     });
+
+    it("returns 409 destination-exists when destination exists without replaceToken (S8a)", async () => {
+      const { fs, root, registry, renderer, run } = await setup({ media: true });
+      const create = vi.spyOn(registry, "create");
+      const destination = out(root, "final.mp4");
+      fs.files.set(destination, "old-bytes");
+
+      const response = await startExport(
+        { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity, lstat: fsOverDiskLstat(fs) } as unknown as Parameters<typeof startExport>[0],
+        { root, outputPath: destination, brand: BRAND },
+      );
+
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      const body = response.body as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual(["code", "error", "outputPath", "token"]);
+      expect(body.code).toBe("destination-exists");
+      expect(body.outputPath).toBe(destination);
+      expect(typeof body.error).toBe("string");
+      expect(String(body.error).toLowerCase()).not.toContain("already exists");
+      expect(typeof body.token).toBe("string");
+      expect((body.token as string).length).toBeGreaterThan(0);
+      expect(create).not.toHaveBeenCalled();
+      expect(fs.files.get(destination)).toBe("old-bytes");
+    });
+
+    it("keeps alias refusal ahead of destination-exists when destination exists (S8a guard)", async () => {
+      const { fs, root, registry, renderer, run, project } = await setup({ media: true });
+      const create = vi.spyOn(registry, "create");
+      const takePath = sourcePath(project);
+      // make "destination" exist on disk in the fake fs too
+      fs.files.set(takePath, "take-bytes");
+
+      const response = await startExport(
+        { fs, registry, renderer, run, now, rendererReady: () => true, realpath: identity },
+        { root, outputPath: takePath, brand: BRAND },
+      );
+
+      expect(response.status).toBe(400);
+      expect((response.body as { error: string }).error).toBe("outputPath must not be the source video");
+      expect((response.body as { code?: string }).code).not.toBe("destination-exists");
+      expect(create).not.toHaveBeenCalled();
+    });
+  });
+
+  it("fails the storyboard export job when destination appears during export (S8a)", async () => {
+    const talkBoard = {
+      schemaVersion: 1,
+      scenes: [
+        {
+          id: "talk",
+          anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
+          visual: "talk",
+          layer: "full-frame",
+        },
+      ],
+    };
+    const { fs, root, registry, renderer, run } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: talkBoard,
+    });
+    const destination = out(root, "final.mp4");
+    const runWithChange = vi.fn(async (file: string, args: readonly string[]) => {
+      // The destination appears while FFmpeg runs, before the publish check.
+      fs.files.set(destination, "someone-else");
+      await writeFile(destination, "someone-else");
+      return run(file, args);
+    });
+
+    const response = await startExport(
+      { fs, registry, renderer, run: runWithChange, now, rendererReady: () => true, realpath: identity, lstat: fsOverDiskLstat(fs) } as unknown as Parameters<typeof startExport>[0],
+      { root, outputPath: destination, brand: BRAND, geometry: { fps: 10, width: 320, height: 180 } },
+    );
+    expect(response.status, JSON.stringify(response.body)).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    await vi.waitFor(() => {
+      expect(["done", "failed", "cancelled"]).toContain(registry.get(jobId)?.status);
+    });
+    expect(registry.get(jobId)?.status).toBe("failed");
+    expect(registry.get(jobId)?.error).toMatch(/destination changed/i);
+    expect(registry.get(jobId)?.error).toMatch(/did not replace/i);
+    // The fake fs and the real disk agree: neither holds the export's bytes.
+    expect(fs.files.get(destination)).toBe("someone-else");
+    expect(await readFile(destination, "utf8")).toBe("someone-else");
   });
 
 describe("storyboard export with a generated run", () => {
@@ -3199,6 +3545,337 @@ describe("storyboard export with a generated run", () => {
     );
     expect(matches).toHaveLength(1);
   });
+
+  it("writes a provenance file with its optional fields that the next export can replace", async () => {
+    const { fs, root, registry, renderer, run } = await setup({
+      media: true,
+      words: THREE_WORDS,
+      storyboard: {
+        schemaVersion: 1,
+        scenes: [
+          {
+            id: "g1",
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w0", endWordId: "w1" },
+            visual: "generated-image",
+            layer: "full-frame",
+            assetId: ASSET_ID,
+          },
+          {
+            id: "s1",
+            anchor: { kind: "words", sourceId: "", transcriptVersion: 0, startWordId: "w2", endWordId: "w2" },
+            visual: "slide",
+            layer: "full-frame",
+            template: "bullets",
+            props: { title: "T", items: [{ text: "one", cueWordId: "nope" }] },
+          },
+        ],
+      },
+    });
+    await mkdir(path.join(root, "assets"), { recursive: true });
+    await writeFile(path.join(root, "assets", "music.mp3"), "music");
+    const missing = async (value: string) => {
+      if (value.includes("assets/generated")) {
+        throw Object.assign(new Error("missing"), { code: "ENOENT" });
+      }
+      return value;
+    };
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true, realpath: missing },
+      {
+        root,
+        outputPath: out(root, "final.mp4"),
+        brand: { ...BRAND, music: { assetPath: "assets/music.mp3", volume: 0.25 } },
+        geometry: { fps: 10, width: 320, height: 180 },
+      },
+    );
+
+    expect(response.status, JSON.stringify(response.body)).toBe(202);
+    expect(await waitForJob(registry, (response.body as { id: string }).id)).toBe("done");
+    const text = fs.files.get(out(root, "final.mp4.provenance.json")) ?? "";
+    const manifest = JSON.parse(text) as ProvenanceManifest;
+    expect(manifest.music).toBeDefined();
+    expect(manifest.droppedCues?.length).toBeGreaterThan(0);
+    expect(manifest.coverWarnings?.length).toBeGreaterThan(0);
+    expect(manifest.scenes.some((scene) => scene.template !== undefined)).toBe(true);
+    expect(isVerbalProvenance(text)).toBe(true);
+  });
+});
+
+describe("storyboard export verified output (S8b)", () => {
+  const GEOMETRY_8 = { fps: 8, width: 320, height: 180 };
+
+  /** Waits for the job to settle and answers its status. */
+  async function settled(registry: JobRegistry, jobId: string): Promise<string | undefined> {
+    await vi.waitFor(
+      () => {
+        expect(["done", "failed", "cancelled"]).toContain(registry.get(jobId)?.status);
+      },
+      { timeout: 10_000 },
+    );
+    return registry.get(jobId)?.status;
+  }
+
+  /**
+   * Starts one export whose `probeOutput` answers `answer` with the plan values.
+   * The plan is available because `onPlanned` runs before the job.
+   */
+  async function exportWithProbe(
+    answer: (observed: { planned: number; frames: number }) =>
+      | { durationSeconds: number | null; videoSeconds: number | null; frameCount: number }
+      | Error,
+  ) {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+    const observed = { planned: 0, frames: 0 };
+    const response = await startExport(
+      {
+        fs,
+        registry,
+        renderer,
+        run,
+        now,
+        rendererReady: () => true,
+        probeOutput: async () => {
+          const value = answer(observed);
+          if (value instanceof Error) throw value;
+          return value;
+        },
+      },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND, geometry: GEOMETRY_8 },
+      {
+        onPlanned: (durationSeconds) => {
+          observed.planned = durationSeconds;
+          observed.frames = Math.round(durationSeconds * GEOMETRY_8.fps);
+        },
+      },
+    );
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    return { registry, jobId, status: await settled(registry, jobId) };
+  }
+
+  it.each([1, -1])("accepts a measured length %s s from the plan", async (off) => {
+    const { registry, jobId } = await exportWithProbe(({ planned, frames }) => ({
+      durationSeconds: planned + off,
+      videoSeconds: null,
+      frameCount: frames,
+    }));
+
+    expect(registry.get(jobId)?.status).toBe("done");
+  });
+
+  it.each([1.01, -1.01])("refuses a measured length %s s from the plan", async (off) => {
+    const { registry, jobId } = await exportWithProbe(({ planned, frames }) => ({
+      durationSeconds: planned + off,
+      videoSeconds: null,
+      frameCount: frames,
+    }));
+
+    expect(registry.get(jobId)?.status).toBe("failed");
+    expect(String(registry.get(jobId)?.error)).toMatch(/planned/);
+  });
+
+  it("publishes a different frame count of the right length with a warning", async () => {
+    // At 8 fps one frame is more than 0.1 s of picture.
+    const { registry, jobId } = await exportWithProbe(({ planned, frames }) => ({
+      durationSeconds: planned,
+      videoSeconds: null,
+      frameCount: frames + 1,
+    }));
+
+    expect(registry.get(jobId)).toMatchObject({
+      status: "done",
+      result: {
+        warnings: expect.arrayContaining([
+          "The picture has 1 more frame than planned. Look at the cuts before you publish.",
+        ]) as string[],
+      },
+    });
+  });
+
+  it("refuses a rendered file that the probe cannot read", async () => {
+    const { registry, jobId } = await exportWithProbe(() => new Error("ffprobe failed"));
+
+    expect(registry.get(jobId)?.status).toBe("failed");
+    expect(String(registry.get(jobId)?.error)).toMatch(/ffprobe failed/);
+  });
+
+  it("refuses a rendered file with no duration", async () => {
+    const { registry, jobId } = await exportWithProbe(({ frames }) => ({
+      durationSeconds: null,
+      videoSeconds: null,
+      frameCount: frames,
+    }));
+
+    expect(registry.get(jobId)?.status).toBe("failed");
+    expect(String(registry.get(jobId)?.error)).toMatch(/found no length/);
+  });
+
+  it("keeps the destination and the old sidecar when the verification refuses", async () => {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+    const destination = out(root, "final.mp4");
+    const sidecar = `${destination}.provenance.json`;
+    await fs.mkdir(path.dirname(destination));
+    await writeFile(destination, "old-media");
+    await writeFile(sidecar, OLD_PROVENANCE);
+    const observed = { planned: 0 };
+    const options = {
+      onPlanned: (durationSeconds: number) => {
+        observed.planned = durationSeconds;
+      },
+    };
+    const deps = {
+      fs,
+      registry,
+      renderer,
+      run,
+      now,
+      rendererReady: () => true,
+      probeOutput: async () => ({
+        durationSeconds: observed.planned + 1.5,
+        videoSeconds: observed.planned + 1.5,
+        frameCount: Math.round(observed.planned * GEOMETRY_8.fps),
+      }),
+    };
+    const body = { root, outputPath: destination, brand: BRAND, geometry: GEOMETRY_8 };
+
+    const first = await startExport(deps, body, options);
+    expect(first.status).toBe(409);
+    const token = (first.body as { token?: string }).token;
+    expect(typeof token).toBe("string");
+    const second = await startExport(deps, { ...body, replaceToken: token }, options);
+    expect(second.status, JSON.stringify(second.body)).toBe(202);
+    const jobId = (second.body as { id: string }).id;
+
+    expect(await settled(registry, jobId)).toBe("failed");
+    expect(await readFile(destination, "utf8")).toBe("old-media");
+    expect(await readFile(sidecar, "utf8")).toBe(OLD_PROVENANCE);
+    const partials = (await readdir(path.dirname(destination))).filter((file) =>
+      file.includes(".partial"),
+    );
+    expect(partials).toEqual([]);
+  });
+});
+
+/** A provenance file that an earlier export wrote: the export may replace it. */
+const OLD_PROVENANCE = `${JSON.stringify(
+  {
+    schemaVersion: 1,
+    createdAt: "2026-11-20T00:00:00.000Z",
+    outputPath: "/old/film.mp4",
+    brandKitHash: "0".repeat(64),
+    scenes: [{ sceneId: "s1" }],
+  },
+  null,
+  2,
+)}\n`;
+
+describe("storyboard export sidecar and replacement decisions (S8b)", () => {
+  async function settled(registry: JobRegistry, jobId: string): Promise<string | undefined> {
+    await vi.waitFor(
+      () => {
+        expect(["done", "failed", "cancelled"]).toContain(registry.get(jobId)?.status);
+      },
+      { timeout: 10_000 },
+    );
+    return registry.get(jobId)?.status;
+  }
+
+  it("writes the sidecar content with the final path, never a partial", async () => {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: out(root, "final.mp4"), brand: BRAND },
+    );
+
+    expect(response.status).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    expect(await settled(registry, jobId)).toBe("done");
+    const text = await readFile(out(root, "final.mp4.provenance.json"), "utf8");
+    expect(text).not.toContain(".partial");
+    expect((JSON.parse(text) as { outputPath?: string }).outputPath).toBe(out(root, "final.mp4"));
+  });
+
+  it("replaces a leftover provenance file with no media beside it, without a token", async () => {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+    const destination = out(root, "final.mp4");
+    const sidecar = `${destination}.provenance.json`;
+    await fs.mkdir(path.dirname(destination));
+    await writeFile(sidecar, OLD_PROVENANCE);
+
+    const response = await startExport(
+      { fs, registry, renderer, run, now, rendererReady: () => true },
+      { root, outputPath: destination, brand: BRAND },
+    );
+
+    expect(response.status, JSON.stringify(response.body)).toBe(202);
+    const jobId = (response.body as { id: string }).id;
+    expect(await settled(registry, jobId)).toBe("done");
+    expect(await readFile(sidecar, "utf8")).not.toBe(OLD_PROVENANCE);
+    expect(await readFile(destination, "utf8")).toBe("assembled");
+  });
+
+  it("covers the media and its provenance file with one token", async () => {
+    const { fs, root, registry, renderer, run } = await setup({ media: true });
+    const destination = out(root, "final.mp4");
+    const sidecar = `${destination}.provenance.json`;
+    await fs.mkdir(path.dirname(destination));
+    await writeFile(destination, "old-media");
+    await writeFile(sidecar, OLD_PROVENANCE);
+    const deps = { fs, registry, renderer, run, now, rendererReady: () => true };
+    const body = { root, outputPath: destination, brand: BRAND };
+
+    const first = await startExport(deps, body);
+    expect(first.status).toBe(409);
+    const token = (first.body as { token?: string }).token;
+    expect(typeof token).toBe("string");
+
+    const second = await startExport(deps, { ...body, replaceToken: token });
+    expect(second.status, JSON.stringify(second.body)).toBe(202);
+    const jobId = (second.body as { id: string }).id;
+    expect(await settled(registry, jobId)).toBe("done");
+    expect(await readFile(destination, "utf8")).toBe("assembled");
+    expect(await readFile(sidecar, "utf8")).not.toBe(OLD_PROVENANCE);
+  });
+
+  it("fails the second of two real jobs for one new path at its check and keeps the first file", async () => {
+    const { fs, root, registry, renderer } = await setup({ media: true });
+    const destination = out(root, "final.mp4");
+    const gates: (() => void)[] = [];
+    const waits = [
+      new Promise<void>((resolve) => gates.push(resolve)),
+      new Promise<void>((resolve) => gates.push(resolve)),
+    ];
+    let concat = 0;
+    const run = vi.fn(async (_file: string, args: readonly string[]) => {
+      const format = args.indexOf("-f");
+      if (format === -1 || args[format + 1] !== "concat") return;
+      const current = concat;
+      concat += 1;
+      await waits[current];
+      await fs.writeFileDurable(args[args.length - 1]!, current === 0 ? "first-bytes" : "second-bytes");
+    });
+    const deps = { fs, registry, renderer, run, now, rendererReady: () => true };
+    const body = { root, outputPath: destination, brand: BRAND };
+
+    const first = await startExport(deps, body);
+    const second = await startExport(deps, body);
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+    const firstId = (first.body as { id: string }).id;
+    const secondId = (second.body as { id: string }).id;
+
+    gates[0]!();
+    await vi.waitFor(() => expect(registry.get(firstId)?.status).toBe("done"), { timeout: 10_000 });
+    gates[1]!();
+    await vi.waitFor(() => expect(registry.get(secondId)?.status).toBe("failed"), {
+      timeout: 10_000,
+    });
+
+    expect(String(registry.get(secondId)?.error)).toMatch(/destination changed/i);
+    expect(await readFile(destination, "utf8")).toBe("first-bytes");
+  });
 });
 
 });
@@ -3334,11 +4011,19 @@ describe("storyboard export atomic publication", () => {
         throw new Error("concat failed");
       }
     });
+    const deps = { fs, registry, renderer, run, now, rendererReady: () => true };
 
-    const response = await startExport(
-      { fs, registry, renderer, run, now, rendererReady: () => true },
-      { root, outputPath: destination, brand: BRAND },
-    );
+    // The consent of S8a: the destination exists, so the first request names its token.
+    const refused = await startExport(deps, { root, outputPath: destination, brand: BRAND });
+    expect(refused.status).toBe(409);
+    const token = (refused.body as { token?: string }).token;
+    expect(typeof token).toBe("string");
+    const response = await startExport(deps, {
+      root,
+      outputPath: destination,
+      brand: BRAND,
+      replaceToken: token,
+    });
 
     expect(response.status).toBe(202);
     const jobId = (response.body as { id: string }).id;
@@ -3350,7 +4035,7 @@ describe("storyboard export atomic publication", () => {
     expect(partialKeys).toEqual([]);
   });
 
-  it("renames the partial over the destination before writing provenance", async () => {
+  it("renames the video over the destination before it renames the provenance file", async () => {
     const { fs, root } = seeded();
     await saveStoryboard(root, STORYBOARD);
 

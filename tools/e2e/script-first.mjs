@@ -509,6 +509,7 @@ async function runLanguage(language, port) {
   const base = `http://127.0.0.1:${port}`;
   const env = {
     ...process.env,
+    HOST: "127.0.0.1",
     PORT: String(port),
     HOME: home,
     XDG_DATA_HOME: dataHome,

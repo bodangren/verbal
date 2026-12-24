@@ -1,7 +1,11 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { bundle } from "@remotion/bundler";
-import { renderMedia, selectComposition } from "@remotion/renderer";
+import { restrictProcessEnvironment } from "./environment.mjs";
+
+// This script renders in its own process, so it restricts itself before Remotion loads.
+restrictProcessEnvironment();
+const { bundle } = await import("@remotion/bundler");
+const { renderMedia, selectComposition } = await import("@remotion/renderer");
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const BROWSER = process.env.VERBAL_CHROME ?? "/usr/bin/google-chrome";

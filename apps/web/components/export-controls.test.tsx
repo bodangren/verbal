@@ -277,4 +277,64 @@ describe("ExportControls", () => {
     );
     expect(onAnnounce).toHaveBeenCalledWith(jobStatusText(failed));
   });
+
+  it("shows each warning of a done job below the finished line", () => {
+    const warnings = [
+      "The provenance file Demo.mp4.provenance.json was not written; it can describe an earlier file.",
+      "A second warning.",
+    ];
+    const { container } = render(
+      <ExportControls
+        disabled={false}
+        job={job({
+          status: "done",
+          progress: 1,
+          message: null,
+          result: { outputPath: "/exports/Demo.mp4", warnings },
+        })}
+        onExport={vi.fn()}
+      />,
+    );
+
+    const text = container.textContent ?? "";
+    const finished = text.indexOf("Export finished");
+    expect(finished).toBeGreaterThan(-1);
+    for (const warning of warnings) {
+      expect(text.indexOf(warning)).toBeGreaterThan(finished);
+    }
+  });
+
+  it("shows no warning area for a done job without warnings", () => {
+    const { container } = render(
+      <ExportControls
+        disabled={false}
+        job={job({
+          status: "done",
+          progress: 1,
+          message: null,
+          result: { outputPath: "/exports/Demo.mp4" },
+        })}
+        onExport={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector(".export-done")?.textContent).toBe(
+      "Export finished: Demo.mp4 /exports/Demo.mp4",
+    );
+  });
+});
+
+describe("the finished export line", () => {
+  it("shows the whole file name when it contains a backslash", () => {
+    const outputPath = "/p/exports/talk\\final.mp4";
+    render(
+      <ExportControls
+        disabled={false}
+        job={job({ status: "done", progress: 1, result: { outputPath } })}
+        onExport={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("talk\\final.mp4").tagName).toBe("STRONG");
+  });
 });

@@ -39,13 +39,15 @@ import {
 import {
   assembleStoryboard,
   audioFromBrand,
-  buildConcatArgs,
-  buildConcatListContent,
   describeStepAudioMismatch,
   buildProvenanceManifest,
+  type ProvenanceManifest,
   createFileSlideCache,
   createStepRenderer,
+  joinSteps,
+  type JoinStepsDeps,
   planAssembly,
+  plannedFrames,
   planPreview,
   serializeProvenance,
   validateBrandKit,
@@ -64,10 +66,12 @@ import {
 import {
   ExportError,
   probeMedia,
+  readSoundFrames,
   resolveExportDestination,
   resolvePreset,
   runCommand,
   withPresetExtension,
+  type Lstat,
   type MediaInfo,
 } from "@verbal/media";
 import {
@@ -95,7 +99,16 @@ import {
   rendererDependenciesInstalled,
   resolveRendererPath,
 } from "./remotion-renderer";
-import { runStoryboardExport, splitSliceRuns } from "./storyboard-export";
+import { renderFraction, reportJoin } from "./export-job";
+import { lostSoundWarnings } from "./lost-sound";
+import { provenancePathFor, runStoryboardExport, splitSliceRuns } from "./storyboard-export";
+import {
+  publishCheck,
+  refuseProjectDocument,
+  refuseRecordingFile,
+  refuseRecordingFolder,
+} from "./export-destination";
+import { checkRenderedVideo, probeRenderedVideo, type RenderedVideo } from "./render-probe";
 import { resolveStoryboardPropsWithCues } from "./generated-cover-context";
 import {
   checkCheckedDirectory,
@@ -110,6 +123,9 @@ import {
   computeSceneSlices,
   type TalkItem,
 } from "./talk-ranges";
+import { requireReplaceConsent } from "./replace-consent";
+import { parseRequest } from "./request-schema";
+import { replaceTokenRequest } from "./schemas";
 import { asRecord, requireAbsolutePath, requireString } from "./validation";
 
 function isNotFound(error: unknown): boolean {
@@ -1249,10 +1265,16 @@ export type StartStoryboardExportDeps = {
   removeDirectory?: (directory: string) => Promise<void>;
   /** Resolves asset and music files to their real paths. Defaults to `fs.realpath`. */
   realpath?: RealpathFn;
+  /** Reads the entry at the export destination. Defaults to `fs.lstat`. */
+  lstat?: Lstat;
   /** Reads a source's streams. Defaults to ffprobe. */
   probe?: (file: string) => Promise<MediaInfo>;
+  /** Reads the joined video before it replaces anything. Defaults to ffprobe. */
+  probeOutput?: (file: string, signal?: AbortSignal) => Promise<RenderedVideo>;
   /** Reads a rendered step's streams before the join. Defaults to ffprobe. */
   probeStep?: (file: string) => Promise<MediaInfo>;
+  /** Reads a rendered step's sound frames for the join. Defaults to ffprobe. */
+  soundFrames?: JoinStepsDeps["soundFrames"];
 };
 
 /** The source timing facts every media reader uses for frame rounding (A09). */
@@ -1372,8 +1394,9 @@ export type StartStoryboardExportOptions = {
    */
   onPlanned?: (durationSeconds: number) => void;
   /**
-   * Runs after the provenance write, before the job completes. A throw fails
-   * the job with its message. Internal only, never read from the HTTP body:
+   * Runs after the publication, before the job completes. A throw fails
+   * the job with its message. It replaces the check of the joined video.
+   * Internal only, never read from the HTTP body:
    * the animatic render verifies the output against the plan and pins the
    * sidecar inside the job, so `done` always means file valid and pinned.
    */
@@ -1454,6 +1477,11 @@ export async function startStoryboardExport(
     // Every storyboard export names the revision that the Edit view shows (spec D9a).
     const requestedSequence = requireString(body.sequenceId, "sequenceId");
     const requestedRevision = requireRevisionField(body.revision);
+    const { replaceToken } = parseRequest(
+      replaceTokenRequest,
+      body,
+      "storyboard export request",
+    );
     if (
       mediaContext !== undefined &&
       (mediaContext.sequenceId !== requestedSequence ||
@@ -1495,6 +1523,14 @@ export async function startStoryboardExport(
     const sourceConflict = await checkDestination(mediaPath, outputPath, deps.realpath);
     if (sourceConflict !== undefined) {
       return sourceConflict;
+    }
+    const documentConflict = await refuseProjectDocument(
+      root,
+      [requestedOutput, outputPath],
+      deps.realpath,
+    );
+    if (documentConflict !== undefined) {
+      return documentConflict;
     }
     const snapshot = loaded.snapshot;
     if (!snapshot.ok) {
@@ -1904,6 +1940,26 @@ export async function startStoryboardExport(
 
     const cache = createFileSlideCache(deps.fs, path.join(root, "cache", "slides"));
 
+    // The consent check is the last check before the job. The animatic renders
+    // into its own private cache file, so it needs no consent.
+    let checkReplacement: (() => Promise<void>) | undefined;
+    if (!keepOutputName) {
+      const destinations = [requestedOutput, outputPath];
+      // The export also renames over the provenance file of the written path.
+      const written = [...destinations, provenancePathFor(outputPath)];
+      const recordings =
+        (await refuseRecordingFolder(root, destinations, deps.realpath)) ??
+        (await refuseRecordingFile(root, written, deps.realpath));
+      if (recordings !== undefined) {
+        return recordings;
+      }
+      const consent = await requireReplaceConsent(outputPath, replaceToken, deps.lstat);
+      if (!consent.ok) {
+        return consent.response;
+      }
+      checkReplacement = publishCheck(root, written, consent.check, deps.realpath);
+    }
+
     const job = await deps.registry.create(options.jobKind ?? "export");
     const signal = deps.registry.signalOf(job.id);
     const workDirectory = path.join(root, "cache", "assembly", job.id);
@@ -1927,31 +1983,36 @@ export async function startStoryboardExport(
       signal,
     });
 
+    // The animatic has its own check of the render (`animatic-off-plan`).
+    const verifies = options.verifyRender === undefined;
+    let reportJob: (fraction: number, message?: string) => void = () => undefined;
+
     void runStoryboardExport({
       registry: deps.registry,
       jobId: job.id,
       plan,
       outputPath,
+      checkDestination: checkReplacement,
       sequenceId: state.sequenceId,
       revision: snapshot.snapshot.revision,
       rename: (from, to) => deps.fs.rename(from, to),
       unlink: (path) => deps.fs.unlink(path),
       assemble: async (steps, target, report, signal) => {
+        reportJob = report;
         await ensureCheckedDirectory(root, workDirectory);
         workDirectoryReady = true;
-        const total = steps.length + 1;
-
         const renderWithProgress: typeof renderStep = async (step, index) => {
           if (signal.aborted) {
             throw new ExportError("cancelled", "export cancelled");
           }
 
-          report(index / total, `Rendering step ${index + 1} of ${steps.length}`);
+          report(renderFraction(index, steps.length), `Rendering step ${index + 1} of ${steps.length}`);
           const file = await renderStep(step, index);
-          report((index + 1) / total, `Rendered step ${index + 1} of ${steps.length}`);
+          report(renderFraction(index + 1, steps.length), `Rendered step ${index + 1} of ${steps.length}`);
           return file;
         };
 
+        let warnings: string[] = [];
         const result = await assembleStoryboard(
           {
             renderStep: renderWithProgress,
@@ -1975,26 +2036,70 @@ export async function startStoryboardExport(
                   };
                 }),
               );
-              const mismatch = describeStepAudioMismatch(formats);
+              // A step from the source has no sound stream when the source
+              // sound starts after the step ends. The join writes its silence.
+              const fromSource = (index: number) => steps[index]?.kind === "scene";
+              const mismatch = describeStepAudioMismatch(formats, fromSource);
               if (mismatch !== null) {
                 throw new ExportError("output-failed", mismatch);
               }
 
-              report(steps.length / total, "Concatenating segments");
-              const listPath = path.join(workDirectory, "concat.txt");
-              await writeFileAtomic(deps.fs, listPath, buildConcatListContent(files));
-              await deps.run("ffmpeg", buildConcatArgs(listPath, out), { signal });
+              warnings = await lostSoundWarnings(
+                steps,
+                scenes,
+                formats.map((format) => format.codec === null),
+              );
+              const joined = await joinSteps(
+                {
+                  run: deps.run,
+                  writeFile: (file, content) => writeFileAtomic(deps.fs, file, content),
+                  soundFrames: deps.soundFrames ?? readSoundFrames,
+                },
+                {
+                  steps: files.map((file, index) => ({
+                    file,
+                    durationSeconds:
+                      plannedFrames(steps[index]!.durationSeconds, geometry.fps) / geometry.fps,
+                    silent: formats[index]!.codec === null && fromSource(index),
+                  })),
+                  listPath: path.join(workDirectory, "concat.txt"),
+                  outputPath: out,
+                  codecs: preset.codecs,
+                  signal,
+                  onSound: reportJoin(report),
+                },
+              );
+              warnings = [...warnings, ...joined.warnings];
             },
           },
           steps,
           target,
         );
 
-        report(1, "Export complete");
-        return { files: result.files };
+        // The files do not have their names yet, so the job says no "complete".
+        if (!verifies) report(1, "Saving the export");
+        return { files: result.files, warnings };
       },
-      writeProvenance: async (out) => {
-        const manifest = {
+      ...(verifies
+        ? {
+            verifyPartial: async (partialPath: string) => {
+              reportJob(0.95, "Checking the export");
+              const probeOutput = deps.probeOutput ?? probeRenderedVideo;
+              const rendered = await probeOutput(partialPath, signal);
+              // Each step renders its own whole frames, and the join copies them.
+              const frames = plan.reduce(
+                (total, step) => total + plannedFrames(step.durationSeconds, geometry.fps),
+                0,
+              );
+              const warning = checkRenderedVideo(rendered, frames, geometry.fps);
+              reportJob(1, "Saving the export");
+              return warning;
+            },
+          }
+        : {}),
+      writeProvenance: async (out, sidecarPartial) => {
+        // The type names each field: the next export replaces only these.
+        const manifest: ProvenanceManifest = {
           ...buildProvenanceManifest({
             createdAt: deps.now().toISOString(),
             outputPath: options.publishedPath ?? out,
@@ -2016,11 +2121,9 @@ export async function startStoryboardExport(
               : {}),
           }),
           droppedCues: cued.dropped,
-          ...(coverWarnings.length === 0 ? {} : { coverWarnings: [...new Set(coverWarnings)] }),
         };
-        const manifestPath = `${out}.provenance.json`;
-        await writeFileAtomic(deps.fs, manifestPath, serializeProvenance(manifest));
-        return manifestPath;
+        if (coverWarnings.length > 0) manifest.coverWarnings = [...new Set(coverWarnings)];
+        await deps.fs.writeFileDurable(sidecarPartial, serializeProvenance(manifest));
       },
       ...(options.verifyRender === undefined ? {} : { verifyRender: options.verifyRender }),
       ...(options.publishedPath === undefined ? {} : { publishedPath: options.publishedPath }),
@@ -2049,7 +2152,7 @@ const ANIMATIC_DIR = "animatic";
 export const ANIMATIC_PRESET_ID = "web-h264";
 
 /** The renderer pipeline version. Bump when the renderer changes. */
-export const ANIMATIC_RENDERER_VERSION = "1";
+export const ANIMATIC_RENDERER_VERSION = "2";
 
 /** The cache file of one animatic render, named by the hash of its inputs. */
 export function animaticFileFor(root: string, animaticId: string): string {
@@ -2322,7 +2425,7 @@ export async function startAnimaticRender(
                   // file is removed, never served or reused.
                   const removeOutput = async (): Promise<void> => {
                     await deps.fs.unlink(outputPath).catch(() => undefined);
-                    await deps.fs.unlink(`${outputPath}.provenance.json`).catch(() => undefined);
+                    await deps.fs.unlink(provenancePathFor(outputPath)).catch(() => undefined);
                   };
                   let probed: MediaInfo;
                   try {
@@ -2345,7 +2448,7 @@ export async function startAnimaticRender(
                   // then the sidecar pins it.
                   await deps.fs.rename(outputPath, outPath);
                   await deps.fs
-                    .rename(`${outputPath}.provenance.json`, `${outPath}.provenance.json`)
+                    .rename(provenancePathFor(outputPath), provenancePathFor(outPath))
                     .catch(() => undefined);
                   await writeAnimaticSidecar(root, animaticId, plannedDurationSeconds, {
                     ...realpathOpts,

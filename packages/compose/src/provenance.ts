@@ -24,6 +24,12 @@ export type ProvenancePreviewContext = {
   storyboardVersion?: string;
 };
 
+export type ProvenanceDroppedCue = {
+  sceneId: string;
+  path: string;
+  reason: string;
+};
+
 export type ProvenanceManifest = {
   schemaVersion: number;
   createdAt: string;
@@ -35,6 +41,10 @@ export type ProvenanceManifest = {
   preview?: true;
   previewLabel?: string;
   previewContext?: ProvenancePreviewContext;
+  /** Added by the storyboard export: the word cues that did not resolve. */
+  droppedCues?: ProvenanceDroppedCue[];
+  /** Added by the storyboard export: the scene pictures that it could not use. */
+  coverWarnings?: string[];
 };
 
 function sha256(value: unknown): string {
@@ -96,4 +106,75 @@ export function buildProvenanceManifest(input: BuildProvenanceInput): Provenance
 /** Serialises a provenance manifest with a stable layout. */
 export function serializeProvenance(manifest: ProvenanceManifest): string {
   return `${JSON.stringify(manifest, null, 2)}\n`;
+}
+
+type Check = (value: unknown) => boolean;
+
+/** One check for each field of `T`: a new field of the type does not compile without one. */
+type Fields<T> = { [Key in keyof Required<T>]: Check };
+
+const text: Check = (value) => typeof value === "string";
+const optional = (check: Check): Check => (value) => value === undefined || check(value);
+const listOf = (check: Check): Check => (value) => Array.isArray(value) && value.every(check);
+
+const oneOrMore = (check: Check): Check => (value) =>
+  Array.isArray(value) && value.length > 0 && value.every(check);
+
+/** An object with these fields and no other one. */
+function objectOf<T>(fields: Fields<T>): Check {
+  return (value) =>
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.keys(value).every((key) => Object.hasOwn(fields, key)) &&
+    Object.entries<Check>(fields).every(([key, check]) =>
+      check((value as Record<string, unknown>)[key]),
+    );
+}
+
+/** Each field that a writer of any version put into a manifest. */
+const isManifest = objectOf<ProvenanceManifest>({
+  schemaVersion: (value) => value === PROVENANCE_SCHEMA_VERSION,
+  createdAt: text,
+  outputPath: text,
+  brandKitHash: text,
+  // An export has one scene or more. An empty storyboard can have the other fields.
+  scenes: oneOrMore(
+    objectOf<ProvenanceScene>({
+      sceneId: text,
+      template: optional(text),
+      assetId: optional(text),
+      hash: optional(text),
+    }),
+  ),
+  music: optional(objectOf<ProvenanceMusic>({ assetPath: text, hash: text })),
+  preview: optional((value) => value === true),
+  previewLabel: optional(text),
+  previewContext: optional(
+    objectOf<ProvenancePreviewContext>({
+      sourceId: text,
+      scriptRevision: text,
+      pointerIdentity: text,
+      storyboardVersion: optional(text),
+    }),
+  ),
+  droppedCues: optional(
+    listOf(objectOf<ProvenanceDroppedCue>({ sceneId: text, path: text, reason: text })),
+  ),
+  coverWarnings: optional(listOf(text)),
+});
+
+/**
+ * True when `content` is a provenance file of Verbal: only the known fields, each
+ * with its type, in the layout of `serializeProvenance`. The order of the fields
+ * does not count. A changed value inside a known field also passes.
+ */
+export function isVerbalProvenance(content: string): boolean {
+  let found: unknown;
+  try {
+    found = JSON.parse(content);
+  } catch {
+    return false;
+  }
+  return isManifest(found) && serializeProvenance(found as ProvenanceManifest) === content;
 }

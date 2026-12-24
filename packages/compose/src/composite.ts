@@ -34,7 +34,7 @@ export type CompositeCodecs = {
   audioArgs?: string[];
 };
 
-import { floorSeconds, plannedFrames, preciseSeconds } from "./time";
+import { floorSeconds, plannedFrames, preciseSeconds, stepAudioTrim } from "./time";
 
 export type CompositeRequest = {
   outputPath: string;
@@ -91,7 +91,30 @@ function checkSeek(source: CompositeSource, name: string): void {
   }
 }
 
-function validate(request: CompositeRequest): void {
+/** The lowest similarity that the chromakey filter of FFmpeg takes. */
+const MIN_SIMILARITY = 0.00001;
+
+/**
+ * The key values go into the filtergraph text, so only exact forms pass. Each
+ * field is read once: the builder formats the returned values and no others.
+ */
+function checkKey(key: CompositeKey): Required<CompositeKey> {
+  const color = key.color ?? "0x00FF00";
+  const similarity = key.similarity ?? 0.1;
+  const blend = key.blend ?? 0.1;
+  if (typeof color !== "string" || !/^0x[0-9A-Fa-f]{6}$/.test(color)) {
+    throw new CompositeError("invalid-request", "key color must have the form 0xRRGGBB");
+  }
+  if (!(Number.isFinite(similarity) && similarity >= MIN_SIMILARITY && similarity <= 1)) {
+    throw new CompositeError("invalid-request", `key similarity must be from ${MIN_SIMILARITY} to 1`);
+  }
+  if (!(Number.isFinite(blend) && blend >= 0 && blend <= 1)) {
+    throw new CompositeError("invalid-request", "key blend must be from 0 to 1");
+  }
+  return { color, similarity, blend };
+}
+
+function validate(request: CompositeRequest): Required<CompositeKey> {
   if (typeof request.outputPath !== "string" || request.outputPath.trim() === "") {
     throw new CompositeError("invalid-request", "outputPath is required");
   }
@@ -112,6 +135,7 @@ function validate(request: CompositeRequest): void {
   }
   checkSeek(request.slide, "slide");
   checkSeek(request.speaker, "speaker");
+  return checkKey(request.key ?? {});
 }
 
 /**
@@ -141,7 +165,7 @@ export function loudnessFilter(lufs: number): string {
  * map never reads a missing stream.
  */
 export function buildCompositeArgs(request: CompositeRequest): string[] {
-  validate(request);
+  const { color, similarity, blend } = validate(request);
 
   const { width: W, height: H } = request;
   // One planned frame count bounds the picture and the sound of every step
@@ -149,10 +173,6 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
   const frames = plannedFrames(request.durationSeconds, request.fps);
   const duration = preciseSeconds(frames / request.fps);
   const pad = preciseSeconds(1 / request.fps);
-  const key = request.key ?? {};
-  const color = key.color ?? "0x00FF00";
-  const similarity = key.similarity ?? 0.1;
-  const blend = key.blend ?? 0.1;
   const chroma = `chromakey=color=${color}:similarity=${similarity}:blend=${blend},despill=type=green`;
 
   const filters: string[] = [];
@@ -222,7 +242,7 @@ export function buildCompositeArgs(request: CompositeRequest): string[] {
 
   // Pad the last picture frame and bound both streams to the planned count.
   filters.push(`[vout]tpad=stop_mode=clone:stop_duration=${pad}[vpad]`);
-  filters.push(`[aout]apad=pad_dur=${duration},atrim=duration=${duration}[aoutpad]`);
+  filters.push(`[aout]apad=pad_dur=${duration},${stepAudioTrim(frames, request.fps)}[aoutpad]`);
 
   const codecs = request.codecs ?? {};
 

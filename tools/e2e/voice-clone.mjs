@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { rendererEnvironment } from "../remotion/environment.mjs";
 
 /**
  * Shared checks for the offline voice journey (V5-1). The browser walkthrough
@@ -211,6 +212,8 @@ export function sequenceSnapshot(view) {
   delete rest.revision;
   delete rest.undo;
   delete rest.redo;
+  // The history list is derived from the log, so Undo and Redo change it.
+  delete rest.history;
   return rest;
 }
 
@@ -951,6 +954,7 @@ export function renderTitleStill({
       input: JSON.stringify(request),
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
+      env: rendererEnvironment(),
     });
   } catch (error) {
     fail("walkthrough", `the reference title render failed: ${error.message ?? error}`);

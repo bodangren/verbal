@@ -492,9 +492,8 @@ function moveOp(state: SequenceState, op: MoveOperation, opId: string): ApplyRes
       const from = bounds[index]!;
       const end = bounds[index + 1]!;
       const selectedPiece = span !== undefined && from >= span[0] && end <= span[1];
-      const piece: Clip | Removed = item.kind === "clip"
-        ? { kind: "clip", id: item.id, inSeconds: toSeconds(from), outSeconds: toSeconds(end) }
-        : { kind: "removed", id: item.id, inSeconds: toSeconds(from), outSeconds: toSeconds(end) };
+      // A piece keeps the metadata of its item, so a punch-in mark survives a move.
+      const piece: Clip | Removed = { ...item, inSeconds: toSeconds(from), outSeconds: toSeconds(end) };
       pieces.push({ item: piece, fresh: index > 0, origin, selected: selectedPiece });
     }
   }

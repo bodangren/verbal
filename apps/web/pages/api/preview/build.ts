@@ -10,6 +10,7 @@ import { getJobRegistry } from "../../../server/registry";
 import { createSpeechRuntime } from "../../../server/speech-provider";
 import { SpeechStoreError } from "../../../server/speech-store";
 import { asRecord, requireAbsolutePath, requireString } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
 export type { PreviewBuildRequest } from "../../../server/preview-job";
 
@@ -68,7 +69,7 @@ function requireBeats(
   });
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -124,3 +125,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);
