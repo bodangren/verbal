@@ -2,8 +2,21 @@ import { describe, expect, it } from "vitest";
 import { BrandError } from "@verbal/compose";
 import { ProjectError } from "@verbal/core";
 import { OLD_PROJECT_MESSAGE } from "@verbal/core/project-db";
+import * as media from "@verbal/media";
 import { failure } from "./api-errors";
 import { PayloadTooLargeError } from "./http";
+
+type DestinationExistsErrorClass = new (
+  message: string,
+  options: { token: string; outputPath: string },
+) => Error;
+
+/** The new error class, or a failed assertion while it is missing. */
+function destinationExistsError(): DestinationExistsErrorClass {
+  const exported = (media as unknown as Record<string, unknown>).DestinationExistsError;
+  expect(exported, "DestinationExistsError export").toEqual(expect.any(Function));
+  return exported as DestinationExistsErrorClass;
+}
 
 describe("failure", () => {
   it("maps a payload too large error to 413 with its message", () => {
@@ -35,5 +48,24 @@ describe("failure", () => {
 
   it("keeps an unknown error at 500", () => {
     expect(failure(new Error("boom")).status).toBe(500);
+  });
+
+  it("maps a destination-exists error to 409 with token and outputPath (S8a)", () => {
+    const DestinationExistsError = destinationExistsError();
+    const error = new DestinationExistsError(
+      "Choose a different name, or replace the file that is already there.",
+      { token: "tok-1", outputPath: "/out/final.mp4" },
+    );
+
+    expect(error.message.toLowerCase()).not.toContain("already exists");
+    expect(failure(error)).toEqual({
+      status: 409,
+      body: {
+        code: "destination-exists",
+        error: "Choose a different name, or replace the file that is already there.",
+        token: "tok-1",
+        outputPath: "/out/final.mp4",
+      },
+    });
   });
 });

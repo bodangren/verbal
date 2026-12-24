@@ -18,6 +18,9 @@ export function StatusBar({
   announce = true,
 }: StatusBarProps) {
   const liveText = error?.message ?? message ?? "";
+  // The lines after the first are on the screen in another place, so only
+  // assistive technology reads them here.
+  const [firstLine, ...spokenLines] = liveText.split("\n");
   // The summary already shows the same words, so the live copy stays for
   // assistive technology only.
   const shownElsewhere =
@@ -34,7 +37,10 @@ export function StatusBar({
         role={announce ? "status" : undefined}
         aria-live={announce ? "polite" : undefined}
       >
-        {error?.message ?? message ?? ""}
+        {firstLine}
+        {spokenLines.length > 0 && (
+          <span className="sr-only">{`${firstLine === "" ? "" : ". "}${spokenLines.join(". ")}`}</span>
+        )}
       </span>
       {error !== null && onDismissError !== undefined ? (
         <button

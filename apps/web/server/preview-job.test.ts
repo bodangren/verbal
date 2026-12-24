@@ -1338,7 +1338,7 @@ describe("preview job", () => {
 });
 
 function fakeRequest(body: unknown) {
-  return { method: "POST", url: "/api/preview/quote", headers: {}, body } as never;
+  return { method: "POST", url: "/api/preview/quote", headers: { host: "127.0.0.1" }, body } as never;
 }
 
 function fakeResponse(): ServerResponse & { status: number; body: unknown } {

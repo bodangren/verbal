@@ -14,10 +14,15 @@ import {
   checkRedo,
   checkUndo,
   createSequence,
+  historyEntries,
   normalizeWords,
+  planJump,
   project,
   toTranscriptDocument,
   validateState,
+  type HistoryEntry,
+  type InspectorPresentation,
+  type JumpRequest,
   type LogEntry,
   type EditOperation,
   type OperationRequest,
@@ -322,6 +327,7 @@ export type SequenceView = {
   transcriptVersion: number | null;
   undo: { label: string } | null;
   redo: { label: string } | null;
+  history: HistoryEntry[];
 };
 
 /** The result of one operation request. */
@@ -338,11 +344,15 @@ export type ApplyOutcome =
         | "asset-missing"
         | "card-changed";
       message: string;
+      /** The latest version that the write read, for `stale-transcript`. */
+      transcriptVersion?: number;
     }
   | {
       status: 422;
       code: "invalid-operation" | "nothing-to-undo" | "nothing-to-redo" | "no-source" | "limit-duration";
       message: string;
+      /** The active sequence that the write read, when the request named another. */
+      sequenceId?: string;
     };
 
 /**
@@ -1107,6 +1117,7 @@ function emptyView(): SequenceView {
     transcriptVersion: null,
     undo: null,
     redo: null,
+    history: [],
   };
 }
 
@@ -1852,6 +1863,11 @@ export class ProjectDb {
     return row ? mapSourceRow(row) : null;
   }
 
+  /** Reads each source of the project, the active one and the others. */
+  sources(): SourceRow[] {
+    return this.statement("SELECT * FROM sources").all().map(mapSourceRow);
+  }
+
   /** Reads the source with this content hash (the UNIQUE column), or null. */
   sourceByHash(contentHash: string): SourceRow | null {
     const row = this.statement("SELECT * FROM sources WHERE content_hash = ?").get(contentHash);
@@ -1963,6 +1979,11 @@ export class ProjectDb {
       "SELECT * FROM transcripts WHERE source_id = ? AND version = ?",
     ).get(sourceId, version);
     return row ? mapTranscriptRow(row) : null;
+  }
+
+  /** True when the log holds a row with this request id. */
+  hasOperation(opId: string): boolean {
+    return this.statement("SELECT 1 FROM operations WHERE op_id = ?").get(opId) !== undefined;
   }
 
   /** Reads the newest transcript version of a source, or null. */
@@ -2601,6 +2622,11 @@ export class ProjectDb {
     }
   }
 
+  /** The current view without starting a transaction, for checks inside a write transaction. */
+  currentViewInTransaction(): SequenceView {
+    return this.viewUnlocked();
+  }
+
   /** The view body without its own transaction, for callers inside a write transaction. */
   private viewUnlocked(): SequenceView {
     const source = this.activeSource();
@@ -2625,6 +2651,27 @@ export class ProjectDb {
       transcriptVersion: transcript ? transcript.version : null,
       undo: undo.ok ? { label: undo.label } : null,
       redo: redo.ok ? { label: redo.label } : null,
+      history: historyEntries(log),
+    };
+  }
+
+  /**
+   * The refusal when a named transcript version is not the latest one of the
+   * source, or null. The caller holds the write transaction.
+   */
+  private staleTranscript(
+    sourceId: string,
+    named: readonly number[],
+    advice: string,
+  ): ApplyOutcome | null {
+    if (named.length === 0) return null;
+    const latest = this.latestTranscript(sourceId)?.version ?? 0;
+    if (named.every((version) => version === latest)) return null;
+    return {
+      status: 409,
+      code: "stale-transcript",
+      message: `The transcript changed. ${advice}`,
+      transcriptVersion: latest,
     };
   }
 
@@ -2637,6 +2684,11 @@ export class ProjectDb {
     label: string | null,
     now: () => Date = () => new Date(),
     cardCheck?: CardOperationCheck,
+    presentation?: (
+      view: SequenceView,
+      state: SequenceState,
+      projectState: (state: SequenceState) => ProjectedWord[],
+    ) => InspectorPresentation | null,
   ): ApplyOutcome {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -2666,12 +2718,30 @@ export class ProjectDb {
           status: 422,
           code: "invalid-operation",
           message: "The sequence is not the active sequence.",
+          sequenceId: sequence.id,
         };
       }
 
       if (request.expectedRevision !== sequence.revision) {
         this.db.exec("COMMIT");
         return { status: 409, code: "stale-revision", revision: sequence.revision };
+      }
+
+      // A request and a cleanup cut can each name the transcript version that
+      // they were made from. A retranscription at the same revision must refuse
+      // them before the in-transaction target check runs (spec F3).
+      const cleanup = request.op.kind === "cut" ? request.op.cleanup : undefined;
+      const bound = [request.transcriptVersion, cleanup?.transcriptVersion].filter(
+        (version) => version !== undefined,
+      );
+      const stale = this.staleTranscript(
+        source.id,
+        bound,
+        cleanup === undefined ? "Read the words again." : "Refresh Cleanup.",
+      );
+      if (stale !== null) {
+        this.db.exec("COMMIT");
+        return stale;
       }
 
       if (cardCheck !== undefined) {
@@ -2772,12 +2842,25 @@ export class ProjectDb {
           state = parseState(readText(target, "state_json"));
         }
       } else {
+        const built =
+          presentation === undefined
+            ? null
+            : presentation(
+                this.viewUnlocked(),
+                parseState(sequence.state_json),
+                (next) => {
+                  const transcript = this.latestTranscript(source.id);
+                  return transcript ? project(next, transcript.words) : [];
+                },
+              );
+        const inspector = built === null ? undefined : built;
         const result = this.applyEditOperation(
           sequence,
           op,
           request.opId,
           label,
           now,
+          inspector,
         );
         if (!result.ok) {
           this.db.exec("COMMIT");
@@ -2821,6 +2904,152 @@ export class ProjectDb {
       ).run(revision, JSON.stringify(state), createdAt, sequence.id);
       this.db.exec("COMMIT");
 
+      return { status: 200, view: this.viewUnlocked() };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Moves the cursor to the state right after one edit in the visible history
+   * (spec F6). Under one write transaction, it appends one ordinary undo or
+   * redo row per step, in stack order. Only the final row carries the request
+   * id. A known request id replays the current view without a second jump. A
+   * current target returns the unchanged view and consumes no id.
+   */
+  applyJump(
+    request: JumpRequest,
+    options: { now?: () => Date; newId?: () => string } = {},
+  ): ApplyOutcome {
+    const now = options.now ?? (() => new Date());
+    const newId = options.newId ?? (() => randomUUID());
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const known = this.statement("SELECT revision FROM operations WHERE op_id = ?").get(
+        request.opId,
+      );
+      if (known) {
+        this.db.exec("COMMIT");
+        return { status: 200, view: this.viewUnlocked(), replayed: true };
+      }
+
+      const source = this.activeSource();
+      if (!source) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "no-source", message: "The project has no active source." };
+      }
+
+      const sequence = this.sequenceForSource(source.id);
+      if (!sequence) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: "no-source", message: "The project has no active source." };
+      }
+
+      if (request.sequenceId !== sequence.id) {
+        this.db.exec("COMMIT");
+        return {
+          status: 422,
+          code: "invalid-operation",
+          message: "The sequence is not the active sequence.",
+          sequenceId: sequence.id,
+        };
+      }
+
+      if (request.expectedRevision !== sequence.revision) {
+        this.db.exec("COMMIT");
+        return { status: 409, code: "stale-revision", revision: sequence.revision };
+      }
+
+      const stale = this.staleTranscript(
+        source.id,
+        request.transcriptVersion === undefined ? [] : [request.transcriptVersion],
+        "Read the words again.",
+      );
+      if (stale !== null) {
+        this.db.exec("COMMIT");
+        return stale;
+      }
+
+      const log = this.logEntries(sequence.id);
+      const plan = planJump(log, request.targetSeq);
+      if (!plan.ok) {
+        this.db.exec("COMMIT");
+        return { status: 422, code: plan.code, message: plan.message };
+      }
+      if (plan.steps.length === 0) {
+        this.db.exec("COMMIT");
+        return { status: 200, view: this.viewUnlocked() };
+      }
+
+      const simulated = [...log];
+      let revision = sequence.revision;
+      for (let index = 0; index < plan.steps.length; index += 1) {
+        const step = plan.steps[index]!;
+        const check = step === "undo" ? checkUndo(simulated) : checkRedo(simulated);
+        if (!check.ok) {
+          this.db.exec("ROLLBACK");
+          return { status: 422, code: check.code, message: check.message };
+        }
+        let state: SequenceState;
+        if (step === "undo") {
+          const target = this.statement(
+            "SELECT revision FROM operations WHERE sequence_id = ? AND seq = ?",
+          ).get(sequence.id, check.targetSeq);
+          if (!target) {
+            throw new Error(`corrupt log: the undo target at seq ${check.targetSeq} is missing`);
+          }
+          const previousRevision = readNumber(target, "revision") - 1;
+          const previous =
+            previousRevision >= 1
+              ? this.statement(
+                  "SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?",
+                ).get(sequence.id, previousRevision)
+              : undefined;
+          state = previous
+            ? parseState(readText(previous, "state_json"))
+            : initialState(source, sequence.id);
+        } else {
+          const target = this.statement(
+            "SELECT state_json FROM operations WHERE sequence_id = ? AND seq = ?",
+          ).get(sequence.id, check.targetSeq);
+          if (!target) {
+            throw new Error(`corrupt log: the redo target at seq ${check.targetSeq} is missing`);
+          }
+          state = parseState(readText(target, "state_json"));
+        }
+        const invalidState = validateState(state);
+        if (invalidState !== null) {
+          this.db.exec("ROLLBACK");
+          return { status: 422, code: "invalid-operation", message: invalidState };
+        }
+        revision += 1;
+        const opId = index === plan.steps.length - 1 ? request.opId : newId();
+        const createdAt = now().toISOString();
+        const payload = JSON.stringify({ kind: step });
+        const inserted = this.statement(
+          `INSERT INTO operations
+             (sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        ).run(
+          sequence.id,
+          revision,
+          opId,
+          step,
+          payload,
+          check.targetSeq,
+          JSON.stringify(state),
+          createdAt,
+        );
+        const rowSeq = Number(inserted.lastInsertRowid);
+        simulated.push({ seq: rowSeq, opId, op: { kind: step }, label: null });
+        if (index === plan.steps.length - 1) {
+          this.statement(
+            "UPDATE sequences SET revision = ?, state_json = ?, updated_at = ? WHERE id = ?",
+          ).run(revision, JSON.stringify(state), createdAt, sequence.id);
+        }
+      }
+      this.db.exec("COMMIT");
       return { status: 200, view: this.viewUnlocked() };
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -2982,6 +3211,7 @@ export class ProjectDb {
     opId: string,
     label: string | null,
     now: () => Date,
+    inspector?: InspectorPresentation,
   ):
     | { ok: true; state: SequenceState; revision: number }
     | { ok: false; code: RefusalCode; message: string } {
@@ -3002,7 +3232,7 @@ export class ProjectDb {
       revision,
       opId,
       op.kind,
-      JSON.stringify(op),
+      JSON.stringify(inspector === undefined ? op : { ...op, inspector }),
       label,
       JSON.stringify(applied.state),
       createdAt,
@@ -3062,6 +3292,28 @@ export class ProjectDb {
       (entry) => entry.origin === undefined || entry.origin === "source",
     );
     return toTranscriptDocument(state, projection).document;
+  }
+
+  /**
+   * Reads the recorded transcript of the active source and the view that
+   * produced it in one WAL snapshot, so a Cleanup answer binds to one
+   * consistent tuple (spec F3). Null when the project has no transcript.
+   */
+  readCleanupView(): { transcript: TranscriptDocument; view: SequenceView } | null {
+    this.db.exec("BEGIN");
+    try {
+      const view = this.viewUnlocked();
+      const transcript = this.readSourceTranscriptView();
+      this.db.exec("COMMIT");
+      return transcript === null ? null : { transcript, view };
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // The transaction may already be gone; the original error is what counts.
+      }
+      throw error;
+    }
   }
 
   /** Stores the freeze of one sequence revision for an export. */
@@ -3212,19 +3464,49 @@ export class ProjectDb {
   /** Reads the whole log of a sequence, in log order. */
   private logEntries(sequenceId: string): LogEntry[] {
     const rows = this.statement(
-      "SELECT seq, op_id, payload_json, label FROM operations WHERE sequence_id = ? ORDER BY seq",
+      "SELECT seq, revision, op_id, payload_json, label FROM operations WHERE sequence_id = ? ORDER BY seq",
     ).all(sequenceId);
     return rows.map(mapLogEntry);
   }
 }
 
+/** Reads the stored inspector presentation, or undefined when absent or malformed. */
+function readInspectorPresentation(value: unknown): InspectorPresentation | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.label !== "string") return undefined;
+  const atSeconds = record.atSeconds;
+  if (atSeconds !== null && (typeof atSeconds !== "number" || !Number.isFinite(atSeconds))) {
+    return undefined;
+  }
+  const presentation: InspectorPresentation = { label: record.label, atSeconds };
+  if (record.direction === "earlier" || record.direction === "later") {
+    presentation.direction = record.direction;
+  }
+  if (
+    typeof record.cleanupWordCount === "number" &&
+    Number.isSafeInteger(record.cleanupWordCount) &&
+    record.cleanupWordCount >= 0
+  ) {
+    presentation.cleanupWordCount = record.cleanupWordCount;
+  }
+  if (typeof record.reason === "string") presentation.reason = record.reason;
+  return presentation;
+}
+
 /** Maps one operations row. */
 function mapLogEntry(row: Row): LogEntry {
+  const payload = JSON.parse(readText(row, "payload_json")) as Record<string, unknown>;
+  const inspector = readInspectorPresentation(payload.inspector);
+  const op = { ...payload };
+  delete op.inspector;
   return {
     seq: readNumber(row, "seq"),
+    revision: readNumber(row, "revision"),
     opId: readText(row, "op_id"),
-    op: JSON.parse(readText(row, "payload_json")) as LogEntry["op"],
+    op: op as unknown as LogEntry["op"],
     label: readNullableText(row, "label"),
+    ...(inspector === undefined ? {} : { inspector }),
   };
 }
 

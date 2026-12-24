@@ -115,3 +115,17 @@ describe("searchTranscript with a generated word", () => {
     expect(searchTranscript(transcript, "fixed")).toEqual([{ fromIndex: 1, toIndex: 1 }]);
   });
 });
+
+describe("searchTranscript and the Unicode normal form", () => {
+  const composed = "caf\u00e9";
+  const decomposed = "cafe\u0301";
+
+  it.each([
+    ["a composed word with a decomposed query", composed, decomposed],
+    ["a decomposed word with a composed query in upper case", decomposed, composed.toUpperCase()],
+  ])("finds %s", (_name, word, query) => {
+    const spoken = createTranscript([{ text: word, start: 0, end: 0.4 }]);
+
+    expect(searchTranscript(spoken, query)).toEqual([{ fromIndex: 0, toIndex: 0 }]);
+  });
+});

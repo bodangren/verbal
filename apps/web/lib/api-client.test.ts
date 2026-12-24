@@ -34,6 +34,15 @@ describe("GET endpoints", () => {
     expect(lastCall()).toMatchObject({ url: "/api/projects?root=%2Fp%2Fx", method: "GET" });
     expect(project.language).toBe("en");
 
+    fetchMock.mockResolvedValue(
+      reply({
+        sequenceId: "seq_1",
+        revision: 0,
+        transcriptVersion: 1,
+        proposals: [],
+        audioFixes: [],
+      }),
+    );
     await api.getCleanup("/p/x");
     expect(lastCall().url).toBe("/api/cleanup?root=%2Fp%2Fx");
 
@@ -613,6 +622,181 @@ describe("sequence endpoints", () => {
   it("throws when no answer reaches the client", async () => {
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
     await expect(api.postSequenceOperation(operationBody)).rejects.toThrow("Failed to fetch");
+  });
+});
+
+describe("cleanup endpoints (F3)", () => {
+  const tuple = { sequenceId: "seq_1", revision: 2, transcriptVersion: 3 };
+  const proposal = {
+    id: "p1",
+    category: "filler",
+    fromIndex: 1,
+    toIndex: 1,
+    confidence: 0.95,
+    reason: 'filler word "um"',
+    cover: "punch-in",
+  };
+
+  it("reads the bound tuple with the proposals and audio fixes of one view", async () => {
+    fetchMock.mockResolvedValue(reply({ ...tuple, proposals: [proposal], audioFixes: [] }));
+
+    const result = await api.getCleanup("/p/x");
+
+    expect(lastCall()).toMatchObject({ url: "/api/cleanup?root=%2Fp%2Fx", method: "GET" });
+    expect(result).toEqual({ ...tuple, proposals: [proposal], audioFixes: [] });
+  });
+
+  it("rejects an answer that lacks the revision or the transcript version", async () => {
+    fetchMock.mockResolvedValue(reply({ proposals: [proposal], audioFixes: [] }));
+    await expect(api.getCleanup("/p/x")).rejects.toThrow();
+
+    fetchMock.mockResolvedValue(
+      reply({ sequenceId: "seq_1", revision: 2, proposals: [], audioFixes: [] }),
+    );
+    await expect(api.getCleanup("/p/x")).rejects.toThrow();
+
+    fetchMock.mockResolvedValue(
+      reply({ ...tuple, revision: "2", proposals: [], audioFixes: [] }),
+    );
+    await expect(api.getCleanup("/p/x")).rejects.toThrow();
+  });
+
+  it("keeps a missing transcript as a rejection with the server text", async () => {
+    fetchMock.mockResolvedValue(reply({ error: "no transcript at /p/x" }, 404));
+
+    await expect(api.getCleanup("/p/x")).rejects.toThrow(/no transcript/);
+  });
+
+  it("posts a cleanup cut with its binding unchanged", async () => {
+    fetchMock.mockResolvedValue(reply({ sequenceId: "seq_1", revision: 3 }));
+    const body: SequenceOperationRequest = {
+      root: "/p/x",
+      opId: "0b9e6c1e-7f2a-4c3d-9e8f-1a2b3c4d5e6f",
+      sequenceId: "seq_1",
+      expectedRevision: 2,
+      op: {
+        kind: "cut",
+        targets: [{ itemId: "seq_1:c0", inSeconds: 0.45, outSeconds: 0.95 }],
+        cleanup: { transcriptVersion: 3, proposalIds: ["p1"] },
+      },
+    };
+
+    const result = await api.postSequenceOperation(body);
+
+    expect(JSON.parse(String(lastCall().body))).toEqual(body);
+    expect(result).toEqual({ ok: true, view: { sequenceId: "seq_1", revision: 3 } });
+  });
+
+  it("returns a stale transcript as a value with the server text", async () => {
+    fetchMock.mockResolvedValue(
+      reply({ code: "stale-transcript", message: "The transcript changed. Refresh Cleanup." }, 409),
+    );
+
+    const result = await api.postSequenceOperation({
+      root: "/p/x",
+      opId: "0b9e6c1e-7f2a-4c3d-9e8f-1a2b3c4d5e6f",
+      sequenceId: "seq_1",
+      expectedRevision: 2,
+      op: {
+        kind: "cut",
+        targets: [{ itemId: "seq_1:c0", inSeconds: 0, outSeconds: 1 }],
+        cleanup: { transcriptVersion: 1, proposalIds: ["p1"] },
+      },
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      status: 409,
+      code: "stale-transcript",
+      message: "The transcript changed. Refresh Cleanup.",
+    });
+  });
+});
+
+describe("export replacement refusals (S8c)", () => {
+  const serverError =
+    "A file is at the output path. Choose a different name, or confirm that you want to replace it.";
+
+  type ApiRefusalErrorClass = new (...args: never[]) => Error;
+
+  /** The new error class, or a failed assertion while it is missing. */
+  function apiRefusalErrorClass(): ApiRefusalErrorClass {
+    const exported = (api as unknown as Record<string, unknown>).ApiRefusalError;
+    expect(exported, "ApiRefusalError export").toEqual(expect.any(Function));
+    return exported as ApiRefusalErrorClass;
+  }
+
+  function exportBody() {
+    return {
+      root: "/p",
+      sequenceId: "seq-1",
+      revision: 3,
+      outputPath: "/p/exports/talk.mov",
+      preset: "web-h264" as const,
+      includeBrand: true,
+      brand: {
+        title: { text: "Demo" },
+        outro: { text: "Thanks" },
+        contact: { name: "Team" },
+        lowerThird: { name: "Team" },
+        loudnessLufs: -16,
+      },
+      geometry: { fps: 30, width: 1280, height: 720 },
+    };
+  }
+
+  it("keeps the code, token and output path of a coded 409", async () => {
+    fetchMock.mockResolvedValue(
+      reply(
+        {
+          code: "destination-exists",
+          error: serverError,
+          token: "tok-1",
+          outputPath: "/p/exports/talk.mp4",
+        },
+        409,
+      ),
+    );
+
+    const error = await api.exportStoryboard(exportBody()).then(
+      () => null,
+      (cause: unknown) => cause,
+    );
+
+    expect(JSON.parse(String(lastCall().body))).toEqual(exportBody());
+    expect((error as Error).message).toBe(serverError);
+    expect(error).toHaveProperty("status", 409);
+    expect(error).toHaveProperty("code", "destination-exists");
+    expect(error).toHaveProperty("token", "tok-1");
+    expect(error).toHaveProperty("outputPath", "/p/exports/talk.mp4");
+    expect(error).toBeInstanceOf(apiRefusalErrorClass());
+  });
+
+  it("keeps an uncoded error a plain Error with its message", async () => {
+    fetchMock.mockResolvedValue(reply({ error: "disk full" }, 500));
+
+    const error = await api.getProject("/p").then(
+      () => null,
+      (cause: unknown) => cause,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("disk full");
+    expect((error as { code?: unknown }).code).toBeUndefined();
+  });
+
+  it("sends the replaceToken of a consented export", async () => {
+    const consented: ReturnType<typeof exportBody> & { replaceToken: string } = {
+      ...exportBody(),
+      replaceToken: "tok-1",
+    };
+
+    await api.exportStoryboard(consented);
+
+    expect(JSON.parse(String(lastCall().body))).toEqual({
+      ...exportBody(),
+      replaceToken: "tok-1",
+    });
   });
 });
 

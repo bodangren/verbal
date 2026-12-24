@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { constants } from "node:buffer";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
@@ -24,6 +25,41 @@ describe("readJsonBody", () => {
     const request = bodyRequest([Buffer.from('{"a":'), Buffer.from("1}")]);
 
     expect(await readJsonBody(request, 1024)).toEqual({ a: 1 });
+  });
+
+  it("accepts a streamed body exactly at the limit", async () => {
+    const chunk = Buffer.from(`{"text":"${"x".repeat(20)}"}`);
+    const request = bodyRequest([chunk]);
+
+    expect(await readJsonBody(request, chunk.length)).toEqual({ text: "x".repeat(20) });
+  });
+
+  it("accepts a declared body exactly at the limit", async () => {
+    const chunk = Buffer.from('{"a":1}');
+    const request = bodyRequest([chunk], { "content-length": String(chunk.length) });
+
+    expect(await readJsonBody(request, chunk.length)).toEqual({ a: 1 });
+  });
+
+  it("rejects a declared body one byte above the limit without reading it", async () => {
+    let read = false;
+    const request = new Readable({
+      read() {
+        read = true;
+        this.push(null);
+      },
+    }) as unknown as IncomingMessage;
+    Object.assign(request, { headers: { "content-length": "11" } });
+
+    await expect(readJsonBody(request, 10)).rejects.toMatchObject({ status: 413 });
+    expect(read).toBe(false);
+  });
+
+  it("accepts a pre-parsed body exactly at the limit", async () => {
+    const request = bodyRequest([]);
+    Object.assign(request, { body: "a".repeat(1024) });
+
+    expect(await readJsonBody(request, 1024)).toBe("a".repeat(1024));
   });
 
   it("rejects a streamed body above the limit before it reads the whole body", async () => {
@@ -89,6 +125,48 @@ describe("readJsonBody", () => {
 
     expect(Buffer.isBuffer(await readJsonBody(within, 256))).toBe(true);
     await expect(readJsonBody(above, 1024)).rejects.toMatchObject({ status: 413 });
+  });
+
+  it("answers 413 to a real chunked request above the limit and keeps the connection", async () => {
+    const server = createServer(async (request, response) => {
+      try {
+        sendJson(response, { status: 200, body: await readJsonBody(request, 16) });
+      } catch (error) {
+        sendJson(response, { status: 413, body: { error: (error as Error).message } });
+        request.resume();
+      }
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const chunk = new Uint8Array(1024 * 1024).fill(0x20);
+    let sent = 0;
+
+    const response = await fetch(`http://127.0.0.1:${port}/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: new ReadableStream({
+        pull(controller) {
+          if (sent === 4) return controller.close();
+          sent += 1;
+          controller.enqueue(chunk);
+        },
+      }),
+      duplex: "half",
+    } as RequestInit);
+
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({ error: "request body exceeds 16 bytes" });
+  });
+
+  it("refuses a body that is longer than the largest text, whatever the limit", async () => {
+    const request = bodyRequest([], {
+      "content-length": String(constants.MAX_STRING_LENGTH + 1),
+    });
+
+    await expect(readJsonBody(request, Number.MAX_SAFE_INTEGER)).rejects.toMatchObject({
+      status: 413,
+    });
   });
 
   it("answers 413 to a real request above the limit", async () => {

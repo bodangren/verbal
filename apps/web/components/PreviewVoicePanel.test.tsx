@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JobProvider } from "../hooks/use-job";
@@ -286,7 +286,8 @@ describe("PreviewVoicePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm $0.60" }));
 
     await screen.findByText("Preview (synthetic voice) is ready.");
-    expect(heard).toEqual(["ready"]);
+    // The panel sends the notice from a passive effect, after the text shows.
+    await waitFor(() => expect(heard).toEqual(["ready"]));
     stop();
     stopOther();
   });
@@ -436,6 +437,57 @@ describe("PreviewVoicePanel", () => {
     expect(await screen.findByText("Preview (synthetic voice) is ready.")).toBeTruthy();
     expect(screen.queryByText(/Loudness:/)).toBeNull();
   });
+});
+
+describe("PreviewVoicePanel when the server does not answer", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it.each(["speech", "preview"] as const)(
+    "shows the error after two minutes of the %s job, and goes on without a second consent",
+    async (kind) => {
+      api.quotePreview
+        .mockResolvedValueOnce(quote())
+        .mockResolvedValue(quote({ quoteId: null, state: "all-cached", priceCents: 0, priceUsd: 0 }));
+      api.confirmSpeech.mockResolvedValue({
+        jobId: "speech-1",
+        requestKeys: ["key-1"],
+        confirmedPriceCents: 60,
+      });
+      api.buildPreview.mockResolvedValue({ jobId: "preview-1" });
+      let away = true;
+      let reads = 0;
+      api.getJob.mockImplementation(async (id: string) => {
+        const job = doneJob(id, id === "preview-1" ? "preview" : "speech");
+        if (!away || id !== `${kind}-1`) return job;
+        reads += 1;
+        if (reads > 1) throw new TypeError("Failed to fetch");
+        return { ...job, status: "running", progress: 0.5, result: null };
+      });
+      renderPanel("th");
+      fireEvent.click(screen.getByRole("button", { name: "Preview with my voice" }));
+      await screen.findByRole("region", { name: "Preview quote" });
+      fireEvent.click(screen.getByRole("button", { name: "Confirm $0.60" }));
+      await waitFor(() => expect(reads).toBeGreaterThan(0));
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3 * 60_000);
+      });
+
+      expect(screen.getByRole("alert").textContent).toContain("Confirmed $0.60");
+      away = false;
+      fireEvent.click(screen.getByRole("button", { name: "Get a new quote" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Build preview" }));
+      expect(await screen.findByText("Preview (synthetic voice) is ready.")).toBeTruthy();
+      expect(api.confirmSpeech).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 describe("PreviewVoicePanel wrapper", () => {

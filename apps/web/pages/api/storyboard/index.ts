@@ -1,8 +1,20 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
+import {
+  hasJsonContentType,
+  JSON_BODY_REQUIRED,
+  methodNotAllowed,
+  PayloadTooLargeError,
+  readJsonBody,
+  sendJson,
+  STORYBOARD_BODY_LIMIT_BYTES,
+} from "../../../server/http";
 import { createStoryboardApi } from "../../../server/storyboard-api";
+import { withLocalRequest } from "../../../server/local-request";
 
-export default async function handler(
+// The route reads its own body, after the guard: see `withLocalRequest`.
+export const config = { api: { bodyParser: false } };
+
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -16,9 +28,28 @@ export default async function handler(
   }
 
   if (method === "PUT") {
-    sendJson(response, await api.save(await readJsonBody(request)));
+    if (!hasJsonContentType(request)) {
+      sendJson(response, { status: 400, body: { error: JSON_BODY_REQUIRED } });
+      return;
+    }
+    let body: unknown;
+    try {
+      body = await readJsonBody(request, STORYBOARD_BODY_LIMIT_BYTES);
+    } catch (error) {
+      if (!(error instanceof PayloadTooLargeError)) throw error;
+      sendJson(response, {
+        status: 413,
+        body: {
+          error: "The storyboard is too large to save. Remove scenes or shorten their text.",
+        },
+      });
+      return;
+    }
+    sendJson(response, await api.save(body));
     return;
   }
 
   methodNotAllowed(response, "GET, PUT");
 }
+
+export default withLocalRequest(handler);

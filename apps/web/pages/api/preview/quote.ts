@@ -5,6 +5,7 @@ import { methodNotAllowed, readJsonBody, sendJson } from "../../../server/http";
 import { createSpeechRuntime } from "../../../server/speech-provider";
 import { SpeechStoreError } from "../../../server/speech-store";
 import { asRecord, requireAbsolutePath } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
 function invalid(message: string): SpeechStoreError {
   return new SpeechStoreError("invalid-request", message, 422);
@@ -43,7 +44,7 @@ function optionalBeats(
   });
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -69,3 +70,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

@@ -4,8 +4,9 @@ import { failure } from "../../../server/api-errors";
 import { methodNotAllowed, sendJson } from "../../../server/http";
 import { createMediaFileApi } from "../../../server/media-file";
 import { requireAbsolutePath, requireString } from "../../../server/validation";
+import { withLocalRequest } from "../../../server/local-request";
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -33,3 +34,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

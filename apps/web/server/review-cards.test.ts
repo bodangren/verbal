@@ -15,9 +15,10 @@ import {
   type TakeWord,
 } from "@verbal/takes";
 import type { ApiResponse } from "./jobs-api";
-import { createReviewCardsApi } from "./review-cards";
+import { buildCards, createReviewCardsApi } from "./review-cards";
 import { createSequenceApi } from "./sequence-api";
 import { makeTestProject, type TestProject } from "./test-project";
+import type { SequenceView } from "@verbal/core/project-db";
 
 type TakeSpec = { beatId: string; words: string[] };
 
@@ -904,5 +905,138 @@ describe("fix with my voice on review cards", () => {
     expect(closed.open).toBe(false);
     expect(closed.closedBy).toBe("punchIn");
     expect(closed.fix).toMatchObject({ kind: "off" });
+  });
+});
+
+describe("card decisions after a jump with interleaved sequences (Phase 3, F10)", () => {
+  // The log's `seq` is global across sequences; a card's pinned revision is the
+  // sequence-local `revision`. Filtering the log by `seq <= revision` drops edits of this
+  // sequence whenever another sequence wrote rows in between.
+  const HASH_B = "b".repeat(64);
+
+  /** Seeds a take, then writes three rows on a second sequence before the carded swap. */
+  async function seedInterleaved() {
+    const seeded = seed(SCRIPT, TWO_GOOD);
+    const { project, takeId } = seeded;
+    const first = await cardsOf(project.root, takeId);
+    const card = first.cards[0]!;
+    const option = card.options.swap[0]!;
+    const db = project.open();
+    try {
+      db.addSource({
+        contentHash: HASH_B,
+        path: `assets/sources/${HASH_B}.mp4`,
+        mode: "copy",
+        sizeBytes: 1,
+        mtimeMs: 0,
+        durationSeconds: 10,
+        hasVideo: true,
+        hasAudio: true,
+      });
+      for (let index = 0; index < 3; index += 1) {
+        const other = db.view();
+        const clip = other.items.find(
+          (item) => item.kind === "clip" && item.inSeconds <= index * 2 && item.outSeconds >= index * 2 + 1,
+        )!;
+        expect(
+          db.applyOperation(
+            {
+              opId: `other-${index}`,
+              sequenceId: other.sequenceId!,
+              expectedRevision: other.revision,
+              op: { kind: "cut", targets: [{ itemId: clip.id, inSeconds: index * 2, outSeconds: index * 2 + 1 }] },
+            },
+            "cut",
+          ).status,
+        ).toBe(200);
+      }
+      db.activateTakeSource(takeId);
+      const swapped = db.applyOperation(
+        {
+          opId: "op-swap",
+          sequenceId: first.sequenceId!,
+          expectedRevision: first.revision,
+          op: {
+            kind: "swap",
+            restore: option.restore,
+            cut: option.cut,
+            card: { ...card.id, attemptIndex: option.attemptIndex },
+          } as Operation,
+        },
+        "Swap beat 1",
+      );
+      expect(swapped.status).toBe(200);
+    } finally {
+      db.close();
+    }
+    return { ...seeded, first, option };
+  }
+
+  function jump(root: string, sequenceId: string, expectedRevision: number, targetSeq: number) {
+    return createSequenceApi().post({
+      root,
+      opId: randomUUID(),
+      sequenceId,
+      expectedRevision,
+      op: { kind: "jump", targetSeq },
+    });
+  }
+
+  it("reads the latest decision from the sequence-local log after interleaved writes", async () => {
+    const { project, takeId, option } = await seedInterleaved();
+
+    const body = await cardsOf(project.root, takeId);
+
+    expect(body.revision).toBe(2);
+    expect(body.cards[0]).toMatchObject({ open: false, closedBy: "swap", selectedAttempt: option.attemptIndex });
+  });
+
+  it("reads a pinned decision by local revision, not by global seq", async () => {
+    const { project, takeId, first, option } = await seedInterleaved();
+    const db = project.open();
+    try {
+      const take = db.take(takeId)!;
+      const afterDraft = buildCards(db, take, { sequenceId: first.sequenceId!, revision: 1 });
+      const afterSwap = buildCards(db, take, { sequenceId: first.sequenceId!, revision: 2 });
+      if ("response" in afterDraft || "response" in afterSwap) throw new Error("the cards did not build");
+
+      expect(afterDraft.cards[0]).toMatchObject({ open: true, closedBy: null });
+      expect(afterSwap.cards[0]).toMatchObject({ open: false, closedBy: "swap", selectedAttempt: option.attemptIndex });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reopens the card on a jump back across the swap and closes it on a jump forward", async () => {
+    const { project, takeId, first, option } = await seedInterleaved();
+    const sequences = createSequenceApi();
+    const view = (await sequences.get({ root: project.root })).body as SequenceView;
+    expect(view.history.map((row) => row.state)).toEqual(["current", "past"]);
+    const [swapEntry, draftEntry] = view.history;
+
+    const back = await jump(project.root, first.sequenceId!, view.revision, draftEntry!.seq);
+    expect(back.status).toBe(200);
+    expect((await cardsOf(project.root, takeId)).cards[0]).toMatchObject({ open: true, closedBy: null, selectedAttempt: null });
+
+    const forward = await jump(project.root, first.sequenceId!, (back.body as SequenceView).revision, swapEntry!.seq);
+    expect(forward.status).toBe(200);
+    expect((await cardsOf(project.root, takeId)).cards[0]).toMatchObject({
+      open: false,
+      closedBy: "swap",
+      selectedAttempt: option.attemptIndex,
+    });
+
+    // The pinned view of the jump's own rows follows the local revision too.
+    const db = project.open();
+    try {
+      const take = db.take(takeId)!;
+      const afterBack = buildCards(db, take, { sequenceId: first.sequenceId!, revision: 3 });
+      const afterForward = buildCards(db, take, { sequenceId: first.sequenceId!, revision: 4 });
+      if ("response" in afterBack || "response" in afterForward) throw new Error("the cards did not build");
+      expect(afterBack.cards[0]).toMatchObject({ open: true, closedBy: null });
+      expect(afterForward.cards[0]).toMatchObject({ open: false, closedBy: "swap" });
+    } finally {
+      db.close();
+    }
   });
 });

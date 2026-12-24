@@ -24,7 +24,7 @@ function postRequest(body: unknown, url = "/api/media/playback"): IncomingMessag
   const request = new EventEmitter() as IncomingMessage;
   request.method = "POST";
   request.url = url;
-  request.headers = {};
+  request.headers = { host: "127.0.0.1" };
   (request as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
     yield Buffer.from(JSON.stringify(body));
   };
@@ -35,7 +35,7 @@ function getRequest(url: string): IncomingMessage {
   const request = new EventEmitter() as IncomingMessage;
   request.method = "GET";
   request.url = url;
-  request.headers = {};
+  request.headers = { host: "127.0.0.1" };
   return request;
 }
 

@@ -4,8 +4,11 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile) as (
   file: string,
   args: string[],
-  options: { shell: boolean },
+  options: { shell: boolean; maxBuffer: number },
 ) => Promise<{ stdout: string; stderr: string }>;
+
+/** A probe of each sound frame of a long file is several megabytes of text. */
+const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 /**
  * Runs a command and resolves with its output.
@@ -20,6 +23,9 @@ export type CommandRunner = (
 
 /** Default runner. Spawns without a shell and passes arguments as an argv array. */
 export const runCommand: CommandRunner = async (file, args) => {
-  const { stdout, stderr } = await execFileAsync(file, [...args], { shell: false });
+  const { stdout, stderr } = await execFileAsync(file, [...args], {
+    shell: false,
+    maxBuffer: MAX_OUTPUT_BYTES,
+  });
   return { stdout, stderr };
 };

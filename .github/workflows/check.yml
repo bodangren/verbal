@@ -1,0 +1,150 @@
+name: check
+
+on:
+  push:
+    branches:
+      - "ci/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run for each branch. A new push cancels the old run.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      # Tests that need FFmpeg skip when it is absent. This step records which case applies.
+      - name: Show tool versions
+        run: |
+          node --version
+          npm --version
+          for tool in ffmpeg ffprobe; do
+            if command -v "$tool" > /dev/null; then
+              echo "$tool: present"
+            else
+              echo "$tool: absent"
+            fi
+          done
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run the full check
+        run: npm run check
+
+  # The tests that need FFmpeg, the slide renderer and a browser. The job `check` skips them.
+  media:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tools/remotion/package-lock.json
+
+      # A runner image change gives a new key, so the packages fit the image.
+      - name: Name the runner image
+        id: image
+        run: echo "name=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+
+      # The apt mirror can wait for many minutes. Change `v1` to fetch the packages again.
+      - name: Cache the FFmpeg packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/ffmpeg-debs
+          key: ffmpeg-debs-${{ runner.os }}-${{ steps.image.outputs.name }}-v1
+
+      # A failed install fails the job. The last lines print the version in use.
+      - name: Install FFmpeg
+        shell: bash
+        run: |
+          mkdir -p ~/ffmpeg-debs
+          # apt takes a file as present only in its own cache folder. Without this copy,
+          # the package lists of the runner image make apt ask for a download.
+          if compgen -G "$HOME/ffmpeg-debs/ffmpeg_*.deb" > /dev/null &&
+            sudo cp ~/ffmpeg-debs/*.deb /var/cache/apt/archives/ &&
+            sudo apt-get install -y --no-install-recommends --no-download ~/ffmpeg-debs/*.deb; then
+            echo "FFmpeg: installed from the cached packages"
+          else
+            echo "FFmpeg: no usable cached packages, so apt fetches them"
+            rm -f ~/ffmpeg-debs/*.deb
+            sudo apt-get clean
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends --download-only ffmpeg
+            cp /var/cache/apt/archives/*.deb ~/ffmpeg-debs/
+            sudo apt-get install -y --no-install-recommends ~/ffmpeg-debs/*.deb
+          fi
+          ffmpeg -version | sed -n 1p
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install the slide renderer
+        run: npm ci --prefix tools/remotion
+
+      - name: Run the media tests
+        run: npm run test:media
+
+      # The build and the walkthrough also run after a failed media test, so
+      # that one run shows each fault. The job still fails.
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: npm run build
+
+      - name: Run the walkthrough
+        if: ${{ !cancelled() }}
+        run: npm run e2e
+        env:
+          E2E_CHROME: /usr/bin/google-chrome
+          E2E_SKIP_BUILD: "1"
+          VERBAL_VERIFY_SH: ${{ github.workspace }}/tools/ci/verify-export.mjs
+
+      # Each word command of the CLI against the built server, with a fake speech engine.
+      - name: Run the CLI journey
+        if: ${{ !cancelled() }}
+        run: npm run e2e:cli
+        env:
+          E2E_SKIP_BUILD: "1"
+
+      # The dev, start and standalone servers: loopback only, and requests of this machine only.
+      - name: Check the local boundary
+        if: ${{ !cancelled() }}
+        run: npm run e2e:boundary
+        env:
+          E2E_SKIP_BUILD: "1"
+
+      # Layout budgets, accessible names and target sizes, with a fake speech engine.
+      - name: Run the UX gate
+        if: ${{ !cancelled() }}
+        run: node tools/e2e/ux-gates.mjs
+        env:
+          UX_CHROME: /usr/bin/google-chrome
+          UX_SKIP_BUILD: "1"

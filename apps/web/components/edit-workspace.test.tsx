@@ -3,13 +3,20 @@
 // structural edit toolbar sticks to the bottom of the stage.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Acceptance } from "@verbal/cleanup";
 import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
 import { armPlaybackStop, EditWorkspace, useToolbarHeightVariable } from "./EditWorkspace";
 import { JobProvider } from "../hooks/use-job";
 import type { SequenceController } from "../hooks/use-sequence";
+import { freezeMaster } from "../lib/api-client";
+
+vi.mock("../lib/api-client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/api-client")>()),
+  freezeMaster: vi.fn(),
+}));
+const freezeMock = vi.mocked(freezeMaster);
 
 const css = readFileSync(join(__dirname, "..", "styles", "globals.css"), "utf8");
 
@@ -39,6 +46,9 @@ afterEach(() => {
 
 const editing: SequenceController = {
   document: null,
+  loading: false,
+  projection: [],
+  editSummary: null,
   sequenceId: null,
   revision: null,
   dirty: false,
@@ -48,6 +58,8 @@ const editing: SequenceController = {
   canRedo: false,
   undoLabel: null,
   redoLabel: null,
+  history: [],
+  jumpTo: () => undefined,
   sourceWarning: null,
   keysAt: () => [],
   indexRangeOf: () => null,
@@ -69,6 +81,8 @@ const editing: SequenceController = {
   redo: () => undefined,
   dismissSaveMessage: () => undefined,
   reload: () => Promise.resolve(),
+  cleanupInput: null,
+  reloadForCleanup: () => Promise.resolve("superseded"),
 };
 
 const transcript: TranscriptDocument = {
@@ -279,14 +293,14 @@ describe("EditWorkspace player collapse persistence", () => {
   });
 });
 
-describe("EditWorkspace Undo and Redo names", () => {
-  function renderWithTranscript(overrides: Partial<SequenceController>) {
+describe("EditWorkspace transcript and history", () => {
+  function workspace(overrides: Partial<SequenceController>, root = "/projects/demo") {
     mockMatchMedia(false);
-    return render(
+    return (
       <JobProvider>
         <EditWorkspace
           active
-          root="/projects/demo"
+          root={root}
           project={project}
           transcript={transcript}
           selection={null}
@@ -303,28 +317,178 @@ describe("EditWorkspace Undo and Redo names", () => {
           onTranscribe={() => undefined}
           onGoToIngest={() => undefined}
         />
+      </JobProvider>
+    );
+  }
+
+  function renderWithTranscript(overrides: Partial<SequenceController>) {
+    return render(workspace(overrides));
+  }
+
+  it("resets the caret in the transcript and the inspector on a root or sequence change", () => {
+    const projection = transcript.words.map(({ id, ...word }) => ({
+      ...word,
+      wordId: id,
+      key: `${id}@clip`,
+      itemId: "clip",
+      state: "kept" as const,
+      origin: "source" as const,
+      paragraphStart: id === "w0",
+    }));
+    const view = render(workspace({ sequenceId: "s1", projection }));
+    const listbox = () => screen.getByRole("listbox", { name: "Transcript" });
+    const selection = () => screen.getByRole("region", { name: "Selection" }).textContent;
+    for (const sequenceId of ["s1", "s2"]) {
+      fireEvent.keyDown(listbox(), { key: "End" });
+      expect(selection()).toContain("bravo");
+      view.rerender(workspace({ sequenceId, projection }, "/projects/other"));
+      expect(listbox().getAttribute("aria-activedescendant")).toBe("transcript-word-w0");
+      expect(selection()).toContain("alpha");
+    }
+  });
+
+  function historyRegion(): HTMLElement {
+    return screen.getByRole("region", { name: "Undo history" });
+  }
+
+  it("names the Undo and Redo buttons from the server labels in the history region", () => {
+    renderWithTranscript({ canUndo: true, undoLabel: 'cut "bravo"', canRedo: true, redoLabel: 'cut "alpha"' });
+
+    const undo = within(historyRegion()).getByRole("button", { name: 'Undo cut "bravo"' });
+    expect(undo.getAttribute("title")).toMatch(/^Undo cut "bravo".*Ctrl\+Z/);
+    expect(undo.hasAttribute("disabled")).toBe(false);
+    const redo = within(historyRegion()).getByRole("button", { name: 'Redo cut "alpha"' });
+    expect(redo.getAttribute("title")).toMatch(/^Redo cut "alpha".*Ctrl\+Shift\+Z/);
+    expect(redo.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("disables plain Undo and Redo in the history region when no history labels exist", () => {
+    renderWithTranscript({});
+
+    const undo = within(historyRegion()).getByRole("button", { name: "Undo" });
+    expect(undo.hasAttribute("disabled")).toBe(true);
+    const redo = within(historyRegion()).getByRole("button", { name: "Redo" });
+    expect(redo.hasAttribute("disabled")).toBe(true);
+  });
+
+  it("shows each Undo and Redo button once, in the history region and not in the footer", () => {
+    renderWithTranscript({ canUndo: true, undoLabel: 'cut "bravo"', canRedo: true, redoLabel: 'cut "alpha"' });
+
+    const buttons = [
+      ...screen.getAllByRole("button", { name: /^Undo/ }),
+      ...screen.getAllByRole("button", { name: /^Redo/ }),
+    ];
+    expect(buttons).toHaveLength(2);
+    expect(buttons.every((button) => historyRegion().contains(button))).toBe(true);
+  });
+
+  it("lists the server history and jumps to an entry", () => {
+    const jumpTo = vi.fn();
+    renderWithTranscript({
+      jumpTo,
+      history: [
+        { seq: 8, label: "Deleted “bravo”", atSeconds: 0.5, state: "current" },
+        { seq: 4, label: "Deleted “alpha”", atSeconds: 0, state: "past" },
+      ],
+    });
+
+    const rows = within(historyRegion()).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    fireEvent.click(within(rows[1]!).getByRole("button"));
+
+    expect(jumpTo).toHaveBeenCalledWith(4);
+  });
+});
+
+describe("EditWorkspace Advanced freeze (Phase 3, FR5)", () => {
+  function renderAdvanced(setMessage: (text: string | null) => void = () => undefined) {
+    mockMatchMedia(false);
+    return render(
+      <JobProvider>
+        <EditWorkspace
+          active
+          root="/projects/demo"
+          project={project}
+          transcript={transcript}
+          selection={null}
+          setSelection={() => undefined}
+          editing={editing}
+          proposals={[]}
+          acceptance={acceptance}
+          setProposals={() => undefined}
+          setAcceptance={() => undefined}
+          setMessage={setMessage}
+          guard={async (run) => run()}
+          paneError={null}
+          onDismissPaneError={() => undefined}
+          onTranscribe={() => undefined}
+          onGoToIngest={() => undefined}
+        />
       </JobProvider>,
     );
   }
 
-  it("names the Undo and Redo buttons from the server labels", () => {
-    renderWithTranscript({ canUndo: true, undoLabel: 'cut "bravo"', canRedo: true, redoLabel: 'cut "alpha"' });
+  function advanced(): HTMLDetailsElement {
+    const summary = screen.getByText("Advanced", { selector: "summary" });
+    const details = summary.closest("details");
+    if (details === null) throw new Error("Advanced is not a details element");
+    return details;
+  }
 
-    const undo = screen.getByRole("button", { name: 'Undo cut "bravo"' });
-    expect(undo.getAttribute("title")).toBe('Undo cut "bravo"');
-    expect(undo.hasAttribute("disabled")).toBe(false);
-    const redo = screen.getByRole("button", { name: 'Redo cut "alpha"' });
-    expect(redo.getAttribute("title")).toBe('Redo cut "alpha"');
-    expect(redo.hasAttribute("disabled")).toBe(false);
+  it("keeps Freeze Master out of Cleanup, in a collapsed Advanced section of the inspector", () => {
+    renderAdvanced();
+
+    expect(within(screen.getByRole("region", { name: "Cleanup" })).queryByRole("button", { name: /freeze master/i })).toBeNull();
+    expect(advanced().open).toBe(false);
+    expect(advanced().closest('aside[aria-label="Inspector"]')).not.toBeNull();
+    expect(within(advanced()).getByRole("button", { name: "Freeze Master", hidden: true })).toBeTruthy();
   });
 
-  it("disables plain Undo and Redo when no history labels exist", () => {
-    renderWithTranscript({});
+  it("describes what Freeze Master does in one plain line tied to the button", () => {
+    renderAdvanced();
 
-    const undo = screen.getByRole("button", { name: "Undo" });
-    expect(undo.hasAttribute("disabled")).toBe(true);
-    const redo = screen.getByRole("button", { name: "Redo" });
-    expect(redo.hasAttribute("disabled")).toBe(true);
+    const button = within(advanced()).getByRole("button", { name: "Freeze Master", hidden: true });
+    const describedBy = button.getAttribute("aria-describedby");
+    expect(describedBy).not.toBeNull();
+    const description = document.getElementById(describedBy ?? "");
+    expect(description).not.toBeNull();
+    const text = description?.textContent ?? "";
+    expect(text.trim()).toBe("Saves a snapshot of the current cut list in this project.");
+    expect(text.split(/\n/)).toHaveLength(1);
+    expect(advanced().contains(description)).toBe(true);
+  });
+
+  it("says in the exact plain line that Freeze Master saves a snapshot of the cut list (review blocker B1)", () => {
+    renderAdvanced();
+
+    const button = within(advanced()).getByRole("button", { name: "Freeze Master", hidden: true });
+    const description = document.getElementById(button.getAttribute("aria-describedby") ?? "");
+    // Freeze writes no file: it records the cut list and anchor index in project.db.
+    expect(description?.textContent?.trim()).toBe("Saves a snapshot of the current cut list in this project.");
+  });
+
+  it("shows the freeze result as text in the section and still reports it in the status bar", async () => {
+    freezeMock.mockResolvedValueOnce({
+      master: { masterDurationSeconds: 12.5, anchorWords: [1, 2, 3], fingerprint: "abcdef1234567890" },
+    });
+    const setMessage = vi.fn();
+    renderAdvanced(setMessage);
+    advanced().open = true;
+
+    fireEvent.click(within(advanced()).getByRole("button", { name: "Freeze Master" }));
+
+    await waitFor(() =>
+      expect(within(advanced()).getByText("Frozen master: 12.50s · 3 anchors · abcdef12")).toBeTruthy(),
+    );
+    expect(setMessage).toHaveBeenCalledWith("Frozen master: 12.50s · 3 anchors · abcdef12");
+    expect(advanced().querySelector('[role="status"], [aria-live]')).toBeNull();
+    expect(freezeMock).toHaveBeenCalledWith("/projects/demo");
+  });
+
+  it("shows no result before the first freeze", () => {
+    renderAdvanced();
+
+    expect(within(advanced()).queryByText(/frozen master/i)).toBeNull();
   });
 });
 

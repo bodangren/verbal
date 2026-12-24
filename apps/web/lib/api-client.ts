@@ -1,7 +1,7 @@
 import type { JobRecord, ProjectDocument } from "@verbal/core/browser";
 import type { ProjectLanguage, SequenceView } from "@verbal/core/project-db";
 import type { Operation } from "@verbal/sequence";
-import type { CleanupProposal } from "@verbal/cleanup";
+import type { AudioFix, CleanupProposal } from "@verbal/cleanup";
 import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose";
 import type { MediaInfo } from "@verbal/media";
 import type { ExportPresetId } from "@verbal/media/presets";
@@ -9,6 +9,31 @@ import type { StoryboardDocument } from "@verbal/storyboard";
 import type { Card, TakeMarker } from "@verbal/takes";
 import type { FsListing } from "../server/fs-api";
 import type { StudioTake } from "../components/StudioOverlay";
+
+/**
+ * A refusal that names its cause with a `code`. The message is the same text a
+ * plain request error carries.
+ */
+export class ApiRefusalError extends Error {
+  readonly status: number;
+  readonly code: string;
+  /** Names the file at the output path; sent with `destination-exists`. */
+  readonly token: string | undefined;
+  /** The file the export writes; sent with `destination-exists`. */
+  readonly outputPath: string | undefined;
+
+  constructor(
+    message: string,
+    refusal: { status: number; code: string; token?: string; outputPath?: string },
+  ) {
+    super(message);
+    this.name = "ApiRefusalError";
+    this.status = refusal.status;
+    this.code = refusal.code;
+    this.token = refusal.token;
+    this.outputPath = refusal.outputPath;
+  }
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -19,7 +44,17 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       typeof data === "object" && data !== null && "error" in data
         ? String((data as { error: unknown }).error)
         : `HTTP ${response.status}`;
-    throw new Error(message);
+    const { code, token, outputPath } = bodyRecord(data);
+    if (typeof code === "string") {
+      throw new ApiRefusalError(message, {
+        status: response.status,
+        code,
+        token: typeof token === "string" ? token : undefined,
+        outputPath: typeof outputPath === "string" ? outputPath : undefined,
+      });
+    }
+    // The status tells a refusal of the request from a fault of the server.
+    throw Object.assign(new Error(message), { status: response.status });
   }
 
   return data as T;
@@ -89,13 +124,19 @@ export function probeMedia(path: string): Promise<MediaInfo> {
   return postJson<MediaInfo>("/api/media/probe", { path });
 }
 
+/** A jump to the state right after one edit (spec F6). Never a stored Operation. */
+export type JumpOperation = { kind: "jump"; targetSeq: number };
+
+/** The operation body of one POST /api/sequence/ops request. */
+export type SequenceOperationBody = Operation | JumpOperation;
+
 /** The body of one operation request for POST /api/sequence/ops. */
 export type SequenceOperationRequest = {
   root: string;
   opId: string;
   sequenceId: string;
   expectedRevision: number;
-  op: Operation;
+  op: SequenceOperationBody;
 };
 
 /** The codes a refused operation request can carry. */
@@ -191,10 +232,31 @@ export async function postSequenceOperation(
   return { ok: false, status: response.status, message };
 }
 
-export function getCleanup(root: string): Promise<{ proposals: CleanupProposal[] }> {
-  return request<{ proposals: CleanupProposal[] }>(
+/** The proposals and the view they were detected from, in one answer. */
+export type CleanupAnswer = {
+  sequenceId: string;
+  revision: number;
+  transcriptVersion: number;
+  proposals: CleanupProposal[];
+  audioFixes: AudioFix[];
+};
+
+export async function getCleanup(root: string): Promise<CleanupAnswer> {
+  const data: unknown = await request<unknown>(
     `/api/cleanup?root=${encodeURIComponent(root)}`,
   );
+  const record = bodyRecord(data);
+  const bindsView =
+    typeof record.sequenceId === "string" &&
+    record.sequenceId.length > 0 &&
+    typeof record.revision === "number" &&
+    Number.isFinite(record.revision) &&
+    typeof record.transcriptVersion === "number" &&
+    Number.isFinite(record.transcriptVersion);
+  if (!bindsView) {
+    throw new Error("The cleanup answer is missing its view binding.");
+  }
+  return data as CleanupAnswer;
 }
 
 export function freezeMaster(root: string): Promise<{
@@ -386,6 +448,8 @@ export function exportStoryboard(
       loudnessLufs: number;
     };
     geometry: PreviewGeometry;
+    /** The consent to replace the file that a `destination-exists` refusal named. */
+    replaceToken?: string;
   },
   context?: MediaContext,
 ): Promise<JobRecord> {
@@ -587,6 +651,10 @@ export function transcribeBatch(roots: string[]): Promise<{
 
 export function getJob(id: string): Promise<JobRecord> {
   return request<JobRecord>(`/api/jobs/${id}`);
+}
+
+export function cancelJob(id: string): Promise<JobRecord> {
+  return request<JobRecord>(`/api/jobs/${id}`, { method: "DELETE" });
 }
 
 /** Starts a play-edit render, or answers the cached file. */

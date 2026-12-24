@@ -161,6 +161,9 @@ async function runExport(
     }
   });
   const registry = await JobRegistry.open(createMemoryJobStore(), now);
+  // Task S8b: the check of the rendered file reads the duration of the plan.
+  const geometry = options.geometry ?? GEOMETRY;
+  const planned = { seconds: 0 };
   const response = await startStoryboardExport(
     {
       fs: nodeFileSystem,
@@ -170,6 +173,13 @@ async function runExport(
       now,
       rendererReady: () => true,
       probeStep: async () => STEREO_STEP,
+      ...{
+        probeOutput: async () => ({
+          durationSeconds: planned.seconds,
+          videoSeconds: planned.seconds,
+          frameCount: Math.round(planned.seconds * geometry.fps),
+        }),
+      },
     },
     {
       root: seed.root,
@@ -181,11 +191,16 @@ async function runExport(
         lowerThird: { name: "" },
         loudnessLufs: -16,
       },
-      geometry: options.geometry ?? GEOMETRY,
+      geometry,
       includeBrand: options.includeBrand,
       context: options.ctx ?? context(seed, version),
       sequenceId: seed.sequenceId,
       revision: 0,
+    },
+    {
+      onPlanned: (durationSeconds) => {
+        planned.seconds = durationSeconds;
+      },
     },
   );
   return { response, registry, rendererRender, run };

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MAX_GAP_SECONDS } from "./types";
-import { validateOperation, validateRequest } from "./validate";
+import { validateJumpRequest, validateOperation, validateRequest } from "./validate";
 
 const OP_ID = "3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c";
 
@@ -416,6 +416,107 @@ describe("validateOperation refusals", () => {
   });
 });
 
+describe("validateOperation cleanup cuts (F3)", () => {
+  const targets = [{ itemId: "c1", inSeconds: 1, outSeconds: 2 }];
+  const cleanup = { transcriptVersion: 2, proposalIds: ["p1", "p3"] };
+
+  it("accepts a cut with a cleanup binding and drops extra keys", () => {
+    expect(
+      validateOperation({
+        kind: "cut",
+        targets,
+        cleanup: { ...cleanup, junk: true },
+      }),
+    ).toEqual({ ok: true, op: { kind: "cut", targets, cleanup } });
+  });
+
+  it("keeps the proposal ids in the order sent", () => {
+    expect(
+      validateOperation({
+        kind: "cut",
+        targets,
+        cleanup: { transcriptVersion: 1, proposalIds: ["p9", "p2", "p5"] },
+      }),
+    ).toEqual({
+      ok: true,
+      op: { kind: "cut", targets, cleanup: { transcriptVersion: 1, proposalIds: ["p9", "p2", "p5"] } },
+    });
+  });
+
+  it("refuses a cleanup that is not an object", () => {
+    for (const bad of [null, "p1", 3, [], true]) {
+      expectRefusal(validateOperation({ kind: "cut", targets, cleanup: bad }), "cleanup");
+    }
+  });
+
+  it("refuses a transcript version that is not a positive integer", () => {
+    for (const bad of [undefined, 0, -1, 1.5, "2", Number.NaN, Number.POSITIVE_INFINITY, null]) {
+      expectRefusal(
+        validateOperation({
+          kind: "cut",
+          targets,
+          cleanup: { transcriptVersion: bad, proposalIds: ["p1"] },
+        }),
+        "cleanup.transcriptVersion",
+      );
+    }
+  });
+
+  it("refuses proposal ids that are empty, duplicated or not nonempty strings", () => {
+    const badLists: unknown[] = [
+      undefined,
+      null,
+      "p1",
+      [],
+      [""],
+      ["p1", ""],
+      ["p1", "p1"],
+      ["p1", 2],
+      [null],
+      [{ id: "p1" }],
+    ];
+    for (const proposalIds of badLists) {
+      expectRefusal(
+        validateOperation({ kind: "cut", targets, cleanup: { transcriptVersion: 1, proposalIds } }),
+        "cleanup.proposalIds",
+      );
+    }
+  });
+
+  it("forbids a card together with a cleanup binding", () => {
+    expectRefusal(
+      validateOperation({
+        kind: "cut",
+        targets,
+        card: { takeId: "take-1", scriptRevision: "rev-1", beatId: "b0" },
+        cleanup,
+      }),
+      "cleanup",
+    );
+  });
+
+  it("still accepts a plain cut and a card cut without a cleanup binding", () => {
+    expect(validateOperation({ kind: "cut", targets })).toEqual({
+      ok: true,
+      op: { kind: "cut", targets },
+    });
+  });
+
+  it("passes the binding through a request", () => {
+    expect(
+      validateRequest(validRequest({ kind: "cut", targets, cleanup })),
+    ).toEqual({
+      ok: true,
+      request: {
+        opId: OP_ID,
+        sequenceId: "seq-1",
+        expectedRevision: 0,
+        op: { kind: "cut", targets, cleanup },
+      },
+    });
+  });
+});
+
 describe("validateOperation drops extra keys", () => {
   it("returns a clean object without unknown keys at any level", () => {
     const result = validateOperation({
@@ -499,5 +600,61 @@ describe("validateRequest", () => {
   it("refuses a request whose op is invalid", () => {
     expectRefusal(validateRequest(validRequest({ kind: "cut", targets: [] })), "targets must not be empty");
     expectRefusal(validateRequest({ opId: OP_ID, sequenceId: "s", expectedRevision: 0 }), "op");
+  });
+});
+
+describe("validateJumpRequest (Phase 3, F6)", () => {
+  function jump(targetSeq: unknown, extra: Record<string, unknown> = {}): unknown {
+    return validRequest({ kind: "jump", targetSeq, ...extra });
+  }
+
+  it("accepts a positive safe integer target and returns a flat clean copy", () => {
+    expect(validateJumpRequest(jump(7, { junk: 1 }))).toEqual({
+      ok: true,
+      request: { opId: OP_ID, sequenceId: "seq-1", expectedRevision: 0, targetSeq: 7 },
+    });
+    expect(validateJumpRequest(jump(Number.MAX_SAFE_INTEGER))).toMatchObject({ ok: true });
+  });
+
+  it("refuses a target that is not a positive safe integer", () => {
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, "3", null, true, [3], {}]) {
+      expectRefusal(validateJumpRequest(jump(bad)), "targetSeq");
+    }
+    expectRefusal(validateJumpRequest(validRequest({ kind: "jump" })), "targetSeq");
+  });
+
+  it("refuses another op kind and a missing op", () => {
+    expect(validateJumpRequest(validRequest({ kind: "undo" }))).toMatchObject({ ok: false, code: "invalid-operation" });
+    expect(validateJumpRequest(validRequest({ kind: "redo" }))).toMatchObject({ ok: false, code: "invalid-operation" });
+    expect(validateJumpRequest(validRequest(undefined))).toMatchObject({ ok: false, code: "invalid-operation" });
+    expect(validateJumpRequest(validRequest("jump"))).toMatchObject({ ok: false, code: "invalid-operation" });
+  });
+
+  it("applies the envelope rules of an ordinary request", () => {
+    expectRefusal(validateJumpRequest("x"), "request");
+    expectRefusal(validateJumpRequest({ ...(jump(3) as object), opId: "nope" }), "opId");
+    expectRefusal(validateJumpRequest({ ...(jump(3) as object), sequenceId: "" }), "sequenceId");
+    expectRefusal(validateJumpRequest({ ...(jump(3) as object), expectedRevision: -1 }), "expectedRevision");
+    expectRefusal(validateJumpRequest({ ...(jump(3) as object), expectedRevision: 1.5 }), "expectedRevision");
+  });
+
+  it("keeps jump out of the stored operation vocabulary", () => {
+    expect(validateOperation({ kind: "jump", targetSeq: 3 })).toMatchObject({ ok: false, code: "invalid-operation" });
+    expect(validateRequest(jump(3))).toMatchObject({ ok: false, code: "invalid-operation" });
+  });
+});
+
+describe("validateRequest transcriptVersion", () => {
+  const request = { opId: OP_ID, sequenceId: "seq-1", expectedRevision: 0, op: { kind: "redo" } };
+
+  it("keeps the version of a request", () => {
+    expect(validateRequest({ ...request, transcriptVersion: 2 })).toEqual({
+      ok: true,
+      request: { ...request, transcriptVersion: 2 },
+    });
+  });
+
+  it.each([-1, 1.5, "1", null])("refuses the version %s", (transcriptVersion) => {
+    expectRefusal(validateRequest({ ...request, transcriptVersion }), "transcriptVersion");
   });
 });

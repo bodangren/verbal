@@ -66,7 +66,7 @@ function project(): TestProject {
 function request(body: unknown): IncomingMessage {
   const value = new EventEmitter() as IncomingMessage;
   value.method = "POST";
-  value.headers = {};
+  value.headers = { host: "127.0.0.1" };
   (value as { body?: unknown }).body = body;
   return value;
 }
@@ -143,7 +143,7 @@ describe("POST /api/look", () => {
     const result = response();
     const value = new EventEmitter() as IncomingMessage;
     value.method = "GET";
-    value.headers = {};
+    value.headers = { host: "127.0.0.1" };
 
     await handler(value, result);
 

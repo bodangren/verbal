@@ -1,8 +1,13 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import { rendererDependenciesInstalled, rendererIdentity } from "./remotion-renderer";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createStoryboardRenderer,
+  rendererDependenciesInstalled,
+  rendererEnvironment,
+  rendererIdentity,
+} from "./remotion-renderer";
 
 const rendererPath = "/work/tools/remotion/render.mjs";
 const bundlerPath = path.join(path.dirname(rendererPath), "node_modules", "@remotion", "bundler");
@@ -59,4 +64,101 @@ describe("rendererDependenciesInstalled", () => {
 
     expect(rendererDependenciesInstalled(rendererPath, exists)).toBe(false);
   });
+});
+
+const ALLOWED = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "VERBAL_CHROME",
+];
+
+/** Stands in for `render.mjs`: it records its own environment. */
+const RECORDING_RENDERER = `
+import { writeFileSync } from "node:fs";
+let body = "";
+process.stdin.on("data", (chunk) => { body += chunk; });
+process.stdin.on("end", () => {
+  const request = JSON.parse(body);
+  writeFileSync(request.outputDirectory + "/environment.json", JSON.stringify(process.env));
+  const shared = { fps: request.fps, width: request.width, height: request.height };
+  process.stdout.write(JSON.stringify(request.mode === "still"
+    ? { ...shared, frame: request.frame, file: "still.png" }
+    : { ...shared, frames: 1, pattern: "element-%01d.png" }));
+});
+`;
+
+describe("rendererEnvironment", () => {
+  it("keeps each allowed variable and nothing else", () => {
+    const source = Object.fromEntries(ALLOWED.map((name) => [name, `value of ${name}`]));
+
+    expect(
+      rendererEnvironment({
+        ...source,
+        OPENAI_API_KEY: "sentinel-openai",
+        MINIMAX_API_KEY: "sentinel-minimax",
+        NODE_OPTIONS: "--no-warnings",
+      }),
+    ).toEqual(source);
+  });
+
+  it("leaves an absent variable absent", () => {
+    const environment = rendererEnvironment({ PATH: "/usr/bin", HOME: undefined });
+
+    expect(Object.keys(environment)).toEqual(["PATH"]);
+  });
+});
+
+describe("createStoryboardRenderer", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(["render", "renderStill"] as const)(
+    "starts the %s child without the keys of the server",
+    async (method) => {
+      const directory = mkdtempSync(path.join(tmpdir(), "verbal-renderer-env-"));
+      try {
+        const script = path.join(directory, "render.mjs");
+        writeFileSync(script, RECORDING_RENDERER);
+        vi.stubEnv("VERBAL_REMOTION_RENDERER", script);
+        vi.stubEnv("VERBAL_CHROME", "/opt/chrome");
+        vi.stubEnv("OPENAI_API_KEY", "sentinel-openai");
+        vi.stubEnv("MINIMAX_API_KEY", "sentinel-minimax");
+        vi.stubEnv("VERBAL_TEST_SENTINEL", "sentinel-other");
+
+        await createStoryboardRenderer()[method]!(
+          {
+            sceneId: "s1",
+            template: "title",
+            props: {},
+            durationSeconds: 1,
+            fps: 10,
+            width: 320,
+            height: 180,
+            frame: 0,
+          },
+          { outputDirectory: directory },
+        );
+
+        const child = JSON.parse(
+          readFileSync(path.join(directory, "environment.json"), "utf8"),
+        ) as Record<string, string>;
+        expect(child.VERBAL_CHROME).toBe("/opt/chrome");
+        expect(child.PATH).toBe(process.env.PATH);
+        expect(child.HOME).toBe(process.env.HOME);
+        expect(Object.keys(child).filter((name) => !ALLOWED.includes(name))).toEqual([]);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JobProvider } from "../hooks/use-job";
 import { notifyPreviewReady } from "../lib/preview-ready";
-import { DeliverWorkspace } from "./DeliverWorkspace";
+import { DeliverWorkspace, previewReadErrorCopy } from "./DeliverWorkspace";
 import type { PreviewPlan } from "@verbal/compose";
 
 const api = vi.hoisted(() => ({
@@ -168,6 +168,14 @@ function exportJobRecord() {
 
 function doneExportJob() {
   return { ...exportJobRecord(), status: "done", progress: 1 };
+}
+
+/**
+ * A reply that arrives on a later task than the click, as a server reply does.
+ * A reply inside the task of the click can precede the player reset of the new plan.
+ */
+function replyLater<T>(value: T): () => Promise<T> {
+  return () => new Promise<T>((resolve) => setTimeout(() => resolve(value), 0));
 }
 
 beforeEach(() => {
@@ -472,10 +480,10 @@ describe("Deliver preview source", () => {
   });
 
   it("shows the cached animatic without starting a job", async () => {
-    api.requestAnimatic.mockResolvedValue({
+    api.requestAnimatic.mockImplementation(replyLater({
       ready: true,
       animaticId: "b".repeat(64),
-    });
+    }));
     renderDeliver();
     await screen.findByRole("group", { name: "Preview source" });
     fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
@@ -490,7 +498,7 @@ describe("Deliver preview source", () => {
 
   it("does not request the previous project's animatic after a project switch", async () => {
     const oldAnimaticId = "c".repeat(64);
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: oldAnimaticId });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: oldAnimaticId }));
     const view = renderDeliver();
     await screen.findByRole("group", { name: "Preview source" });
     fireEvent.click(screen.getByRole("button", { name: "Preview (synthetic voice)" }));
@@ -579,5 +587,32 @@ describe("Deliver preview source", () => {
       | { storyboardVersion?: string }
       | undefined;
     expect(context?.storyboardVersion).toBe("e".repeat(64));
+  });
+});
+
+describe("previewReadErrorCopy and a name of the person", () => {
+  it.each([
+    ["no preview has been published at /p", /There is no preview yet/],
+    ["the context does not name the published preview", /out of date/],
+    ["storyboard changed since it was read", /The storyboard changed/],
+    ["The storyboard changed since it was loaded.", /The storyboard changed/],
+    ["revision 4 does not exist", /revision is unknown/],
+    ["the preview source s1 is missing; rebuild the preview", /source is missing/],
+    ["the preview sequence for s1 is missing; rebuild the preview", /source is missing/],
+  ])("keeps the copy of the sentence %s", (sentence, copy) => {
+    expect(previewReadErrorCopy(new Error(sentence)).message).toMatch(copy);
+  });
+
+  it.each([
+    "does not exist",
+    "unknown revision",
+    "storyboard changed",
+    "does not name the published preview",
+    "no preview has been published",
+    "preview source missing",
+  ])("takes no cause from a folder named %s", (name) => {
+    expect(previewReadErrorCopy(new Error(`the asset /p/${name}/a.png is not a file`)).message).toBe(
+      "Something went wrong. Try again, or check the server log.",
+    );
   });
 });

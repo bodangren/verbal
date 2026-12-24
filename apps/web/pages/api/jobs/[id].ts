@@ -4,6 +4,7 @@ import { createJobApi } from "../../../server/jobs-api";
 import { abortCapture } from "../../../server/capture-registry";
 import { abortJob } from "../../../server/job-aborts";
 import { getJobRegistry } from "../../../server/registry";
+import { withLocalRequest } from "../../../server/local-request";
 
 function jobIdFromUrl(url: string | undefined): string {
   const pathname = (url ?? "").split("?")[0] ?? "";
@@ -11,7 +12,7 @@ function jobIdFromUrl(url: string | undefined): string {
   return decodeURIComponent(segments.at(-1) ?? "");
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -33,3 +34,5 @@ export default async function handler(
 
   methodNotAllowed(response, "GET, DELETE");
 }
+
+export default withLocalRequest(handler);

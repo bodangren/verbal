@@ -52,6 +52,10 @@ Uses `/usr/bin/google-chrome` by default, so no per-project Chromium download is
 
 `.bundle/` is reused until anything in `src/` changes; a source hash is written to `.bundle/source-hash.txt`.
 
+## Environment
+
+`render.mjs` is an internal worker: it and its browser get the environment of the process that starts it. The server, `smoke.mjs` and `render-walkthrough.mjs` pass only the variables that `environment.mjs` names. To render by hand, use `npm run smoke`, or start `render.mjs` with `rendererEnvironment()`.
+
 ## Commands
 
 ```bash

@@ -6,8 +6,9 @@ import { runCaptureJob } from "../../server/capture-job";
 import { spawnCapture } from "../../server/capture-spawn";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../server/http";
 import { getJobRegistry } from "../../server/registry";
+import { withLocalRequest } from "../../server/local-request";
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -39,3 +40,5 @@ export default async function handler(
 
   sendJson(response, result);
 }
+
+export default withLocalRequest(handler);

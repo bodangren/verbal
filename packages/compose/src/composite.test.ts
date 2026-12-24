@@ -209,3 +209,80 @@ describe("buildCompositeArgs", () => {
     expect(graph).not.toContain("[1:a]");
   });
 });
+
+describe("buildCompositeArgs chroma key values", () => {
+  it("keeps the default filtergraph byte for byte with speaker-inset", () => {
+    expect(graphOf(buildCompositeArgs(request()))).toMatchInlineSnapshot(`"[1:v]chromakey=color=0x00FF00:similarity=0.1:blend=0.1,despill=type=green,scale=480:-1,tpad=stop_mode=clone:stop_duration=10.000000[spk];[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration=10.000000[base];[base][spk]overlay=x=1920-overlay_w-40:y=1080-overlay_h-40:shortest=1[vout];[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo,aeval=if(isnan(val(ch))+isinf(val(ch))\\,0\\,val(ch)):c=same[aout];[vout]tpad=stop_mode=clone:stop_duration=0.033333[vpad];[aout]apad=pad_dur=10.000000,atrim=duration=10.000000[aoutpad]"`);
+  });
+
+  it("keeps the default filtergraph byte for byte with side-by-side", () => {
+    expect(graphOf(buildCompositeArgs(request({ layout: "side-by-side" })))).toMatchInlineSnapshot(`"[0:v]scale=960:1080:force_original_aspect_ratio=decrease,pad=960:1080:(ow-iw)/2:(oh-ih)/2,tpad=stop_mode=clone:stop_duration=10.000000[slide];[1:v]chromakey=color=0x00FF00:similarity=0.1:blend=0.1,despill=type=green,scale=960:1080:force_original_aspect_ratio=decrease,tpad=stop_mode=clone:stop_duration=10.000000[spk];color=c=black:s=960x1080:d=10.000000[bg];[bg][spk]overlay=(W-w)/2:(H-h)/2[spkfull];[slide][spkfull]hstack=inputs=2[vout];[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo,aeval=if(isnan(val(ch))+isinf(val(ch))\\,0\\,val(ch)):c=same[aout];[vout]tpad=stop_mode=clone:stop_duration=0.033333[vpad];[aout]apad=pad_dur=10.000000,atrim=duration=10.000000[aoutpad]"`);
+  });
+
+  it.each([
+    "0x00FF00,negate",
+    "0x00FF00:similarity=1",
+    "0x00FF00\n",
+    "0x00FF0",
+    "0x00FF000",
+    "0X00FF00",
+    "#00FF00",
+    "green",
+    "",
+  ])("refuses the key colour %j", (color) => {
+    expect(() => buildCompositeArgs(request({ key: { color } }))).toThrow(CompositeError);
+  });
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, -0.1, 0, 0.000009, 1.0001, "0.1,negate" as unknown as number])(
+    "refuses the key similarity %j",
+    (similarity) => {
+      expect(() => buildCompositeArgs(request({ key: { similarity } }))).toThrow(CompositeError);
+    },
+  );
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, -0.1, 1.0001, "0.1,negate" as unknown as number])(
+    "refuses the key blend %j",
+    (blend) => {
+      expect(() => buildCompositeArgs(request({ key: { blend } }))).toThrow(CompositeError);
+    },
+  );
+
+  it("refuses a key colour that is not a string", () => {
+    const color = ["0x00FF00"] as unknown as string;
+
+    expect(() => buildCompositeArgs(request({ key: { color } }))).toThrow(CompositeError);
+  });
+
+  it("formats the key values that it checked, not a later answer", () => {
+    const reads = { color: 0, similarity: 0, blend: 0 };
+    const answer = <T>(name: keyof typeof reads, first: T): T => {
+      reads[name] += 1;
+      return reads[name] === 1 ? first : ("0.5,negate" as unknown as T);
+    };
+    const key = {
+      get color() {
+        return answer("color", "0x0000FF");
+      },
+      get similarity() {
+        return answer("similarity", 0.2);
+      },
+      get blend() {
+        return answer("blend", 0.3);
+      },
+    };
+
+    const graph = graphOf(buildCompositeArgs(request({ key })));
+
+    expect(graph).toContain("chromakey=color=0x0000FF:similarity=0.2:blend=0.3,despill");
+    expect(graph).not.toContain("negate");
+  });
+
+  it.each([
+    { similarity: 0.00001, blend: 0 },
+    { similarity: 1, blend: 1 },
+  ])("accepts the limits %j", ({ similarity, blend }) => {
+    const graph = graphOf(buildCompositeArgs(request({ key: { color: "0x0a0B0c", similarity, blend } })));
+
+    expect(graph).toContain(`chromakey=color=0x0a0B0c:similarity=${similarity}:blend=${blend},`);
+  });
+});

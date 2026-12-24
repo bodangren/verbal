@@ -1,7 +1,13 @@
 import { AiError } from "@verbal/ai";
 import { BrandError } from "@verbal/compose";
 import { JobError, ProjectError } from "@verbal/core";
-import { CutListError, ExportError, MediaError, ProbeError } from "@verbal/media";
+import {
+  CutListError,
+  DestinationExistsError,
+  ExportError,
+  MediaError,
+  ProbeError,
+} from "@verbal/media";
 import { StoryboardError } from "@verbal/storyboard";
 import type { ApiResponse } from "./jobs-api";
 import { PayloadTooLargeError } from "./http";
@@ -59,7 +65,7 @@ export function statusFor(error: unknown): number {
   }
 
   if (error instanceof ExportError) {
-    return error.code === "cancelled" ? 409 : 502;
+    return error.code === "cancelled" || error.code === "destination-exists" ? 409 : 502;
   }
 
   return 500;
@@ -71,6 +77,10 @@ export function failure(error: unknown): ApiResponse {
   }
   if (error instanceof ProjectError && error.code === "old-project") {
     return { status: 410, body: { code: error.code, error: error.message } };
+  }
+  if (error instanceof DestinationExistsError) {
+    const { code, message, token, outputPath } = error;
+    return { status: 409, body: { code, error: message, token, outputPath } };
   }
   return { status: statusFor(error), body: { error: messageOf(error) } };
 }

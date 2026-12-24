@@ -5,6 +5,8 @@ import {
   assembleStoryboard,
   buildConcatArgs,
   buildConcatListContent,
+  buildStepAudioArgs,
+  joinSteps,
   planAssembly,
   type AssemblyDeps,
 } from "./assemble";
@@ -134,12 +136,30 @@ describe("planAssembly", () => {
 });
 
 describe("buildConcatListContent", () => {
-  it("lists each file on its own line", () => {
-    expect(buildConcatListContent(["a.mp4", "b.mp4"])).toBe("file 'a.mp4'\nfile 'b.mp4'\n");
+  /** The join reads the picture duration of each file from the list. */
+  type ConcatEntry = { file: string; durationSeconds: number };
+  const build = buildConcatListContent as unknown as (entries: readonly ConcatEntry[]) => string;
+
+  it("writes the picture duration of each file", () => {
+    expect(
+      build([
+        { file: "a.mp4", durationSeconds: 0.5 },
+        { file: "b.mp4", durationSeconds: 1.25 },
+      ]),
+    ).toBe("file 'a.mp4'\nduration 0.500000\nfile 'b.mp4'\nduration 1.250000\n");
   });
 
   it("escapes single quotes in paths", () => {
-    expect(buildConcatListContent(["/tmp/it's.mp4"])).toContain("it'\\''s");
+    expect(build([{ file: "/tmp/it's.mp4", durationSeconds: 0.5 }])).toContain("it'\\''s");
+  });
+
+  it("refuses a path with a line break, which would split its row", () => {
+    for (const file of ["/tmp/a\nb/step.mp4", "/tmp/a\rb/step.mp4"]) {
+      expect(() => build([{ file, durationSeconds: 0.5 }]), JSON.stringify(file)).toThrow(
+        AssemblyError,
+      );
+      expect(() => buildConcatListContent([file]), JSON.stringify(file)).toThrow(AssemblyError);
+    }
   });
 });
 
@@ -192,6 +212,180 @@ describe("buildConcatArgs", () => {
       "-nostats",
       "/out/final.mp4",
     ]);
+  });
+});
+
+describe("buildStepAudioArgs", () => {
+  const filterOf = (args: string[]): string => args[args.indexOf("-af") + 1] ?? "";
+  /** Each sample at its own time, counted from the start of the picture. */
+  const fill = "asetpts=STARTPTS+(N)/SR/TB,aresample=48000:async=1:min_hard_comp=0.001:first_pts=0";
+
+  it("cuts a step to the samples that the join needs", () => {
+    const args = buildStepAudioArgs("/work/step.mp4", "/work/step.wav", 36836, 36836);
+
+    expect(filterOf(args)).toBe(`${fill},apad=whole_len=36836,atrim=end_sample=36836`);
+  });
+
+  it("repeats the last sample inside the picture when the join needs one more", () => {
+    const args = buildStepAudioArgs("/work/step.mp4", "/work/step.wav", 36837, 36836);
+
+    expect(filterOf(args)).toBe(
+      `${fill},asplit[all][copy];[all]atrim=end_sample=36836[head];` +
+        "[copy]atrim=start_sample=36835:end_sample=36836,asetpts=PTS-STARTPTS[last];" +
+        "[head][last]concat=n=2:v=0:a=1,apad=whole_len=36837,atrim=end_sample=36837",
+    );
+  });
+});
+
+/** Reads the silence before sample `n` from the filter's tree, as FFmpeg does. */
+function silenceBefore(filter: string, n: number): number {
+  const text = /asetpts=STARTPTS\+\(N\+(.*?)\)\/SR\/TB,/.exec(filter)![1]!.replaceAll("\\,", ",");
+  let at = 0;
+  const node = (): number => {
+    const branch = /^if\(lt\(N,(\d+)\),/.exec(text.slice(at, at + 40));
+    if (branch === null) {
+      const leaf = /^\d+/.exec(text.slice(at, at + 40))![0];
+      at += leaf.length;
+      return Number(leaf);
+    }
+    at += branch[0].length;
+    const before = node();
+    at += 1; // the comma
+    const after = node();
+    at += 1; // the closing bracket
+    return n < Number(branch[1]) ? before : after;
+  };
+  return node();
+}
+
+/** The deepest nesting of `if` in the filter. */
+function depthOf(filter: string): number {
+  const open: boolean[] = [];
+  let deepest = 0;
+  for (const match of filter.matchAll(/if\(|\(|\)/g)) {
+    if (match[0] === ")") open.pop();
+    else open.push(match[0] === "if(");
+    deepest = Math.max(deepest, open.filter(Boolean).length);
+  }
+  return deepest;
+}
+
+const audioFilter = (args: readonly string[]): string => args[args.indexOf("-af") + 1]!;
+
+describe("buildStepAudioArgs with holes", () => {
+  const filterFor = (gaps: { at: number; samples: number }[]): string =>
+    audioFilter(buildStepAudioArgs("/work/step.mp4", "/work/step.wav", 96_000, 96_000, gaps));
+
+  it("adds the silence of each hole after the samples before it", () => {
+    const gaps = [456, 4800, 240, 144_000, 960, 480, 720].map((samples, index) => ({
+      at: (index + 1) * 3072,
+      samples,
+    }));
+
+    const filter = filterFor(gaps);
+
+    expect(filter).toMatch(/^asetpts=STARTPTS\+\(N\+if\(lt\(N\\,/);
+    let before = 0;
+    expect(silenceBefore(filter, 0)).toBe(0);
+    for (const gap of gaps) {
+      expect(silenceBefore(filter, gap.at - 1), `before ${gap.at}`).toBe(before);
+      before += gap.samples;
+      expect(silenceBefore(filter, gap.at), `at ${gap.at}`).toBe(before);
+    }
+    expect(silenceBefore(filter, 1e9)).toBe(before);
+  });
+
+  it("holds no test when there is no hole", () => {
+    expect(filterFor([])).toContain("asetpts=STARTPTS+(N)/SR/TB,");
+    expect(filterFor([])).not.toContain("if(");
+  });
+
+  it("stays shallow and short for 2,000 holes at large places", () => {
+    const gaps = Array.from({ length: 2000 }, (_value, index) => ({ at: 100_000_000 + index * 1024, samples: 480 }));
+
+    const filter = filterFor(gaps);
+
+    expect(depthOf(filter)).toBeLessThanOrEqual(12);
+    expect(filter.length).toBeLessThan(65_536);
+    expect(silenceBefore(filter, 100_000_000 + 999 * 1024)).toBe(1000 * 480);
+  });
+});
+
+describe("joinSteps with more holes than one step fills", () => {
+  it("fills the 2,000 largest in order of place and warns about the others", async () => {
+    // 6,499 holes, 20 frames apart. 2,000 of them hold 20 ms, the others 10 ms.
+    const large = (hole: number): boolean => hole % 3 === 1 && hole < 6000;
+    let late = 0;
+    const frames = Array.from({ length: 6500 * 20 }, (_value, index) => {
+      if (index > 0 && index % 20 === 0) late += large(index / 20 - 1) ? 960 : 480;
+      return { time: (index * 1024 + late) / 48_000, samples: 1024 };
+    });
+    const calls: string[][] = [];
+
+    const joined = await joinSteps(
+      {
+        run: async (_file, args) => {
+          calls.push([...args]);
+        },
+        writeFile: async () => undefined,
+        soundFrames: async () => frames,
+      },
+      {
+        steps: [{ file: "/work/step-1.mp4", durationSeconds: 1 }],
+        listPath: "/work/concat.txt",
+        outputPath: "/work/out.mp4",
+      },
+    );
+
+    const filter = audioFilter(calls[0]!);
+    const places = [...filter.matchAll(/lt\(N\\,(\d+)\)/g)].map((match) => Number(match[1])).sort((a, b) => a - b);
+    expect(places).toEqual(
+      Array.from({ length: 2000 }, (_value, index) => (index * 3 + 2) * 20 * 1024),
+    );
+    expect(silenceBefore(filter, 1e9)).toBe(2000 * 960);
+    expect(joined.warnings).toHaveLength(1);
+    expect(joined.warnings[0]).toMatch(/^Step 1: 4499 holes in its sound stay closed, 44990 ms in total\./);
+  }, 60_000);
+});
+
+describe("a step without a sound stream", () => {
+  const stereo = { codec: "aac", sampleRate: 48_000, channels: 2 };
+  const none = { codec: null, sampleRate: null, channels: null };
+
+  it("is allowed only where the caller expects it", () => {
+    expect(describeStepAudioMismatch([none, stereo], (index) => index === 0)).toBeNull();
+    expect(describeStepAudioMismatch([stereo, none], (index) => index === 0)).toContain(
+      "Step 2 has audio as no audio",
+    );
+    expect(describeStepAudioMismatch([none, { ...stereo, channels: 1 }], () => true)).toContain(
+      "Step 2 has audio as aac, 48000 Hz, 1 channels",
+    );
+  });
+
+  it("joins as silence of its own length", async () => {
+    const calls: string[][] = [];
+    await joinSteps(
+      {
+        run: async (_file, args) => {
+          calls.push([...args]);
+        },
+        writeFile: async () => undefined,
+        soundFrames: async () => [],
+      },
+      {
+        steps: [
+          { file: "/work/a.mp4", durationSeconds: 0.5, silent: true },
+          { file: "/work/b.mp4", durationSeconds: 0.5 },
+        ],
+        listPath: "/work/concat.txt",
+        outputPath: "/out/final.mp4",
+      },
+    );
+
+    expect(calls[0]).toContain("anullsrc=r=48000:cl=stereo");
+    expect(calls[0]).toContain("atrim=end_sample=24000");
+    expect(calls[0]).not.toContain("/work/a.mp4");
+    expect(calls[1]).toContain("/work/b.mp4");
   });
 });
 

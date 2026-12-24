@@ -50,7 +50,8 @@ export type ExportErrorCode =
   | "empty-cut-list"
   | "invalid-option"
   | "cancelled"
-  | "output-failed";
+  | "output-failed"
+  | "destination-exists";
 
 /** Error raised when an export cannot be planned or completed. */
 export class ExportError extends Error {
@@ -60,6 +61,22 @@ export class ExportError extends Error {
     super(message);
     this.name = "ExportError";
     this.code = code;
+  }
+}
+
+/**
+ * A file is at the destination and the request did not consent to replace it.
+ * `token` names that file; `outputPath` is the effective destination.
+ */
+export class DestinationExistsError extends ExportError {
+  readonly token: string;
+  readonly outputPath: string;
+
+  constructor(message: string, options: { token: string; outputPath: string }) {
+    super("destination-exists", message);
+    this.name = "DestinationExistsError";
+    this.token = options.token;
+    this.outputPath = options.outputPath;
   }
 }
 
@@ -492,7 +509,7 @@ function cannotCheck(code: string | undefined): ExportError {
  * to the nearest existing ancestor, resolves that, and re-appends the rest.
  * Only an ENOENT allows the fallback; any other filesystem error fails closed.
  */
-async function resolveDestinationRealPath(
+export async function resolveDestinationRealPath(
   destination: string,
   realpath: Realpath,
 ): Promise<string> {

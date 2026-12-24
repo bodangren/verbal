@@ -119,13 +119,27 @@ describe("buildVideoRangeArgs audio", () => {
     expect(args[silentIndex - 1]).toBe("-i");
     expect(args[silentIndex - 2]).toBe("lavfi");
     expect(args[silentIndex - 3]).toBe("-f");
-    expect(args.indexOf("-t")).toBeGreaterThan(silentIndex);
-    expect(args[args.indexOf("-t") + 1]).toBe("1.500000");
 
     const mapIndex = args.indexOf("1:a:0");
     expect(args[mapIndex - 1]).toBe("-map");
     expect(args[args.indexOf("0:v:0") - 1]).toBe("-map");
     expect(args.at(-1)).toBe("/out/one.mp4");
+  });
+
+  it("keeps every planned frame of a silent step at 30 and 29.97 fps", () => {
+    for (const fps of [30, 29.97]) {
+      const args = buildVideoRangeArgs({ ...base, durationSeconds: 0.5, fps, hasAudio: false });
+      const frames = Math.round(0.5 * fps);
+      const seconds = (frames / fps).toFixed(6);
+
+      // An output -t stops the muxer at the endless silent audio, before the
+      // last picture frame. -frames:v bounds the picture and atrim the audio.
+      expect(args, `${fps} fps leaves out -t`).not.toContain("-t");
+      expect(args[args.indexOf("-frames:v") + 1], `${fps} fps frames`).toBe(String(frames));
+      expect(args[args.indexOf("-af") + 1], `${fps} fps audio`).toBe(
+        `apad=pad_dur=${seconds},atrim=duration=${seconds}`,
+      );
+    }
   });
 });
 

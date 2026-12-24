@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { parseProbeOutput, probeMedia, ProbeError } from "./probe";
+import { fileURLToPath } from "node:url";
+import { parseProbeOutput, probeMedia, ProbeError, readSoundFrames } from "./probe";
 import type { CommandRunner } from "./exec";
 
 const VIDEO_AUDIO = JSON.stringify({
@@ -358,5 +359,32 @@ describe("probeMedia", () => {
     };
 
     await expect(probeMedia(runner, "/missing.mp4")).rejects.toThrow(/No such file or directory/);
+  });
+});
+
+describe("readSoundFrames", () => {
+  // Any file that is there; the runner stands in for ffprobe.
+  const file = fileURLToPath(import.meta.url);
+  const failing = (fields: object) => async () => {
+    throw Object.assign(new Error("failed"), fields);
+  };
+
+  it("reads the time and sample count of each frame", async () => {
+    const runner = async () => ({ stdout: "0.000000,1024\n0.021333,512\n", stderr: "" });
+
+    expect(await readSoundFrames(file, runner)).toEqual([
+      { time: 0, samples: 1024 },
+      { time: 0.021333, samples: 512 },
+    ]);
+  });
+
+  it("gives no frames where FFmpeg cannot read the file either", async () => {
+    expect(await readSoundFrames(file, failing({ code: "ENOENT" }))).toEqual([]);
+    expect(await readSoundFrames(file, failing({ stderr: "x: Invalid data found when processing input" }))).toEqual([]);
+    expect(await readSoundFrames("/not/there.mp4", failing({}))).toEqual([]);
+  });
+
+  it("fails on a probe that was stopped", async () => {
+    await expect(readSoundFrames(file, failing({ killed: true, stderr: "" }))).rejects.toThrow("ffprobe failed");
   });
 });

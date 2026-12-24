@@ -154,6 +154,14 @@ function exportJobRecord() {
   };
 }
 
+/**
+ * A reply that arrives on a later task than the click, as a server reply does.
+ * A reply inside the task of the click can precede the player reset of the new plan.
+ */
+function replyLater<T>(value: T): () => Promise<T> {
+  return () => new Promise<T>((resolve) => setTimeout(() => resolve(value), 0));
+}
+
 beforeEach(() => {
   for (const fn of Object.values(api)) fn.mockReset();
   api.getStoryboard.mockResolvedValue({
@@ -179,7 +187,7 @@ async function loadSyntheticPlan() {
 
 describe("Deliver plan snapshot", () => {
   it("clears the player and marks the plan stale when the title changes", async () => {
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "b".repeat(64) });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: "b".repeat(64) }));
     await loadSyntheticPlan();
 
     fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
@@ -194,7 +202,7 @@ describe("Deliver plan snapshot", () => {
   });
 
   it("sends no animatic request while the plan is stale", async () => {
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "b".repeat(64) });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: "b".repeat(64) }));
     await loadSyntheticPlan();
 
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Second" } });
@@ -219,7 +227,7 @@ describe("Deliver plan snapshot", () => {
 
 describe("Deliver stale actions", () => {
   it("disables Export and Play animatic with the stale message while the plan is stale", async () => {
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "b".repeat(64) });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: "b".repeat(64) }));
     await loadSyntheticPlan();
 
     fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
@@ -239,7 +247,7 @@ describe("Deliver stale actions", () => {
   });
 
   it("reloads with the new brand and re-enables the actions", async () => {
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "c".repeat(64) });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: "c".repeat(64) }));
     await loadSyntheticPlan();
 
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Second" } });
@@ -360,11 +368,47 @@ describe("Deliver stale actions", () => {
     expect(JSON.stringify(body)).toBe(JSON.stringify(expected));
     expect(context).toBeUndefined();
   });
+
+  it("sends the shown title when Export is clicked before the effects of the first plan run", async () => {
+    let resolvePlan!: (plan: PreviewPlan) => void;
+    api.previewStoryboard.mockReturnValue(
+      new Promise<PreviewPlan>((resolve) => {
+        resolvePlan = resolve;
+      }),
+    );
+    renderDeliver();
+    await waitFor(() => expect(api.previewStoryboard).toHaveBeenCalledTimes(1));
+
+    // Outside `act`, React commits the plan and runs the effects in a later task.
+    const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    environment.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      // The observer runs between that commit and the effects.
+      await new Promise<void>((resolve) => {
+        const observer = new MutationObserver(() => {
+          if (screen.queryByText("Plays 53.40s") === null) return;
+          observer.disconnect();
+          screen.getByRole("button", { name: "Export Video" }).click();
+          resolve();
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+        resolvePlan(RECORDING_PLAN);
+      });
+    } finally {
+      environment.IS_REACT_ACT_ENVIRONMENT = true;
+    }
+
+    await waitFor(() => expect(api.exportStoryboard).toHaveBeenCalledTimes(1));
+    expect(api.exportStoryboard.mock.calls[0]?.[0]).toMatchObject({
+      outputPath: "/p/exports/Demo.mp4",
+      brand: { title: { text: "Demo" } },
+    });
+  });
 });
 
 describe("Deliver animatic snapshot", () => {
   it("shows no old player after a reload with new settings", async () => {
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "b".repeat(64) });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: "b".repeat(64) }));
     await loadSyntheticPlan();
 
     fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
@@ -387,7 +431,7 @@ describe("Deliver animatic snapshot", () => {
   });
 
   it("plays again with the new brand after a reload", async () => {
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "b".repeat(64) });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: "b".repeat(64) }));
     await loadSyntheticPlan();
 
     fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
@@ -408,7 +452,7 @@ describe("Deliver animatic snapshot", () => {
     );
     expect(screen.queryByLabelText("Animatic preview")).toBeNull();
 
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "c".repeat(64) });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: "c".repeat(64) }));
     fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
 
     await waitFor(() => expect(api.requestAnimatic).toHaveBeenCalledTimes(2));
@@ -477,7 +521,7 @@ describe("Deliver request generations", () => {
     expect(screen.queryByLabelText("Animatic preview")).toBeNull();
     expect(screen.queryByRole("button", { name: "Rendering animatic…" })).toBeNull();
 
-    api.requestAnimatic.mockResolvedValue({ ready: true, animaticId: "d".repeat(64) });
+    api.requestAnimatic.mockImplementation(replyLater({ ready: true, animaticId: "d".repeat(64) }));
     fireEvent.click(screen.getByRole("button", { name: "Play animatic" }));
     const video = await screen.findByLabelText("Animatic preview");
     expect(video.getAttribute("src")).toContain("d".repeat(64));

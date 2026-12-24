@@ -1,10 +1,9 @@
 import path from "node:path";
 import { rm, writeFile } from "node:fs/promises";
 import {
-  buildConcatArgs,
-  buildConcatListContent,
   createFileSlideCache,
   createStepRenderer,
+  joinSteps,
   plannedFrames,
   type AssemblyStep,
   type FfmpegRun,
@@ -12,10 +11,20 @@ import {
   type StepScene,
 } from "@verbal/compose";
 import { nodeFileSystem, type JobRegistry } from "@verbal/core";
-import { ExportError, probeMedia, publishAtomically, runCommand, spawnProcess } from "@verbal/media";
+import {
+  ExportError,
+  probeMedia,
+  readSoundFrames,
+  publishAtomically,
+  runCommand,
+  spawnProcess,
+  type MediaInfo,
+} from "@verbal/media";
 import type { TimelineItem } from "@verbal/media";
-import { runExportJob } from "./export-job";
+import { renderFraction, reportJoin, runExportJob } from "./export-job";
+import { lostSoundWarnings } from "./lost-sound";
 import { createStoryboardRenderer } from "./remotion-renderer";
+import { checkRenderedVideo, probeRenderedVideo, type RenderedVideo } from "./render-probe";
 import { splitSliceRuns } from "./storyboard-export";
 import { ensureCheckedDirectory, ensureCheckedFile } from "./checked-work-directory";
 
@@ -44,8 +53,15 @@ export type PlainGeneratedExportInput = {
   jobId: string;
   /** Runs each segment; injected so tests never spawn ffmpeg. */
   run?: FfmpegRun;
-  /** Probes the private concat output before publication. */
-  probeOutput?: (file: string) => Promise<{ durationSeconds: number | null }>;
+  /** Finds a step file without a sound stream before the join. */
+  probeStep?: (file: string) => Promise<MediaInfo>;
+  /** Measures the private concat output before publication. Defaults to ffprobe. */
+  probeOutput?: (file: string, signal?: AbortSignal) => Promise<RenderedVideo>;
+  /**
+   * The own check of a private render, such as Play edit. It replaces the
+   * check of an export.
+   */
+  checkJoined?: (file: string) => Promise<void>;
   /** Receives the planned total duration before the first segment renders. */
   onPlanned?: (durationSeconds: number) => void;
   /**
@@ -53,6 +69,11 @@ export type PlainGeneratedExportInput = {
    * publish the file, and answer the served path.
    */
   afterPublish?: (outputPath: string) => Promise<string>;
+  /**
+   * Runs directly before publication and throws when the destination is not
+   * the one that the request consented to. Private cache renders pass none.
+   */
+  checkDestination?: () => Promise<void>;
 };
 
 /** One plain-export segment plan: steps in order with their scenes. */
@@ -203,47 +224,92 @@ export async function runPlainGeneratedExport(input: PlainGeneratedExportInput):
     );
     input.onPlanned?.(plannedFramesTotal / input.geometry.fps);
 
+    let soundWarnings: string[] = [];
     try {
       const files: string[] = [];
       for (const [index, step] of steps.entries()) {
         if (signal.aborted) {
           throw new ExportError("cancelled", "export cancelled");
         }
-        report(index / (steps.length + 1), `Rendering step ${index + 1} of ${steps.length}`);
+        report(renderFraction(index, steps.length), `Rendering step ${index + 1} of ${steps.length}`);
         files.push(await renderStep(step, index));
       }
-      report(steps.length / (steps.length + 1), "Concatenating segments");
-      const listPath = path.join(workDirectory, "concat.txt");
-      await writeFile(listPath, buildConcatListContent(files));
       await publishAtomically({
         outputPath: input.outputPath,
         jobId: input.jobId,
         write: async (partialPath) => {
-          await run(
-            "ffmpeg",
-            buildConcatArgs(listPath, partialPath),
-            { signal },
+          const soundless = await Promise.all(
+            files.map(async (file, index) => {
+              if (steps[index]!.kind !== "scene") return false;
+              const probeStep =
+                input.probeStep ?? ((step: string) => probeMedia(runCommand, step));
+              // A probe that fails proves nothing: the join then reads the sound.
+              const info = await probeStep(file).catch(() => null);
+              return (
+                info !== null &&
+                info.streams.some((stream) => stream.kind === "video") &&
+                !info.streams.some((stream) => stream.kind === "audio")
+              );
+            }),
           );
-          const probe = input.probeOutput ?? (async (file: string) => probeMedia(runCommand, file));
-          const result = await probe(partialPath);
-          const plannedDuration = plannedFramesTotal / input.geometry.fps;
-          assertPlannedOutputDuration(result.durationSeconds, plannedDuration, input.geometry.fps);
+          soundWarnings = await lostSoundWarnings(steps, scenes, soundless);
+          const joined = await joinSteps(
+            { run, writeFile, soundFrames: readSoundFrames },
+            {
+              steps: files.map((file, index) => ({
+                file,
+                durationSeconds:
+                  plannedFrames(steps[index]!.durationSeconds, input.geometry.fps) /
+                  input.geometry.fps,
+                silent: soundless[index]!,
+              })),
+              listPath: path.join(workDirectory, "concat.txt"),
+              outputPath: partialPath,
+              codecs: input.codecs,
+              signal,
+              onSound: reportJoin(report),
+            },
+          );
+          soundWarnings = [...soundWarnings, ...joined.warnings];
+          if (input.checkJoined !== undefined) {
+            await input.checkJoined(partialPath);
+            return;
+          }
+          const probe = input.probeOutput ?? probeRenderedVideo;
+          const rendered = await probe(partialPath, signal);
+          const warning = checkRenderedVideo(rendered, plannedFramesTotal, input.geometry.fps);
+          if (warning !== undefined) soundWarnings = [...soundWarnings, warning];
+          // This export also keeps its limit of one frame for the header length.
+          assertPlannedOutputDuration(
+            rendered.containerSeconds === undefined
+              ? rendered.durationSeconds
+              : rendered.containerSeconds,
+            plannedFramesTotal / input.geometry.fps,
+            input.geometry.fps,
+          );
         },
-        beforeRename: () => input.registry.beginPublish(input.jobId),
+        beforeRename: async () => {
+          await input.checkDestination?.();
+          return input.registry.beginPublish(input.jobId);
+        },
       });
     } finally {
       await rm(workDirectory, { recursive: true, force: true }).catch(() => undefined);
     }
 
-    report(1, "Export complete");
+    const warnings =
+      soundWarnings.length === 0 ? input.warnings : [...(input.warnings ?? []), ...soundWarnings];
+    // The served file can still be on its way to its name.
+    report(1, "Saving the export");
     const served =
       input.afterPublish === undefined ? input.outputPath : await input.afterPublish(input.outputPath);
+    report(1, "Export complete");
     return {
       outputPath: served,
       preset: input.presetId,
       sequenceId: input.sequenceId,
       revision: input.revision,
-      ...(input.warnings === undefined ? {} : { warnings: input.warnings }),
+      ...(warnings === undefined ? {} : { warnings }),
     };
   });
 }

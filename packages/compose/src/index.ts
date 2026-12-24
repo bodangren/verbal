@@ -11,6 +11,7 @@ export * from "./preview";
 export * from "./provenance";
 export * from "./render-step";
 export * from "./slides";
+export * from "./sound-gaps";
 export * from "./time";
 export * from "./slice-media";
 export * from "./types";

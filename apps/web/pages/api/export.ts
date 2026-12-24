@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { ProjectError, resolveInsideProject } from "@verbal/core";
+import { resolveInsideProject } from "@verbal/core";
 import { ProjectDb, checkLinkedSource, type SourceRow } from "@verbal/core/project-db";
 import {
   probeMedia,
@@ -12,12 +12,22 @@ import {
 import type { TimelineItem } from "@verbal/media";
 import { resolvePreset, withPresetExtension } from "@verbal/media/presets";
 import { compileSequence, type CompiledItem, type SequenceState, type SourceWord } from "@verbal/sequence";
+import { z } from "zod";
 import { failure } from "../../server/api-errors";
 import { chooseCover } from "../../server/cover";
+import {
+  publishCheck,
+  refuseProjectDocument,
+  refuseRecordingFile,
+  refuseRecordingFolder,
+} from "../../server/export-destination";
 import { frameRoundItems, runExportJob } from "../../server/export-job";
 import { methodNotAllowed, readJsonBody, sendJson } from "../../server/http";
+import { requireReplaceConsent } from "../../server/replace-consent";
 import { runPlainGeneratedExport } from "../../server/plain-generated-export";
 import { getJobRegistry } from "../../server/registry";
+import { parseRequest } from "../../server/request-schema";
+import * as fields from "../../server/schemas";
 import {
   RENDERER_MISSING_MESSAGE,
   rendererDependenciesInstalled,
@@ -26,15 +36,16 @@ import {
 import { resolveMatchedAsset } from "../../server/matched-asset";
 import { createSpeechRuntime } from "../../server/speech-provider";
 import { resolveGeneratedCoverContext } from "../../server/generated-cover-context";
-import { asRecord, requireAbsolutePath, requireString } from "../../server/validation";
+import { withLocalRequest } from "../../server/local-request";
 
-/** Reads the revision of one request; every export names a whole revision at or above zero. */
-function requireRevision(value: unknown): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-    throw new ProjectError("invalid-document", "revision must be a non-negative integer");
-  }
-  return value;
-}
+/** The fields that this route refuses, in the order of their checks. Each export names a whole revision. */
+const exportRequest = z.looseObject({
+  projectRoot: fields.projectRoot("projectRoot"),
+  outputPath: fields.absolutePath("outputPath"),
+  sequenceId: fields.requiredText("sequenceId"),
+  revision: fields.revision,
+  replaceToken: fields.replaceToken,
+});
 
 function unknownRevision(message: string): { status: 422; body: { code: string; error: string } } {
   return { status: 422, body: { code: "unknown-revision", error: message } };
@@ -60,7 +71,7 @@ async function resolveGeneratedInputs(
   return { missing: null, paths };
 }
 
-export default async function handler(
+async function handler(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -70,16 +81,11 @@ export default async function handler(
   }
 
   try {
-    const body = asRecord(await readJsonBody(request));
-    const projectRoot = requireAbsolutePath(body.projectRoot, "projectRoot");
+    const body = parseRequest(exportRequest, await readJsonBody(request), "export request");
+    const { projectRoot, sequenceId, revision } = body;
     // An unknown preset is not an error: a stale choice still exports.
     const preset = resolvePreset(typeof body.preset === "string" ? body.preset : undefined);
-    const outputPath = withPresetExtension(
-      requireAbsolutePath(body.outputPath, "outputPath"),
-      preset,
-    );
-    const sequenceId = requireString(body.sequenceId, "sequenceId");
-    const revision = requireRevision(body.revision);
+    const outputPath = withPresetExtension(body.outputPath, preset);
 
     const db = ProjectDb.open(projectRoot);
     let source: SourceRow | null;
@@ -184,6 +190,11 @@ export default async function handler(
       }
       throw error;
     }
+    const document = await refuseProjectDocument(projectRoot, [body.outputPath, outputPath]);
+    if (document !== undefined) {
+      sendJson(response, document);
+      return;
+    }
     const compiled = compileSequence(state, {
       coverFor: (item) => {
         const resolved = coverContext.get(item.id);
@@ -247,6 +258,15 @@ export default async function handler(
       return;
     }
 
+    const destinations = [body.outputPath, outputPath];
+    const recordings =
+      (await refuseRecordingFolder(projectRoot, destinations)) ??
+      (await refuseRecordingFile(projectRoot, destinations));
+    if (recordings !== undefined) {
+      sendJson(response, recordings);
+      return;
+    }
+
     const registry = await getJobRegistry();
 
     // A generated run becomes its own step with the matched audio and the
@@ -267,6 +287,12 @@ export default async function handler(
             error: RENDERER_MISSING_MESSAGE,
           },
         });
+        return;
+      }
+      // The consent check is the last check before the job.
+      const consent = await requireReplaceConsent(outputPath, body.replaceToken);
+      if (!consent.ok) {
+        sendJson(response, consent.response);
         return;
       }
       const job = await registry.create("export");
@@ -295,12 +321,20 @@ export default async function handler(
         sourceDurationSeconds: coverDurationSeconds,
         registry,
         jobId: job.id,
+        checkDestination: publishCheck(projectRoot, destinations, consent.check),
       });
       sendJson(response, { status: 202, body: job });
       return;
     }
 
+    // The consent check is the last check before the job.
+    const consent = await requireReplaceConsent(outputPath, body.replaceToken);
+    if (!consent.ok) {
+      sendJson(response, consent.response);
+      return;
+    }
     const job = await registry.create("export");
+    const checkPublish = publishCheck(projectRoot, destinations, consent.check);
     void runExportJob(registry, job.id, async (report, signal) => {
       await runExport({
         inputPath: mediaPath,
@@ -312,7 +346,10 @@ export default async function handler(
         codecs: preset.codecs,
         video,
         signal,
-        beforeRename: () => registry.beginPublish(job.id),
+        beforeRename: async () => {
+          await checkPublish();
+          return registry.beginPublish(job.id);
+        },
         onProgress: (event) => {
           report(event.percent);
         },
@@ -326,3 +363,5 @@ export default async function handler(
     sendJson(response, failure(error));
   }
 }
+
+export default withLocalRequest(handler);

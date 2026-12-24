@@ -187,7 +187,9 @@ export function buildTakePlan(db: ProjectDb, take: TakeRow, at: TakePlanAt = {})
   const revision = at.revision ?? history?.revision ?? 0;
   const state =
     sequenceId === null ? (history?.state ?? EMPTY_STATE) : (db.stateAt(sequenceId, revision) ?? EMPTY_STATE);
-  const log = (history?.log ?? []).filter((entry) => entry.seq <= revision);
+  const log = (history?.log ?? []).filter(
+    (entry) => (entry.revision ?? entry.seq) <= revision,
+  );
   const base: PlanBase = { take, sourceId: take.sourceId, sequenceId, revision, state, log };
 
   const transcriptVersion = at.transcriptVersion ?? take.draftTranscriptVersion;

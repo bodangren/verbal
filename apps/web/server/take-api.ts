@@ -38,7 +38,11 @@ import {
 } from "./draft-job";
 import { asRecord, requireAbsolutePath } from "./validation";
 
-/** A 30-minute 1080p WebM is well under this; it is a guard, not a target. */
+/**
+ * A guard, not a target. The longest text of Node binds first: a body holds at
+ * most 536870888 bytes, about 384 MiB of recording. The constant follows in
+ * take_keep_20261223.
+ */
 export const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 /** Base64 grows a body by 4/3. The extra 64 KiB covers the JSON envelope. */
 export const MAX_UPLOAD_BODY_BYTES = Math.ceil(MAX_UPLOAD_BYTES / 3) * 4 + 64 * 1024;

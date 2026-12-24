@@ -39,7 +39,7 @@ const PLAYBACK_DIR = "playback";
 const PLAYBACK_PRESET_ID = "web-h264" as const;
 
 /** The step-renderer pipeline version a playback render uses. */
-export const PLAYBACK_RENDERER_VERSION = "1";
+export const PLAYBACK_RENDERER_VERSION = "2";
 
 function isNotFound(error: unknown): boolean {
   return (
@@ -508,7 +508,7 @@ export async function startPlaybackRender(
           registry: deps.registry,
           jobId: job.id,
           run: deps.run,
-          probeOutput: async (file) => {
+          checkJoined: async (file) => {
             let result: MediaInfo;
             try {
               result = await probe(file);
@@ -524,7 +524,6 @@ export async function startPlaybackRender(
                 `playback-off-plan: the render is ${result.durationSeconds} s, the plan is ${plannedDurationSeconds} s.`,
               );
             }
-            return { durationSeconds: result.durationSeconds };
           },
           onPlanned: (durationSeconds) => {
             plannedDurationSeconds = durationSeconds;

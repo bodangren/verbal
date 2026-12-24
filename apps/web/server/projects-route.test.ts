@@ -23,7 +23,7 @@ async function tempRoot(): Promise<string> {
 function request(method: string, url: string, body?: unknown): IncomingMessage {
   const request = new EventEmitter() as IncomingMessage & { body?: unknown };
   request.method = method;
-  request.headers = {};
+  request.headers = { host: "127.0.0.1" };
   request.url = url;
   request.body = body;
   return request;
@@ -37,7 +37,7 @@ function streamRequest(
 ): IncomingMessage {
   const request = new EventEmitter() as IncomingMessage;
   request.method = method;
-  request.headers = headers;
+  request.headers = { host: "127.0.0.1", ...headers };
   request.url = url;
   (request as unknown as AsyncIterable<Buffer>)[Symbol.asyncIterator] = async function* () {
     yield Buffer.from(text);

@@ -1,5 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import type { ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import type { JobRecord, ProjectDocument, TranscriptDocument } from "@verbal/core/browser";
 import type { PreviewGeometry, PreviewPlan, PreviewTier } from "@verbal/compose";
 import {
   applyAcceptedPatches,
@@ -15,10 +23,13 @@ import {
   type ExportPresetId,
 } from "@verbal/media/presets";
 import type { PaneId } from "../hooks/use-studio";
-import { errorCopyFor, type ErrorCopy } from "../lib/error-copy";
+import { errorCopyFor, exportRequestErrorCopy, type ErrorCopy } from "../lib/error-copy";
 import { subscribePreviewBuild, subscribePreviewReady } from "../lib/preview-ready";
 import {
   animaticUrl,
+  ApiRefusalError,
+  cancelJob,
+  getJob,
   checkPrunableAssets as checkPrunableAssetsApi,
   deletePrunableAssets as deletePrunableAssetsApi,
   estimateImage as estimateImageApi,
@@ -38,9 +49,11 @@ import {
   type StoryboardBrand,
   type StoryboardSnapshot,
 } from "../lib/api-client";
+import { useFocusReturn } from "../hooks/use-focus-return";
 import { useJob, useJobActions } from "../hooks/use-job";
 import { StoryboardPreview, previewUnresolvedMessage } from "./StoryboardPreview";
 import { ExportControls } from "./ExportControls";
+import { ReplaceConfirm } from "./ReplaceConfirm";
 import { PatchReview } from "./PatchReview";
 import { EmptyState } from "./EmptyState";
 import { PaneAlert } from "./PaneAlert";
@@ -77,6 +90,16 @@ export type DeliverWorkspaceProps = {
   onGoToIngest: () => void;
   onTranscribe: () => void;
 };
+
+/** One export request as it was sent, so Replace can send it again. */
+type ExportRequest = {
+  body: Parameters<typeof exportStoryboardApi>[0];
+  context: MediaContext | undefined;
+  projectName: string;
+};
+
+/** A refused export that waits for the answer to the Replace confirm. */
+type ReplaceAsk = ExportRequest & { token: string; outputPath: string };
 
 /** Which media the preview and the export read: the recording or the preview. */
 export type PreviewSourceChoice = "recording" | "preview";
@@ -116,6 +139,9 @@ function sameContext(left: MediaContext | null, right: MediaContext | null): boo
   );
 }
 
+/** Shown when a cancel arrives after the export started to save its files. */
+const TOO_LATE_MESSAGE = "It is too late to cancel. Verbal is saving the files.";
+
 /** Shown next to Export and Play animatic while the shown plan is stale. */
 const STALE_MESSAGE = "The brand settings changed. Reload the preview to use them.";
 
@@ -128,25 +154,23 @@ export function previewReadErrorCopy(cause: unknown): ErrorCopy {
   const detail = cause instanceof Error ? cause.message : String(cause);
   const text = detail.toLowerCase();
 
-  if (text.includes("no preview has been published")) {
+  // The sentences of the server, by their start. A path can hold any words.
+  if (text.startsWith("no preview has been published")) {
     return {
       message: "There is no preview yet. Make one with your voice first.",
       detail,
     };
   }
-  if (text.includes("does not name the published preview")) {
+  if (text === "the context does not name the published preview") {
     return { message: "The preview is out of date. Make a new preview.", detail };
   }
-  if (text.includes("storyboard changed")) {
+  if (/^(the )?storyboard changed/.test(text)) {
     return { message: "The storyboard changed. Reload it, then preview again.", detail };
   }
-  if (text.includes("unknown revision") || text.includes("does not exist")) {
+  if (/^unknown revision\b|^revision \d+ does not exist\.?$/.test(text)) {
     return { message: "The preview revision is unknown. Make a new preview.", detail };
   }
-  if (
-    (text.includes("preview source") || text.includes("preview sequence")) &&
-    text.includes("missing")
-  ) {
+  if (/^the preview (source|sequence) [^/]* is missing/.test(text)) {
     return { message: "The preview source is missing. Make a new preview.", detail };
   }
   return errorCopyFor(cause);
@@ -173,7 +197,7 @@ export function DeliverWorkspace({
   onGoToIngest,
   onTranscribe,
 }: DeliverWorkspaceProps) {
-  const { job } = useJob();
+  const { job, noAnswer } = useJob();
   const { setJob, pollJob } = useJobActions();
   const [dismissedWarning, setDismissedWarning] = useState<string | null>(null);
   const [storyboardText, setStoryboardText] = useState("");
@@ -245,8 +269,60 @@ export function DeliverWorkspace({
   const [videoSeconds, setVideoSeconds] = useState(4);
   const [videoCost, setVideoCost] = useState<number | null>(null);
   const [requestError, setRequestError] = useState<ErrorCopy | null>(null);
-  const brandTitleProjectRef = useRef<string | null>(null);
-  const outputPathRootRef = useRef<string | null>(null);
+  const [replaceAsk, setReplaceAsk] = useState<ReplaceAsk | null>(null);
+  // A confirm belongs to the project that asked. It leaves in the same draw
+  // that shows another project, so no click can reach it there.
+  if (replaceAsk !== null && replaceAsk.body.root !== root) {
+    setReplaceAsk(null);
+  }
+  /** The confirm that already has its answer. State is too late for a second click. */
+  const answeredRef = useRef<ReplaceAsk | null>(null);
+  /** The confirm whose Replace request and job are still on their way. */
+  const [replacing, setReplacing] = useState<ReplaceAsk | null>(null);
+  /** The project of the last export that this panel started. */
+  const [exportOwner, setExportOwner] = useState<{
+    jobId: string;
+    root: string;
+    name: string;
+  } | null>(null);
+  /** The running export that refused a cancel, because it saves its files. */
+  const [publishingJobId, setPublishingJobId] = useState<string | null>(null);
+  const exportButtonRef = useRef<HTMLButtonElement>(null);
+  const exportPanelRef = useRef<HTMLElement>(null);
+  const returnFocusToExport = useFocusReturn({
+    asking: replaceAsk !== null,
+    waiting: replacing !== null && replacing.body.root === root,
+    button: exportButtonRef,
+    holder: exportPanelRef,
+  });
+
+  // What the export reads belongs to one project. Another project sets it in the
+  // draw that shows it, so no click on Export can pair it with the earlier one.
+  const [shownRoot, setShownRoot] = useState(root);
+  if (shownRoot !== root) {
+    setShownRoot(root);
+    setPlanSnapshot(null);
+    setPointer(null);
+    setPreviewChoice("recording");
+  }
+  // A new project resets the title card to the project name, keeping the other
+  // card fields. Reopening the same project keeps any edited title.
+  const [titleRoot, setTitleRoot] = useState<string | null>(null);
+  if (project !== null && titleRoot !== root) {
+    setTitleRoot(root);
+    setBrand((current) => ({ ...current, title: project.name }));
+  }
+  // A new project resets the export destination to its default path. A preset
+  // change swaps the extension instead, so the typed path is kept.
+  const [destinationRoot, setDestinationRoot] = useState<string | null>(null);
+  if (project === null || root === "") {
+    if (destinationRoot !== null) {
+      setDestinationRoot(null);
+    }
+  } else if (destinationRoot !== root) {
+    setDestinationRoot(root);
+    setOutputPath(defaultOutputPath(root, project.name, presetId));
+  }
   const rootRef = useRef(root);
   /** One id per pointer read; a newer pointer read or project retires older ones. */
   const pointerGen = useRef(0);
@@ -273,7 +349,8 @@ export function DeliverWorkspace({
     return rootRef.current !== targetRoot;
   }
 
-  useEffect(() => {
+  // A layout effect: a click that follows the draw reads these refs.
+  useLayoutEffect(() => {
     rootRef.current = root;
     // A new project retires every in-flight reply: later completions carry
     // the older generation and are dropped where they land.
@@ -440,49 +517,6 @@ export function DeliverWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [root, transcript, plan]);
 
-  // A new project resets the title card to the project name, keeping the other
-  // card fields. Reopening the same project keeps any edited title. The
-  // initialization is part of opening the project, not a creator edit, so a
-  // recording snapshot taken before it keeps matching the initialized title.
-  useEffect(() => {
-    if (project === null) {
-      return;
-    }
-    if (brandTitleProjectRef.current !== root) {
-      brandTitleProjectRef.current = root;
-      const nextTitle = project.name;
-      setBrand((current) => ({ ...current, title: nextTitle }));
-    }
-    queueMicrotask(() => {
-      setPlanSnapshot((snapshot) => {
-        if (snapshot === null || snapshot.context !== null) {
-          return snapshot;
-        }
-        if (snapshot.brand.title.text !== "") {
-          return snapshot;
-        }
-        return {
-          ...snapshot,
-          brand: { ...snapshot.brand, title: { text: project.name } },
-        };
-      });
-    });
-  }, [root, project, planSnapshot]);
-
-  // A new project resets the export destination to its default path. A preset
-  // change swaps the extension instead, so the typed path is kept.
-  useEffect(() => {
-    if (project === null || root === "") {
-      outputPathRootRef.current = null;
-      return;
-    }
-    if (outputPathRootRef.current === root) {
-      return;
-    }
-    outputPathRootRef.current = root;
-    setOutputPath(defaultOutputPath(root, project.name, presetId));
-  }, [root, project, presetId]);
-
   const exportJob = job !== null && job.kind === "export" ? job : null;
   const exportRunning =
     exportJob !== null && (exportJob.status === "queued" || exportJob.status === "running");
@@ -564,6 +598,19 @@ export function DeliverWorkspace({
       lowerThird: { name: brand.contact },
       loudnessLufs: brand.loudness,
     };
+  }
+
+  /**
+   * The brand that the shown plan stands for. The first plan of a project can be
+   * read before the form holds the title, so its snapshot holds none. That is
+   * not a creator edit: while the form shows the project name, an empty snapshot
+   * title means that name.
+   */
+  function snapshotBrand(snapshot: { brand: StoryboardBrand }): StoryboardBrand {
+    const liveTitle = exportBrand().title.text;
+    return snapshot.brand.title.text === "" && project !== null && liveTitle === project.name
+      ? { ...snapshot.brand, title: { text: liveTitle } }
+      : snapshot.brand;
   }
 
   function preview(nextTier: PreviewTier, choice: PreviewSourceChoice = previewChoice) {
@@ -679,7 +726,7 @@ export function DeliverWorkspace({
         });
         return;
       }
-      const brand = snapshot?.brand ?? exportBrand();
+      const brand = snapshot === null ? exportBrand() : snapshotBrand(snapshot);
       const include = snapshot?.includeBrand ?? includeBrand;
       setAnimaticId(null);
       setAnimaticJobId(null);
@@ -825,26 +872,13 @@ export function DeliverWorkspace({
    * True while the brand or the context changed after the shown plan was
    * read. The player hides and the animatic and export actions stay
    * disabled until the preview is reloaded; changing the settings back
-   * clears the mark at once. The project title initializes after the first
-   * plan loads; that initialization is not a creator edit.
+   * clears the mark at once.
    */
-  const planStale = (() => {
-    if (planSnapshot === null) {
-      return false;
-    }
-    const liveBrand = exportBrand();
-    const snapshotBrand =
-      planSnapshot.brand.title.text === "" &&
-      project !== null &&
-      liveBrand.title.text === project.name
-        ? { ...planSnapshot.brand, title: { text: liveBrand.title.text } }
-        : planSnapshot.brand;
-    return (
-      planSnapshot.includeBrand !== includeBrand ||
-      !sameBrand(snapshotBrand, liveBrand) ||
-      !sameContext(planSnapshot.context, previewExportContext() ?? null)
-    );
-  })();
+  const planStale =
+    planSnapshot !== null &&
+    (planSnapshot.includeBrand !== includeBrand ||
+      !sameBrand(snapshotBrand(planSnapshot), exportBrand()) ||
+      !sameContext(planSnapshot.context, previewExportContext() ?? null));
 
   function exportStoryboard() {
     return guard(async () => {
@@ -874,34 +908,126 @@ export function DeliverWorkspace({
         setMessage("Export failed");
         return;
       }
-      const record = await exportStoryboardApi(
+      await sendExport(
         {
-          root: targetRoot,
-          sequenceId: exportSequenceId,
-          revision: exportRevision,
-          outputPath,
-          preset: presetId,
-          includeBrand: snapshot?.includeBrand ?? includeBrand,
-          brand: snapshot?.brand ?? exportBrand(),
-          geometry: GEOMETRY,
+          body: {
+            root: targetRoot,
+            sequenceId: exportSequenceId,
+            revision: exportRevision,
+            outputPath,
+            preset: presetId,
+            includeBrand: snapshot?.includeBrand ?? includeBrand,
+            brand: snapshot === null ? exportBrand() : snapshotBrand(snapshot),
+            geometry: GEOMETRY,
+          },
+          context,
+          projectName: project?.name ?? "",
         },
-        context,
-      ).catch((cause: unknown) => {
-        setRequestError(errorCopyFor(cause));
-        setMessage("Export failed");
-        return null;
-      });
-      if (record === null || isStaleFamily(exportGen, gen, targetRoot)) {
-        return;
-      }
-      setJob(record);
-      const finished = await pollJob(record.id);
+        gen,
+      );
+    });
+  }
+
+  /**
+   * Sends one export request and follows its job. An answer for an older export
+   * or for another project changes nothing.
+   */
+  async function sendExport(request: ExportRequest, gen: number) {
+    const targetRoot = request.body.root;
+    let record: JobRecord;
+    try {
+      record = await exportStoryboardApi(request.body, request.context);
+    } catch (cause) {
       if (isStaleFamily(exportGen, gen, targetRoot)) {
         return;
       }
-      const result = finished.result as { outputPath?: string } | null;
-      if (result?.outputPath !== undefined) {
-        setOutputPath(result.outputPath);
+      if (
+        cause instanceof ApiRefusalError &&
+        cause.code === "destination-exists" &&
+        cause.token !== undefined &&
+        cause.outputPath !== undefined
+      ) {
+        setReplaceAsk({ ...request, token: cause.token, outputPath: cause.outputPath });
+        return;
+      }
+      setRequestError(exportRequestErrorCopy(cause));
+      setMessage("Export failed");
+      return;
+    }
+    if (isStaleFamily(exportGen, gen, targetRoot)) {
+      return;
+    }
+    setExportOwner({ jobId: record.id, root: targetRoot, name: request.projectName });
+    setJob(record);
+    // The export panel shows this job, and says when Verbal does not answer.
+    const finished = await pollJob(record.id, { keepWaiting: true });
+    if (isStaleFamily(exportGen, gen, targetRoot)) {
+      return;
+    }
+    const result = finished.result as { outputPath?: string } | null;
+    if (result?.outputPath !== undefined) {
+      setOutputPath(result.outputPath);
+    }
+  }
+
+  /** Closes the confirm. False when it already had its answer. */
+  function answerReplace(ask: ReplaceAsk): boolean {
+    if (answeredRef.current === ask) {
+      return false;
+    }
+    answeredRef.current = ask;
+    setReplaceAsk(null);
+    return true;
+  }
+
+  /** Sends the refused request again, with the consent. */
+  function replaceExisting(ask: ReplaceAsk) {
+    if (!answerReplace(ask)) {
+      return;
+    }
+    setReplacing(ask);
+    void guard(async () => {
+      setRequestError(null);
+      setMessage(null);
+      try {
+        await sendExport(
+          {
+            body: { ...ask.body, replaceToken: ask.token },
+            context: ask.context,
+            projectName: ask.projectName,
+          },
+          beginFamily(exportGen),
+        );
+      } finally {
+        setReplacing((current) => (current === ask ? null : current));
+      }
+    });
+  }
+
+  /** Cancels the running export; the focus goes back to Export when it ends. */
+  function cancelExport(jobId: string) {
+    returnFocusToExport();
+    void guard(async () => {
+      const show = (record: JobRecord) =>
+        setJob((current) => (current?.id === record.id ? record : current));
+      try {
+        show(await cancelJob(jobId));
+        return;
+      } catch (cause) {
+        const status = (cause as { status?: unknown }).status;
+        // The server does not know the job, so it cannot be running.
+        if (status === 404) setJob((current) => (current?.id === jobId ? null : current));
+        if (status !== 409) throw cause;
+      }
+      // Refused: the job ended already, or it saves its files now.
+      const record = await getJob(jobId);
+      show(record);
+      if (record.status === "queued" || record.status === "running") {
+        setPublishingJobId(jobId);
+        // The panel shows the sentence, so the status line only reads it out.
+        setMessage(`\n${TOO_LATE_MESSAGE}`);
+        // The earlier watch can have ended with an error.
+        await pollJob(jobId, { keepWaiting: true });
       }
     });
   }
@@ -1311,6 +1437,7 @@ export function DeliverWorkspace({
 
       <aside className="inspector" aria-label="Inspector">
         <section
+          ref={exportPanelRef}
           id="export-panel"
           tabIndex={-1}
           className="inspector__section"
@@ -1393,6 +1520,16 @@ export function DeliverWorkspace({
             <p className="muted">Preview (synthetic voice)</p>
           )}
           <ExportControls
+            buttonRef={exportButtonRef}
+            onCancel={exportJob === null ? null : () => cancelExport(exportJob.id)}
+            runningProject={
+              exportOwner !== null && exportOwner.jobId === exportJob?.id && exportOwner.root !== root
+                ? exportOwner.name
+                : null
+            }
+            cancelRefusal={
+              exportJob !== null && exportJob.id === publishingJobId ? TOO_LATE_MESSAGE : null
+            }
             disabled={
               planStale ||
               project === null ||
@@ -1422,9 +1559,18 @@ export function DeliverWorkspace({
             onPreview={storyboardEmpty ? null : () => void preview(tier)}
             previewDisabled={project === null}
             onAnnounce={setMessage}
+            noAnswer={noAnswer}
           />
         </section>
       </aside>
+
+      {replaceAsk !== null && (
+        <ReplaceConfirm
+          outputPath={replaceAsk.outputPath}
+          onReplace={() => replaceExisting(replaceAsk)}
+          onKeep={() => answerReplace(replaceAsk)}
+        />
+      )}
     </>
   );
 }
