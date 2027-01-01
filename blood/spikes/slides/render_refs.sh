@@ -6,8 +6,17 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 cd "$SCRIPT_DIR"
 
 BEBAS_FONT="${BEBAS_FONT:-$REPO_ROOT/tools/remotion/public/fonts/bebas-neue/BebasNeue-Regular.ttf}"
+if [ ! -f "$BEBAS_FONT" ]; then
+  echo "missing font: $BEBAS_FONT" >&2
+  exit 2
+fi
 
 mkdir -p build/frames build/frames-1080p
+
+# Remove only our named generated PNGs (stale-output guard).
+for name in stat-counter-t0.png stat-counter-t0.5.png stat-counter-t1.0.png; do
+  rm -f "build/frames/$name" "build/frames-1080p/$name"
+done
 
 # Build
 blood build slides.main -o build/slides_render

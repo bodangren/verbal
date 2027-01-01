@@ -21,6 +21,15 @@ pub fn srgb(r: f64, g: f64, b: f64, a: f64) -> ui.Color {
     ui.Color { r: srgb_to_linear(r).to_f32(), g: srgb_to_linear(g).to_f32(), b: srgb_to_linear(b).to_f32(), a: a.to_f32() }
 }
 
+/// Line box height for the stat number. Top alignment keeps the digits at the reference y.
+pub fn number_line_height(u: f64) -> f64 { 388.0 * u }
+
+/// Label line box height (TS: fontSize 44 * lineHeight 1.2).
+pub fn label_line_height(u: f64) -> f64 { 44.0 * u * 1.2 }
+
+/// Sublabel line box height (TS: fontSize 30 * lineHeight 1.3).
+pub fn sublabel_line_height(u: f64) -> f64 { 30.0 * u * 1.3 }
+
 pub fn draw_stat_counter(s: StatFrame, mut v: ui.View<Msg>) {
     // Colors from crime-theme.tsx CRIME (sRGB -> linear for ui.Color)
     let bg = srgb(0.043137, 0.05098, 0.062745, 1.0)      // #0B0D10
@@ -44,26 +53,29 @@ pub fn draw_stat_counter(s: StatFrame, mut v: ui.View<Msg>) {
     let label_size = 44.0 * u
 
     // Fixed block width = final text width. Bebas Neue digit advance ~0.358em at 340px => "1,000" ~608px.
-    // User-specified: derive from final text; 0.358em per glyph matches measured reference bar width (608px).
+    // 0.358em per glyph matches measured reference bar width (608px).
     let glyphs = if final_text.len() < 1u64 { 1.0 } else { final_text.len().to_f64() }
     let block_w = glyphs * number_size * 0.358
     let bar_w = block_w * fill
     let bar_h = 10.0 * u
     let bar_margin_top = 0.0 * u
-    let label_margin_top = 40.0 * u
-    let label_line_h = label_size * 1.2
+    let label_margin_top = 74.0 * u
+    let label_line_h = label_line_height(u)
     let sub_margin_top = 22.0 * u
-    let sub_line_h = 30.0 * u * 1.3
+    let sub_line_h = sublabel_line_height(u)
 
     let root = v.style(ui.Style { bg: Option.Some(bg), pad: ui.Insets.all(0.0) })
     v.col("root", ui.Box { h: ui.Sizing.Fill, w: ui.Sizing.Fill, gap: 0.0, style: root, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
         // Number + bar block (fixed width = final text width, centered).
+        let number_line_h = number_line_height(u)
         v.col("number-block", ui.Box { h: ui.Sizing.Hug, w: ui.Sizing.Fixed { pt: block_w.to_f32() }, gap: 0.0, style: ui.StyleId.none(), align: ui.Align.Center }) { mut v =>
-            // Number centered independently of bar
-            v.text("value", shown, v.style(ui.Style {
-                color: Option.Some(text),
-                font: ui.Font { size_pt: number_size.to_f32(), face: 16u8, tabular_digits: true, align: ui.TextAlign.Center },
-            }))
+            // Number centered independently of bar; fixed line box with top alignment.
+            v.col("number-line", ui.Box { h: ui.Sizing.Fixed { pt: number_line_h.to_f32() }, w: ui.Sizing.Fill, gap: 0.0, style: ui.StyleId.none(), align: ui.Align.Center, justify: ui.Justify.Start }) { mut v =>
+                v.text("value", shown, v.style(ui.Style {
+                    color: Option.Some(text),
+                    font: ui.Font { size_pt: number_size.to_f32(), face: 16u8, tabular_digits: true, align: ui.TextAlign.Center },
+                }))
+            }
             // Red bar left-aligned within the fixed-width block
             v.col("bar-track", ui.Box { h: ui.Sizing.Fixed { pt: bar_h.to_f32() }, w: ui.Sizing.Fixed { pt: block_w.to_f32() }, gap: 0.0, style: ui.StyleId.none(), align: ui.Align.Start }) { mut v =>
                 if bar_w > 0.5 {

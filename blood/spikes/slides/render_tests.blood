@@ -145,6 +145,19 @@ test "end-state uses final frame 89 for 90-frame scene" {
     assert window_progress(89u64, w.sub) == 1.0
 }
 
+test "stat layout line box metrics match the TS layout cases" {
+    // 1920px frame: fixed number line box is 20px shorter than the Hug line box (408px).
+    assert number_line_height(1.0) == 388.0
+    // TS label: fontSize 44, lineHeight 1.2 => 52.8px.
+    let lh = label_line_height(1.0)
+    assert lh > 52.7
+    assert lh < 52.9
+    // TS sublabel: fontSize 30, lineHeight 1.3 => 39px.
+    let sh = sublabel_line_height(1.0)
+    assert sh > 38.9
+    assert sh < 39.1
+}
+
 test "bar block width is fixed to final text width" {
     // "1,000" = 5 chars, 340px base, 0.358em per glyph => 608.6px
     let w = condensed_font_size("1,000", 1652.0, 340.0, 1.0)
