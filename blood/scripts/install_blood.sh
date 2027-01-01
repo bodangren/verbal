@@ -15,7 +15,8 @@ case "$platform" in
     *) echo "no prebuilt Blood for $platform" >&2; exit 1 ;;
 esac
 
-tag=$(curl -fsSL https://api.github.com/repos/anomalyco/blood/releases/latest | sed -n 's/^  "tag_name": "v\([^"]*\)".*/\1/p')
+loc=$(curl -fsSI https://github.com/anomalyco/blood/releases/latest | sed -n 's/^[Ll]ocation: .*\/tag\/v//p' | tr -d '\r')
+tag=$loc
 if [ -z "$tag" ]; then
     echo "could not resolve the latest Blood release" >&2
     exit 1
