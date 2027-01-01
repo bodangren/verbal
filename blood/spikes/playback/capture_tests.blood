@@ -214,9 +214,118 @@ test "cancel stops the fake capture and removes its temp file" {
         let temp = capture_temp_path(root, "cancel")
         let argv = fake_capture_argv(temp.clone(), 30.0, 30u64, 320u64, 180u64)
         let cap = capture_start(argv, temp.clone())?
-        capture_cancel(move cap, temp.clone())
+        capture_cancel(move cap)
         assert !(std.sys.Fs.exists(temp) catch { _ => true })
         let out = capture_output_path(root, "cancel")
         assert !(std.sys.Fs.exists(out) catch { _ => true })
+    }
+}
+
+test "two recordings in one session keep both files" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_session")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let session = take_session_start(root, "s1")
+        let p0 = take_session_next(mut session)
+        let p1 = take_session_next(mut session)
+        assert p0.temp_path != p1.temp_path
+        assert p0.output_path != p1.output_path
+        assert p0.temp_path.starts_with(root)
+        assert p1.output_path.starts_with(root)
+        let cap0 = capture_start(fake_capture_argv(p0.temp_path.clone(), 3.0, 30u64, 320u64, 180u64), p0.temp_path.clone())?
+        assert capture_finish(move cap0)
+        let r0 = save_take(p0.temp_path.clone(), p0.output_path.clone())
+        assert match r0.status { .Saved => true, _ => false }
+        let first = std.sys.Fs.read(p0.output_path.clone())?
+        assert first.len() > 1000u64
+        let cap1 = capture_start(fake_capture_argv(p1.temp_path.clone(), 3.0, 30u64, 320u64, 180u64), p1.temp_path.clone())?
+        assert capture_finish(move cap1)
+        let r1 = save_take(p1.temp_path.clone(), p1.output_path.clone())
+        assert match r1.status { .Saved => true, _ => false }
+        let first_after = std.sys.Fs.read(p0.output_path.clone())?
+        assert first_after.len() == first.len()
+        assert std.bytes.common_prefix_len(first_after.view_of(), first.view_of()) == first.len()
+        let second = std.sys.Fs.read(p1.output_path.clone())?
+        assert second.len() > 1000u64
+        assert !(std.sys.Fs.exists(p0.temp_path) catch { _ => true })
+        assert !(std.sys.Fs.exists(p1.temp_path) catch { _ => true })
+    }
+}
+
+test "normalize refuses an existing destination and keeps the raw take" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_exists")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let raw = take_paths(root, "sess", 0u64).temp_path
+        let out = take_paths(root, "sess", 0u64).output_path
+        let raw_bytes = std.bytes.of_str("raw-take-bytes")
+        let orig = std.bytes.of_str("ORIGINAL-DESTINATION")
+        std.sys.Fs.write(raw.clone(), raw_bytes.clone())?
+        std.sys.Fs.write(out.clone(), orig.clone())?
+        let r = save_take(raw.clone(), out.clone())
+        assert match r.status { .OutputExists => true, _ => false }
+        assert r.message.contains("exists")
+        assert r.message.contains(raw.clone())
+        let out_bytes = std.sys.Fs.read(out.clone())?
+        assert std.bytes.common_prefix_len(out_bytes.view_of(), orig.view_of()) == orig.len()
+        let kept = std.sys.Fs.read(raw)?
+        assert std.bytes.common_prefix_len(kept.view_of(), raw_bytes.view_of()) == raw_bytes.len()
+        let norm = normalize_argv(raw, out)
+        assert !norm.contains("-y")
+        assert norm.contains("-n")
+    }
+}
+
+test "failed normalization keeps the raw take and reports a usable message" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_badnorm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let raw = capture_temp_path(root, "bad")
+        let out = capture_output_path(root, "bad")
+        let garbage = std.bytes.of_str("not a media file")
+        std.sys.Fs.write(raw.clone(), garbage.clone())?
+        let r = save_take(raw.clone(), out.clone())
+        assert match r.status { .NormalizeFailed => true, _ => false }
+        assert r.message.contains("raw take kept")
+        assert r.message.contains(raw.clone())
+        let kept = std.sys.Fs.read(raw)?
+        assert std.bytes.common_prefix_len(kept.view_of(), garbage.view_of()) == garbage.len()
+        assert !(std.sys.Fs.exists(out) catch { _ => true })
+    }
+}
+
+test "cancel and exit cleanup never unlink an earlier take" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_priv")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let prev = take_paths(root, "sess", 0u64)
+        let prev_raw = prev.temp_path
+        let prev_out = prev.output_path
+        let bytes = std.bytes.of_str("previous-take")
+        std.sys.Fs.write(prev_raw.clone(), bytes.clone())?
+        std.sys.Fs.write(prev_out.clone(), bytes.clone())?
+        capture_cancel(move CaptureChild.Off)
+        assert std.sys.Fs.exists(prev_raw.clone())?
+        assert std.sys.Fs.exists(prev_out.clone())?
+        let collision = try {
+            let c = capture_start(fake_capture_argv(prev_raw.clone(), 1.0, 30u64, 320u64, 180u64), prev_raw.clone())?
+            capture_cancel(move c)
+            false
+        } catch { _ => true }
+        assert collision
+        let kept = std.sys.Fs.read(prev_raw.clone())?
+        assert std.bytes.common_prefix_len(kept.view_of(), bytes.view_of()) == bytes.len()
+        let next = take_paths(root, "sess", 1u64)
+        let cap = capture_start(fake_capture_argv(next.temp_path.clone(), 30.0, 30u64, 320u64, 180u64), next.temp_path.clone())?
+        capture_cancel(move cap)
+        assert !(std.sys.Fs.exists(next.temp_path) catch { _ => true })
+        assert std.sys.Fs.exists(prev_raw.clone())?
+        let kept2 = std.sys.Fs.read(prev_raw)?
+        assert std.bytes.common_prefix_len(kept2.view_of(), bytes.view_of()) == bytes.len()
+        assert std.sys.Fs.exists(prev_out)?
     }
 }

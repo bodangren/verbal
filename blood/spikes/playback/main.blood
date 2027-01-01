@@ -3,6 +3,9 @@ namespace playback
 @derive(Copy, Eq)
 pub enum Msg { Quit, Toggle, Back, Forward, Record }
 
+@derive(Copy, Eq)
+pub enum Notice { None, TakeSaved, TakeKept, OutputExists }
+
 @derive(Copy)
 pub struct Stage {
     pub play: Playback,
@@ -11,6 +14,7 @@ pub struct Stage {
     pub recording: bool = false,
     pub preview: ui.ImageId = ui.ImageId { raw: 0u32 },
     pub has_preview: bool = false,
+    pub notice: Notice = .None,
 }
 
 /// `1.0` seconds as `1.000s` for the position line.
@@ -44,6 +48,15 @@ pub fn draw(s: Stage, mut v: ui.View<Msg>) {
         }
         let rec_label = if s.recording { "Stop recording" } else { "Record" }
         v.button("record", rec_label, Msg.Record)
+        let note = match s.notice {
+            .None => "",
+            .TakeSaved => "Recording saved",
+            .TakeKept => "Normalize failed; raw take kept at build/.capture-*.part.mp4",
+            .OutputExists => "Output exists; raw take kept at build/.capture-*.part.mp4",
+        }
+        if note.len() > 0u64 {
+            v.text("notice", note, v.style(ui.Style { color: .Some(t.muted) }))
+        }
         v.text("hint", "Space pauses · Left/Right seek 1 s · Esc quits · --audio plays sound on macOS", v.style(ui.Style { color: .Some(t.muted) }))
     }
 }
@@ -130,7 +143,13 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErro
             let image = sh.upload_image(first.view_of(), clip.width, clip.height)
             let blank = std.buf.filled<u8>(PREVIEW_W * PREVIEW_H * 4u64, 0u8)
             let preview_image = sh.upload_image(blank.view_of(), PREVIEW_W, PREVIEW_H)
-            let app = Stage { play: playback_start(clip, std.perf.now_ns()), image, preview: preview_image, has_preview: false }
+            let app = Stage {
+                play: playback_start(clip, std.perf.now_ns()),
+                image,
+                preview: preview_image,
+                has_preview: false,
+                notice: .None,
+            }
             let scene = ui.Scene.new<Msg>(960.0, 540.0)
             let ev_buf = std.buf.filled<ui.engine.HostEvent>(
                 32u64,
@@ -146,8 +165,9 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErro
             let capture_root = "build"
             let _ = std.sys.Fs.make_dir_all(capture_root) catch { _ => () }
             let stamp = "${std.perf.now_ns()}"
-            let capture_temp = capture_temp_path(capture_root, stamp)
-            let capture_out = capture_output_path(capture_root, stamp)
+            let takes = take_session_start(capture_root, stamp)
+            let take_temp = ""
+            let take_out = ""
             let capture = CaptureChild.Off
             let preview = PreviewHandle.Off
             let rec_active = false
@@ -161,8 +181,12 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErro
                     i = i + 1u64
                 }
                 if app.recording && !rec_active {
+                    let paths = take_session_next(mut takes)
+                    take_temp = paths.temp_path.clone()
+                    take_out = paths.output_path.clone()
+                    app.notice = .None
                     let req = CaptureRequest {
-                        temp_path: capture_temp.clone(),
+                        temp_path: take_temp.clone(),
                         duration_s: 10.0,
                         fps: 30u64,
                         width: 320u64,
@@ -171,12 +195,12 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErro
                         audio_device: if macos { "0" } else { "default" },
                     }
                     let argv = if fake_camera {
-                        fake_capture_argv(capture_temp.clone(), 3.0, 30u64, 320u64, 180u64)
+                        fake_capture_argv(take_temp.clone(), 3.0, 30u64, 320u64, 180u64)
                     } else {
                         capture_argv(req, macos)
                     }
-                    capture_cancel(move capture, capture_temp.clone())
-                    let next_capture = try { capture_start(argv, capture_temp.clone())? } catch { _ => CaptureChild.Off }
+                    capture_cancel(move capture)
+                    let next_capture = try { capture_start(argv, take_temp.clone())? } catch { _ => CaptureChild.Off }
                     capture = next_capture
                     rec_active = capture_running(capture)
                     if !rec_active {
@@ -201,12 +225,18 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErro
                     capture = CaptureChild.Off
                     rec_active = false
                     if ok {
-                        let _ = try {
-                            let _ = run_capture(normalize_argv(capture_temp.clone(), capture_out.clone()), 65536u64)?
-                            true
-                        } catch { _ => false }
+                        let result = save_take(take_temp.clone(), take_out.clone())
+                        app.notice = match result.status {
+                            .Saved => .TakeSaved,
+                            .OutputExists => .OutputExists,
+                            .NormalizeFailed => .TakeKept,
+                        }
+                        if !(result.status is .Saved) {
+                            std.sys.Stdio.eprintln(result.message.clone())
+                        }
+                    } else {
+                        app.notice = .TakeKept
                     }
-                    let _ = std.sys.Fs.remove(capture_temp.clone()) catch { _ => () }
                 }
                 if rec_active && preview_running(preview) {
                     let step = preview_pull(move preview)
@@ -225,7 +255,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErro
                     close_stream(move stream)
                     let opened = try { open_stream(clip_path, clip, app.play.stream_base_s)? } catch { e => {
                         preview_close(move preview)
-                        capture_cancel(move capture, capture_temp.clone())
+                        capture_cancel(move capture)
                         audio_stop(move audio)
                         fail e
                     } }
@@ -242,7 +272,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErro
                 let action = audio_cue_step(mut cue, want_audio, app.play.playing, app.play.source_s, seeked)
                 audio = try { audio_apply(move audio, action, audio_path.clone(), audio_pcm.view_of())? } catch { e => {
                     preview_close(move preview)
-                    capture_cancel(move capture, capture_temp.clone())
+                    capture_cancel(move capture)
                     close_stream(move stream)
                     fail e
                 } }
@@ -278,7 +308,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErro
                 let _ = std.sys.Fs.write("${png_path}.position.txt", pos) catch { _ => () }
             }
             preview_close(move preview)
-            capture_cancel(move capture, capture_temp.clone())
+            capture_cancel(move capture)
             audio_stop(move audio)
             close_stream(move stream)
             0u8

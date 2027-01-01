@@ -150,6 +150,21 @@ test "draw renders the frame image and the title" {
     let root2 = ui.key("root")
     assert w2.rect_of(root2.child("preview")) is .Some(_)
     assert w2.rect_of(root2.child("record")) is .Some(_)
+    let warned = Stage {
+        play,
+        image: ui.ImageId { raw: 7u32 },
+        quit: false,
+        recording: false,
+        preview: ui.ImageId { raw: 8u32 },
+        has_preview: false,
+        notice: .TakeKept,
+    }
+    let w3 = ui.Scene.open<Msg>(64u64, 960.0, 540.0)
+    let sh3 = ui.FakeShell {}
+    let kind3 = w3.step_with(warned, mut sh3, text, draw)
+    assert !(kind3 is ui.engine.FrameKind.Idle)
+    let root3 = ui.key("root")
+    assert w3.rect_of(root3.child("notice")) is .Some(_)
 }
 
 test "ticker paces frames at the clip rate and tracks the clock" {

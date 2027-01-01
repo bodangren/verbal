@@ -80,9 +80,10 @@ pub fn fake_capture_argv(temp_path: str, duration_s: f64, fps: u64, width: u64, 
 }
 
 /// argv that re-encodes `input_path` to a normalized H.264/AAC stereo 48 kHz MP4.
+/// Uses `-n` so an existing destination is refused, never overwritten.
 pub fn normalize_argv(input_path: str, output_path: str) -> Vec<str> {
     let argv: Vec<str> = [
-        "ffmpeg", "-y", "-i", input_path.clone(),
+        "ffmpeg", "-n", "-i", input_path.clone(),
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart", "-progress", "pipe:1", "-nostats",
@@ -97,10 +98,95 @@ pub fn capture_temp_path(root: str, stamp: str) -> str { "${root}/.capture-${sta
 /// The normalized output path inside `root`.
 pub fn capture_output_path(root: str, stamp: str) -> str { "${root}/captured-${stamp}.mp4" }
 
-/// A running capture child, or Off.
+/// Private raw and output paths for one take.
+pub struct TakePaths {
+    pub temp_path: str,
+    pub output_path: str,
+}
+
+/// Paths for take `index` in `session`. Each index gives new private paths.
+pub fn take_paths(root: str, session: str, index: u64) -> TakePaths {
+    let stamp = "${session}-${index}"
+    TakePaths {
+        temp_path: capture_temp_path(root, stamp.clone()),
+        output_path: capture_output_path(root, stamp),
+    }
+}
+
+/// One window recording session: a root and a session id, with the next take index.
+pub struct TakeSession {
+    pub root: str,
+    pub session: str,
+    pub next_index: u64 = 0u64,
+}
+
+/// Starts a recording session under `root` with a session id.
+pub fn take_session_start(root: str, session: str) -> TakeSession {
+    TakeSession { root: root.clone(), session: session.clone(), next_index: 0u64 }
+}
+
+/// Allocates the next private take paths and advances the index.
+pub fn take_session_next(mut s: TakeSession) -> TakePaths {
+    let p = take_paths(s.root.clone(), s.session.clone(), s.next_index)
+    s.next_index = s.next_index + 1u64
+    p
+}
+
+/// Result status of saving a take.
+@derive(Copy, Eq)
+pub enum SaveStatus {
+    Saved,
+    OutputExists,
+    NormalizeFailed,
+}
+
+/// Outcome of saving a take, with a message that names the kept raw path on failure.
+pub struct SaveResult {
+    pub status: SaveStatus,
+    pub message: str,
+    pub output_path: str,
+    pub raw_path: str,
+}
+
+/// Normalizes `input_path` to `output_path`, refusing an existing destination. On failure the
+/// raw take stays in place and the message names it; on success the raw take is removed.
+pub fn save_take(input_path: str, output_path: str) -> SaveResult needs { std.sys.Process, std.sys.Fs } {
+    let exists = std.sys.Fs.exists(output_path) catch { _ => true }
+    if exists {
+        return SaveResult {
+            status: .OutputExists,
+            message: "output exists; raw take kept at ${input_path}",
+            output_path: output_path.clone(),
+            raw_path: input_path.clone(),
+        }
+    }
+    let argv = normalize_argv(input_path.clone(), output_path.clone())
+    let ran = try {
+        let _ = run_capture(argv, 65536u64)?
+        true
+    } catch { _ => false }
+    let produced = ran && (std.sys.Fs.exists(output_path) catch { _ => false })
+    if !produced {
+        return SaveResult {
+            status: .NormalizeFailed,
+            message: "normalize failed; raw take kept at ${input_path}",
+            output_path: output_path.clone(),
+            raw_path: input_path.clone(),
+        }
+    }
+    let _ = std.sys.Fs.remove(input_path.clone()) catch { _ => () }
+    SaveResult {
+        status: .Saved,
+        message: "saved ${output_path}",
+        output_path: output_path.clone(),
+        raw_path: input_path.clone(),
+    }
+}
+
+/// A running capture child, or Off. A running child owns only its own temp path.
 pub enum CaptureChild {
     Off,
-    On { child: std.sys.IoChild },
+    On { child: std.sys.IoChild, temp_path: str },
 }
 
 /// Whether a capture child is running.
@@ -111,9 +197,11 @@ pub fn capture_running(a: CaptureChild) -> bool {
     }
 }
 
-/// Starts an FFmpeg capture subprocess writing to `temp_path`; removes a stale temp file first.
+/// Starts an FFmpeg capture subprocess writing to `temp_path`. Refuses an existing temp file;
+/// removes the temp file only on a spawn failure of a path that did not exist before.
 pub fn capture_start(move argv: Vec<str>, temp_path: str) -> CaptureChild needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
-    let _ = std.sys.Fs.remove(temp_path) catch { _ => () }
+    let exists = std.sys.Fs.exists(temp_path) catch { _ => true }
+    if exists { fail std.sys.io(std.sys.IoKind.Exists, temp_path.clone()) }
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
         stdout: std.sys.Stream.Null,
@@ -122,16 +210,16 @@ pub fn capture_start(move argv: Vec<str>, temp_path: str) -> CaptureChild needs 
         reset_sigpipe: false,
     }
     let child = try { std.sys.spawn_io(std.sys.argv_command(argv), opts)? } catch { e => {
-        let _ = std.sys.Fs.remove(temp_path) catch { _ => () }
+        let _ = std.sys.Fs.remove(temp_path.clone()) catch { _ => () }
         fail e
     } }
-    .On { child }
+    .On { child, temp_path: temp_path.clone() }
 }
 
 /// Waits for the capture to end on its own; reports true for exit code 0.
 pub fn capture_finish(move a: CaptureChild) -> bool needs { std.sys.Process } {
     match move a {
-        .On { child } => {
+        .On { child, .. } => {
             let exit = try { std.sys.IoChild.wait(move child)? } catch { _ => return false }
             exit is std.sys.Exit.Code { code: 0 }
         }
@@ -149,18 +237,21 @@ priv fn stop_capture_child(move child: std.sys.IoChild) -> bool needs { std.sys.
 /// Asks FFmpeg to stop cleanly so the partial MP4 finalizes; reports true for exit code 0.
 pub fn capture_stop(move a: CaptureChild) -> bool needs { std.sys.Process } {
     match move a {
-        .On { child } => stop_capture_child(move child),
+        .On { child, .. } => stop_capture_child(move child),
         .Off => false,
     }
 }
 
-/// Aborts the capture child and removes its temporary file.
-pub fn capture_cancel(move a: CaptureChild, temp_path: str) needs { std.sys.Process, std.sys.Fs } {
+/// Aborts a running capture child and removes only that child's temp file.
+/// An Off handle touches no file, so exit or cancel never unlinks an earlier take.
+pub fn capture_cancel(move a: CaptureChild) needs { std.sys.Process, std.sys.Fs } {
     match move a {
-        .On { child } => std.sys.IoChild.abort(move child),
+        .On { child, temp_path } => {
+            std.sys.IoChild.abort(move child)
+            let _ = std.sys.Fs.remove(temp_path) catch { _ => () }
+        }
         .Off => (),
     }
-    let _ = std.sys.Fs.remove(temp_path) catch { _ => () }
 }
 
 /// Low-resolution preview frame width.
