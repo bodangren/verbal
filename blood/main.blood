@@ -72,22 +72,6 @@ pub fn main() -> u8 fails { sql.Error, std.sys.IoError } {
         if path == "" {
             return app.run_browser()?
         }
-        match app.guard_project_path(path)? {
-            .Err(problem) => {
-                std.sys.Stdio.eprintln(problem.message)
-                1u8
-            }
-            .Ok(guarded) => provide { sql.sqlite.Open(guarded.db_path, .{}) } {
-                match app.open_guarded_project() {
-                    .Ok(page) => ui.app.run("Verbal", 900.0, 640.0, move page, app.draw, |mut pg, move msg, mut cmds| {
-                        app.handle(mut pg, msg, mut cmds)
-                    }),
-                    .Err(problem) => {
-                        std.sys.Stdio.eprintln(problem.message)
-                        1u8
-                    }
-                }
-            },
-        }
+        app.run_guarded_editor(path)?
     }
 }

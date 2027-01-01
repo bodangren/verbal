@@ -870,6 +870,107 @@ priv fn browser_window_run(
     }
 }
 
+
+pub struct GuardedEditorSession {
+    pub version: i64,
+    pub db_path: str,
+    pub file_id: std.sys.FileId,
+}
+
+priv fn browser_path_is_project_db(value: str) -> bool {
+    let name_result = try std.path.file_name(value.clone())
+    match name_result {
+        .Ok(name) => name == core.PROJECT_DB_FILE,
+        .Err(_) => false,
+    }
+}
+
+priv fn browser_lstat_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(path.clone()) {
+        .Ok(stat) => if stat.kind is .File { stat.file_id() } else { .None },
+        .Err(error) => if error.kind is .NotFound { .None } else { fail error },
+    }
+}
+
+priv fn browser_path_has_file_id(path: str, expected: std.sys.FileId) -> bool needs { std.sys.Fs } {
+    let found = browser_lstat_file_id(path.clone()) catch { std.sys.IoError { .. } => .None }
+    found == .Some(expected)
+}
+
+pub fn guard_editor_session(path_arg: str) -> Result<GuardedEditorSession, OpenProblem> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { std.sys.IoError } {
+    let expected_path = if browser_path_is_project_db(path_arg.clone()) {
+        path_arg.clone()
+    } else {
+        std.path.join(path_arg.clone(), core.PROJECT_DB_FILE)
+    }
+    let before_id = browser_lstat_file_id(expected_path.clone())?
+    let guarded = match guard_project_path(path_arg.clone())? {
+        .Ok(value) => value,
+        .Err(problem) => return .Err(problem),
+    }
+    let expected_id = match before_id {
+        .Some(value) => value,
+        .None => return .Err(open_problem(core.ProjectOpenError.Unreadable)),
+    }
+    if !browser_path_has_file_id(guarded.db_path.clone(), expected_id) {
+        return .Err(open_problem(core.ProjectOpenError.Unreadable))
+    }
+    .Ok(GuardedEditorSession {
+        version: guarded.version,
+        db_path: guarded.db_path,
+        file_id: expected_id,
+    })
+}
+
+pub fn run_guarded_editor(path_arg: str) -> u8 needs {
+    ui.WindowHost,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { sql.Error, std.sys.IoError } {
+    match guard_editor_session(path_arg)? {
+        .Err(problem) => {
+            std.sys.Stdio.eprintln(problem.message)
+            1u8
+        },
+        .Ok(session) => {
+            let GuardedEditorSession { version: _, db_path, file_id } = move session
+            let run_outcome: Result<u8, sql.Error> = try {
+                provide { core.GuardedProjectDbFs(db_path.clone(), file_id) } {
+                    provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                        if !browser_path_has_file_id(db_path.clone(), file_id) {
+                            std.sys.Stdio.eprintln(core.UNREADABLE_DATABASE_MESSAGE)
+                            1u8
+                        } else {
+                            match open_guarded_project() {
+                                .Ok(page) => ui.app.run("Verbal", 900.0, 640.0, move page, draw, |mut pg, move msg, mut cmds| {
+                                    handle(mut pg, msg, mut cmds)
+                                }),
+                                .Err(problem) => {
+                                    std.sys.Stdio.eprintln(problem.message)
+                                    1u8
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            match run_outcome {
+                .Ok(code) => code,
+                .Err(_) => {
+                    std.sys.Stdio.eprintln(core.UNREADABLE_DATABASE_MESSAGE)
+                    1u8
+                },
+            }
+        },
+    }
+}
+
 pub fn run_browser() -> u8 needs {
     ui.WindowHost,
     ui.desktop.Host,
@@ -905,24 +1006,6 @@ pub fn run_browser() -> u8 needs {
     }
     match selection {
         .None => 0u8,
-        .Some(root) => {
-            match guard_project_path(root)? {
-                .Err(problem) => {
-                    std.sys.Stdio.eprintln(problem.message)
-                    1u8
-                },
-                .Ok(guarded) => provide { sql.sqlite.Open(guarded.db_path, .{}) } {
-                    match open_guarded_project() {
-                        .Ok(page) => ui.app.run("Verbal", 900.0, 640.0, move page, draw, |mut pg, move msg, mut cmds| {
-                            handle(mut pg, msg, mut cmds)
-                        }),
-                        .Err(problem) => {
-                            std.sys.Stdio.eprintln(problem.message)
-                            1u8
-                        },
-                    }
-                },
-            }
-        },
+        .Some(root) => run_guarded_editor(root)?,
     }
 }

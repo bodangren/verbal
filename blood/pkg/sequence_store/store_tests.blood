@@ -1754,3 +1754,96 @@ test "runs the card callback before undo handling" {
         }
     }
 }
+
+test "rolls back a multi-step jump and records its log once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let _ = store_applied(apply_operation(
+            OperationRequest {
+                op_id: "op-break-1",
+                sequence_id: seq.clone(),
+                expected_revision: 0,
+                op: Operation.Edit(EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 1.5, on: true })),
+            },
+            .Some("break one"),
+            STORE_NOW.clone(),
+        )?)
+        let _ = store_applied(apply_operation(
+            OperationRequest {
+                op_id: "op-break-2",
+                sequence_id: seq.clone(),
+                expected_revision: 1,
+                op: Operation.Edit(EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 3.0, on: true })),
+            },
+            .Some("break two"),
+            STORE_NOW.clone(),
+        )?)
+        let _ = store_applied(apply_operation(
+            OperationRequest {
+                op_id: "op-break-3",
+                sequence_id: seq.clone(),
+                expected_revision: 2,
+                op: Operation.Edit(EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 4.5, on: true })),
+            },
+            .Some("break three"),
+            STORE_NOW.clone(),
+        )?)
+        let before = read_view()?
+        assert before.revision == 3
+        let rows_before = store_stored_operations()?
+        assert rows_before.len() == 3u64
+        let _ = sql.exec(
+            "CREATE TRIGGER fail_jump_middle BEFORE UPDATE ON sequences WHEN NEW.revision = 4 BEGIN SELECT RAISE(ABORT, 'injected jump step failure'); END",
+            [],
+        )?
+        let result = try apply_operation(
+            OperationRequest {
+                op_id: "op-jump",
+                sequence_id: seq.clone(),
+                expected_revision: 3,
+                op: Operation.Jump(JumpOperation { target_seq: 1 }),
+            },
+            .None,
+            "2026-11-28T10:00:00.000Z",
+        )
+        assert result is .Err(_)
+        let _ = sql.exec("DROP TRIGGER fail_jump_middle", [])?
+        let after_failure = read_view()?
+        assert after_failure.revision == 3
+        assert after_failure.state == before.state
+        assert store_stored_operations()? == rows_before
+        assert store_operation_count(seq.clone())? == 3
+
+        let jump = OperationRequest {
+            op_id: "op-jump",
+            sequence_id: seq.clone(),
+            expected_revision: 3,
+            op: Operation.Jump(JumpOperation { target_seq: 1 }),
+        }
+        let applied = store_applied(apply_operation(jump.clone(), .None, "2026-11-28T10:00:00.000Z")?)
+        assert applied.revision == 5
+        let target = match state_at(seq.clone(), 1)? {
+            .Some(found) => found,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert applied.state == target
+        let rows = store_stored_operations()?
+        assert rows.len() == 5u64
+        assert rows[3u64] == StoredOpRow { seq: 4, revision: 4, op_id: "op-jump", kind: "undo", label: .None, target_seq: .Some(3) }
+        assert rows[4u64] == StoredOpRow { seq: 5, revision: 5, op_id: "op-jump:1", kind: "undo", label: .None, target_seq: .Some(2) }
+
+        let replay = apply_operation(jump, .None, "2026-11-28T10:00:01.000Z")?
+        match replay {
+            .Applied { view, replayed } => {
+                assert replayed
+                assert view.revision == 5
+            }
+            _ => assert false,
+        }
+        assert store_operation_count(seq)? == 5
+    }
+}

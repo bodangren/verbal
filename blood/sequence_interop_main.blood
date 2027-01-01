@@ -1,0 +1,7 @@
+namespace sequence.interop
+
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        sequence.interop.run_sequence_interop()?
+    }
+}

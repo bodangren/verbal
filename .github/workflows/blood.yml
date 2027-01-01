@@ -42,6 +42,8 @@ jobs:
           mkdir -p build
           blood build main.blood -o build/verbal-blood
           blood test pkg/app/browser_tests.blood --timeout 60
+          blood test pkg/app/project_open_tests.blood --timeout 60
+          blood test pkg/core/browser_tests.blood --timeout 60
           blood test ./words_tests.blood --timeout 60
 
       - name: Install FFmpeg for the playback spike

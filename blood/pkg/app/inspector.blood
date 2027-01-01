@@ -1,0 +1,1858 @@
+namespace app
+
+@derive(Eq, Show)
+pub struct PlacedProposal {
+    pub id: str,
+    pub detector_id: str,
+    pub category: cleanup.ProposalCategory,
+    pub from_index: u64,
+    pub to_index: u64,
+    pub word_ids: Vec<str>,
+    pub confidence: f64,
+    pub reason: str,
+    pub cover: cleanup.VisualCover,
+}
+
+@derive(Eq, Show)
+pub struct ProposalGroup {
+    pub category: cleanup.ProposalCategory,
+    pub proposals: Vec<PlacedProposal>,
+}
+
+@derive(Eq, Show)
+pub struct ProposalContext {
+    pub before: str,
+    pub words: str,
+    pub after: str,
+    pub full: str,
+}
+
+@derive(Eq, Show)
+pub enum SelectionView {
+    Hint,
+    Caret {
+        text: str,
+        generated: bool,
+        time_label: str,
+        time_seconds: f64,
+    },
+    Selection {
+        count: u64,
+        generated: bool,
+        start_seconds: Option<f64>,
+        end_seconds: Option<f64>,
+        duration_seconds: f64,
+        order_note: bool,
+    },
+}
+
+@derive(Eq, Show)
+pub struct HistoryItem {
+    pub seq: i64,
+    pub label: str,
+    pub at_seconds: Option<f64>,
+    pub applied: bool,
+    pub current: bool,
+}
+
+@derive(Eq, Show)
+pub struct LoggedFact {
+    pub seq: i64,
+    pub facts: sequence.EditFacts,
+}
+
+@derive(Eq, Show)
+pub struct InspectorState {
+    pub query: str,
+    pub cleanup_base: Vec<cleanup.CleanupProposal>,
+    pub acceptance: cleanup.Acceptance,
+    pub open_categories: Vec<cleanup.ProposalCategory>,
+    pub audio_fixes: Vec<cleanup.AudioFix>,
+    pub history: Vec<HistoryItem>,
+    pub log: Vec<sequence.LogEntry>,
+    pub log_facts: Vec<LoggedFact>,
+    pub initial_state: Option<sequence.SequenceState>,
+    pub transcript_version: Option<i64>,
+}
+
+@derive(Eq, Show)
+pub struct CleanupCutData {
+    pub keys: Vec<str>,
+    pub texts: Vec<str>,
+    pub from_index: u64,
+    pub to_index: u64,
+    pub count: u64,
+}
+
+priv struct RevisionState {
+    revision: i64,
+    state: sequence.SequenceState,
+}
+
+priv fn insp_pad2(value: i64) -> str {
+    let n = if value < 0i64 { 0i64 } else { value }
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+pub fn format_timecode(seconds: f64) -> str {
+    let total: i64 = if std.f64.is_finite(seconds) && seconds > 0.0 {
+        let micro = std.f64.round(seconds * 1_000_000.0)
+        let centi = std.f64.round(micro / 10_000.0)
+        if centi > 9_000_000_000_000_000.0 {
+            9_000_000_000_000_000i64
+        } else {
+            centi.to_i64()
+        }
+    } else {
+        0i64
+    }
+    let hours = total / 360_000i64
+    let minutes = (total / 6_000i64) % 60i64
+    let secs = (total / 100i64) % 60i64
+    let centis = total % 100i64
+    "${insp_pad2(hours)}:${insp_pad2(minutes)}:${insp_pad2(secs)}.${insp_pad2(centis)}"
+}
+
+pub fn format_timecode_short(seconds: f64) -> str {
+    let full = format_timecode(seconds)
+    full[0u64..8u64].clone()
+}
+
+pub fn format_clock(seconds: f64) -> str {
+    let total: u64 = if std.f64.is_finite(seconds) && seconds > 0.0 {
+        std.f64.floor(seconds).to_u64()
+    } else {
+        0u64
+    }
+    let hours = total / 3_600u64
+    let minutes = (total / 60u64) % 60u64
+    let secs = total % 60u64
+    if hours > 0u64 {
+        "${hours}:${insp_pad2(minutes.to_i64())}:${insp_pad2(secs.to_i64())}"
+    } else {
+        "${minutes}:${insp_pad2(secs.to_i64())}"
+    }
+}
+
+pub fn cut_spans(state: sequence.SequenceState) -> Vec<sequence.SourceSpan> {
+    let compiled = sequence.compile_sequence(state.clone())
+    let kept: Vec<sequence.SourceSpan> = []
+    for item in compiled {
+        match item {
+            .Video { start_seconds, end_seconds } => {
+                kept.push(sequence.SourceSpan {
+                    start_seconds: start_seconds,
+                    end_seconds: end_seconds,
+                })
+            }
+            _ => {}
+        }
+    }
+    sequence.source_cut_spans(kept, state.source_duration_seconds)
+}
+
+priv fn selection_starts_ascend(
+    document: sequence.TranscriptDocument,
+    indices: Vec<u64>,
+) -> bool {
+    let ascend = true
+    if indices.len() > 1u64 {
+        for offset in 1..indices.len() {
+            let current = document.words[indices[offset]].start
+            let previous = document.words[indices[offset - 1u64]].start
+            if current < previous {
+                ascend = false
+            }
+        }
+    }
+    ascend
+}
+
+priv fn cut_within(cuts: Vec<sequence.SourceSpan>, start: f64, end: f64) -> f64 {
+    let total: f64 = 0.0
+    for cut in cuts {
+        let low = if start > cut.start_seconds { start } else { cut.start_seconds }
+        let high = if end < cut.end_seconds { end } else { cut.end_seconds }
+        if high > low {
+            total = total + (high - low)
+        }
+    }
+    total
+}
+
+pub fn selection_view(
+    document: sequence.TranscriptDocument,
+    selection: Option<WordSelection>,
+    caret: Option<u64>,
+    cuts: Vec<sequence.SourceSpan>,
+) -> SelectionView {
+    let count = document.words.len()
+    let in_range: Vec<u64> = []
+    if count > 0u64 {
+        match selection {
+            .Some(range) => {
+                let last = count - 1u64
+                let from = range.from_index
+                let to = if range.to_index > last { last } else { range.to_index }
+                if from <= to && from < count {
+                    for index in from..=to {
+                        in_range.push(index)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let kept: Vec<u64> = []
+    for index in in_range.clone() {
+        if !contains_str(document.removed_word_ids.clone(), document.words[index].id.clone()) {
+            kept.push(index)
+        }
+    }
+    let selected = if kept.len() > 0u64 { kept.clone() } else { in_range };
+    if selected.len() > 0u64 {
+        let generated = false
+        for index in selected.clone() {
+            if document.words[index].origin is .Some(sequence.WordOrigin.Generated) {
+                generated = true
+            }
+        }
+        let ascend = selection_starts_ascend(document.clone(), selected.clone())
+        let first = document.words[selected[0u64]]
+        let last = document.words[selected[selected.len() - 1u64]]
+        let start_seconds: Option<f64> = if generated { .None } else { .Some(first.start) }
+        let end_seconds: Option<f64> = if generated { .None } else { .Some(last.end) }
+        let duration: f64 = if !generated && ascend {
+            let used_cuts = if kept.len() > 0u64 { cuts } else { [] }
+            last.end - first.start - cut_within(used_cuts, first.start, last.end)
+        } else {
+            let sum: f64 = 0.0
+            for index in selected.clone() {
+                let word = document.words[index]
+                sum = sum + (word.end - word.start)
+            }
+            sum
+        }
+        return SelectionView.Selection {
+            count: selected.len(),
+            generated: generated,
+            start_seconds: start_seconds,
+            end_seconds: end_seconds,
+            duration_seconds: duration,
+            order_note: !generated && !ascend,
+        }
+    }
+    match caret {
+        .Some(index) => {
+            if index < count {
+                let word = document.words[index]
+                let generated = word.origin is .Some(sequence.WordOrigin.Generated)
+                let label = if generated { "Asset time" } else { "Source time" }
+                return SelectionView.Caret {
+                    text: word.text.clone(),
+                    generated: generated,
+                    time_label: label,
+                    time_seconds: word.start,
+                }
+            }
+            SelectionView.Hint
+        }
+        .None => SelectionView.Hint,
+    }
+}
+
+pub fn summary_count_text(summary: sequence.EditSummaryData) -> str {
+    let unit = if summary.cuts == 1u64 { "Cut" } else { "Cuts" }
+    "${summary.cuts} ${unit}"
+}
+
+pub fn cleanup_title(category: cleanup.ProposalCategory) -> str {
+    match category {
+        .Stutter => "Stutters",
+        .Filler => "Filler Words",
+        .DeadAir => "Dead Air",
+        .FalseStart => "False Starts",
+        .Repetition => "Repetitions",
+    }
+}
+
+pub fn cleanup_confidence_word(confidence: f64) -> str {
+    if confidence >= 0.9 {
+        "High"
+    } else if confidence >= 0.7 {
+        "Medium"
+    } else {
+        "Low"
+    }
+}
+
+pub fn cleanup_details(proposal: PlacedProposal) -> str {
+    "${cleanup_confidence_word(proposal.confidence)} confidence · ${proposal.detector_id} · Cover: ${cleanup.VisualCover.text(proposal.cover)}"
+}
+
+pub fn cleanup_slider_percent(aggressiveness: f64) -> str {
+    let value = if std.f64.is_finite(aggressiveness) {
+        if aggressiveness < 0.0 {
+            0.0
+        } else if aggressiveness > 1.0 {
+            1.0
+        } else {
+            aggressiveness
+        }
+    } else {
+        0.0
+    }
+    let percent = std.f64.round(value * 100.0).to_u64()
+    "${percent}%"
+}
+
+priv fn is_thai_code(code: u32) -> bool {
+    (code >= 0x0E01u32 && code <= 0x0E3Au32) || (code >= 0x0E3Fu32 && code <= 0x0E5Bu32)
+}
+
+priv fn first_code(text: str) -> u32 {
+    let code = 0u32
+    for ch in text.chars() {
+        let value: u32 = ch
+        code = value
+        break
+    }
+    code
+}
+
+priv fn last_code(text: str) -> u32 {
+    let code = 0u32
+    for ch in text.chars() {
+        let value: u32 = ch
+        code = value
+    }
+    code
+}
+
+priv fn between_words(left: str, right: str) -> str {
+    if left.len() == 0u64 || right.len() == 0u64 {
+        return ""
+    }
+    if is_thai_code(last_code(left)) && is_thai_code(first_code(right)) {
+        ""
+    } else {
+        " "
+    }
+}
+
+pub fn join_word_texts(texts: Vec<str>) -> str {
+    let out = ""
+    let previous = ""
+    for text in texts {
+        if out.len() == 0u64 {
+            out.push(text.clone())
+        } else {
+            if between_words(previous.clone(), text.clone()) == "" {
+                out.push(text.clone())
+            } else {
+                out.push(" ")
+                out.push(text.clone())
+            }
+        }
+        previous = text.clone()
+    }
+    out
+}
+
+pub fn detect_cleanup(document: sequence.TranscriptDocument) -> Vec<cleanup.CleanupProposal> {
+    let base = cleanup.detect_proposals(document.clone())
+    let out: Vec<cleanup.CleanupProposal> = []
+    for proposal in base {
+        let ids: Vec<str> = []
+        if document.words.len() > 0u64 && proposal.from_index <= proposal.to_index {
+            let last = document.words.len() - 1u64
+            if proposal.from_index <= last {
+                let to = if proposal.to_index > last { last } else { proposal.to_index }
+                for index in proposal.from_index..=to {
+                    ids.push(document.words[index].id.clone())
+                }
+            }
+        }
+        out.push(cleanup.CleanupProposal {
+            id: proposal.id.clone(),
+            category: proposal.category,
+            from_index: proposal.from_index,
+            to_index: proposal.to_index,
+            word_ids: .Some(ids),
+            confidence: proposal.confidence,
+            reason: proposal.reason.clone(),
+            cover: proposal.cover,
+        })
+    }
+    out
+}
+
+pub fn placed_proposals(
+    document: sequence.TranscriptDocument,
+    proposals: Vec<cleanup.CleanupProposal>,
+) -> Vec<PlacedProposal> {
+    let place_by_id: Map<str, u64> = Map.new<str, u64>()
+    let kept_indices: Vec<u64> = []
+    for index in 0..document.words.len() {
+        let word = document.words[index]
+        if contains_str(document.removed_word_ids.clone(), word.id.clone()) {
+            continue
+        }
+        let place = kept_indices.len()
+        kept_indices.push(index)
+        place_by_id.insert_str_view(word.id, place)
+    }
+    let placed: Vec<PlacedProposal> = []
+    for proposal in proposals {
+        let given: Vec<str> = match proposal.word_ids.clone() {
+            .Some(values) => values,
+            .None => [],
+        }
+        if given.len() == 0u64 {
+            continue
+        }
+        let ids: Vec<str> = []
+        for id in given {
+            if place_by_id.contains_str(id.clone()) {
+                ids.push(id.clone())
+            }
+        }
+        if ids.len() == 0u64 {
+            continue
+        }
+        let first_place = place_by_id.get_str(ids[0u64].clone()) ?? 0u64
+        let contiguous = true
+        for offset in 0..ids.len() {
+            let place = place_by_id.get_str(ids[offset].clone()) ?? std.u64.MAX
+            if place != first_place + offset {
+                contiguous = false
+            }
+        }
+        if !contiguous {
+            continue
+        }
+        let last_place = first_place + ids.len() - 1u64
+        if first_place >= kept_indices.len() || last_place >= kept_indices.len() {
+            continue
+        }
+        let id = ""
+        for offset in 0..ids.len() {
+            if offset > 0u64 {
+                id.push(" ")
+            }
+            id.push(ids[offset].clone())
+        }
+        placed.push(PlacedProposal {
+            id: id,
+            detector_id: proposal.id.clone(),
+            category: proposal.category,
+            from_index: kept_indices[first_place],
+            to_index: kept_indices[last_place],
+            word_ids: ids,
+            confidence: proposal.confidence,
+            reason: proposal.reason.clone(),
+            cover: proposal.cover,
+        })
+    }
+    placed
+}
+
+pub fn grouped_proposals(proposals: Vec<PlacedProposal>) -> Vec<ProposalGroup> {
+    let groups: Vec<ProposalGroup> = []
+    for category in cleanup.proposal_categories() {
+        let matching: Vec<PlacedProposal> = []
+        for index in 0..proposals.len() {
+            if proposals[index].category == category {
+                matching.push(proposals[index].clone())
+            }
+        }
+        if matching.len() > 0u64 {
+            groups.push(ProposalGroup { category: category, proposals: matching })
+        }
+    }
+    groups
+}
+
+priv fn kept_texts_range(
+    document: sequence.TranscriptDocument,
+    from: u64,
+    exclusive_to: u64,
+) -> Vec<str> {
+    let texts: Vec<str> = []
+    let start = if from > document.words.len() { document.words.len() } else { from }
+    let end = if exclusive_to > document.words.len() { document.words.len() } else { exclusive_to }
+    if start < end {
+        for index in start..end {
+            let word = document.words[index]
+            if !contains_str(document.removed_word_ids.clone(), word.id.clone()) {
+                texts.push(word.text.clone())
+            }
+        }
+    }
+    texts
+}
+
+pub fn proposal_context(
+    document: sequence.TranscriptDocument,
+    proposal: PlacedProposal,
+) -> ProposalContext {
+    let before_all = kept_texts_range(document.clone(), 0u64, proposal.from_index)
+    let before_start = if before_all.len() > 3u64 { before_all.len() - 3u64 } else { 0u64 }
+    let before_words: Vec<str> = []
+    if before_start < before_all.len() {
+        for index in before_start..before_all.len() {
+            before_words.push(before_all[index].clone())
+        }
+    }
+    let after_end = if proposal.to_index < std.u64.MAX {
+        proposal.to_index + 1u64
+    } else {
+        std.u64.MAX
+    }
+    let after_all = kept_texts_range(document.clone(), after_end, document.words.len())
+    let after_words: Vec<str> = []
+    let after_limit = if after_all.len() > 3u64 { 3u64 } else { after_all.len() }
+    for index in 0..after_limit {
+        after_words.push(after_all[index].clone())
+    }
+    let word_end = if proposal.to_index < std.u64.MAX {
+        proposal.to_index + 1u64
+    } else {
+        std.u64.MAX
+    }
+    let words = join_word_texts(kept_texts_range(document, proposal.from_index, word_end))
+    let before = join_word_texts(before_words)
+    let after = join_word_texts(after_words)
+    let full = ""
+    full.push(before.clone())
+    full.push(between_words(before.clone(), words.clone()))
+    full.push(words.clone())
+    full.push(between_words(words.clone(), after.clone()))
+    full.push(after.clone())
+    ProposalContext { before: before, words: words, after: after, full: full }
+}
+
+pub fn proposal_remove_label(
+    document: sequence.TranscriptDocument,
+    proposal: PlacedProposal,
+) -> str {
+    let context = proposal_context(document.clone(), proposal.clone())
+    let start = if proposal.from_index < document.words.len() {
+        document.words[proposal.from_index].start
+    } else {
+        0.0
+    }
+    "Remove “${context.words}” at ${format_clock(start)}"
+}
+
+pub fn as_cleanup_proposal(proposal: PlacedProposal) -> cleanup.CleanupProposal {
+    cleanup.CleanupProposal {
+        id: proposal.id.clone(),
+        category: proposal.category,
+        from_index: proposal.from_index,
+        to_index: proposal.to_index,
+        word_ids: .Some(proposal.word_ids.clone()),
+        confidence: proposal.confidence,
+        reason: proposal.reason.clone(),
+        cover: proposal.cover,
+    }
+}
+
+pub fn cleanup_row_too_low(
+    proposal: PlacedProposal,
+    acceptance: cleanup.Acceptance,
+) -> bool {
+    proposal.confidence < cleanup.threshold_for(acceptance.aggressiveness)
+}
+
+pub fn cleanup_row_checked(
+    proposal: PlacedProposal,
+    acceptance: cleanup.Acceptance,
+) -> bool {
+    !cleanup_row_too_low(proposal.clone(), acceptance.clone())
+        && cleanup.is_enabled(as_cleanup_proposal(proposal), acceptance)
+}
+
+pub fn cleanup_row_disabled(
+    proposal: PlacedProposal,
+    acceptance: cleanup.Acceptance,
+) -> bool {
+    cleanup_row_too_low(proposal, acceptance)
+}
+
+pub fn cleanup_accepted(
+    _document: sequence.TranscriptDocument,
+    placed: Vec<PlacedProposal>,
+    acceptance: cleanup.Acceptance,
+) -> Vec<PlacedProposal> {
+    let threshold = cleanup.threshold_for(acceptance.aggressiveness)
+    let accepted: Vec<PlacedProposal> = []
+    for proposal in placed {
+        if cleanup.is_enabled(as_cleanup_proposal(proposal.clone()), acceptance.clone())
+            && proposal.confidence >= threshold
+        {
+            accepted.push(proposal.clone())
+        }
+    }
+    accepted
+}
+
+pub fn cleanup_remove_count(
+    document: sequence.TranscriptDocument,
+    accepted: Vec<PlacedProposal>,
+) -> u64 {
+    let count = 0u64
+    for proposal in accepted {
+        if proposal.from_index <= proposal.to_index && proposal.from_index < document.words.len() {
+            let last = document.words.len() - 1u64
+            let to = if proposal.to_index > last { last } else { proposal.to_index }
+            for index in proposal.from_index..=to {
+                let word = document.words[index]
+                if !contains_str(document.removed_word_ids.clone(), word.id.clone()) {
+                    count = count + 1u64
+                }
+            }
+        }
+    }
+    count
+}
+
+pub fn cleanup_group_all_checked(
+    proposals: Vec<PlacedProposal>,
+    acceptance: cleanup.Acceptance,
+) -> bool {
+    let threshold = cleanup.threshold_for(acceptance.aggressiveness)
+    let eligible = 0u64
+    let checked = 0u64
+    for proposal in proposals {
+        if proposal.confidence >= threshold {
+            eligible = eligible + 1u64
+            if cleanup.is_enabled(as_cleanup_proposal(proposal), acceptance.clone()) {
+                checked = checked + 1u64
+            }
+        }
+    }
+    eligible > 0u64 && checked == eligible
+}
+
+pub fn toggle_cleanup_group(
+    acceptance: cleanup.Acceptance,
+    proposals: Vec<PlacedProposal>,
+    all_checked: bool,
+) -> cleanup.Acceptance {
+    let group_ids: Vec<str> = []
+    for proposal in proposals {
+        group_ids.push(proposal.id.clone())
+    }
+    let others: Vec<str> = []
+    for id in acceptance.ids.clone() {
+        if !group_ids.contains(id.clone()) {
+            others.push(id.clone())
+        }
+    }
+    if all_checked {
+        return cleanup.Acceptance {
+            categories: acceptance.categories.clone(),
+            ids: others,
+            aggressiveness: acceptance.aggressiveness,
+        }
+    }
+    for id in group_ids {
+        others.push(id.clone())
+    }
+    cleanup.Acceptance {
+        categories: acceptance.categories.clone(),
+        ids: others,
+        aggressiveness: acceptance.aggressiveness,
+    }
+}
+
+priv fn label_quoted(facts: sequence.EditFacts) -> str {
+    if facts.words.len() == 0u64 {
+        return ""
+    }
+    let joined = join_word_texts(facts.words.clone())
+    let suffix = if facts.word_count > facts.words.len().to_i64() { " …" } else { "" }
+    " “${joined}${suffix}”"
+}
+
+priv fn format_beat(value: f64) -> str {
+    let rounded = std.f64.round(value)
+    if value == rounded {
+        "${rounded.to_i64()}"
+    } else {
+        "${value}"
+    }
+}
+
+pub fn edit_label(facts: sequence.EditFacts) -> str {
+    let quoted = label_quoted(facts.clone())
+    let what = if quoted.len() == 0u64 { " Silence" } else { quoted.clone() }
+    match facts.kind {
+        .Cut => match facts.beat {
+            .Some(beat) => "Cut Beat ${format_beat(beat)}",
+            .None => if facts.cleanup && facts.word_count > 0i64 {
+                let unit = if facts.word_count == 1i64 { "Word" } else { "Words" }
+                "Removed ${facts.word_count} Cleanup ${unit}"
+            } else {
+                "Deleted${what}"
+            },
+        },
+        .Restore => "Restored${what}",
+        .Swap => match facts.beat {
+            .Some(beat) => "Swapped Beat ${format_beat(beat)}",
+            .None => "Swapped${what}",
+        },
+        .Move => {
+            let direction = if facts.direction is .Some(sequence.EditDirection.Later) {
+                "Later"
+            } else {
+                "Earlier"
+            }
+            "Moved${what} ${direction}"
+        }
+        .InsertGap => {
+            let seconds = match facts.seconds {
+                .Some(value) => value,
+                .None => 0.0,
+            }
+            "Inserted ${format_one_decimal(seconds)} s Silence"
+        }
+        .SetParagraphBreak => {
+            if facts.on is .Some(true) { "Split Paragraph" } else { "Joined Paragraphs" }
+        }
+        .PunchIn => "Punched In${quoted}",
+    }
+}
+
+pub fn history_item_text(item: HistoryItem) -> str {
+    let out = item.label.clone()
+    if !item.applied {
+        out.push(" Undone")
+    }
+    match item.at_seconds {
+        .Some(seconds) => {
+            out.push(" ")
+            out.push(format_timecode_short(seconds))
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn inspector_initial(
+    document: sequence.TranscriptDocument,
+    initial_state: Option<sequence.SequenceState>,
+    transcript_version: Option<i64>,
+) -> InspectorState {
+    InspectorState {
+        query: "",
+        cleanup_base: detect_cleanup(document),
+        acceptance: cleanup.default_acceptance(),
+        open_categories: [],
+        audio_fixes: [],
+        history: [],
+        log: [],
+        log_facts: [],
+        initial_state: initial_state.clone(),
+        transcript_version: transcript_version,
+    }
+}
+
+pub fn inspector_placed(editor: Editor) -> Vec<PlacedProposal> {
+    placed_proposals(editor.document.clone(), editor.inspector.cleanup_base.clone())
+}
+
+pub fn inspector_placed_groups(editor: Editor) -> Vec<ProposalGroup> {
+    grouped_proposals(inspector_placed(editor))
+}
+
+pub fn inspector_has_filler(editor: Editor) -> bool {
+    let placed = inspector_placed(editor)
+    for proposal in placed {
+        if proposal.category is .Filler {
+            return true
+        }
+    }
+    false
+}
+
+pub fn inspector_accepted_placed(editor: Editor) -> Vec<PlacedProposal> {
+    cleanup_accepted(
+        editor.document.clone(),
+        inspector_placed(editor),
+        editor.inspector.acceptance.clone(),
+    )
+}
+
+pub fn inspector_sync_search(mut editor: Editor) {
+    let query = editor.inspector.query.clone()
+    if query.trim().len() == 0u64 {
+        editor.matched_ranges = []
+        editor.match_cursor = 0u64
+        return
+    }
+    let found = core.search_transcript(editor.document.clone(), query)
+    let ranges: Vec<WordSelection> = []
+    for range in found {
+        ranges.push(WordSelection {
+            from_index: range.from_index,
+            to_index: range.to_index,
+        })
+    }
+    if ranges.len() == 0u64 {
+        editor.match_cursor = 0u64
+    } else if editor.match_cursor >= ranges.len() {
+        editor.match_cursor = ranges.len() - 1u64
+    }
+    editor.matched_ranges = ranges
+}
+
+pub fn inspector_set_selection_range(mut editor: Editor, range: WordSelection) {
+    if range.from_index == range.to_index {
+        editor.selection = SelectionState {
+            caret: range.from_index,
+            placed: true,
+            anchor: .None,
+            last_reported: .None,
+        }
+    } else {
+        editor.selection = SelectionState {
+            caret: range.to_index,
+            placed: true,
+            anchor: .Some(range.from_index),
+            last_reported: .Some(range),
+        }
+    }
+    editor.selected_range = .Some(range)
+}
+
+pub fn inspector_set_query(mut editor: Editor, query: str) {
+    editor.inspector.query = query.clone()
+    editor.match_cursor = 0u64
+    inspector_sync_search(mut editor)
+    if query.trim().len() == 0u64 {
+        editor.selected_range = .None
+        editor.selection = reduce_selection(editor.selection, SelectionAction.Sync)
+        return
+    }
+    let count = editor.matched_ranges.len()
+    if count == 0u64 {
+        editor.selected_range = .None
+        set_message(mut editor, "No matches")
+        return
+    }
+    let range = editor.matched_ranges[0u64]
+    inspector_set_selection_range(mut editor, range)
+    set_message(
+        mut editor,
+        search_match_label(editor.document.clone(), range, 0u64, count),
+    )
+}
+
+pub fn inspector_step_match(mut editor: Editor, direction: i64) {
+    let count = editor.matched_ranges.len()
+    if count == 0u64 {
+        return
+    }
+    let cursor = editor.match_cursor
+    let next = if direction < 0i64 {
+        if cursor == 0u64 { count - 1u64 } else { cursor - 1u64 }
+    } else {
+        if cursor + 1u64 >= count { 0u64 } else { cursor + 1u64 }
+    }
+    editor.match_cursor = next
+    let range = editor.matched_ranges[next]
+    inspector_set_selection_range(mut editor, range)
+    set_message(
+        mut editor,
+        search_match_label(editor.document.clone(), range, next, count),
+    )
+}
+
+pub fn search_status_text(editor: Editor) -> str {
+    if editor.inspector.query.trim().len() == 0u64 {
+        return ""
+    }
+    let count = editor.matched_ranges.len()
+    if count == 0u64 {
+        "No matches"
+    } else {
+        "${editor.match_cursor + 1u64} of ${count}"
+    }
+}
+
+pub fn inspector_after_document_change(mut editor: Editor) {
+    inspector_sync_search(mut editor)
+}
+
+pub fn inspector_toggle_category(
+    mut editor: Editor,
+    category: cleanup.ProposalCategory,
+) {
+    let next: Vec<cleanup.ProposalCategory> = []
+    if editor.inspector.open_categories.contains(category) {
+        for entry in editor.inspector.open_categories.clone() {
+            if entry != category {
+                next.push(entry)
+            }
+        }
+    } else {
+        for entry in editor.inspector.open_categories.clone() {
+            next.push(entry)
+        }
+        next.push(category)
+    }
+    editor.inspector.open_categories = next
+}
+
+pub fn inspector_toggle_group(mut editor: Editor, category: cleanup.ProposalCategory) {
+    let groups = inspector_placed_groups(editor.clone())
+    for group in groups {
+        if group.category == category {
+            let threshold = cleanup.threshold_for(editor.inspector.acceptance.aggressiveness)
+            let eligible = 0u64
+            for proposal in group.proposals.clone() {
+                if proposal.confidence >= threshold {
+                    eligible = eligible + 1u64
+                }
+            }
+            if eligible == 0u64 {
+                return
+            }
+            let all_checked = cleanup_group_all_checked(
+                group.proposals.clone(),
+                editor.inspector.acceptance.clone(),
+            )
+            editor.inspector.acceptance = toggle_cleanup_group(
+                editor.inspector.acceptance.clone(),
+                group.proposals.clone(),
+                all_checked,
+            )
+            return
+        }
+    }
+}
+
+pub fn inspector_toggle_proposal(mut editor: Editor, id: str) {
+    let placed = inspector_placed(editor.clone())
+    for proposal in placed {
+        if proposal.id == id {
+            let threshold = cleanup.threshold_for(editor.inspector.acceptance.aggressiveness)
+            if proposal.confidence < threshold {
+                return
+            }
+            editor.inspector.acceptance = cleanup.toggle_proposal(
+                editor.inspector.acceptance.clone(),
+                id,
+            )
+            return
+        }
+    }
+}
+
+pub fn inspector_set_aggressiveness(mut editor: Editor, value: f64) {
+    editor.inspector.acceptance = cleanup.with_aggressiveness(
+        editor.inspector.acceptance.clone(),
+        value,
+    )
+}
+
+pub fn inspector_show_proposal(mut editor: Editor, id: str) {
+    let placed = inspector_placed(editor.clone())
+    for proposal in placed {
+        if proposal.id == id {
+            inspector_set_selection_range(
+                mut editor,
+                WordSelection {
+                    from_index: proposal.from_index,
+                    to_index: proposal.to_index,
+                },
+            )
+            editor.reveal_pending = true
+            return
+        }
+    }
+}
+
+pub fn cleanup_cut_data(editor: Editor) -> CleanupCutData {
+    let accepted = inspector_accepted_placed(editor.clone())
+    let keys: Vec<str> = []
+    let texts: Vec<str> = []
+    let seen: Vec<str> = []
+    let first_from = 0u64
+    let first_to = 0u64
+    let have_range = false
+    for proposal in accepted {
+        if !have_range {
+            first_from = proposal.from_index
+            first_to = proposal.to_index
+            have_range = true
+        }
+        if proposal.from_index <= proposal.to_index
+            && proposal.from_index < editor.projection.len()
+        {
+            let last = editor.projection.len() - 1u64
+            let to = if proposal.to_index > last { last } else { proposal.to_index }
+            for index in proposal.from_index..=to {
+                if index < editor.projection.len()
+                    && editor.projection[index].state == sequence.WordState.Kept
+                {
+                    let key = editor.projection[index].key.clone()
+                    if !seen.contains(key.clone()) {
+                        seen.push(key.clone())
+                        keys.push(key)
+                        texts.push(editor.projection[index].text.clone())
+                    }
+                }
+            }
+        }
+    }
+    CleanupCutData {
+        keys: keys,
+        texts: texts,
+        from_index: first_from,
+        to_index: first_to,
+        count: keys.len(),
+    }
+}
+
+priv fn next_log_seq(log: Vec<sequence.LogEntry>) -> i64 {
+    let next = 1i64
+    for entry in log {
+        if entry.seq >= next {
+            next = entry.seq + 1i64
+        }
+    }
+    next
+}
+
+priv fn inspector_initial_state(editor: Editor) -> sequence.SequenceState {
+    match editor.inspector.initial_state.clone() {
+        .Some(found) => found,
+        .None => sequence.create_sequence(
+            editor.sequence_id.clone(),
+            editor.source_id.clone(),
+            editor.state.source_duration_seconds,
+        ),
+    }
+}
+
+priv fn clamp_editor_selection(mut editor: Editor) {
+    let count = editor.document.words.len()
+    if count == 0u64 {
+        editor.selection = SelectionState {
+            caret: 0u64,
+            placed: editor.selection.placed,
+            anchor: .None,
+            last_reported: .None,
+        }
+        editor.selected_range = .None
+        return
+    }
+    let last = count - 1u64
+    let caret = if editor.selection.caret > last { last } else { editor.selection.caret }
+    let anchor: Option<u64> = match editor.selection.anchor {
+        .Some(value) => if value > last { .Some(last) } else { .Some(value) },
+        .None => .None,
+    }
+    editor.selection = SelectionState {
+        caret: caret,
+        placed: editor.selection.placed,
+        anchor: anchor,
+        last_reported: .None,
+    }
+    match editor.selected_range {
+        .Some(range) => {
+            let from = if range.from_index > last { last } else { range.from_index }
+            let to = if range.to_index > last { last } else { range.to_index }
+            editor.selected_range = .Some(WordSelection { from_index: from, to_index: to })
+        }
+        .None => {}
+    }
+}
+
+priv fn sync_memory_labels(mut editor: Editor) {
+    let log = editor.inspector.log.clone()
+    let undo_result = try {
+        sequence.check_undo(log.clone())?
+    } catch {
+        _ => Result<sequence.HistoryTarget, sequence.Refusal>.Err(sequence.Refusal {
+            code: sequence.RefusalCode.NothingToUndo,
+            message: "There is no edit to undo.",
+        })
+    }
+    match undo_result {
+        .Ok(target) => editor.undo_label = .Some(target.label),
+        .Err(_) => editor.undo_label = .None,
+    }
+    let redo_result = try {
+        sequence.check_redo(log)?
+    } catch {
+        _ => Result<sequence.HistoryTarget, sequence.Refusal>.Err(sequence.Refusal {
+            code: sequence.RefusalCode.NothingToRedo,
+            message: "There is no undone edit to redo.",
+        })
+    }
+    match redo_result {
+        .Ok(target) => editor.redo_label = .Some(target.label),
+        .Err(_) => editor.redo_label = .None,
+    }
+}
+
+pub fn inspector_sync_memory_history(mut editor: Editor) {
+    let log = editor.inspector.log.clone()
+    let timeline = try {
+        sequence.history_window(log.clone(), 20u64)?
+    } catch {
+        _ => Vec.new<sequence.TimelineEntry>()
+    }
+    let items: Vec<HistoryItem> = []
+    for entry in timeline {
+        let recorded: Option<sequence.EditFacts> = .None
+        for fact in editor.inspector.log_facts.clone() {
+            if fact.seq == entry.seq {
+                recorded = .Some(fact.facts.clone())
+            }
+        }
+        let facts = match recorded {
+            .Some(found) => found,
+            .None => sequence.describe_edit(
+                inspector_initial_state(editor.clone()),
+                editor.words.clone(),
+                entry.op.clone(),
+            ),
+        }
+        items.push(HistoryItem {
+            seq: entry.seq,
+            label: edit_label(facts.clone()),
+            at_seconds: facts.at_seconds,
+            applied: entry.applied,
+            current: entry.current,
+        })
+    }
+    editor.inspector.history = items
+    sync_memory_labels(mut editor)
+}
+
+pub fn inspector_record_memory_edit(
+    mut editor: Editor,
+    op: sequence.EditOperation,
+    op_id: str,
+    label: str,
+    before_state: sequence.SequenceState,
+) {
+    let facts = sequence.describe_edit(before_state, editor.words.clone(), op.clone())
+    let seq = next_log_seq(editor.inspector.log.clone())
+    editor.inspector.log.push(sequence.LogEntry {
+        seq: seq,
+        op_id: op_id.clone(),
+        op: sequence.LoggedOperation.Edit(op.clone()),
+        label: .Some(label.clone()),
+    })
+    editor.inspector.log_facts.push(LoggedFact { seq: seq, facts: facts })
+    inspector_sync_memory_history(mut editor)
+}
+
+priv fn apply_memory_state(
+    mut editor: Editor,
+    next_state: sequence.SequenceState,
+    next_projection: Vec<sequence.ProjectedWord>,
+    next_document: sequence.TranscriptDocument,
+    revision_delta: i64,
+) {
+    editor.state = next_state.clone()
+    editor.projection = next_projection.clone()
+    editor.words = source_words_from_projection(next_projection)
+    editor.document = next_document.clone()
+    editor.layout = build_layout(next_document)
+    editor.revision = editor.revision + revision_delta
+    editor.active_word_id = ""
+    editor.reveal_pending = true
+    clamp_editor_selection(mut editor)
+    inspector_sync_memory_history(mut editor)
+    inspector_sync_search(mut editor)
+}
+
+priv fn apply_memory_log(mut editor: Editor, revision_delta: i64) {
+    let initial = inspector_initial_state(editor.clone())
+    let log = editor.inspector.log.clone()
+    let folded = try {
+        sequence.fold(initial, log.clone(), { state, op, op_id =>
+            sequence.apply(state, op, op_id)
+        })?
+    } catch {
+        _ => {
+            set_message(mut editor, "Could not change the history. The log is corrupt.")
+            return
+        }
+    }
+    let next_projection = sequence.project(folded.state.clone(), editor.words.clone())
+    let next_document = sequence.to_transcript_document(folded.state.clone(), next_projection.clone()).document
+    apply_memory_state(
+        mut editor,
+        folded.state,
+        next_projection,
+        next_document,
+        revision_delta,
+    )
+}
+
+pub fn inspector_memory_undo(mut editor: Editor) {
+    let log = editor.inspector.log.clone()
+    let check = try {
+        sequence.check_undo(log.clone())?
+    } catch {
+        _ => Result<sequence.HistoryTarget, sequence.Refusal>.Err(sequence.Refusal {
+            code: sequence.RefusalCode.NothingToUndo,
+            message: "There is no edit to undo.",
+        })
+    }
+    match check {
+        .Ok(_) => {
+            let seq = next_log_seq(editor.inspector.log.clone())
+            editor.inspector.log.push(sequence.LogEntry {
+                seq: seq,
+                op_id: "mem-${seq}",
+                op: sequence.LoggedOperation.Undo,
+                label: .None,
+            })
+            apply_memory_log(mut editor, 1i64)
+        }
+        .Err(refusal) => {
+            set_message(mut editor, "Could not undo. ${refusal.message}")
+        }
+    }
+}
+
+pub fn inspector_memory_redo(mut editor: Editor) {
+    let log = editor.inspector.log.clone()
+    let check = try {
+        sequence.check_redo(log.clone())?
+    } catch {
+        _ => Result<sequence.HistoryTarget, sequence.Refusal>.Err(sequence.Refusal {
+            code: sequence.RefusalCode.NothingToRedo,
+            message: "There is no undone edit to redo.",
+        })
+    }
+    match check {
+        .Ok(_) => {
+            let seq = next_log_seq(editor.inspector.log.clone())
+            editor.inspector.log.push(sequence.LogEntry {
+                seq: seq,
+                op_id: "mem-${seq}",
+                op: sequence.LoggedOperation.Redo,
+                label: .None,
+            })
+            apply_memory_log(mut editor, 1i64)
+        }
+        .Err(refusal) => {
+            set_message(mut editor, "Could not redo. ${refusal.message}")
+        }
+    }
+}
+
+pub fn inspector_memory_jump(mut editor: Editor, target_seq: i64) {
+    let log = editor.inspector.log.clone()
+    let plan_result = try {
+        sequence.plan_jump(log.clone(), target_seq)?
+    } catch {
+        _ => Result<sequence.JumpPlan, sequence.Refusal>.Err(sequence.Refusal {
+            code: sequence.RefusalCode.InvalidOperation,
+            message: "Could not read history.",
+        })
+    }
+    match plan_result {
+        .Ok(plan) => {
+            let steps = plan.steps.len()
+            for step in plan.steps {
+                let seq = next_log_seq(editor.inspector.log.clone())
+                let op = match step.kind {
+                    .Undo => sequence.LoggedOperation.Undo,
+                    .Redo => sequence.LoggedOperation.Redo,
+                }
+                editor.inspector.log.push(sequence.LogEntry {
+                    seq: seq,
+                    op_id: "mem-${seq}",
+                    op: op,
+                    label: .None,
+                })
+            }
+            apply_memory_log(mut editor, steps.to_i64())
+        }
+        .Err(refusal) => {
+            set_message(mut editor, "Could not jump. ${refusal.message}")
+        }
+    }
+}
+
+pub fn inspector_apply_db_view(
+    mut editor: Editor,
+    view: sequence.SequenceView,
+    document: sequence.TranscriptDocument,
+) {
+    editor.state = view.state.clone()
+    editor.projection = view.projection.clone()
+    editor.words = source_words_from_projection(view.projection)
+    editor.document = document.clone()
+    editor.layout = build_layout(document)
+    editor.revision = view.revision
+    editor.undo_label = view.undo.clone()
+    editor.redo_label = view.redo.clone()
+    editor.active_word_id = ""
+    editor.reveal_pending = true
+    clamp_editor_selection(mut editor)
+    inspector_sync_search(mut editor)
+}
+
+pub fn inspector_load_history(mut editor: Editor) needs { sql.Db } {
+    let rows = try {
+        core.list_operations(editor.sequence_id.clone())?
+    } catch {
+        _ => {
+            editor.inspector.history = []
+            return
+        }
+    }
+    let log: Vec<sequence.LogEntry> = []
+    let revision_states: Vec<RevisionState> = []
+    for row in rows.clone() {
+        let decoded = try {
+            sequence.decode_logged_operation(row.payload_json.clone())?
+        } catch {
+            _ => continue
+        }
+        log.push(sequence.LogEntry {
+            seq: row.seq,
+            op_id: row.op_id.clone(),
+            op: decoded,
+            label: row.label.clone(),
+        })
+        let state = try {
+            sequence.decode_sequence_state(row.state_json.clone())?
+        } catch {
+            _ => continue
+        }
+        revision_states.push(RevisionState { revision: row.revision, state: state })
+    }
+    let timeline = try {
+        sequence.history_window(log, 20u64)?
+    } catch {
+        _ => Vec.new<sequence.TimelineEntry>()
+    }
+    let items: Vec<HistoryItem> = []
+    for entry in timeline {
+        let revision = 0i64
+        for row in rows.clone() {
+            if row.seq == entry.seq {
+                revision = row.revision
+            }
+        }
+        let before_rev = revision - 1i64
+        let before = if before_rev <= 0i64 {
+            sequence.create_sequence(
+                editor.sequence_id.clone(),
+                editor.source_id.clone(),
+                editor.state.source_duration_seconds,
+            )
+        } else {
+            let value = sequence.create_sequence(
+                editor.sequence_id.clone(),
+                editor.source_id.clone(),
+                editor.state.source_duration_seconds,
+            )
+            for item in revision_states.clone() {
+                if item.revision == before_rev {
+                    value = item.state.clone()
+                }
+            }
+            value
+        }
+        let facts = sequence.describe_edit(before, editor.words.clone(), entry.op.clone())
+        items.push(HistoryItem {
+            seq: entry.seq,
+            label: edit_label(facts.clone()),
+            at_seconds: facts.at_seconds,
+            applied: entry.applied,
+            current: entry.current,
+        })
+    }
+    editor.inspector.history = items
+}
+
+pub fn search_field_path() -> ui.Id {
+    ui.key("root").child("search-row").child("search")
+}
+
+pub fn search_prev_path() -> ui.Id {
+    ui.key("root").child("search-row").child("search-prev")
+}
+
+pub fn search_next_path() -> ui.Id {
+    ui.key("root").child("search-row").child("search-next")
+}
+
+pub fn search_status_path() -> ui.Id {
+    ui.key("root").child("search-row").child("search-status")
+}
+
+pub fn inspector_body_path() -> ui.Id {
+    ui.key("root").child("transcript").child("inspector").child("inspector-body")
+}
+
+pub fn selection_section_path() -> ui.Id {
+    inspector_body_path().child("selection")
+}
+
+pub fn summary_section_path() -> ui.Id {
+    inspector_body_path().child("summary")
+}
+
+pub fn cleanup_section_path() -> ui.Id {
+    inspector_body_path().child("cleanup")
+}
+
+pub fn history_section_path() -> ui.Id {
+    inspector_body_path().child("history")
+}
+
+pub fn cleanup_group_key(category: cleanup.ProposalCategory) -> str {
+    "group-${cleanup.ProposalCategory.text(category)}"
+}
+
+pub fn cleanup_review_button_path(category: cleanup.ProposalCategory) -> ui.Id {
+    cleanup_section_path()
+        .child("cleanup-review")
+        .child(cleanup_group_key(category))
+        .child("actions")
+        .child("review")
+}
+
+pub fn cleanup_select_all_path(category: cleanup.ProposalCategory) -> ui.Id {
+    cleanup_section_path()
+        .child("cleanup-review")
+        .child(cleanup_group_key(category))
+        .child("actions")
+        .child("select-all")
+}
+
+pub fn cleanup_proposal_check_path(category: cleanup.ProposalCategory, detector_id: str) -> ui.Id {
+    cleanup_section_path()
+        .child("cleanup-review")
+        .child(cleanup_group_key(category))
+        .child("proposal-${detector_id}")
+        .child("head")
+        .child("check")
+}
+
+pub fn cleanup_proposal_context_path(category: cleanup.ProposalCategory, detector_id: str) -> ui.Id {
+    cleanup_section_path()
+        .child("cleanup-review")
+        .child(cleanup_group_key(category))
+        .child("proposal-${detector_id}")
+        .child("head")
+        .child("context")
+}
+
+pub fn cleanup_remove_path() -> ui.Id {
+    cleanup_section_path().child("cleanup-review").child("remove")
+}
+
+pub fn history_undo_path() -> ui.Id {
+    history_section_path().child("history-actions").child("undo")
+}
+
+pub fn history_redo_path() -> ui.Id {
+    history_section_path().child("history-actions").child("redo")
+}
+
+pub fn history_row_path(seq: i64) -> ui.Id {
+    history_section_path().child("history-list").child("entry-${seq}")
+}
+
+
+pub fn cleanup_filler_review_button_path() -> ui.Id {
+    cleanup_review_button_path(cleanup.ProposalCategory.Filler)
+}
+
+pub fn cleanup_filler_select_all_path() -> ui.Id {
+    cleanup_select_all_path(cleanup.ProposalCategory.Filler)
+}
+
+pub fn draw_search_row(editor: Editor, mut v: ui.View<Msg>) {
+    let field_style = v.style(ui.Style {
+        bg: .Some(design_surface()),
+        color: .Some(design_text()),
+        border: .Some(design_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let muted_style = v.style(ui.Style { color: .Some(design_muted()) })
+    let button_style = v.style(ui.Style {
+        bg: .Some(design_surface()),
+        color: .Some(design_text()),
+        border: .Some(design_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    v.row("search-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.field(
+            "search",
+            "Find in Transcript",
+            editor.inspector.query.clone(),
+            ui.FieldSpec {
+                w: .Fixed { pt: 260.0 },
+                h: .Fixed { pt: 30.0 },
+                style: field_style,
+            },
+            |move next| Msg.SearchChanged { query: next },
+        )
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.NextMatch)
+        v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, Msg.PreviousMatch)
+        let trimmed = editor.inspector.query.trim()
+        if trimmed.len() > 0u64 {
+            let status = search_status_text(editor.clone())
+            v.text("search-status", status, muted_style)
+            v.button_styled("search-prev", "Previous match", button_style, Msg.PreviousMatch)
+            if editor.matched_ranges.len() == 0u64 {
+                v.describe(ui.DISABLED, "")
+            }
+            v.button_styled("search-next", "Next match", button_style, Msg.NextMatch)
+            if editor.matched_ranges.len() == 0u64 {
+                v.describe(ui.DISABLED, "")
+            }
+        }
+    }
+}
+
+priv fn draw_readout(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    let muted_style = v.style(ui.Style { color: .Some(design_muted()) })
+    let value_style = v.style(ui.Style { color: .Some(design_text()) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.text("label", label, muted_style)
+        v.text("value", value, value_style)
+    }
+}
+
+priv fn draw_selection_section(editor: Editor, mut v: ui.View<Msg>) {
+    let title_style = v.style(ui.Style { color: .Some(design_text()), font: ui.Font { scale: 1.1 } })
+    let text_style = v.style(ui.Style { color: .Some(design_text()) })
+    let muted_style = v.style(ui.Style { color: .Some(design_muted()) })
+    let selection = derive_selection(editor.selection, editor.selected_range)
+    let caret: Option<u64> = if editor.selection.placed {
+        .Some(editor.selection.caret)
+    } else {
+        .None
+    };
+    let view = selection_view(
+        editor.document.clone(),
+        selection,
+        caret,
+        cut_spans(editor.state.clone()),
+    )
+    v.col("selection", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("title", "Selection", title_style)
+        match view {
+            .Hint => v.text("hint", "Select words to see their times.", muted_style),
+            .Caret { text, generated, time_label, time_seconds } => {
+                v.text("word", text, text_style)
+                if generated {
+                    v.text("kind", "Generated speech", muted_style)
+                }
+                draw_readout(mut v, "time", time_label, format_timecode(time_seconds))
+            }
+            .Selection { count, generated, start_seconds, end_seconds, duration_seconds, order_note } => {
+                let unit = if count == 1u64 { "word" } else { "words" }
+                v.text("count", "${count} ${unit}", text_style)
+                let kind = if generated { "Generated speech" } else { "Source time" }
+                v.text("kind", kind, muted_style)
+                match start_seconds {
+                    .Some(value) => draw_readout(mut v, "start", "Start", format_timecode(value)),
+                    .None => {}
+                }
+                match end_seconds {
+                    .Some(value) => draw_readout(mut v, "end", "End", format_timecode(value)),
+                    .None => {}
+                }
+                draw_readout(mut v, "duration", "Duration", format_timecode(duration_seconds))
+                if order_note {
+                    v.text("order-note", "Start and End follow the word order.", muted_style)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_summary_section(editor: Editor, mut v: ui.View<Msg>) {
+    let title_style = v.style(ui.Style { color: .Some(design_text()), font: ui.Font { scale: 1.1 } })
+    let text_style = v.style(ui.Style { color: .Some(design_text()) })
+    let muted_style = v.style(ui.Style { color: .Some(design_muted()) })
+    let summary = sequence.summarize_edit(editor.state.clone())
+    v.col("summary", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("title", "Edit Summary", title_style)
+        v.text("count", summary_count_text(summary.clone()), text_style)
+        v.text("note", "A cut is a removed span of the source. Removed is source time.", muted_style)
+        draw_readout(mut v, "removed", "Removed", format_timecode(summary.removed_seconds))
+        draw_readout(mut v, "kept", "Kept", format_timecode(summary.kept_seconds))
+    }
+}
+
+priv fn draw_context(
+    proposal: PlacedProposal,
+    context: ProposalContext,
+    mut v: ui.View<Msg>,
+) {
+    let text_style = v.style(ui.Style { color: .Some(design_text()) })
+    let muted_style = v.style(ui.Style { color: .Some(design_muted()) })
+    let strike_style = v.style(ui.Style { color: .Some(design_tertiary()) })
+    let id = proposal.id.clone()
+    v.row("context", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+        v.on_click(Msg.ShowProposal { id: id.clone() })
+        v.describe_label(context.full.clone())
+        if context.before.len() > 0u64 {
+            v.text("before", context.before.clone(), text_style)
+            let glue = between_words(context.before.clone(), context.words.clone())
+            if glue.len() > 0u64 {
+                v.text("gap-before", glue, text_style)
+            }
+        }
+        v.stack("words", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            v.text("text", context.words.clone(), strike_style)
+            let width = v.measure_text(context.words.clone(), ui.Font {})
+            let line_w = if width > 0.0 { width } else { 1.0 }
+            v.canvas_static_styled("strike", ui.Size { w: line_w, h: 16.0 }, strike_style, |mut c| {
+                let stroke = ui.canvas.StrokeStyle { width: 1.5, ink: design_tertiary() }
+                c.line(ui.canvas.Pt.new(0.0, 8.0), ui.canvas.Pt.new(line_w, 8.0), stroke)
+            })
+        }
+        if context.after.len() > 0u64 {
+            let glue = between_words(context.words.clone(), context.after.clone())
+            if glue.len() > 0u64 {
+                v.text("gap-after", glue, text_style)
+            }
+            v.text("after", context.after.clone(), text_style)
+        }
+    }
+}
+
+priv fn draw_cleanup_section(editor: Editor, mut v: ui.View<Msg>) {
+    let title_style = v.style(ui.Style { color: .Some(design_text()), font: ui.Font { scale: 1.1 } })
+    let text_style = v.style(ui.Style { color: .Some(design_text()) })
+    let muted_style = v.style(ui.Style { color: .Some(design_muted()) })
+    let button_style = v.style(ui.Style {
+        bg: .Some(design_surface()),
+        color: .Some(design_text()),
+        border: .Some(design_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let check_style = v.style(ui.Style {
+        bg: .Some(design_surface()),
+        color: .Some(design_primary()),
+        border: .Some(design_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.xy(5.0, 2.0),
+    })
+    let groups = grouped_proposals(inspector_placed(editor.clone()))
+    let doc = editor.document.clone()
+    let placed = inspector_placed(editor.clone())
+    let accepted = cleanup_accepted(doc.clone(), placed.clone(), editor.inspector.acceptance.clone())
+    let remove_count = cleanup_remove_count(doc.clone(), accepted)
+    let threshold = cleanup.threshold_for(editor.inspector.acceptance.aggressiveness)
+    v.col("cleanup", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("title", "Cleanup", title_style)
+        v.col("cleanup-review", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.describe_label("Cleanup review")
+            if groups.len() == 0u64 {
+                v.text("empty", "No filler words, stutters, or repetitions found.", muted_style)
+            } else {
+                v.row("aggr-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.slider(
+                        mut v,
+                        "aggressiveness",
+                        "Aggressiveness",
+                        editor.inspector.acceptance.aggressiveness.to_f32(),
+                        ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: 160.0 },
+                        ui.tokens.Theme.Dark,
+                        { value => Msg.SetAggressiveness { value: value.to_f64() } },
+                    )
+                    v.text(
+                        "aggr-value",
+                        cleanup_slider_percent(editor.inspector.acceptance.aggressiveness),
+                        muted_style,
+                    )
+                }
+                for group in groups {
+                    let title = cleanup_title(group.category)
+                    let all_checked = cleanup_group_all_checked(
+                        group.proposals.clone(),
+                        editor.inspector.acceptance.clone(),
+                    )
+                    let eligible = 0u64
+                    for proposal in group.proposals.clone() {
+                        if proposal.confidence >= threshold {
+                            eligible = eligible + 1u64
+                        }
+                    }
+                    let is_open = editor.inspector.open_categories.contains(group.category)
+                    let category = group.category
+                    v.col(cleanup_group_key(category), ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.text("heading", "${title} · ${group.proposals.len()} Found", text_style)
+                        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.button_box(
+                                "select-all",
+                                "Select All",
+                                .Hug,
+                                .Fixed { pt: 26.0 },
+                                button_style,
+                                Msg.ToggleCleanupGroup { category: category },
+                            )
+                            v.describe_label("Select All ${title}")
+                            v.describe_switch(all_checked)
+                            if eligible == 0u64 {
+                                v.describe(ui.DISABLED, "")
+                            }
+                            v.button_box(
+                                "review",
+                                "Review",
+                                .Hug,
+                                .Fixed { pt: 26.0 },
+                                button_style,
+                                Msg.ToggleCleanupCategory { category: category },
+                            )
+                            v.describe_label("Review ${title}")
+                            v.describe(if is_open { ui.EXPANDED } else { 0u8 }, "")
+                        }
+                        if is_open {
+                            for proposal in group.proposals {
+                                let id = proposal.id.clone()
+                                let detector_id = proposal.detector_id.clone()
+                                let context = proposal_context(doc.clone(), proposal.clone())
+                                let checked = cleanup_row_checked(
+                                    proposal.clone(),
+                                    editor.inspector.acceptance.clone(),
+                                )
+                                let too_low = cleanup_row_too_low(
+                                    proposal.clone(),
+                                    editor.inspector.acceptance.clone(),
+                                )
+                                let row_label = proposal_remove_label(doc.clone(), proposal.clone())
+                                v.col("proposal-${detector_id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        v.button_box(
+                                            "check",
+                                            if checked { "✓" } else { "" },
+                                            .Fixed { pt: 24.0 },
+                                            .Fixed { pt: 22.0 },
+                                            check_style,
+                                            Msg.ToggleCleanupProposal { id: id.clone() },
+                                        )
+                                        v.describe_label(row_label.clone())
+                                        v.describe_switch(checked)
+                                        if too_low {
+                                            v.describe(ui.DISABLED, "")
+                                        }
+                                        draw_context(proposal.clone(), context, mut v)
+                                    }
+                                    v.text("details", cleanup_details(proposal.clone()), muted_style)
+                                    if too_low {
+                                        v.text(
+                                            "low",
+                                            "Raise Aggressiveness to remove this.",
+                                            muted_style,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                v.button_box(
+                    "remove",
+                    "Remove ${remove_count}",
+                    .Hug,
+                    .Fixed { pt: 30.0 },
+                    button_style,
+                    Msg.RemoveCleanup,
+                )
+                v.describe_label("Remove ${remove_count}")
+                if remove_count == 0u64 {
+                    v.describe(ui.DISABLED, "")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_history_section(editor: Editor, mut v: ui.View<Msg>) {
+    let title_style = v.style(ui.Style { color: .Some(design_text()), font: ui.Font { scale: 1.1 } })
+    let text_style = v.style(ui.Style { color: .Some(design_text()) })
+    let muted_style = v.style(ui.Style { color: .Some(design_muted()) })
+    let button_style = v.style(ui.Style {
+        bg: .Some(design_surface()),
+        color: .Some(design_text()),
+        border: .Some(design_border()),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    v.col("history", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("title", "Undo History", title_style)
+        let entries = editor.inspector.history.clone()
+        if entries.len() == 0u64 {
+            v.text("empty", "No edits yet.", muted_style)
+        } else {
+            let can_undo = editor.undo_label is .Some(_)
+            let can_redo = editor.redo_label is .Some(_)
+            v.row("history-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_box("undo", "Undo", .Hug, .Fixed { pt: 26.0 }, button_style, Msg.Undo)
+                v.describe_label("Undo")
+                if !can_undo {
+                    v.describe(ui.DISABLED, "")
+                }
+                v.button_box("redo", "Redo", .Hug, .Fixed { pt: 26.0 }, button_style, Msg.Redo)
+                v.describe_label("Redo")
+                if !can_redo {
+                    v.describe(ui.DISABLED, "")
+                }
+            }
+            v.col("history-list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                for item in entries {
+                    v.button_box(
+                        "entry-${item.seq}",
+                        history_item_text(item.clone()),
+                        .Fill,
+                        .Hug,
+                        button_style,
+                        Msg.JumpTo { seq: item.seq },
+                    )
+                    v.describe(if item.current { ui.SELECTED } else { 0u8 }, "")
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_inspector(editor: Editor, mut v: ui.View<Msg>) {
+    let panel_style = v.style(ui.Style {
+        bg: .Some(design_surface()),
+        border: .Some(design_border()),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let scroll_style = v.style(ui.Style { clip_children: true })
+    v.scroll("inspector", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, style: panel_style }) { mut v =>
+        v.col("inspector-body", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: scroll_style }) { mut v =>
+            v.describe_label("Inspector")
+            draw_selection_section(editor.clone(), mut v)
+            draw_summary_section(editor.clone(), mut v)
+            draw_cleanup_section(editor.clone(), mut v)
+            draw_history_section(editor.clone(), mut v)
+        }
+    }
+}

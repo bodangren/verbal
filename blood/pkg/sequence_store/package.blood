@@ -1,0 +1,11 @@
+Package {
+    name: "sequence_store"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio], allow_ffi: true },
+        Dep { name: "transcript", source: .Path { path: "../transcript" }, caps: [] },
+        Dep { name: "verbal", source: .Path { path: "../sequence" }, caps: [.Clock, .Fs, .Random, .Stdio] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+}

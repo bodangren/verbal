@@ -1,0 +1,1210 @@
+namespace app
+
+priv fn timed_word(id: str, text: str, start: f64, end: f64) -> sequence.TranscriptWord {
+    sequence.TranscriptWord { id: id.clone(), text: text.clone(), start: start, end: end, origin: .None }
+}
+
+priv fn generated_word(id: str, text: str, start: f64, end: f64) -> sequence.TranscriptWord {
+    sequence.TranscriptWord {
+        id: id.clone(),
+        text: text.clone(),
+        start: start,
+        end: end,
+        origin: .Some(sequence.WordOrigin.Generated),
+    }
+}
+
+priv fn doc_of(words: Vec<sequence.TranscriptWord>) -> sequence.TranscriptDocument {
+    let ids: Vec<str> = []
+    for word in words.clone() {
+        ids.push(word.id.clone())
+    }
+    sequence.TranscriptDocument {
+        schema_version: 1,
+        words: words.clone(),
+        segments: [sequence.TranscriptSegment { id: "s0", word_ids: ids }],
+        removed_word_ids: [],
+        silences: [],
+    }
+}
+
+priv fn doc_of_removed(
+    words: Vec<sequence.TranscriptWord>,
+    removed: Vec<str>,
+) -> sequence.TranscriptDocument {
+    let base = doc_of(words)
+    sequence.TranscriptDocument {
+        schema_version: base.schema_version,
+        words: base.words,
+        segments: base.segments,
+        removed_word_ids: removed.clone(),
+        silences: base.silences,
+    }
+}
+
+priv fn selection_document() -> sequence.TranscriptDocument {
+    doc_of([
+        timed_word("w0", "alpha", 1.0, 1.5),
+        timed_word("w1", "bravo", 2.0, 2.5),
+        timed_word("w2", "charlie", 3.0, 3.75),
+    ])
+}
+
+priv fn cleanup_document() -> sequence.TranscriptDocument {
+    let words: Vec<sequence.TranscriptWord> = []
+    let texts: Vec<str> = ["well", "um", "I", "I", "think", "so", "I", "think", "so", "uh", "yes"]
+    for index in 0..texts.len() {
+        let start = if index == 9u64 { 72.0 } else { index.to_f64() * 1.5 }
+        let end = if index == 9u64 { 72.4 } else { index.to_f64() * 1.5 + 0.4 }
+        words.push(timed_word("w${index}", texts[index].clone(), start, end))
+    }
+    doc_of(words)
+}
+
+priv fn cleanup_proposal(
+    doc: sequence.TranscriptDocument,
+    id: str,
+    category: cleanup.ProposalCategory,
+    from_index: u64,
+    to_index: u64,
+    confidence: f64,
+) -> cleanup.CleanupProposal {
+    let ids: Vec<str> = []
+    for index in from_index..=to_index {
+        if index < doc.words.len() {
+            ids.push(doc.words[index].id.clone())
+        }
+    }
+    cleanup.CleanupProposal {
+        id: id.clone(),
+        category: category,
+        from_index: from_index,
+        to_index: to_index,
+        word_ids: .Some(ids),
+        confidence: confidence,
+        reason: "reason",
+        cover: cleanup.VisualCover.PunchIn,
+    }
+}
+
+priv fn review_proposals(doc: sequence.TranscriptDocument) -> Vec<cleanup.CleanupProposal> {
+    [
+        cleanup_proposal(doc.clone(), "p1", cleanup.ProposalCategory.Filler, 1, 1, 0.95),
+        cleanup_proposal(doc.clone(), "p2", cleanup.ProposalCategory.Stutter, 3, 3, 0.75),
+        cleanup_proposal(doc.clone(), "p3", cleanup.ProposalCategory.Repetition, 6, 7, 0.4),
+        cleanup_proposal(doc.clone(), "p4", cleanup.ProposalCategory.Filler, 9, 9, 0.95),
+    ]
+}
+
+priv fn placed_review(doc: sequence.TranscriptDocument) -> Vec<PlacedProposal> {
+    placed_proposals(doc.clone(), review_proposals(doc))
+}
+
+priv fn placed_by_detector(placed: Vec<PlacedProposal>, detector_id: str) -> PlacedProposal {
+    for proposal in placed {
+        if proposal.detector_id == detector_id {
+            return proposal.clone()
+        }
+    }
+    assert false
+    return PlacedProposal {
+        id: "",
+        detector_id: "",
+        category: cleanup.ProposalCategory.Filler,
+        from_index: 0u64,
+        to_index: 0u64,
+        word_ids: [],
+        confidence: 0.0,
+        reason: "",
+        cover: cleanup.VisualCover.None,
+    }
+}
+
+priv fn source_words_of(doc: sequence.TranscriptDocument) -> Vec<sequence.SourceWord> {
+    let out: Vec<sequence.SourceWord> = []
+    for word in doc.words {
+        out.push(sequence.SourceWord {
+            id: word.id.clone(),
+            text: word.text.clone(),
+            start: word.start,
+            end: word.end,
+        })
+    }
+    out
+}
+
+priv fn editor_of_doc(doc: sequence.TranscriptDocument) -> Editor {
+    editor_of_doc_duration(doc, 10.0)
+}
+
+priv fn editor_of_doc_duration(doc: sequence.TranscriptDocument, duration: f64) -> Editor {
+    let state = sequence.create_sequence("seq-1", "src-1", duration)
+    editor_from_state(state, source_words_of(doc))
+}
+
+priv fn insp_page_of(editor: Editor) -> Page {
+    Page { project_name: "Demo", editor: editor.clone() }
+}
+
+priv fn fact(kind: sequence.EditKind) -> sequence.EditFacts {
+    sequence.EditFacts {
+        kind: kind,
+        words: [],
+        word_count: 0i64,
+        at_seconds: .None,
+        seconds: .None,
+        direction: .None,
+        cleanup: false,
+        on: .None,
+        beat: .None,
+    }
+}
+
+priv fn fact_words(kind: sequence.EditKind, words: Vec<str>) -> sequence.EditFacts {
+    let base = fact(kind)
+    let shown: Vec<str> = []
+    let limit = if words.len() > 3u64 { 3u64 } else { words.len() }
+    for index in 0..limit {
+        shown.push(words[index].clone())
+    }
+    sequence.EditFacts {
+        kind: kind,
+        words: shown,
+        word_count: words.len().to_i64(),
+        at_seconds: base.at_seconds,
+        seconds: base.seconds,
+        direction: base.direction,
+        cleanup: base.cleanup,
+        on: base.on,
+        beat: base.beat,
+    }
+}
+
+priv fn approx(actual: f64, expected: f64) -> bool {
+    let diff = actual - expected
+    let magnitude = if diff < 0.0 { 0.0 - diff } else { diff }
+    magnitude <= 0.000001
+}
+
+priv fn insp_render(mut w: ui.Scene<Msg>, page: Page) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+}
+
+priv fn capture(mut w: ui.Scene<Msg>, page: Page) -> InspCaptureShell {
+    let sh = InspCaptureShell {}
+    w.invalidate()
+    let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+    sh
+}
+
+priv fn insp_memory_on(mut s: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let sink = cmds
+    app.update_memory(mut s.editor, msg, mut sink)
+    sink
+}
+
+priv fn click_path(mut w: ui.Scene<Msg>, mut page: Page, path: ui.Id) {
+    let .Some(r) = w.rect_of(path) else {
+        assert false
+        return
+    }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.invalidate()
+    w.input_with(mut page, ui.Input.Down { x: x, y: y }, draw, insp_memory_on)
+    w.input_with(mut page, ui.Input.Up { x: x, y: y }, draw, insp_memory_on)
+}
+
+priv fn cut_op(state: sequence.SequenceState, start: f64, end: f64, op_id: str) -> sequence.SequenceState {
+    let clip_id = ""
+    for item in state.items.clone() {
+        match item {
+            .Clip(clip) => {
+                if clip.in_seconds <= start && end <= clip.out_seconds {
+                    clip_id = clip.id.clone()
+                    break
+                }
+            }
+            _ => {}
+        }
+    }
+    let result = sequence.apply(
+        state,
+        sequence.EditOperation.Cut(sequence.CutOperation {
+            targets: [sequence.Target.Range { item_id: clip_id, in_seconds: start, out_seconds: end }],
+            card: .None,
+            cleanup: false,
+        }),
+        op_id,
+    )
+    match result {
+        .Applied(next) => next,
+        .Refused(_) => {
+            assert false
+            return sequence.create_sequence("seq-1", "src-1", 10.0)
+        }
+    }
+}
+
+priv struct InspCaptureShell {
+    pub presented: u64 = 0u64,
+    pub tree: str = "",
+    pub status: str = "",
+}
+
+impl ui.engine.Backend for InspCaptureShell {
+    fn present(mut sh: InspCaptureShell, decl: ui.engine.Decl, shown: ui.engine.Shown, out: ui.engine.Projected, kind: ui.engine.FrameKind) {
+        sh.presented = sh.presented + 1u64
+    }
+    fn access(mut sh: InspCaptureShell, a: ui.engine.Access) {
+        sh.tree = std.text.from_utf8_lossy(a.curr.name_bytes())
+        sh.status = ui.engine.Access.speak(a, ui.key("root").child("status"))
+    }
+    fn fullscreen(mut sh: InspCaptureShell) {}
+    fn projects_paint() -> bool { true }
+}
+
+priv fn insp_word_removed(editor: Editor, id: str) -> bool {
+    for removed in editor.document.removed_word_ids {
+        if removed == id {
+            return true
+        }
+    }
+    false
+}
+
+test "timecodes and clocks format like the inspector readouts" {
+    assert format_timecode(1.0) == "00:00:01.00"
+    assert format_timecode(3.75) == "00:00:03.75"
+    assert format_timecode(66.5) == "00:01:06.50"
+    assert format_timecode(59.999) == "00:01:00.00"
+    assert format_timecode(-1.0) == "00:00:00.00"
+    assert format_clock(0.0) == "0:00"
+    assert format_clock(12.9) == "0:12"
+    assert format_clock(72.0) == "1:12"
+    assert format_clock(3725.0) == "1:02:05"
+    assert format_clock(std.f64.NAN) == "0:00"
+    assert format_timecode_short(73.4) == "00:01:13"
+}
+
+test "selection card asks for a selection with neither a selection nor a caret" {
+    let view = selection_view(selection_document(), .None, .None, [])
+    assert view == SelectionView.Hint
+}
+
+test "selection card shows source times, duration and count" {
+    let view = selection_view(
+        selection_document(),
+        .Some(WordSelection { from_index: 0u64, to_index: 2u64 }),
+        .None,
+        [],
+    )
+    match view {
+        .Selection { count, generated, start_seconds, end_seconds, duration_seconds, order_note } => {
+            assert count == 3u64
+            assert !generated
+            assert start_seconds == .Some(1.0)
+            assert end_seconds == .Some(3.75)
+            assert approx(duration_seconds, 2.75)
+            assert !order_note
+        }
+        _ => assert false
+    }
+}
+
+test "selection card says one word and shows the selection over the caret" {
+    let one = selection_view(
+        selection_document(),
+        .Some(WordSelection { from_index: 1u64, to_index: 1u64 }),
+        .Some(2u64),
+        [],
+    )
+    match one {
+        .Selection { count, start_seconds, end_seconds, duration_seconds, .. } => {
+            assert count == 1u64
+            assert start_seconds == .Some(2.0)
+            assert end_seconds == .Some(2.5)
+            assert approx(duration_seconds, 0.5)
+        }
+        _ => assert false
+    }
+    let two = selection_view(
+        selection_document(),
+        .Some(WordSelection { from_index: 0u64, to_index: 1u64 }),
+        .Some(2u64),
+        [],
+    )
+    match two {
+        .Selection { count, .. } => assert count == 2u64,
+        _ => assert false,
+    }
+}
+
+test "selection card counts kept words, subtracts cuts, and keeps struck-only selections" {
+    let words: Vec<sequence.TranscriptWord> = [
+        timed_word("g0", "go", 0.0, 0.4),
+        timed_word("g1", "go", 1.0, 1.4),
+        timed_word("g2", "go", 2.0, 2.4),
+        timed_word("g3", "go", 3.0, 3.4),
+    ]
+    let doc = doc_of_removed(words.clone(), ["g2"])
+    let cuts: Vec<sequence.SourceSpan> = [sequence.SourceSpan { start_seconds: 1.55, end_seconds: 2.55 }]
+    let view = selection_view(
+        doc.clone(),
+        .Some(WordSelection { from_index: 1u64, to_index: 3u64 }),
+        .None,
+        cuts,
+    )
+    match view {
+        .Selection { count, start_seconds, end_seconds, duration_seconds, .. } => {
+            assert count == 2u64
+            assert start_seconds == .Some(1.0)
+            assert end_seconds == .Some(3.4)
+            assert approx(duration_seconds, 1.4)
+        }
+        _ => assert false
+    }
+    let all_removed = doc_of_removed([timed_word("g0", "go", 0.0, 0.4)], ["g0"])
+    let single = selection_view(
+        all_removed,
+        .Some(WordSelection { from_index: 0u64, to_index: 0u64 }),
+        .None,
+        [],
+    )
+    match single {
+        .Selection { count, .. } => assert count == 1u64,
+        _ => assert false,
+    }
+}
+
+test "selection card sums lengths and notes word order when moved words descend" {
+    let doc = doc_of([
+        timed_word("w5", "later", 5.0, 5.5),
+        timed_word("w1", "early", 1.0, 1.75),
+    ])
+    let view = selection_view(
+        doc,
+        .Some(WordSelection { from_index: 0u64, to_index: 1u64 }),
+        .None,
+        [],
+    )
+    match view {
+        .Selection { start_seconds, end_seconds, duration_seconds, order_note, .. } => {
+            assert start_seconds == .Some(5.0)
+            assert end_seconds == .Some(1.75)
+            assert approx(duration_seconds, 1.25)
+            assert order_note
+        }
+        _ => assert false
+    }
+}
+
+test "selection card shows the caret word and generated speech times" {
+    let caret = selection_view(selection_document(), .None, .Some(1u64), [])
+    match caret {
+        .Caret { text, generated, time_label, time_seconds } => {
+            assert text == "bravo"
+            assert !generated
+            assert time_label == "Source time"
+            assert time_seconds == 2.0
+        }
+        _ => assert false
+    }
+    let gen_doc = doc_of([generated_word("g0", "spoken", 0.25, 0.75)])
+    let gen_caret = selection_view(gen_doc.clone(), .None, .Some(0u64), [])
+    match gen_caret {
+        .Caret { text, generated, time_label, time_seconds } => {
+            assert text == "spoken"
+            assert generated
+            assert time_label == "Asset time"
+            assert time_seconds == 0.25
+        }
+        _ => assert false
+    }
+    let gen_selection = selection_view(
+        gen_doc,
+        .Some(WordSelection { from_index: 0u64, to_index: 0u64 }),
+        .None,
+        [],
+    )
+    match gen_selection {
+        .Selection { count, generated, start_seconds, end_seconds, duration_seconds, .. } => {
+            assert count == 1u64
+            assert generated
+            assert start_seconds is .None
+            assert end_seconds is .None
+            assert approx(duration_seconds, 0.5)
+        }
+        _ => assert false
+    }
+    let mixed = doc_of([
+        timed_word("w0", "alpha", 1.0, 1.5),
+        generated_word("g0", "spoken", 0.25, 0.75),
+    ])
+    let mixed_view = selection_view(
+        mixed,
+        .Some(WordSelection { from_index: 0u64, to_index: 1u64 }),
+        .None,
+        [],
+    )
+    match mixed_view {
+        .Selection { count, generated, start_seconds, end_seconds, duration_seconds, .. } => {
+            assert count == 2u64
+            assert generated
+            assert start_seconds is .None
+            assert end_seconds is .None
+            assert approx(duration_seconds, 1.0)
+        }
+        _ => assert false
+    }
+}
+
+test "cut spans and edit summary count and time the cuts" {
+    let initial = sequence.create_sequence("seq-1", "src-1", 10.0)
+    let none = sequence.summarize_edit(initial.clone())
+    assert summary_count_text(none) == "0 Cuts"
+    assert none.cuts == 0u64
+    assert none.removed_seconds == 0.0
+    assert none.kept_seconds == 10.0
+
+    let one_state = cut_op(initial, 2.0, 4.0, "cut-1")
+    let spans = cut_spans(one_state.clone())
+    assert spans.len() == 1u64
+    assert spans[0u64].start_seconds == 2.0
+    assert spans[0u64].end_seconds == 4.0
+    let one = sequence.summarize_edit(one_state)
+    assert summary_count_text(one) == "1 Cut"
+    assert approx(one.removed_seconds, 2.0)
+    assert approx(one.kept_seconds, 8.0)
+
+    let two_state = cut_op(cut_op(sequence.create_sequence("seq-1", "src-1", 10.0), 2.0, 4.0, "a"), 6.0, 8.0, "b")
+    let two = sequence.summarize_edit(two_state)
+    assert summary_count_text(two) == "2 Cuts"
+    assert approx(two.removed_seconds, 4.0)
+    assert approx(two.kept_seconds, 6.0)
+
+    let tiny = sequence.summarize_edit(cut_op(sequence.create_sequence("seq-1", "src-1", 10.0), 2.0, 2.1, "t"))
+    assert summary_count_text(tiny) == "1 Cut"
+    assert approx(tiny.removed_seconds, 0.1)
+}
+
+test "selection duration uses cuts from the sequence state" {
+    let state = cut_op(sequence.create_sequence("seq-1", "src-1", 10.0), 2.0, 4.0, "cut")
+    let doc = doc_of([
+        timed_word("w0", "alpha", 1.0, 5.0),
+        timed_word("w1", "bravo", 5.0, 7.0),
+    ])
+    let view = selection_view(
+        doc,
+        .Some(WordSelection { from_index: 0u64, to_index: 1u64 }),
+        .None,
+        cut_spans(state),
+    )
+    match view {
+        .Selection { duration_seconds, .. } => assert approx(duration_seconds, 4.0),
+        _ => assert false,
+    }
+}
+
+test "cleanup placement follows word ids through moves, generated speech and cuts" {
+    let base = doc_of([
+        timed_word("w0", "one", 0.0, 0.4),
+        timed_word("w1", "two", 1.0, 1.4),
+        timed_word("w2", "um", 2.0, 2.4),
+        timed_word("w3", "four", 3.0, 3.4),
+    ])
+    let found = cleanup_proposal(base.clone(), "p1", cleanup.ProposalCategory.Filler, 2, 2, 0.95)
+
+    let punched = doc_of([
+        timed_word("w0", "one", 0.0, 0.4),
+        generated_word("g1", "new", 0.0, 1.0),
+        timed_word("w1", "two", 1.0, 1.4),
+        timed_word("w2", "um", 2.0, 2.4),
+        timed_word("w3", "four", 3.0, 3.4),
+    ])
+    let shifted = placed_proposals(punched, [found.clone()])
+    assert shifted.len() == 1u64
+    assert shifted[0u64].from_index == 3u64 && shifted[0u64].to_index == 3u64
+
+    let moved = doc_of([
+        timed_word("w2", "um", 2.0, 2.4),
+        timed_word("w0", "one", 0.0, 0.4),
+        timed_word("w1", "two", 1.0, 1.4),
+        timed_word("w3", "four", 3.0, 3.4),
+    ])
+    let placed_moved = placed_proposals(moved, [found.clone()])
+    assert placed_moved.len() == 1u64
+    assert placed_moved[0u64].from_index == 0u64 && placed_moved[0u64].to_index == 0u64
+
+    let pair = cleanup_proposal(base.clone(), "p1", cleanup.ProposalCategory.Repetition, 2, 3, 0.8)
+    let apart = doc_of([
+        timed_word("w0", "one", 0.0, 0.4),
+        timed_word("w1", "two", 1.0, 1.4),
+        timed_word("w3", "four", 3.0, 3.4),
+        timed_word("w2", "um", 2.0, 2.4),
+    ])
+    assert placed_proposals(apart, [pair.clone()]).len() == 0u64
+    assert placed_proposals(doc_of([timed_word("w0", "one", 0.0, 0.4)]), [found.clone()]).len() == 0u64
+    let removed = doc_of_removed(base.words.clone(), ["w2"])
+    assert placed_proposals(removed, [found.clone()]).len() == 0u64
+    let partly = placed_proposals(doc_of_removed(base.words.clone(), ["w2"]), [pair.clone()])
+    assert partly.len() == 1u64
+    assert partly[0u64].from_index == 3u64 && partly[0u64].to_index == 3u64
+    assert partly[0u64].id == "w3" && partly[0u64].detector_id == "p1"
+    let whole = placed_proposals(base.clone(), [pair])
+    assert whole[0u64].from_index == 2u64 && whole[0u64].to_index == 3u64
+    assert whole[0u64].id == "w2 w3"
+
+    let no_ids = cleanup.CleanupProposal {
+        id: "p9",
+        category: cleanup.ProposalCategory.Filler,
+        from_index: 2u64,
+        to_index: 2u64,
+        word_ids: .None,
+        confidence: 0.95,
+        reason: "reason",
+        cover: cleanup.VisualCover.PunchIn,
+    }
+    assert placed_proposals(base, [no_ids]).len() == 0u64
+}
+
+test "cleanup detects fillers and groups them in category order" {
+    let doc = doc_of([
+        timed_word("w0", "so", 0.0, 0.4),
+        timed_word("w1", "um", 0.5, 0.9),
+        timed_word("w2", "today", 1.0, 1.4),
+    ])
+    let detected = detect_cleanup(doc.clone())
+    assert detected.len() == 1u64
+    assert detected[0u64].id == "p1"
+    assert detected[0u64].word_ids == .Some(["w1"])
+    let placed = placed_proposals(doc, detected)
+    assert placed.len() == 1u64
+    assert placed[0u64].id == "w1" && placed[0u64].detector_id == "p1"
+
+    let review_doc = cleanup_document()
+    let placed_review_doc = placed_review(review_doc)
+    let groups = grouped_proposals(placed_review_doc)
+    assert groups.len() == 3u64
+    assert cleanup_title(groups[0u64].category) == "Stutters"
+    assert groups[0u64].proposals.len() == 1u64
+    assert cleanup_title(groups[1u64].category) == "Filler Words"
+    assert groups[1u64].proposals.len() == 2u64
+    assert cleanup_title(groups[2u64].category) == "Repetitions"
+    assert groups[2u64].proposals.len() == 1u64
+}
+
+test "cleanup context shows kept words around the proposal with Thai joining" {
+    let doc = cleanup_document()
+    let placed = placed_review(doc.clone())
+    let filler_word = placed_by_detector(placed.clone(), "p1")
+    let context = proposal_context(doc.clone(), filler_word)
+    assert context.before == "well"
+    assert context.words == "um"
+    assert context.after == "I I think"
+    assert context.full == "well um I I think"
+
+    let repetition = placed_by_detector(placed.clone(), "p3")
+    let phrase = proposal_context(doc.clone(), repetition)
+    assert phrase.before == "I think so"
+    assert phrase.words == "I think"
+    assert phrase.after == "so uh yes"
+    assert phrase.full == "I think so I think so uh yes"
+
+    let stutter = placed_by_detector(placed.clone(), "p2")
+    let after_removed = proposal_context(doc_of_removed(doc.words.clone(), ["w2"]), stutter)
+    assert after_removed.full == "well um I think so I"
+
+    let thai = doc_of([
+        timed_word("t0", "วันนี้", 0.0, 0.4),
+        timed_word("t1", "เอ่อ", 1.0, 1.4),
+        timed_word("t2", "เอ่อ", 1.5, 1.9),
+        timed_word("t3", "เรา", 2.0, 2.4),
+        timed_word("t4", "จะ", 2.5, 2.9),
+    ])
+    let thai_prop = placed_by_detector(
+        placed_proposals(
+            thai.clone(),
+            [cleanup_proposal(thai.clone(), "p1", cleanup.ProposalCategory.Filler, 1, 2, 0.95)],
+        ),
+        "p1",
+    )
+    let thai_context = proposal_context(thai.clone(), thai_prop.clone())
+    assert thai_context.words == "เอ่อเอ่อ"
+    assert thai_context.full == "วันนี้เอ่อเอ่อเราจะ"
+    assert proposal_remove_label(thai, thai_prop) == "Remove “เอ่อเอ่อ” at 0:01"
+}
+
+test "cleanup labels confidence, details, clocks and counts" {
+    let doc = cleanup_document()
+    let placed = placed_review(doc.clone())
+    let medium = placed_by_detector(placed.clone(), "p2")
+    assert cleanup_confidence_word(medium.confidence) == "Medium"
+    assert cleanup_details(medium.clone()) == "Medium confidence · p2 · Cover: punch-in"
+    let high = placed_by_detector(placed.clone(), "p1")
+    assert cleanup_confidence_word(high.confidence) == "High"
+    assert cleanup_details(high.clone()) == "High confidence · p1 · Cover: punch-in"
+    let low = placed_by_detector(placed.clone(), "p3")
+    assert cleanup_confidence_word(low.confidence) == "Low"
+    assert cleanup_details(low) == "Low confidence · p3 · Cover: punch-in"
+    assert proposal_remove_label(doc.clone(), high) == "Remove “um” at 0:01"
+    let uh = placed_by_detector(placed, "p4")
+    assert proposal_remove_label(doc, uh) == "Remove “uh” at 1:12"
+}
+
+test "cleanup acceptance toggles groups and rows, filters by threshold and counts words" {
+    let doc = cleanup_document()
+    let placed = placed_review(doc.clone())
+    let groups = grouped_proposals(placed.clone())
+    let fillers = groups[1u64].proposals.clone()
+    let default = cleanup.default_acceptance()
+    assert cleanup_slider_percent(default.aggressiveness) == "50%"
+    assert cleanup_remove_count(doc.clone(), cleanup_accepted(doc.clone(), placed.clone(), default)) == 0u64
+    assert !cleanup_group_all_checked(fillers.clone(), default)
+    let toggled = toggle_cleanup_group(default.clone(), fillers.clone(), false)
+    assert toggled.ids == ["w1", "w9"]
+    assert cleanup_group_all_checked(fillers, toggled.clone())
+
+    let checked = cleanup_accepted(doc.clone(), placed.clone(), toggled.clone())
+    assert cleanup_remove_count(doc.clone(), checked) == 2u64
+
+    let untoggled = toggle_cleanup_group(toggled.clone(), fillers, true)
+    assert untoggled.ids == []
+
+    let one = cleanup.toggle_proposal(toggled.clone(), "w1")
+    assert one.ids == ["w9"]
+    let only_one = cleanup_accepted(doc.clone(), placed.clone(), one)
+    assert cleanup_remove_count(doc.clone(), only_one) == 1u64
+
+    let low_acceptance = cleanup.with_aggressiveness(
+        cleanup.Acceptance { categories: [], ids: ["w6 w7"], aggressiveness: 0.5 },
+        0.5,
+    )
+    let repetition = placed_by_detector(placed.clone(), "p3")
+    assert cleanup_row_too_low(repetition.clone(), low_acceptance.clone())
+    assert !cleanup_row_checked(repetition.clone(), low_acceptance.clone())
+    assert cleanup_row_disabled(repetition.clone(), low_acceptance.clone())
+    assert cleanup_accepted(doc.clone(), placed.clone(), low_acceptance).len() == 0u64
+
+    let high_aggr = cleanup.with_aggressiveness(
+        cleanup.Acceptance { categories: [], ids: ["w1", "w6 w7"], aggressiveness: 1.0 },
+        1.0,
+    )
+    assert cleanup_slider_percent(high_aggr.aggressiveness) == "100%"
+    let accepted_high = cleanup_accepted(doc.clone(), placed.clone(), high_aggr.clone())
+    assert cleanup_remove_count(doc.clone(), accepted_high) == 3u64
+    assert cleanup_row_checked(repetition, high_aggr)
+}
+
+test "cleanup remove count ignores removed words inside a proposal" {
+    let doc = doc_of_removed(
+        [
+            timed_word("w0", "go", 0.0, 0.4),
+            timed_word("w1", "go", 1.0, 1.4),
+            timed_word("w2", "go", 2.0, 2.4),
+            timed_word("w3", "go", 3.0, 3.4),
+            timed_word("w4", "now", 4.0, 4.4),
+        ],
+        ["w2"],
+    )
+    let proposal = placed_by_detector(
+        placed_proposals(
+            doc.clone(),
+            [cleanup_proposal(doc.clone(), "p1", cleanup.ProposalCategory.Repetition, 1, 3, 0.8)],
+        ),
+        "p1",
+    )
+    let acceptance = cleanup.Acceptance { categories: [], ids: [proposal.id.clone()], aggressiveness: 1.0 }
+    let accepted = cleanup_accepted(doc.clone(), [proposal], acceptance)
+    assert cleanup_remove_count(doc, accepted) == 2u64
+}
+
+test "cleanup review renders cards, rows, slider and remove button in the window" {
+    let editor = editor_of_doc_duration(cleanup_document(), 100.0)
+    let page = insp_page_of(editor)
+    let w = ui.Scene.open<Msg>(128u64, 900.0, 640.0)
+    let sh = capture(mut w, page.clone())
+    assert sh.tree.contains("Cleanup review")
+    assert sh.tree.contains("Filler Words · 2 Found")
+    assert sh.tree.contains("Review Filler Words")
+    assert sh.tree.contains("Aggressiveness")
+    assert sh.tree.contains("50%")
+    assert sh.tree.contains("Remove 0")
+    assert !sh.tree.contains("Remove “um” at 0:01")
+
+    click_path(mut w, mut page, cleanup_review_button_path(cleanup.ProposalCategory.Filler))
+    let opened = capture(mut w, page.clone())
+    assert opened.tree.contains("Remove “um” at 0:01")
+    assert opened.tree.contains("Remove “uh” at 1:12")
+    assert opened.tree.contains("well um I I think")
+    assert !opened.tree.contains("Raise Aggressiveness to remove this.")
+
+    click_path(mut w, mut page, cleanup_select_all_path(cleanup.ProposalCategory.Filler))
+    let selected = capture(mut w, page.clone())
+    assert selected.tree.contains("Remove 2")
+    click_path(mut w, mut page, cleanup_proposal_check_path(cleanup.ProposalCategory.Filler, "p1"))
+    let one = capture(mut w, page)
+    assert one.tree.contains("Remove 1")
+}
+
+test "cleanup threshold disables low confidence rows and empty review has no controls" {
+    let doc = cleanup_document()
+    let editor = editor_of_doc_duration(doc, 100.0)
+    let page_v = insp_page_of(editor)
+    let page = page_v
+    page.editor.inspector.cleanup_base = review_proposals(doc)
+    page.editor.inspector.open_categories = [
+        cleanup.ProposalCategory.Repetition,
+    ]
+    page.editor.inspector.acceptance = cleanup.default_acceptance()
+    let w = ui.Scene.open<Msg>(128u64, 900.0, 1000.0)
+    let sh = capture(mut w, page.clone())
+    assert sh.tree.contains("Raise Aggressiveness to remove this.")
+    assert sh.tree.contains("Remove 0")
+
+    let empty = editor_from_document(doc_of([timed_word("w0", "hello", 0.0, 0.4)]))
+    let empty_page = insp_page_of(empty)
+    let w2 = ui.Scene.open<Msg>(128u64, 900.0, 640.0)
+    let sh2 = capture(mut w2, empty_page)
+    assert sh2.tree.contains("No filler words, stutters, or repetitions found.")
+    assert !sh2.tree.contains("Aggressiveness")
+    assert !sh2.tree.contains("Remove ")
+}
+
+test "cleanup remove cuts accepted words as one cleanup edit and undo restores them" {
+    let doc = doc_of([
+        timed_word("w0", "well", 0.0, 0.4),
+        timed_word("w1", "um", 1.0, 1.4),
+        timed_word("w2", "yes", 2.0, 2.4),
+    ])
+    let editor_v = editor_of_doc(doc)
+    let editor = editor_v
+    handle_navigation(mut editor, Msg.ToggleCleanupGroup { category: cleanup.ProposalCategory.Filler })
+    perform_memory(mut editor, Msg.RemoveCleanup)
+    assert editor.status == "Removed 1 word"
+    assert insp_word_removed(editor, "w1")
+    assert editor.inspector.history.len() == 1u64
+    assert editor.inspector.history[0u64].label == "Removed 1 Cleanup Word"
+    assert placed_proposals(editor.document.clone(), editor.inspector.cleanup_base.clone()).len() == 0u64
+
+    perform_memory(mut editor, Msg.Undo)
+    assert !insp_word_removed(editor, "w1")
+    assert placed_proposals(editor.document.clone(), editor.inspector.cleanup_base.clone()).len() == 1u64
+}
+
+test "edit labels name every edit like the history list" {
+    assert edit_label(fact_words(sequence.EditKind.Cut, ["um"])) == "Deleted “um”"
+    assert edit_label(fact_words(sequence.EditKind.Cut, ["like", "it", "was", "a", "document"])) == "Deleted “like it was …”"
+    assert edit_label(fact(sequence.EditKind.Cut)) == "Deleted Silence"
+    assert edit_label(fact_words(sequence.EditKind.Restore, ["um"])) == "Restored “um”"
+    assert edit_label(fact(sequence.EditKind.Restore)) == "Restored Silence"
+
+    let earlier = fact_words(sequence.EditKind.Move, ["like", "it", "was"])
+    let earlier_u = sequence.EditFacts {
+        kind: earlier.kind,
+        words: earlier.words,
+        word_count: earlier.word_count,
+        at_seconds: earlier.at_seconds,
+        seconds: earlier.seconds,
+        direction: .Some(sequence.EditDirection.Earlier),
+        cleanup: earlier.cleanup,
+        on: earlier.on,
+        beat: earlier.beat,
+    }
+    assert edit_label(earlier_u) == "Moved “like it was” Earlier"
+    let later = fact_words(sequence.EditKind.Move, ["world"])
+    let later_u = sequence.EditFacts {
+        kind: later.kind,
+        words: later.words,
+        word_count: later.word_count,
+        at_seconds: later.at_seconds,
+        seconds: later.seconds,
+        direction: .Some(sequence.EditDirection.Later),
+        cleanup: later.cleanup,
+        on: later.on,
+        beat: later.beat,
+    }
+    assert edit_label(later_u) == "Moved “world” Later"
+    let silence_move = fact(sequence.EditKind.Move)
+    let silence_move_u = sequence.EditFacts {
+        kind: silence_move.kind,
+        words: silence_move.words,
+        word_count: silence_move.word_count,
+        at_seconds: silence_move.at_seconds,
+        seconds: silence_move.seconds,
+        direction: .Some(sequence.EditDirection.Later),
+        cleanup: silence_move.cleanup,
+        on: silence_move.on,
+        beat: silence_move.beat,
+    }
+    assert edit_label(silence_move_u) == "Moved Silence Later"
+
+    let gap = fact(sequence.EditKind.InsertGap)
+    let gap_u = sequence.EditFacts {
+        kind: gap.kind,
+        words: gap.words,
+        word_count: gap.word_count,
+        at_seconds: gap.at_seconds,
+        seconds: .Some(1.0),
+        direction: gap.direction,
+        cleanup: gap.cleanup,
+        on: gap.on,
+        beat: gap.beat,
+    }
+    assert edit_label(gap_u) == "Inserted 1.0 s Silence"
+
+    let split = fact(sequence.EditKind.SetParagraphBreak)
+    let split_u = sequence.EditFacts {
+        kind: split.kind,
+        words: split.words,
+        word_count: split.word_count,
+        at_seconds: split.at_seconds,
+        seconds: split.seconds,
+        direction: split.direction,
+        cleanup: split.cleanup,
+        on: .Some(true),
+        beat: split.beat,
+    }
+    assert edit_label(split_u) == "Split Paragraph"
+
+    let cleanup_words = fact_words(sequence.EditKind.Cut, ["um", "uh", "um"])
+    let cleanup_u = sequence.EditFacts {
+        kind: cleanup_words.kind,
+        words: cleanup_words.words,
+        word_count: cleanup_words.word_count,
+        at_seconds: cleanup_words.at_seconds,
+        seconds: cleanup_words.seconds,
+        direction: cleanup_words.direction,
+        cleanup: true,
+        on: cleanup_words.on,
+        beat: cleanup_words.beat,
+    }
+    assert edit_label(cleanup_u) == "Removed 3 Cleanup Words"
+    let cleanup_one = fact_words(sequence.EditKind.Cut, ["um"])
+    let cleanup_one_u = sequence.EditFacts {
+        kind: cleanup_one.kind,
+        words: cleanup_one.words,
+        word_count: cleanup_one.word_count,
+        at_seconds: cleanup_one.at_seconds,
+        seconds: cleanup_one.seconds,
+        direction: cleanup_one.direction,
+        cleanup: true,
+        on: cleanup_one.on,
+        beat: cleanup_one.beat,
+    }
+    assert edit_label(cleanup_one_u) == "Removed 1 Cleanup Word"
+
+    let beat = fact_words(sequence.EditKind.Cut, ["alpha"])
+    let beat_u = sequence.EditFacts {
+        kind: beat.kind,
+        words: beat.words,
+        word_count: beat.word_count,
+        at_seconds: beat.at_seconds,
+        seconds: beat.seconds,
+        direction: beat.direction,
+        cleanup: beat.cleanup,
+        on: beat.on,
+        beat: .Some(3.0),
+    }
+    assert edit_label(beat_u) == "Cut Beat 3"
+    let swap = fact(sequence.EditKind.Swap)
+    let swap_u = sequence.EditFacts {
+        kind: swap.kind,
+        words: swap.words,
+        word_count: swap.word_count,
+        at_seconds: swap.at_seconds,
+        seconds: swap.seconds,
+        direction: swap.direction,
+        cleanup: swap.cleanup,
+        on: swap.on,
+        beat: .Some(2.0),
+    }
+    assert edit_label(swap_u) == "Swapped Beat 2"
+    assert edit_label(fact_words(sequence.EditKind.Swap, ["alpha"])) == "Swapped “alpha”"
+    assert edit_label(fact_words(sequence.EditKind.PunchIn, ["hello", "there"])) == "Punched In “hello there”"
+    assert edit_label(fact_words(sequence.EditKind.Cut, ["สวัสดี", "ครับ"])) == "Deleted “สวัสดีครับ”"
+}
+
+test "history items format labels, undone state and first-word time" {
+    let first = HistoryItem { seq: 3i64, label: "Deleted “um”", at_seconds: .Some(73.4), applied: false, current: false }
+    assert history_item_text(first) == "Deleted “um” Undone 00:01:13"
+    let second = HistoryItem { seq: 2i64, label: "Split Paragraph", at_seconds: .Some(72.0), applied: true, current: true }
+    assert history_item_text(second) == "Split Paragraph 00:01:12"
+    let third = HistoryItem { seq: 1i64, label: "Inserted 1.0 s Silence", at_seconds: .None, applied: true, current: false }
+    assert history_item_text(third) == "Inserted 1.0 s Silence"
+}
+
+test "memory history records labels, undoes, redoes and jumps between edits" {
+    let editor_v = editor_of_doc(doc_of([
+        timed_word("w0", "one", 0.0, 0.4),
+        timed_word("w1", "two", 1.0, 1.4),
+        timed_word("w2", "three", 2.0, 2.4),
+        timed_word("w3", "four", 3.0, 3.4),
+        timed_word("w4", "five", 4.0, 4.4),
+        timed_word("w5", "six", 5.0, 5.4),
+    ]))
+    let editor = editor_v
+    handle_navigation(mut editor, Msg.WordDown { index: 1u64, shift: false })
+    perform_memory(mut editor, Msg.Cut)
+    assert editor.inspector.history.len() == 1u64
+    let first = editor.inspector.history[0u64].clone()
+    assert first.label == "Deleted “two”"
+    assert first.at_seconds == .Some(1.0)
+    assert first.applied && first.current
+    assert editor.undo_label is .Some(_)
+    assert editor.redo_label is .None
+
+    handle_navigation(mut editor, Msg.WordDown { index: 4u64, shift: false })
+    perform_memory(mut editor, Msg.Cut)
+    handle_navigation(mut editor, Msg.WordDown { index: 2u64, shift: false })
+    perform_memory(mut editor, Msg.Split)
+    assert editor.inspector.history.len() == 3u64
+    assert editor.inspector.history[0u64].label == "Split Paragraph"
+    assert editor.inspector.history[1u64].label == "Deleted “five”"
+    assert editor.inspector.history[2u64].label == "Deleted “two”"
+    let first_seq = editor.inspector.history[2u64].seq
+    let newest_seq = editor.inspector.history[0u64].seq
+
+    perform_memory(mut editor, Msg.Undo)
+    assert insp_word_removed(editor, "w1") && insp_word_removed(editor, "w4")
+    assert editor.document.segments.len() == 1u64
+    assert editor.inspector.history.len() == 3u64
+    assert !editor.inspector.history[0u64].applied
+    assert editor.redo_label is .Some(_)
+
+    perform_memory(mut editor, Msg.JumpTo { seq: newest_seq })
+    assert insp_word_removed(editor, "w1") && insp_word_removed(editor, "w4")
+    assert editor.document.segments.len() == 2u64
+
+    perform_memory(mut editor, Msg.JumpTo { seq: first_seq })
+    assert insp_word_removed(editor, "w1") && !insp_word_removed(editor, "w4")
+    assert editor.document.segments.len() == 1u64
+
+    perform_memory(mut editor, Msg.Redo)
+    assert insp_word_removed(editor, "w1") && insp_word_removed(editor, "w4")
+    assert editor.document.segments.len() == 1u64
+    perform_memory(mut editor, Msg.Redo)
+    assert editor.document.segments.len() == 2u64
+}
+
+test "window search selects matches, wraps with Previous and Next, and clears" {
+    let doc = doc_of([
+        timed_word("w0", "alpha", 0.0, 0.4),
+        timed_word("w1", "echo", 1.0, 1.4),
+        timed_word("w2", "bravo", 2.0, 2.4),
+        timed_word("w3", "echo", 3.0, 3.4),
+        timed_word("w4", "charlie", 4.0, 4.4),
+        timed_word("w5", "echo", 5.0, 5.4),
+    ])
+    let editor_v = editor_of_doc(doc)
+    let page_v = insp_page_of(editor_v)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(128u64, 900.0, 640.0)
+    let initial = capture(mut w, page)
+    assert w.rect_of(search_field_path()) is .Some(_)
+    assert initial.tree.contains("Find in Transcript")
+    assert !initial.tree.contains("Previous match")
+
+    handle_navigation(mut page.editor, Msg.SearchChanged { query: "echo".clone() })
+    let found = capture(mut w, page)
+    assert page.editor.matched_ranges.len() == 3u64
+    assert page.editor.status == "Match 1 of 3"
+    assert found.tree.contains("1 of 3")
+    assert found.tree.contains("Previous match")
+    assert found.tree.contains("Next match")
+    assert editor_word_flags(page.editor, 1u64).selected
+    assert editor_word_flags(page.editor, 1u64).matched
+    assert editor_word_flags(page.editor, 3u64).matched
+
+    handle_navigation(mut page.editor, Msg.NextMatch)
+    assert page.editor.match_cursor == 1u64
+    assert page.editor.status == "Match 2 of 3"
+    assert editor_word_flags(page.editor, 3u64).selected
+    assert !editor_word_flags(page.editor, 1u64).selected
+
+    handle_navigation(mut page.editor, Msg.NextMatch)
+    assert page.editor.match_cursor == 2u64
+    assert page.editor.status == "Match 3 of 3"
+    handle_navigation(mut page.editor, Msg.NextMatch)
+    assert page.editor.match_cursor == 0u64
+    assert page.editor.status == "Match 1 of 3"
+    handle_navigation(mut page.editor, Msg.PreviousMatch)
+    assert page.editor.match_cursor == 2u64
+    assert page.editor.status == "Match 3 of 3"
+
+    handle_navigation(mut page.editor, Msg.SearchChanged { query: "".clone() })
+    assert page.editor.matched_ranges.len() == 0u64
+    assert page.editor.selected_range is .None
+    assert search_status_text(page.editor) == ""
+
+    handle_navigation(mut page.editor, Msg.SearchChanged { query: "missing".clone() })
+    assert page.editor.status == "No matches"
+    assert search_status_text(page.editor) == "No matches"
+}
+
+test "window shows selection, summary and history surfaces with accessible names" {
+    let doc = doc_of([
+        timed_word("w0", "alpha", 1.0, 1.5),
+        timed_word("w1", "bravo", 2.0, 2.5),
+    ])
+    let editor_v = editor_of_doc(doc)
+    let page_v = insp_page_of(editor_v)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(128u64, 900.0, 1000.0)
+    let initial = capture(mut w, page.clone())
+    assert initial.tree.contains("Selection")
+    assert initial.tree.contains("Select words to see their times.")
+    assert initial.tree.contains("Edit Summary")
+    assert initial.tree.contains("0 Cuts")
+    assert initial.tree.contains("A cut is a removed span of the source. Removed is source time.")
+    assert initial.tree.contains("00:00:10.00")
+    assert initial.tree.contains("Undo History")
+    assert initial.tree.contains("No edits yet.")
+
+    handle_navigation(mut page.editor, Msg.WordDown { index: 0u64, shift: false })
+    handle_navigation(mut page.editor, Msg.WordDown { index: 1u64, shift: true })
+    let selected = capture(mut w, page.clone())
+    assert selected.tree.contains("2 words")
+    assert selected.tree.contains("Start00:00:01.00")
+    assert selected.tree.contains("End00:00:02.50")
+    assert selected.tree.contains("Duration00:00:01.50")
+
+    perform_memory(mut page.editor, Msg.Cut)
+    let cut = capture(mut w, page.clone())
+    let summary = sequence.summarize_edit(page.editor.state.clone())
+    assert cut.tree.contains("1 Cut")
+    assert cut.tree.contains("Removed${format_timecode(summary.removed_seconds)}")
+    assert cut.tree.contains("Deleted “alpha bravo”")
+    assert cut.tree.contains("Undo")
+    assert cut.tree.contains("Redo")
+
+    perform_memory(mut page.editor, Msg.Undo)
+    let undone = capture(mut w, page.clone())
+    assert undone.tree.contains("Deleted “alpha bravo” Undone")
+    assert undone.tree.contains("0 Cuts")
+}
+
+test "golden project inspector search, edits and history persist across reopen" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_golden_inspector")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = if std.sys.Fs.exists("sample/golden/project.db")? { "sample/golden/project.db" } else { "../../sample/golden/project.db" }
+        let original = std.sys.Fs.read(golden)?
+        let path = td.join("project.db")?
+        let _ = std.sys.Fs.copy_file(golden, path.clone())?
+        let started_revision: i64 = 0i64
+        let after_revision: i64 = 0i64
+        let cut_word_id = ""
+        let history_before: u64 = 0u64
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let page = match app.open_guarded_project() {
+                .Ok(found) => found,
+                .Err(_) => { assert false; return }
+            }
+            let page_v = page
+            let page = page_v
+            started_revision = page.editor.revision
+            history_before = page.editor.inspector.history.len()
+            let sink1 = ui.Cmds.new<Msg>()
+            app.handle(mut page, Msg.SearchChanged { query: "golden".clone() }, mut sink1)
+            assert page.editor.matched_ranges.len() == 1u64
+            assert page.editor.selected_range is .Some(_)
+            let range = page.editor.selected_range ?? WordSelection { from_index: 0u64, to_index: 0u64 }
+            cut_word_id = page.editor.document.words[range.from_index].id.clone()
+            let sink2 = ui.Cmds.new<Msg>()
+            app.handle(mut page, Msg.Cut, mut sink2)
+            assert page.editor.revision == started_revision + 1i64
+            assert insp_word_removed(page.editor, cut_word_id.clone())
+            assert page.editor.inspector.history.len() == history_before
+            assert page.editor.inspector.history[0u64].label == "Deleted “golden”"
+            let sink3 = ui.Cmds.new<Msg>()
+            app.handle(mut page, Msg.Undo, mut sink3)
+            assert page.editor.revision == started_revision + 2i64
+            assert !insp_word_removed(page.editor, cut_word_id.clone())
+            let sink4 = ui.Cmds.new<Msg>()
+            app.handle(mut page, Msg.Redo, mut sink4)
+            assert page.editor.revision == started_revision + 3i64
+            assert insp_word_removed(page.editor, cut_word_id.clone())
+            after_revision = page.editor.revision
+        }
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let page = match app.open_guarded_project() {
+                .Ok(found) => found,
+                .Err(_) => { assert false; return }
+            }
+            assert page.editor.revision == after_revision
+            assert insp_word_removed(page.editor, cut_word_id.clone())
+            assert page.editor.inspector.history.len() >= history_before
+            let found_cut = false
+            for item in page.editor.inspector.history {
+                if item.label == "Deleted “golden”" {
+                    found_cut = true
+                }
+            }
+            assert found_cut
+        }
+        let after_golden = std.sys.Fs.read(golden)?
+        assert after_golden.len() == original.len()
+        assert std.bytes.common_prefix_len(original.view_of(), after_golden.view_of()) == original.len()
+    }
+}
+
+test "cleanup context row selects its words and history rows jump" {
+    let editor = editor_of_doc_duration(cleanup_document(), 100.0)
+    let page_v = insp_page_of(editor)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(128u64, 900.0, 1000.0)
+    render(mut w, page.clone())
+    assert w.rect_of(cleanup_review_button_path(cleanup.ProposalCategory.Filler)) is .Some(_)
+    click_path(mut w, mut page, cleanup_review_button_path(cleanup.ProposalCategory.Filler))
+    render(mut w, page.clone())
+    assert w.rect_of(cleanup_proposal_context_path(cleanup.ProposalCategory.Filler, "p1")) is .Some(_)
+    click_path(mut w, mut page, cleanup_proposal_context_path(cleanup.ProposalCategory.Filler, "p1"))
+    assert page.editor.selected_range == .Some(WordSelection { from_index: 1u64, to_index: 1u64 })
+    let rendered = capture(mut w, page)
+    assert rendered.tree.contains("1 word")
+
+    let simple_v = editor_of_doc(doc_of([
+        timed_word("w0", "one", 0.0, 0.4),
+        timed_word("w1", "two", 1.0, 1.4),
+        timed_word("w2", "three", 2.0, 2.4),
+        timed_word("w3", "four", 3.0, 3.4),
+    ]))
+    let simple = simple_v
+    handle_navigation(mut simple, Msg.WordDown { index: 1u64, shift: false })
+    perform_memory(mut simple, Msg.Cut)
+    handle_navigation(mut simple, Msg.WordDown { index: 3u64, shift: false })
+    perform_memory(mut simple, Msg.Cut)
+    let first_seq = simple.inspector.history[1u64].seq
+    let simple_page_v = insp_page_of(simple)
+    let simple_page = simple_page_v
+    let w2 = ui.Scene.open<Msg>(128u64, 900.0, 1000.0)
+    render(mut w2, simple_page.clone())
+    assert w2.rect_of(history_row_path(first_seq)) is .Some(_)
+    click_path(mut w2, mut simple_page, history_row_path(first_seq))
+    assert insp_word_removed(simple_page.editor, "w1")
+    assert !insp_word_removed(simple_page.editor, "w3")
+}
+
+test "window undo and redo keyboard shortcuts change the transcript" {
+    let editor = editor_of_doc(doc_of([
+        timed_word("w0", "one", 0.0, 0.4),
+        timed_word("w1", "two", 1.0, 1.4),
+        timed_word("w2", "three", 2.0, 2.4),
+    ]))
+    let page_v = insp_page_of(editor)
+    let page = page_v
+    handle_navigation(mut page.editor, Msg.WordDown { index: 1u64, shift: false })
+    perform_memory(mut page.editor, Msg.Cut)
+    assert insp_word_removed(page.editor, "w1")
+    let w = ui.Scene.open<Msg>(128u64, 900.0, 1000.0)
+    render(mut w, page.clone())
+    w.invalidate()
+    w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Char { ch: 'z' }, mods: ui.Mods { ctrl: true } }, draw, insp_memory_on)
+    assert !insp_word_removed(page.editor, "w1")
+    w.invalidate()
+    w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Char { ch: 'y' }, mods: ui.Mods { ctrl: true } }, draw, insp_memory_on)
+    assert insp_word_removed(page.editor, "w1")
+}

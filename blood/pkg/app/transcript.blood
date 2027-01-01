@@ -665,6 +665,7 @@ pub struct Editor {
     pub match_cursor: u64,
     pub status: str,
     pub announcement: str,
+    pub inspector: InspectorState,
     pub gap_seconds: f64 = 1.0,
     pub op_seq: u64 = 0u64,
     pub layout: TranscriptLayout = TranscriptLayout { rows: [], word_row: [], total_h: 0.0 },
@@ -680,7 +681,7 @@ pub struct Page {
     pub editor: Editor,
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum Msg {
     Quit,
     FocusTranscript,
@@ -703,6 +704,18 @@ pub enum Msg {
     Split
     Viewport { viewport_q: u64 }
     Scroll { dy_q: i64, viewport_q: u64 }
+    SearchChanged { query: str }
+    NextMatch
+    PreviousMatch
+    ToggleCleanupCategory { category: cleanup.ProposalCategory }
+    ToggleCleanupGroup { category: cleanup.ProposalCategory }
+    ToggleCleanupProposal { id: str }
+    SetAggressiveness { value: f64 }
+    ShowProposal { id: str }
+    RemoveCleanup
+    Undo
+    Redo
+    JumpTo { seq: i64 }
 }
 
 pub fn source_words_from_projection(projection: Vec<sequence.ProjectedWord>) -> Vec<sequence.SourceWord> {
@@ -757,6 +770,7 @@ pub fn editor_from_document(document: sequence.TranscriptDocument) -> Editor {
         match_cursor: 0u64,
         status: "",
         announcement: "",
+        inspector: inspector_initial(document.clone(), .None, .None),
         gap_seconds: 1.0,
         op_seq: 0u64,
         layout: layout,
@@ -772,7 +786,7 @@ pub fn editor_from_state(state: sequence.SequenceState, words: Vec<sequence.Sour
     let document = sequence.to_transcript_document(state, projection).document
     let layout = build_layout(document)
     Editor {
-        document: document,
+        document: document.clone(),
         state: state.clone(),
         projection: projection.clone(),
         words: source_words_from_projection(projection),
@@ -788,6 +802,7 @@ pub fn editor_from_state(state: sequence.SequenceState, words: Vec<sequence.Sour
         match_cursor: 0u64,
         status: "",
         announcement: "",
+        inspector: inspector_initial(document.clone(), .Some(state.clone()), .None),
         gap_seconds: 1.0,
         op_seq: 0u64,
         layout: layout,
@@ -817,6 +832,7 @@ pub fn editor_from_view(view: sequence.SequenceView, document: sequence.Transcri
         match_cursor: 0u64,
         status: "",
         announcement: "",
+        inspector: inspector_initial(document.clone(), .None, view.transcript_version),
         gap_seconds: 1.0,
         op_seq: 0u64,
         layout: layout,
@@ -841,7 +857,9 @@ pub fn load_editor() -> Option<Editor> needs { sql.Db } fails { sql.Error } {
         .Some(found) => found.document,
         .None => return .None,
     };
-    .Some(editor_from_view(view, document))
+    let loaded = editor_from_view(view, document)
+    inspector_load_history(mut loaded)
+    .Some(loaded)
 }
 
 pub fn blank_page(project_name: str) -> Page {
@@ -1052,6 +1070,38 @@ pub fn handle_navigation(mut editor: Editor, msg: Msg) -> bool {
             editor.selected_range = .None
             true
         }
+        .SearchChanged { query } => {
+            inspector_set_query(mut editor, query.clone())
+            true
+        }
+        .NextMatch => {
+            inspector_step_match(mut editor, 1i64)
+            true
+        }
+        .PreviousMatch => {
+            inspector_step_match(mut editor, -1i64)
+            true
+        }
+        .ToggleCleanupCategory { category } => {
+            inspector_toggle_category(mut editor, category)
+            true
+        }
+        .ToggleCleanupGroup { category } => {
+            inspector_toggle_group(mut editor, category)
+            true
+        }
+        .ToggleCleanupProposal { id } => {
+            inspector_toggle_proposal(mut editor, id.clone())
+            true
+        }
+        .SetAggressiveness { value } => {
+            inspector_set_aggressiveness(mut editor, value)
+            true
+        }
+        .ShowProposal { id } => {
+            inspector_show_proposal(mut editor, id.clone())
+            true
+        }
         _ => false,
     }
 }
@@ -1082,7 +1132,7 @@ priv fn format_count(verb: str, count: u64) -> str {
     "${verb} ${count} ${unit}"
 }
 
-priv fn edit_label(kind: str, texts: Vec<str>) -> str {
+priv fn operation_label(kind: str, texts: Vec<str>) -> str {
     if texts.len() == 0u64 {
         kind
     } else {
@@ -1189,6 +1239,7 @@ priv fn follow_index_range(
 @derive(Copy, Eq, Show)
 priv enum PlanKind {
     Cut { from_index: u64, to_index: u64 }
+    Cleanup { from_index: u64, to_index: u64 }
     Restore
     Move
     Gap
@@ -1239,10 +1290,31 @@ priv fn plan_cut(editor: Editor) -> PlanResult {
     let count = kept_texts.len()
     let plan = EditPlan {
         op: sequence.EditOperation.Cut(sequence.CutOperation { targets: targets, card: .None, cleanup: false }),
-        label: edit_label("cut", kept_texts),
+        label: operation_label("cut", kept_texts),
         success: format_count("Removed", count),
         subject: subject,
         kind: PlanKind.Cut { from_index: sel.from_index, to_index: sel.to_index },
+    }
+    PlanResult.Ready { plan: plan }
+}
+
+priv fn plan_cleanup(editor: Editor) -> PlanResult {
+    let data = cleanup_cut_data(editor)
+    if data.count == 0u64 || data.keys.len() == 0u64 {
+        return PlanResult.NoOp
+    }
+    let subject = format_subject("Could not cut", data.texts.clone())
+    let targets = match sequence.resolve_cut(editor.state, editor.projection, editor.words, data.keys.clone()) {
+        .Ok(found) => found,
+        .Err(refusal) => return PlanResult.Fail { message: failure_message(subject, refusal.message) },
+    }
+    let unit = if data.count == 1u64 { "word" } else { "words" }
+    let plan = EditPlan {
+        op: sequence.EditOperation.Cut(sequence.CutOperation { targets: targets, card: .None, cleanup: true }),
+        label: operation_label("cut", data.texts.clone()),
+        success: "Removed ${data.count} ${unit}",
+        subject: subject,
+        kind: PlanKind.Cleanup { from_index: data.from_index, to_index: data.to_index },
     }
     PlanResult.Ready { plan: plan }
 }
@@ -1273,7 +1345,7 @@ priv fn plan_restore(editor: Editor) -> PlanResult {
     let count = texts.len()
     let plan = EditPlan {
         op: sequence.EditOperation.Restore(sequence.RestoreOperation { targets: targets }),
-        label: edit_label("restore", texts),
+        label: operation_label("restore", texts),
         success: format_count("Restored", count),
         subject: subject,
         kind: PlanKind.Restore,
@@ -1370,7 +1442,7 @@ priv fn plan_move(editor: Editor, direction: i64) -> PlanResult {
     let count = kept_texts.len()
     let plan = EditPlan {
         op: sequence.EditOperation.Move(sequence.MoveOperation { targets: targets, to: point }),
-        label: edit_label("move", kept_texts),
+        label: operation_label("move", kept_texts),
         success: format_count("Moved", count),
         subject: subject,
         kind: PlanKind.Move,
@@ -1434,6 +1506,7 @@ priv fn prepare_edit(editor: Editor, msg: Msg) -> PlanResult {
         .MoveForward => plan_move(editor, 1i64),
         .InsertGap => plan_gap(editor),
         .Split => plan_split(editor),
+        .RemoveCleanup => plan_cleanup(editor),
         _ => PlanResult.NoOp,
     }
 }
@@ -1464,7 +1537,7 @@ priv fn finish_success(
     let next_selection = old_selection
     let next_range = old_range
     match plan.kind {
-        .Cut { from_index, to_index } => {
+        .Cut { from_index, to_index } | .Cleanup { from_index, to_index } => {
             let caret = match next_kept_after_cut(next_document, from_index, to_index) {
                 .Some(found) => found,
                 .None => 0u64,
@@ -1517,15 +1590,19 @@ priv fn finish_success(
     editor.selected_range = next_range
     editor.active_word_id = ""
     editor.reveal_pending = true
+    inspector_after_document_change(mut editor)
     set_message(mut editor, plan.success.clone())
 }
 
 priv fn apply_local(mut editor: Editor, plan: EditPlan) {
+    let before_state = editor.state.clone()
     let op_id = next_op_id(mut editor)
-    match sequence.apply(editor.state, plan.op, op_id) {
+    let op = plan.op.clone()
+    let label = plan.label.clone()
+    match sequence.apply(editor.state, op.clone(), op_id.clone()) {
         .Applied(next_state) => {
-            let next_projection = sequence.project(next_state, editor.words)
-            let next_document = sequence.to_transcript_document(next_state, next_projection).document
+            let next_projection = sequence.project(next_state.clone(), editor.words.clone())
+            let next_document = sequence.to_transcript_document(next_state.clone(), next_projection.clone()).document
             let revision = editor.revision + 1i64
             let undo = editor.undo_label.clone()
             let redo = editor.redo_label.clone()
@@ -1539,6 +1616,7 @@ priv fn apply_local(mut editor: Editor, plan: EditPlan) {
                 undo,
                 redo,
             )
+            inspector_record_memory_edit(mut editor, op, op_id, label, before_state)
         }
         .Refused(refusal) => {
             set_message(mut editor, failure_message(plan.subject.clone(), refusal.message.clone()))
@@ -1566,7 +1644,25 @@ priv fn apply_scroll(mut editor: Editor, dy_q: i64, viewport_q: u64) {
 }
 
 pub fn perform_memory(mut editor: Editor, msg: Msg) {
-    if handle_navigation(mut editor, msg) {
+    match msg.clone() {
+        .Undo => {
+            inspector_memory_undo(mut editor)
+            reveal_editor(mut editor)
+            return
+        }
+        .Redo => {
+            inspector_memory_redo(mut editor)
+            reveal_editor(mut editor)
+            return
+        }
+        .JumpTo { seq } => {
+            inspector_memory_jump(mut editor, seq)
+            reveal_editor(mut editor)
+            return
+        }
+        _ => {}
+    }
+    if handle_navigation(mut editor, msg.clone()) {
         reveal_editor(mut editor)
         return
     }
@@ -1579,31 +1675,49 @@ pub fn perform_memory(mut editor: Editor, msg: Msg) {
 }
 
 pub fn update_memory(mut editor: Editor, msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    if msg is .Quit {
-        cmds.quit()
-        return
+    match msg.clone() {
+        .Quit => {
+            cmds.quit()
+            return
+        }
+        .Viewport { viewport_q } => {
+            editor.viewport_h = viewport_q.to_f32() / 100.0
+            reveal_editor(mut editor)
+            return
+        }
+        .Scroll { dy_q, viewport_q } => {
+            apply_scroll(mut editor, dy_q, viewport_q)
+            return
+        }
+        .WordDown { .. } => {
+            let _ = handle_navigation(mut editor, msg.clone())
+            reveal_editor(mut editor)
+            cmds.focus(transcript_focus_path())
+            return
+        }
+        .FocusTranscript => {
+            reveal_editor(mut editor)
+            cmds.focus(transcript_focus_path())
+            return
+        }
+        .Undo => {
+            inspector_memory_undo(mut editor)
+            reveal_editor(mut editor)
+            return
+        }
+        .Redo => {
+            inspector_memory_redo(mut editor)
+            reveal_editor(mut editor)
+            return
+        }
+        .JumpTo { seq } => {
+            inspector_memory_jump(mut editor, seq)
+            reveal_editor(mut editor)
+            return
+        }
+        _ => {}
     }
-    if msg is .Viewport { viewport_q } {
-        editor.viewport_h = viewport_q.to_f32() / 100.0
-        reveal_editor(mut editor)
-        return
-    }
-    if msg is .Scroll { dy_q, viewport_q } {
-        apply_scroll(mut editor, dy_q, viewport_q)
-        return
-    }
-    if msg is .WordDown { .. } {
-        let _ = handle_navigation(mut editor, msg)
-        reveal_editor(mut editor)
-        cmds.focus(transcript_focus_path())
-        return
-    }
-    if msg is .FocusTranscript {
-        reveal_editor(mut editor)
-        cmds.focus(transcript_focus_path())
-        return
-    }
-    if handle_navigation(mut editor, msg) {
+    if handle_navigation(mut editor, msg.clone()) {
         reveal_editor(mut editor)
         return
     }
@@ -1619,32 +1733,85 @@ pub fn now_iso() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
 }
 
+priv fn apply_history_db(
+    mut editor: Editor,
+    op: sequence.Operation,
+    subject: str,
+) needs { sql.Db, std.sys.Clock } {
+    let request = sequence.OperationRequest {
+        op_id: next_op_id(mut editor),
+        sequence_id: editor.sequence_id.clone(),
+        expected_revision: editor.revision,
+        op: op.clone(),
+    }
+    let created = now_iso()
+    let outcome = sequence.apply_operation(request, .None, created) ?? sequence.ApplyOutcome.Conflict {
+        code: "save-error",
+        message: "The save failed. Check the transcript and try again.",
+    }
+    match outcome {
+        .Applied { view, replayed: _ } => {
+            let document = sequence.to_transcript_document(view.state.clone(), view.projection.clone()).document
+            inspector_apply_db_view(mut editor, view, document)
+            inspector_load_history(mut editor)
+        }
+        .Stale { revision: _ } => {
+            let _ = refresh_from_db(mut editor) ?? ()
+            set_message(mut editor, "${subject}. The project changed in another window. Check the transcript and try again.")
+        }
+        .Conflict { code: _, message } => set_message(mut editor, "${subject}. ${message}"),
+        .Refused { code: _, message } => set_message(mut editor, "${subject}. ${message}"),
+    }
+}
+
 pub fn update(mut editor: Editor, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
-    if msg is .Quit {
-        cmds.quit()
-        return
+    match msg.clone() {
+        .Quit => {
+            cmds.quit()
+            return
+        }
+        .Viewport { viewport_q } => {
+            editor.viewport_h = viewport_q.to_f32() / 100.0
+            reveal_editor(mut editor)
+            return
+        }
+        .Scroll { dy_q, viewport_q } => {
+            apply_scroll(mut editor, dy_q, viewport_q)
+            return
+        }
+        .WordDown { .. } => {
+            let _ = handle_navigation(mut editor, msg.clone())
+            reveal_editor(mut editor)
+            cmds.focus(transcript_focus_path())
+            return
+        }
+        .FocusTranscript => {
+            reveal_editor(mut editor)
+            cmds.focus(transcript_focus_path())
+            return
+        }
+        .Undo => {
+            apply_history_db(mut editor, sequence.Operation.Undo, "Could not undo")
+            reveal_editor(mut editor)
+            return
+        }
+        .Redo => {
+            apply_history_db(mut editor, sequence.Operation.Redo, "Could not redo")
+            reveal_editor(mut editor)
+            return
+        }
+        .JumpTo { seq } => {
+            apply_history_db(
+                mut editor,
+                sequence.Operation.Jump(sequence.JumpOperation { target_seq: seq }),
+                "Could not jump",
+            )
+            reveal_editor(mut editor)
+            return
+        }
+        _ => {}
     }
-    if msg is .Viewport { viewport_q } {
-        editor.viewport_h = viewport_q.to_f32() / 100.0
-        reveal_editor(mut editor)
-        return
-    }
-    if msg is .Scroll { dy_q, viewport_q } {
-        apply_scroll(mut editor, dy_q, viewport_q)
-        return
-    }
-    if msg is .WordDown { .. } {
-        let _ = handle_navigation(mut editor, msg)
-        reveal_editor(mut editor)
-        cmds.focus(transcript_focus_path())
-        return
-    }
-    if msg is .FocusTranscript {
-        reveal_editor(mut editor)
-        cmds.focus(transcript_focus_path())
-        return
-    }
-    if handle_navigation(mut editor, msg) {
+    if handle_navigation(mut editor, msg.clone()) {
         reveal_editor(mut editor)
         return
     }
@@ -1666,7 +1833,7 @@ pub fn update(mut editor: Editor, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.
             match outcome {
                 .Applied { view, replayed: _ } => {
                     let next_projection = view.projection
-                    let next_document = sequence.to_transcript_document(view.state, next_projection).document
+                    let next_document = sequence.to_transcript_document(view.state.clone(), next_projection.clone()).document
                     finish_success(
                         mut editor,
                         plan,
@@ -1677,6 +1844,7 @@ pub fn update(mut editor: Editor, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.
                         view.undo,
                         view.redo,
                     )
+                    inspector_load_history(mut editor)
                 }
                 .Stale { revision: _ } => {
                     let _ = refresh_from_db(mut editor) ?? ()
@@ -1696,6 +1864,10 @@ pub fn refresh_from_db(mut editor: Editor) needs { sql.Db } fails { sql.Error } 
         .Some(found) => found.document,
         .None => return,
     };
+    if view.transcript_version != editor.inspector.transcript_version {
+        editor.inspector.cleanup_base = detect_cleanup(document.clone())
+        editor.inspector.transcript_version = view.transcript_version
+    }
     editor.state = view.state
     editor.projection = view.projection.clone()
     editor.words = source_words_from_projection(view.projection)
@@ -1705,6 +1877,8 @@ pub fn refresh_from_db(mut editor: Editor) needs { sql.Db } fails { sql.Error } 
     editor.undo_label = view.undo
     editor.redo_label = view.redo
     editor.reveal_pending = true
+    inspector_load_history(mut editor)
+    inspector_sync_search(mut editor)
 }
 
 pub fn handle(mut page: Page, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
@@ -1847,6 +2021,19 @@ pub fn draw(s: Page, mut v: ui.View<Msg>) {
 priv fn draw_with_layout(s: Page, layout: TranscriptLayout, mut v: ui.View<Msg>) {
     let editor = s.editor
     let window_h = v.height()
+    let window_w = v.width()
+    let content_w = if window_w > 32.0 { window_w - 32.0 } else { window_w }
+    let sidebar_w = if content_w > 520.0 { 300.0 } else { 220.0 }
+    let gap_w = 12.0
+    let focus_w = 1.0
+    let available_w = if content_w > focus_w { content_w - focus_w } else { content_w }
+    let main_w = if available_w > sidebar_w + gap_w + 100.0 {
+        available_w - sidebar_w - gap_w
+    } else if available_w > 100.0 {
+        available_w - 100.0
+    } else {
+        available_w
+    }
     let view_h = if editor.viewport_h > 0.0 {
         editor.viewport_h
     } else {
@@ -1878,6 +2065,11 @@ priv fn draw_with_layout(s: Page, layout: TranscriptLayout, mut v: ui.View<Msg>)
     let focus_style = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0 })
     let scroll_style = v.style(ui.Style { clip_children: true })
     v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { ctrl: true }, Msg.Undo)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { ctrl: true, shift: true }, Msg.Redo)
+    v.key(ui.KeyIn.Char { ch: 'y' }, ui.Mods { ctrl: true }, Msg.Redo)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, Msg.Undo)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, Msg.Redo)
     v.col("root", ui.Box { h: .Fill, w: .Fill, gap: 10.0, style: root }) { mut v =>
         v.text("title", "Verbal — ${s.project_name}", v.style(ui.Style { color: .Some(design_text()), font: ui.Font { scale: 1.4 } }))
         let removed_count = editor.document.removed_word_ids.len()
@@ -1886,12 +2078,12 @@ priv fn draw_with_layout(s: Page, layout: TranscriptLayout, mut v: ui.View<Msg>)
         v.text("meta", "transcript ${live} ${unit} · ${removed_count} removed", v.style(ui.Style { color: .Some(design_muted()) }))
         v.text("status", editor.status, v.style(ui.Style { color: .Some(if editor.status.contains("Could not") { ui.Color.from_rgb(0xF87171u32, 1.0) } else { design_muted() }) }))
         v.describe_live_polite()
-        v.stack("transcript", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.button_box("transcript-focus", "", .Fill, .Fill, focus_style, Msg.FocusTranscript)
+        v.row("transcript", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.button_box("transcript-focus", "", .Fixed { pt: focus_w }, .Fill, focus_style, Msg.FocusTranscript)
             v.describe_label("Transcript")
             v.on_input_masked(ui.InputMask.of(.Focus)) { move e => ui.Reply.Send(Msg.Viewport { viewport_q: quantize_viewport(e.rect.h) }) }
             bind_keys(mut v)
-            v.stack("scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_style }) { mut v =>
+            v.stack("scroll", ui.Box { w: .Fixed { pt: main_w }, h: .Fill, style: scroll_style }) { mut v =>
                 v.col("words", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
                     if top_row < end_row {
                         for row_ix in top_row..end_row {
@@ -1908,7 +2100,10 @@ priv fn draw_with_layout(s: Page, layout: TranscriptLayout, mut v: ui.View<Msg>)
                 },
                 _ => ui.Reply.Pass,
             }}
+            v.spacer("gap", .Fixed { pt: gap_w }, .Fill)
+            draw_inspector(editor.clone(), mut v)
         }
+        draw_search_row(editor.clone(), mut v)
         v.text("hint", "Arrows move · Shift extends · Delete cuts · Space restores · Alt+arrows move, gap, split", v.style(ui.Style { color: .Some(design_tertiary()), font: ui.Font { scale: 0.9 } }))
     }
 }

@@ -1,5 +1,5 @@
 Workspace {
-    members: [".", "pkg/sequence", "pkg/cleanup", "pkg/app", "pkg/core", "pkg/transcript"]
+    members: [".", "pkg/sequence", "pkg/sequence_store", "pkg/cleanup", "pkg/app", "pkg/core", "pkg/transcript"]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]

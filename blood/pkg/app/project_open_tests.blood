@@ -1,5 +1,10 @@
 namespace app
 
+@derive(sql.Row)
+priv struct PoIntegrityRow {
+    pub integrity_check: str,
+}
+
 priv fn po_dir_entries(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(dir)?
     let out: Vec<str> = []
@@ -24,6 +29,43 @@ priv fn po_no_side_files(db_path: str) -> bool needs { std.sys.Fs } fails { std.
     if std.sys.Fs.exists("${db_path}-wal")? { return false }
     if std.sys.Fs.exists("${db_path}-shm")? { return false }
     !(std.sys.Fs.exists("${db_path}-journal")?)
+}
+
+priv fn po_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path.clone())?
+    if st.kind is .File { st.file_id() } else { .None }
+}
+
+priv fn po_path_has_id(path: str, expected: std.sys.FileId) -> bool needs { std.sys.Fs } {
+    let found = po_file_id(path.clone()) catch { std.sys.IoError { .. } => .None }
+    found == .Some(expected)
+}
+
+priv fn po_copy_if_exists(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(from.clone())? {
+        let _ = std.sys.Fs.copy_file(from, to)?
+    }
+}
+
+priv fn po_open_guarded_session(
+    move session: GuardedEditorSession,
+) -> Result<Page, OpenProblem> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let GuardedEditorSession { version: _, db_path, file_id } = move session
+    let outcome: Result<Result<Page, OpenProblem>, sql.Error> = try {
+        provide { core.GuardedProjectDbFs(db_path.clone(), file_id) } {
+            provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                if !po_path_has_id(db_path.clone(), file_id) {
+                    .Err(open_problem(core.ProjectOpenError.Unreadable))
+                } else {
+                    open_guarded_project()
+                }
+            }
+        }
+    }
+    match outcome {
+        .Ok(result) => result,
+        .Err(_) => .Err(open_problem(core.ProjectOpenError.Unreadable)),
+    }
 }
 
 priv fn po_golden_path() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -173,36 +215,47 @@ test "a private golden project copy opens through the guard and edits persist" {
         let golden_before_bytes = std.sys.Fs.read(golden.clone())?
         let path = td.join("project.db")?
         let _ = std.sys.Fs.copy_file(golden.clone(), path.clone())?
-        let guarded = match guard_project_path(path.clone())? {
+        let opening = match guard_editor_session(path.clone())? {
             .Ok(found) => found,
             .Err(_) => {
                 assert false
                 return
             },
         }
-        assert guarded.version == 5i64
+        let GuardedEditorSession { version, db_path, file_id } = move opening
+        assert version == 5i64
         let removed_after_cut: Vec<str> = []
         let revision_after_cut = 0i64
-        provide { sql.sqlite.Open(path.clone(), .{}) } {
-            let page = match open_guarded_project() {
-                .Ok(found) => found,
-                .Err(_) => {
-                    assert false
-                    return
-                },
+        let opened: Result<Result<(), OpenProblem>, sql.Error> = try {
+            provide { core.GuardedProjectDbFs(db_path.clone(), file_id) } {
+                provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                    match open_guarded_project() {
+                        .Ok(page) => {
+                            assert page.project_name == "Golden demo"
+                            assert page.editor.revision == 5i64
+                            let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+                            po_render(mut w, page)
+                            w.input_with(mut page, ui.Input.Focus { id: ui.key("root").child("transcript").child("transcript-focus") }, draw, po_db_on)
+                            handle_navigation(mut page.editor, Msg.WordDown { index: 1u64, shift: false })
+                            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Delete, mods: ui.Mods {} }, draw, po_db_on)
+                            assert page.editor.status == "Removed 1 word"
+                            assert page.editor.revision == 6i64
+                            assert page.editor.document.removed_word_ids.len() > 0u64
+                            removed_after_cut = page.editor.document.removed_word_ids.clone()
+                            revision_after_cut = page.editor.revision
+                            .Ok(())
+                        },
+                        .Err(problem) => .Err(problem),
+                    }
+                }
             }
-            assert page.project_name == "Golden demo"
-            assert page.editor.revision == 5i64
-            let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
-            po_render(mut w, page)
-            w.input_with(mut page, ui.Input.Focus { id: ui.key("root").child("transcript").child("transcript-focus") }, draw, po_db_on)
-            handle_navigation(mut page.editor, Msg.WordDown { index: 1u64, shift: false })
-            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Delete, mods: ui.Mods {} }, draw, po_db_on)
-            assert page.editor.status == "Removed 1 word"
-            assert page.editor.revision == 6i64
-            assert page.editor.document.removed_word_ids.len() > 0u64
-            removed_after_cut = page.editor.document.removed_word_ids.clone()
-            revision_after_cut = page.editor.revision
+        }
+        match opened {
+            .Ok(.Ok(())) => {},
+            _ => {
+                assert false
+                return
+            },
         }
         let reopened_guard = match guard_project_path(path.clone())? {
             .Ok(found) => found,
@@ -231,5 +284,238 @@ test "a private golden project copy opens through the guard and edits persist" {
         assert !(std.sys.Fs.exists("${golden_db}-wal")?)
         assert !(std.sys.Fs.exists("${golden_db}-shm")?)
         assert !(std.sys.Fs.exists("${golden_db}-journal")?)
+    }
+}
+
+test "guarded editor refuses a replaced project at writable open for folder and file paths" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_race_replace")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = po_golden_path()?
+        let golden_bytes = std.sys.Fs.read(golden.clone())?
+        for mode in 0..2u64 {
+            let root = td.join("replace-${mode}")?
+            std.sys.Fs.make_dir_all(root.clone())?
+            let db_path = std.path.join(root.clone(), core.PROJECT_DB_FILE)
+            let _ = std.sys.Fs.copy_file(golden, db_path.clone())?
+            let path_arg = if mode == 0u64 { root.clone() } else { db_path.clone() }
+            let .Ok(session) = guard_editor_session(path_arg.clone())? else {
+                assert false
+                return
+            }
+            let temp = "${db_path}.race-replacement"
+            std.sys.Fs.write(temp.clone(), golden_bytes)?
+            std.sys.Fs.rename(temp, db_path.clone())?
+            let entries_before = po_dir_entries(root.clone())?
+            let bytes_before = std.sys.Fs.read(db_path.clone())?
+            let result = po_open_guarded_session(move session)?
+            match result {
+                .Ok(_) => assert false,
+                .Err(problem) => {
+                    assert problem.code == "invalid-document"
+                    assert problem.message == core.UNREADABLE_DATABASE_MESSAGE
+                },
+            }
+            let bytes_after = std.sys.Fs.read(db_path.clone())?
+            assert po_bytes_equal(bytes_before.view_of(), bytes_after.view_of())
+            assert po_dir_entries(root.clone())? == entries_before
+            assert po_no_side_files(db_path)?
+        }
+    }
+}
+
+test "guarded editor refuses a removed project at writable open for folder and file paths" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_race_remove")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = po_golden_path()?
+        for mode in 0..2u64 {
+            let root = td.join("remove-${mode}")?
+            std.sys.Fs.make_dir_all(root.clone())?
+            let db_path = std.path.join(root.clone(), core.PROJECT_DB_FILE)
+            let _ = std.sys.Fs.copy_file(golden, db_path.clone())?
+            let path_arg = if mode == 0u64 { root.clone() } else { db_path.clone() }
+            let .Ok(session) = guard_editor_session(path_arg.clone())? else {
+                assert false
+                return
+            }
+            std.sys.Fs.remove(db_path.clone())?
+            let entries_before = po_dir_entries(root.clone())?
+            let result = po_open_guarded_session(move session)?
+            match result {
+                .Ok(_) => assert false,
+                .Err(problem) => {
+                    assert problem.code == "invalid-document"
+                    assert problem.message == core.UNREADABLE_DATABASE_MESSAGE
+                },
+            }
+            assert !(std.sys.Fs.exists(db_path.clone())?)
+            assert po_dir_entries(root.clone())? == entries_before
+            assert po_no_side_files(db_path)?
+        }
+    }
+}
+
+test "guarded editor opens same-inode changes made after the guard" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_same_inode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = po_golden_path()?
+        let path = td.join("project.db")?
+        let _ = std.sys.Fs.copy_file(golden, path.clone())?
+        let .Ok(session) = guard_editor_session(path.clone())? else {
+            assert false
+            return
+        }
+        let before_id = po_file_id(path.clone())?
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let _ = sql.exec("UPDATE project SET name = ?", [sql.text("Same inode edit")])?
+        }
+        assert po_file_id(path.clone())? == before_id
+        let page = match po_open_guarded_session(move session)? {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert page.project_name == "Same inode edit"
+        assert page.editor.revision == 5i64
+        assert po_no_side_files(path)?
+    }
+}
+
+test "guarded editor keeps committed WAL edits and persists an edit" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_wal_edits")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = po_golden_path()?
+        let source_dir = td.join("wal-source")?
+        let dest_dir = td.join("wal-copy")?
+        std.sys.Fs.make_dir_all(source_dir.clone())?
+        std.sys.Fs.make_dir_all(dest_dir.clone())?
+        let source_db = std.path.join(source_dir, "project.db")
+        let dest_db = std.path.join(dest_dir, "project.db")
+        let _ = std.sys.Fs.copy_file(golden, source_db.clone())?
+        provide { sql.sqlite.Open(source_db.clone(), .{}) } {
+            let _ = sql.exec("UPDATE project SET name = ?", [sql.text("WAL committed edit")])?
+            let _ = std.sys.Fs.copy_file(source_db.clone(), dest_db.clone())?
+            po_copy_if_exists("${source_db}-wal", "${dest_db}-wal")?
+        }
+        assert std.sys.Fs.exists("${dest_db}-wal")?
+        assert std.sys.Fs.stat("${dest_db}-wal")?.len > 0u64
+        let opening = match guard_editor_session(dest_db.clone())? {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let GuardedEditorSession { version, db_path, file_id } = move opening
+        assert version == 5i64
+        let removed_after_cut: Vec<str> = []
+        let revision_after_cut = 0i64
+        let opened: Result<Result<(), OpenProblem>, sql.Error> = try {
+            provide { core.GuardedProjectDbFs(db_path.clone(), file_id) } {
+                provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                    match open_guarded_project() {
+                        .Ok(page) => {
+                            assert page.project_name == "WAL committed edit"
+                            assert page.editor.revision == 5i64
+                            let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+                            po_render(mut w, page)
+                            w.input_with(mut page, ui.Input.Focus { id: ui.key("root").child("transcript").child("transcript-focus") }, draw, po_db_on)
+                            handle_navigation(mut page.editor, Msg.WordDown { index: 1u64, shift: false })
+                            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Delete, mods: ui.Mods {} }, draw, po_db_on)
+                            assert page.editor.status == "Removed 1 word"
+                            assert page.editor.revision == 6i64
+                            assert page.editor.document.removed_word_ids.len() > 0u64
+                            removed_after_cut = page.editor.document.removed_word_ids.clone()
+                            revision_after_cut = page.editor.revision
+                            .Ok(())
+                        },
+                        .Err(problem) => .Err(problem),
+                    }
+                }
+            }
+        }
+        match opened {
+            .Ok(.Ok(())) => {},
+            _ => {
+                assert false
+                return
+            },
+        }
+        provide { sql.sqlite.Open(dest_db.clone(), .{}) } {
+            let reopened = match open_guarded_project() {
+                .Ok(value) => value,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            assert reopened.project_name == "WAL committed edit"
+            assert reopened.editor.revision == revision_after_cut
+            assert reopened.editor.document.removed_word_ids == removed_after_cut
+            let integrity = sql.query_one<PoIntegrityRow>("PRAGMA integrity_check", [])?
+            assert integrity.integrity_check == "ok"
+        }
+        assert po_no_side_files(dest_db)?
+    }
+}
+
+test "guarded editor rolls back a failed write transaction" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_rollback")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = po_golden_path()?
+        let path = td.join("project.db")?
+        let _ = std.sys.Fs.copy_file(golden, path.clone())?
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let _ = sql.exec("PRAGMA user_version = 5", [])?
+        }
+        let before = std.sys.Fs.read(path.clone())?
+        let .Ok(session) = guard_editor_session(path.clone())? else {
+            assert false
+            return
+        }
+        let GuardedEditorSession { version: _, db_path, file_id } = move session
+        let opened: Result<Result<(), OpenProblem>, sql.Error> = try {
+            provide { core.GuardedProjectDbFs(db_path.clone(), file_id) } {
+                provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                    let failed = try {
+                        let _ = core.write_transaction<i64, sql.Error>(|mut tx: sql.Tx| -> i64 {
+                            let _ = tx.exec(sql.unsafe_raw("UPDATE project SET name = 'Rollback bad'"))?
+                            fail sql.Error.Usage
+                        })?
+                        false
+                    } catch { sql.Error.Usage => true, _ => ? }
+                    assert failed
+                    assert core.read_project()?.name == "Golden demo"
+                    .Ok(())
+                }
+            }
+        }
+        match opened {
+            .Ok(.Ok(())) => {},
+            _ => {
+                assert false
+                return
+            },
+        }
+        let after = std.sys.Fs.read(path.clone())?
+        assert po_bytes_equal(before.view_of(), after.view_of())
+        assert po_no_side_files(path)?
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let reopened = match open_guarded_project() {
+                .Ok(value) => value,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            assert reopened.project_name == "Golden demo"
+            assert reopened.editor.revision == 5i64
+        }
     }
 }

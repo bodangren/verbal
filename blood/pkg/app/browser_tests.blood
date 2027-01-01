@@ -637,29 +637,41 @@ test "browser opens a private golden copy from its row into the guarded transcri
                 return
             },
         }
-        let guarded = match guard_project_path(root.clone())? {
+        let opening = match guard_editor_session(root.clone())? {
             .Ok(value) => value,
             .Err(_) => {
                 assert false
                 return
             }
         }
-        provide { sql.sqlite.Open(guarded.db_path.clone(), .{}) } {
-            let page = match open_guarded_project() {
-                .Ok(value) => value,
-                .Err(_) => {
-                    assert false
-                    return
+        let GuardedEditorSession { version, db_path, file_id } = move opening
+        assert version == 5i64
+        let opened: Result<Result<(), OpenProblem>, sql.Error> = try {
+            provide { core.GuardedProjectDbFs(db_path.clone(), file_id) } {
+                provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                    match open_guarded_project() {
+                        .Ok(page) => {
+                            assert page.project_name == "Golden demo"
+                            assert page.editor.document.words.len() > 0u64
+                            let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+                            let sh = ui.FakeShell {}
+                            w.invalidate()
+                            let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+                            assert w.a11y.speak(ui.key("root").child("title")).contains("Golden demo")
+                            assert w.rect_of(ui.key("root").child("transcript")) is .Some(_)
+                            .Ok(())
+                        },
+                        .Err(problem) => .Err(problem),
+                    }
                 }
             }
-            assert page.project_name == "Golden demo"
-            assert page.editor.document.words.len() > 0u64
-            let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
-            let sh = ui.FakeShell {}
-            w.invalidate()
-            let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
-            assert w.a11y.speak(ui.key("root").child("title")).contains("Golden demo")
-            assert w.rect_of(ui.key("root").child("transcript")) is .Some(_)
+        }
+        match opened {
+            .Ok(.Ok(())) => {},
+            _ => {
+                assert false
+                return
+            },
         }
         let after = std.sys.Fs.read(golden)?
         assert after.len() == original.len()

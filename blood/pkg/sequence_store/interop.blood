@@ -691,34 +691,32 @@ fn run_dump() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.I
     0u8
 }
 
-pub fn main() -> u8 fails { sql.Error, std.sys.IoError, std.Malformed } {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() < 2u64 {
-            write_line("FAIL usage")?
-            return 2u8
-        }
-        let mode = args[0u64].clone()
-        let path = args[1u64].clone()
-        return provide { sql.sqlite.Open(path, .{}) } {
-            if mode == "journey" {
-                run_journey()?
-            } else if mode == "dump" {
-                run_dump()?
-            } else if mode == "add-transcript" {
-                run_add_transcript()?
-            } else if mode == "draft-journey" {
-                run_draft_journey()?
-            } else if mode == "card-journey" {
-                run_card_journey()?
-            } else if mode == "card-rollback" {
-                run_card_rollback()?
-            } else if mode == "kill-writer" {
-                run_kill_writer()?
-            } else {
-                write_line("FAIL unknown mode ${mode}")?
-                2u8
-            }
+pub fn run_sequence_interop() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { sql.Error, std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() < 2u64 {
+        write_line("FAIL usage")?
+        return 2u8
+    }
+    let mode = args[0u64].clone()
+    let path = args[1u64].clone()
+    return provide { sql.sqlite.Open(path, .{}) } {
+        if mode == "journey" {
+            run_journey()?
+        } else if mode == "dump" {
+            run_dump()?
+        } else if mode == "add-transcript" {
+            run_add_transcript()?
+        } else if mode == "draft-journey" {
+            run_draft_journey()?
+        } else if mode == "card-journey" {
+            run_card_journey()?
+        } else if mode == "card-rollback" {
+            run_card_rollback()?
+        } else if mode == "kill-writer" {
+            run_kill_writer()?
+        } else {
+            write_line("FAIL unknown mode ${mode}")?
+            2u8
         }
     }
 }
