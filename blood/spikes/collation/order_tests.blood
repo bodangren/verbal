@@ -1,0 +1,27 @@
+namespace core
+
+test "native comparison matches all twelve tied project names" {
+    provide { Collator } {
+        let names: Vec<str> = [
+        "10 project",
+        "2 project",
+        "alpha",
+        "Alpha",
+        "ecole",
+        "\u{e9}cole",
+        "project_2",
+        "project-2",
+        "project!",
+        "projecta",
+        "projectA",
+        "zebra",
+    ]
+        assert names.len() == 12u64
+        for i in 0..names.len() {
+            for j in 0..names.len() {
+                let expected = if i < j { std.Ordering.Less } else if i > j { std.Ordering.Greater } else { std.Ordering.Equal }
+                assert compare_names(names[i].clone(), names[j].clone())? == expected
+            }
+        }
+    }
+}

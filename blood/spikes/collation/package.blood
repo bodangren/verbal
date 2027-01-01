@@ -1,0 +1,11 @@
+Package {
+    name: "core"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["verbal_collate_compare"]
+        macos: Link {
+            c_sources: ["collate_macos.c"]
+            frameworks: ["CoreFoundation"]
+        }
+    }
+}
