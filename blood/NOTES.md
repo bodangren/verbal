@@ -62,8 +62,8 @@ Mostly covered. `blood build` emits a single native executable for
 `macos-arm64` (docs/targets.md, tested in CI), plus `dylib`/`cdylib`/
 `staticlib`. A `.app` bundle is then a folder with `Info.plist` and the exe;
 no built-in `.app` bundler was found. Code signing and notarization use the
-standard macOS tools outside Blood. This directly answers the install
-complaint: one binary, no npm, no compiler for the user.
+standard macOS tools outside Blood. The user gets
+one binary, with no npm and no compiler.
 
 ## Root-free Linux setup
 
