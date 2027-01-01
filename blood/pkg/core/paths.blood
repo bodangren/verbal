@@ -1,0 +1,277 @@
+namespace core
+
+/// Error raised when a project document or path fails validation.
+@derive(Eq, Show)
+pub struct ProjectError {
+    pub code: str,
+    pub message: str,
+}
+
+/// The standard paths inside a project directory.
+@derive(Eq, Show)
+pub struct ProjectPaths {
+    pub root: str,
+    pub project: str,
+    pub transcript: str,
+    pub edit: str,
+    pub storyboard: str,
+    pub comments: str,
+    pub assets: str,
+    pub cache: str,
+    pub exports: str,
+}
+
+/// The standard paths inside a project directory.
+pub fn project_paths(root: str) -> ProjectPaths {
+    ProjectPaths {
+        root: root.clone(),
+        project: path_join_lexical(root.clone(), "project.json"),
+        transcript: path_join_lexical(root.clone(), "transcript.json"),
+        edit: path_join_lexical(root.clone(), "edit.json"),
+        storyboard: path_join_lexical(root.clone(), "storyboard.json"),
+        comments: path_join_lexical(root.clone(), "comments.json"),
+        assets: path_join_lexical(root.clone(), "assets"),
+        cache: path_join_lexical(root.clone(), "cache"),
+        exports: path_join_lexical(root.clone(), "exports"),
+    }
+}
+
+priv fn path_is_absolute(value: str) -> bool {
+    value.starts_with("/")
+}
+
+priv fn path_has_windows_drive(value: str) -> bool {
+    if value.len() < 3u64 {
+        return false
+    }
+    let first = value.byte(0u64)
+    let is_alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !is_alpha || value.byte(1u64) != 58u8 {
+        return false
+    }
+    let third = value.byte(2u64)
+    third == 92u8 || third == 47u8
+}
+
+priv fn path_posix_normalize(value: str) -> str {
+    if value.len() == 0u64 {
+        return ".".clone()
+    }
+    let absolute = value.starts_with("/")
+    let trailing = value.ends_with("/")
+    let parts = std.text.split(value, "/")
+    let stack: Vec<str> = []
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." {
+            if stack.len() > 0u64 && stack[stack.len() - 1u64] != ".." {
+                let _ = stack.pop() catch { _ => "".clone() }
+            } else if !absolute {
+                stack.push("..".clone())
+            }
+        } else {
+            stack.push(part)
+        }
+    }
+    let body = std.text.join(stack, "/")
+    let result = if body == "" {
+        if absolute { "/".clone() } else { ".".clone() }
+    } else if absolute {
+        "/${body}"
+    } else {
+        body
+    }
+    if trailing && result != "/" {
+        "${result}/"
+    } else {
+        result
+    }
+}
+
+priv fn path_normalize_resolved(value: str) -> str {
+    let normalized = path_posix_normalize(value)
+    if normalized.len() > 1u64 && normalized.ends_with("/") {
+        normalized[0..normalized.len() - 1u64].clone()
+    } else {
+        normalized
+    }
+}
+
+priv fn path_resolve_root(project_root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path_is_absolute(project_root.clone()) {
+        return path_normalize_resolved(project_root)
+    }
+    let cwd = std.path.resolve(".".clone())?
+    path_resolve_against(cwd, project_root)
+}
+
+priv fn path_join_lexical(base: str, child: str) -> str {
+    if base == "" {
+        return path_normalize_resolved(child.clone())
+    }
+    if child == "" {
+        return path_normalize_resolved(base.clone())
+    }
+    path_normalize_resolved("${base}/${child}")
+}
+
+priv fn path_resolve_against(base: str, value: str) -> str {
+    let combined = if value == "" {
+        base.clone()
+    } else if base == "" {
+        value.clone()
+    } else if base.ends_with("/") {
+        "${base}${value}"
+    } else {
+        "${base}/${value}"
+    }
+    path_normalize_resolved(combined)
+}
+
+/// Validates a project-relative path and returns its normalised form.
+pub fn assert_relative_path(value: str) -> Result<str, ProjectError> {
+    if value.trim() == "" {
+        return .Err(ProjectError {
+            code: "invalid-path".clone(),
+            message: "path is empty".clone(),
+        })
+    }
+    if path_is_absolute(value.clone()) || value.starts_with("\\") || path_has_windows_drive(value.clone()) {
+        return .Err(ProjectError {
+            code: "invalid-path".clone(),
+            message: "absolute paths are not allowed: ${value}",
+        })
+    }
+    let normalised = path_posix_normalize(value.clone())
+    if normalised == ".." || normalised.starts_with("../") {
+        return .Err(ProjectError {
+            code: "invalid-path".clone(),
+            message: "path points outside the project: ${value}",
+        })
+    }
+    .Ok(normalised)
+}
+
+/// Resolves a project-relative path and proves the result stays inside `project_root`.
+pub fn resolve_inside_project(
+    project_root: str,
+    value: str,
+) -> Result<str, ProjectError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let relative = match assert_relative_path(value.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let root = path_resolve_root(project_root.clone())?
+    let resolved = path_resolve_against(root.clone(), relative)
+    let prefix = if root.ends_with("/") {
+        root.clone()
+    } else {
+        "${root}/"
+    }
+    if resolved != root && !resolved.starts_with(prefix) {
+        return .Err(ProjectError {
+            code: "invalid-path".clone(),
+            message: "path points outside the project: ${value}",
+        })
+    }
+    .Ok(resolved)
+}
+
+/// Rejects a null byte, then validates the value as a project-relative path.
+pub fn assert_project_relative_path(value: str) -> Result<str, ProjectError> {
+    if value.contains("\u{0}") {
+        return .Err(ProjectError {
+            code: "invalid-path".clone(),
+            message: "path contains a null byte".clone(),
+        })
+    }
+    assert_relative_path(value)
+}
+
+/// Resolves a project-relative file to its real path and proves that the real
+/// path stays inside the canonical project directory.
+pub fn resolve_contained_file(
+    project_root: str,
+    value: str,
+) -> Result<str, ProjectError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match assert_project_relative_path(value.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let lexical = match resolve_inside_project(project_root.clone(), value.clone())? {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let root = std.sys.Fs.resolve(project_root.clone())?
+    if !(std.sys.Fs.exists(lexical.clone())?) {
+        return .Err(ProjectError {
+            code: "not-found".clone(),
+            message: "file not found: ${value}",
+        })
+    }
+    let target_result = try std.sys.Fs.resolve(lexical.clone())
+    let target = match target_result {
+        .Ok(v) => v,
+        .Err(e) => {
+            match e.kind {
+                .NotFound => return .Err(ProjectError {
+                    code: "not-found".clone(),
+                    message: "file not found: ${value}",
+                }),
+                _ => fail e,
+            }
+        },
+    }
+    let prefix = if root.ends_with("/") {
+        root.clone()
+    } else {
+        "${root}/"
+    }
+    if !target.starts_with(prefix) {
+        return .Err(ProjectError {
+            code: "invalid-path".clone(),
+            message: "path points outside the project: ${value}",
+        })
+    }
+    .Ok(target)
+}
+
+priv fn path_basename(value: str) -> str {
+    if value.len() == 0u64 {
+        return "".clone()
+    }
+    let end = value.len()
+    while end > 0u64 && value.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return "".clone()
+    }
+    let start = end
+    while start > 0u64 && value.byte(start - 1u64) != 47u8 {
+        start = start - 1u64
+    }
+    value[start..end].clone()
+}
+
+priv fn path_extname(value: str) -> str {
+    let base = path_basename(value)
+    if base.len() == 0u64 {
+        return "".clone()
+    }
+    let dot: i64 = -1i64
+    let i = 0u64
+    while i < base.len() {
+        if base.byte(i) == 46u8 {
+            dot = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if dot <= 0i64 {
+        return "".clone()
+    }
+    base[dot.to_u64()..base.len()].clone()
+}

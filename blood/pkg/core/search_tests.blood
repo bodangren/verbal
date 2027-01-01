@@ -1,0 +1,174 @@
+namespace core
+
+priv fn search_test_range(from_index: u64, to_index: u64) -> MatchRange {
+    MatchRange { from_index: from_index, to_index: to_index }
+}
+
+test "searchTranscript finds a single word" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "Hello,", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "world", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "again", start: 1.5, end: 1.9 },
+    ])?
+    assert search_transcript(transcript, "world") == [search_test_range(1, 1)]
+}
+
+test "searchTranscript finds a phrase spanning word boundaries" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "Hello,", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "world", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "again", start: 1.5, end: 1.9 },
+    ])?
+    assert search_transcript(transcript, "hello world") == [search_test_range(0, 1)]
+}
+
+test "searchTranscript keeps word boundaries for a Latin query with no spaces" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "Hello,", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "world", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "again", start: 1.5, end: 1.9 },
+    ])?
+    assert search_transcript(transcript, "helloworld").len() == 0u64
+}
+
+test "searchTranscript ignores case and punctuation on both sides" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "Hello,", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "world", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "again", start: 1.5, end: 1.9 },
+    ])?
+    assert search_transcript(transcript.clone(), "HELLO,") == [search_test_range(0, 0)]
+    assert search_transcript(transcript, "hello world again") == [search_test_range(0, 2)]
+}
+
+test "searchTranscript returns every occurrence in transcript order" {
+    let repeated = create_transcript([
+        sequence.SpokenWord { text: "I", start: 0.0, end: 0.2 },
+        sequence.SpokenWord { text: "think", start: 0.3, end: 0.5 },
+        sequence.SpokenWord { text: "I", start: 0.6, end: 0.8 },
+        sequence.SpokenWord { text: "think", start: 0.9, end: 1.1 },
+    ])?
+    assert search_transcript(repeated, "think") == [search_test_range(1, 1), search_test_range(3, 3)]
+}
+
+test "searchTranscript returns nothing for a blank or missing query" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "Hello,", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "world", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "again", start: 1.5, end: 1.9 },
+    ])?
+    assert search_transcript(transcript.clone(), "").len() == 0u64
+    assert search_transcript(transcript, "   ").len() == 0u64
+}
+
+test "searchTranscript returns nothing when the query does not occur" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "Hello,", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "world", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "again", start: 1.5, end: 1.9 },
+    ])?
+    assert search_transcript(transcript.clone(), "goodbye").len() == 0u64
+    assert search_transcript(transcript, "hello world again and more").len() == 0u64
+}
+
+test "searchTranscript does not match removed words" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "Hello,", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "world", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "again", start: 1.5, end: 1.9 },
+    ])?
+    let edited = transcript.clone()
+    edited.removed_word_ids = ["w1".clone()]
+    assert search_transcript(edited, "world").len() == 0u64
+}
+
+test "searchTranscript does not match a phrase across a removed word" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "Hello,", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "world", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "again", start: 1.5, end: 1.9 },
+    ])?
+    let edited = transcript.clone()
+    edited.removed_word_ids = ["w1".clone()]
+    assert search_transcript(edited.clone(), "hello again").len() == 0u64
+    assert search_transcript(edited, "hello") == [search_test_range(0, 0)]
+}
+
+test "searchTranscript finds a generated word like any kept word" {
+    let transcript = validate_transcript_json("{\"schemaVersion\":1,\"words\":[{\"id\":\"w0\",\"text\":\"recorded\",\"start\":0,\"end\":0.5},{\"id\":\"op-1:w1\",\"text\":\"fixed\",\"start\":0.1,\"end\":0.5}],\"segments\":[{\"id\":\"s0\",\"wordIds\":[\"w0\",\"op-1:w1\"]}],\"removedWordIds\":[]}")?
+    assert search_transcript(transcript, "fixed") == [search_test_range(1, 1)]
+}
+
+test "searchTranscript expands dotted capital I like JavaScript full lowercase" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "\u{130}stanbul", start: 0.0, end: 0.5 },
+        sequence.SpokenWord { text: "istanbul", start: 0.6, end: 1.1 },
+        sequence.SpokenWord { text: "I\u{307}stanbul", start: 1.2, end: 1.7 },
+    ])?
+    assert search_transcript(transcript.clone(), "istanbul") == [search_test_range(1, 1)]
+    assert search_transcript(transcript.clone(), "i\u{307}stanbul") == [search_test_range(0, 0), search_test_range(2, 2)]
+    assert search_transcript(transcript.clone(), "\u{130}STANBUL") == [search_test_range(0, 0), search_test_range(2, 2)]
+    assert search_transcript(transcript, "\u{130}") == [search_test_range(0, 0), search_test_range(2, 2)]
+}
+
+test "searchTranscript applies Greek final sigma by context" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "\u{39f}\u{3a3}", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "\u{39f}\u{3a3}\u{391}", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "\u{3a3}\u{3a3}", start: 1.0, end: 1.4 },
+        sequence.SpokenWord { text: "\u{391}\u{301}\u{3a3}", start: 1.5, end: 1.9 },
+        sequence.SpokenWord { text: "\u{39f}\u{3a3}\u{301}\u{391}", start: 2.0, end: 2.4 },
+        sequence.SpokenWord { text: "\u{3a3}", start: 2.5, end: 2.9 },
+    ])?
+    assert search_transcript(transcript.clone(), "\u{3bf}\u{3c2}") == [search_test_range(0, 0)]
+    assert search_transcript(transcript.clone(), "\u{3bf}\u{3c3}") == [search_test_range(1, 1), search_test_range(4, 4)]
+    assert search_transcript(transcript.clone(), "\u{3c3}\u{3c2}") == [search_test_range(2, 2)]
+    assert search_transcript(transcript.clone(), "\u{3b1}\u{301}\u{3c2}") == [search_test_range(3, 3)]
+    assert search_transcript(transcript.clone(), "\u{3bf}\u{3c3}\u{301}\u{3b1}") == [search_test_range(4, 4)]
+    assert search_transcript(transcript, "\u{3bf}\u{3c2}\u{301}\u{3b1}").len() == 0u64
+}
+
+test "searchTranscript keeps combining marks distinct from precomposed letters" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "a\u{301}", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "e\u{308}", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "A\u{301}B", start: 1.0, end: 1.4 },
+        sequence.SpokenWord { text: "x\u{301}y\u{323}z", start: 1.5, end: 1.9 },
+    ])?
+    assert search_transcript(transcript.clone(), "a\u{301}") == [search_test_range(0, 0), search_test_range(2, 2)]
+    assert search_transcript(transcript.clone(), "\u{e1}").len() == 0u64
+    assert search_transcript(transcript.clone(), "x\u{301}y\u{323}z") == [search_test_range(3, 3)]
+    assert search_transcript(transcript, "xyz").len() == 0u64
+}
+
+test "searchTranscript keeps numeric Unicode categories" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "x\u{662}y", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "\u{2167}", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "\u{b2}", start: 1.0, end: 1.4 },
+        sequence.SpokenWord { text: "\u{bd}", start: 1.5, end: 1.9 },
+    ])?
+    assert search_transcript(transcript.clone(), "\u{662}") == [search_test_range(0, 0)]
+    assert search_transcript(transcript.clone(), "\u{2167}") == [search_test_range(1, 1)]
+    assert search_transcript(transcript.clone(), "\u{2177}") == [search_test_range(1, 1)]
+    assert search_transcript(transcript.clone(), "\u{b2}") == [search_test_range(2, 2)]
+    assert search_transcript(transcript.clone(), "\u{bd}") == [search_test_range(3, 3)]
+    assert search_transcript(transcript, "2").len() == 0u64
+}
+
+test "searchTranscript owns non-BMP words by character" {
+    let transcript = create_transcript([
+        sequence.SpokenWord { text: "\u{1d400}\u{1d401}\u{1d402}", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "\u{1d400}", start: 0.5, end: 0.9 },
+        sequence.SpokenWord { text: "\u{1d401}", start: 1.0, end: 1.4 },
+        sequence.SpokenWord { text: "abc", start: 1.5, end: 1.9 },
+        sequence.SpokenWord { text: "x\u{1d400}y", start: 2.0, end: 2.4 },
+        sequence.SpokenWord { text: "z", start: 2.5, end: 2.9 },
+    ])?
+    assert search_transcript(transcript.clone(), "\u{1d400}\u{1d401}") == [search_test_range(0, 0)]
+    assert search_transcript(transcript.clone(), "\u{1d400} \u{1d401}") == [search_test_range(1, 2)]
+    assert search_transcript(transcript.clone(), "abc") == [search_test_range(3, 3)]
+    assert search_transcript(transcript.clone(), "\u{1d400}y") == [search_test_range(4, 4)]
+    assert search_transcript(transcript.clone(), "x\u{1d400}") == [search_test_range(4, 4)]
+    assert search_transcript(transcript, "y z") == [search_test_range(4, 5)]
+}

@@ -1,0 +1,1375 @@
+namespace core
+
+/// The version 2 schema, as the previous build wrote it. Never change this text.
+const VERSION_2_SCHEMA_SQL: str = """
+CREATE TABLE sources (
+  id TEXT PRIMARY KEY,
+  content_hash TEXT UNIQUE NOT NULL,
+  path TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('copy', 'external')),
+  size_bytes INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL,
+  duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
+  has_video INTEGER NOT NULL CHECK (has_video IN (0, 1)),
+  has_audio INTEGER NOT NULL CHECK (has_audio IN (0, 1)),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE project (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  active_source_id TEXT REFERENCES sources(id),
+  single_row INTEGER NOT NULL DEFAULT 1 CHECK (single_row = 1) UNIQUE
+);
+
+CREATE TABLE transcripts (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL REFERENCES sources(id),
+  version INTEGER NOT NULL CHECK (version >= 1),
+  engine TEXT NOT NULL,
+  language TEXT NOT NULL,
+  words_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (source_id, version)
+);
+
+CREATE TABLE sequences (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL UNIQUE REFERENCES sources(id),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  state_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE operations (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  sequence_id TEXT NOT NULL REFERENCES sequences(id),
+  revision INTEGER NOT NULL,
+  op_id TEXT UNIQUE NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  target_seq INTEGER,
+  label TEXT,
+  state_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (sequence_id, revision)
+);
+
+CREATE TABLE freezes (
+  id TEXT PRIMARY KEY,
+  sequence_id TEXT REFERENCES sequences(id),
+  revision INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,
+  cutlist_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+"""
+
+/// The version 3 additions, as the version 3 build wrote them. Never change this text.
+const VERSION_3_EXTRA_SQL: str = """
+ALTER TABLE project ADD COLUMN language TEXT
+  CHECK (language IN ('th', 'en', 'auto'));
+
+CREATE TABLE takes (
+  id TEXT PRIMARY KEY,
+  source_id TEXT REFERENCES sources(id),
+  upload_path TEXT NOT NULL,
+  normalized_path TEXT,
+  script_json TEXT NOT NULL,
+  script_revision TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en', 'auto')),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds > 0),
+  draft_step TEXT NOT NULL CHECK (draft_step IN
+    ('uploaded', 'normalized', 'registered', 'transcribed', 'drafted', 'skipped')),
+  draft_error TEXT,
+  draft_transcript_version INTEGER,
+  draft_first_revision INTEGER,
+  draft_last_revision INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE take_markers (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('start', 'next', 'retry')),
+  beat_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt >= 1),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds >= 0),
+  PRIMARY KEY (take_id, seq)
+);
+
+CREATE TABLE review_decisions (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  script_revision TEXT NOT NULL,
+  beat_id TEXT NOT NULL,
+  choice TEXT NOT NULL CHECK (choice IN ('keep')),
+  ranges_fingerprint TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (take_id, script_revision, beat_id)
+);
+"""
+
+@derive(sql.Row)
+priv struct ProjectSnapRow {
+    pub id: str,
+    pub name: str,
+    pub created_at: str,
+    pub active_source_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SourceSnapRow {
+    pub id: str,
+    pub content_hash: str,
+    pub path: str,
+    pub mode: str,
+    pub size_bytes: i64,
+    pub mtime_ms: i64,
+    pub duration_seconds: f64,
+    pub has_video: i64,
+    pub has_audio: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct TranscriptSnapRow {
+    pub id: str,
+    pub source_id: str,
+    pub version: i64,
+    pub engine: str,
+    pub language: str,
+    pub words_json: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct SequenceSnapRow {
+    pub id: str,
+    pub source_id: str,
+    pub revision: i64,
+    pub state_json: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct OperationSnapRow {
+    pub seq: i64,
+    pub sequence_id: str,
+    pub revision: i64,
+    pub op_id: str,
+    pub kind: str,
+    pub payload_json: str,
+    pub target_seq: Option<i64>,
+    pub label: Option<str>,
+    pub state_json: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct FreezeSnapRow {
+    pub id: str,
+    pub sequence_id: Option<str>,
+    pub revision: i64,
+    pub fingerprint: str,
+    pub cutlist_json: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct TakeSnapRow {
+    pub id: str,
+    pub source_id: Option<str>,
+    pub upload_path: str,
+    pub normalized_path: Option<str>,
+    pub script_json: str,
+    pub script_revision: str,
+    pub language: str,
+    pub recorded_seconds: f64,
+    pub draft_step: str,
+    pub draft_error: Option<str>,
+    pub draft_transcript_version: Option<i64>,
+    pub draft_first_revision: Option<i64>,
+    pub draft_last_revision: Option<i64>,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct MarkerSnapRow {
+    pub take_id: str,
+    pub seq: i64,
+    pub kind: str,
+    pub beat_id: str,
+    pub attempt: i64,
+    pub recorded_seconds: f64,
+}
+
+@derive(sql.Row)
+priv struct DecisionSnapRow {
+    pub take_id: str,
+    pub script_revision: str,
+    pub beat_id: str,
+    pub choice: str,
+    pub ranges_fingerprint: str,
+    pub decided_at: str,
+}
+
+fn mig_opt_s(v: Option<str>) -> str {
+    match v {
+        .Some(x) => x.clone(),
+        .None => "<null>",
+    }
+}
+
+fn mig_opt_i(v: Option<i64>) -> str {
+    match v {
+        .Some(x) => "${x}",
+        .None => "<null>",
+    }
+}
+
+fn mig_dir_names(entries: Vec<std.sys.DirEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        out.push(entries[i].name.clone())
+    }
+    out
+}
+
+fn mig_bytes_same(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.bytes.common_prefix_len(a, b) == a.len()
+}
+
+fn mig_table_names_contain(names: Vec<str>, want: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == want { return true }
+    }
+    false
+}
+
+fn mig_columns_contain(rows: Vec<ColumnRow>, want: str) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].name == want { return true }
+    }
+    false
+}
+
+fn mig_column_match(a: ColumnRow, b: ColumnRow) -> bool {
+    a.name == b.name && a.col_type == b.col_type && a.notnull == b.notnull && a.dflt_value == b.dflt_value && a.pk == b.pk
+}
+
+fn mig_fresh_schema_snapshot() -> (Vec<str>, u64, Vec<Vec<ColumnRow>>) needs { std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA_SQL)?
+        let _ = sql.exec("PRAGMA user_version = 5", [])?
+        let tables = list_table_names()?
+        let total = mig_count_schema_columns()?
+        let cols: Vec<Vec<ColumnRow>> = []
+        for i in 0..tables.len() {
+            cols.push(list_columns(tables[i].clone())?)
+        }
+        (tables, total, cols)
+    }
+}
+
+fn mig_schema_matches_fresh() -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let tables = list_table_names()?
+    let rows = list_schema_objects()?
+    if tables.len() != 20u64 || rows.len() != 21u64 { return false }
+    let migrated_total = mig_count_schema_columns()?
+    let fresh = mig_fresh_schema_snapshot()?
+    let fresh_tables = fresh.0
+    let fresh_total = fresh.1
+    let fresh_cols = fresh.2
+    if migrated_total != fresh_total { return false }
+    for i in 0..fresh_tables.len() {
+        let table = fresh_tables[i].clone()
+        if !mig_table_names_contain(tables.clone(), table.clone()) { return false }
+        let migrated_cols = list_columns(table)?
+        if fresh_cols[i].len() != migrated_cols.len() { return false }
+        for j in 0..fresh_cols[i].len() {
+            let found = false
+            for k in 0..migrated_cols.len() {
+                if mig_column_match(fresh_cols[i][j].clone(), migrated_cols[k].clone()) {
+                    found = true
+                }
+            }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+fn mig_count_schema_columns() -> u64 needs { sql.Db } fails { sql.Error } {
+    let tables = list_table_names()?
+    let total = 0u64
+    for i in 0..tables.len() {
+        let cols = list_columns(tables[i].clone())?
+        total = total + cols.len()
+    }
+    total
+}
+
+fn mig_snapshot_rows() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    let projects = sql.query_as<ProjectSnapRow>(
+        "SELECT id, name, created_at, active_source_id FROM project ORDER BY id",
+        [],
+    )?
+    out.push("project:")
+    for i in 0..projects.len() {
+        let r = projects[i].clone()
+        out.push("${r.id}|${r.name}|${r.created_at}|${mig_opt_s(r.active_source_id)}\n")
+    }
+    let sources = sql.query_as<SourceSnapRow>(
+        "SELECT id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds, has_video, has_audio, created_at FROM sources ORDER BY id",
+        [],
+    )?
+    out.push("sources:")
+    for i in 0..sources.len() {
+        let r = sources[i].clone()
+        out.push("${r.id}|${r.content_hash}|${r.path}|${r.mode}|${r.size_bytes}|${r.mtime_ms}|${r.duration_seconds}|${r.has_video}|${r.has_audio}|${r.created_at}\n")
+    }
+    let transcripts = sql.query_as<TranscriptSnapRow>(
+        "SELECT id, source_id, version, engine, language, words_json, created_at FROM transcripts ORDER BY id",
+        [],
+    )?
+    out.push("transcripts:")
+    for i in 0..transcripts.len() {
+        let r = transcripts[i].clone()
+        out.push("${r.id}|${r.source_id}|${r.version}|${r.engine}|${r.language}|${r.words_json}|${r.created_at}\n")
+    }
+    let sequences = sql.query_as<SequenceSnapRow>(
+        "SELECT id, source_id, revision, state_json, updated_at FROM sequences ORDER BY id",
+        [],
+    )?
+    out.push("sequences:")
+    for i in 0..sequences.len() {
+        let r = sequences[i].clone()
+        out.push("${r.id}|${r.source_id}|${r.revision}|${r.state_json}|${r.updated_at}\n")
+    }
+    let operations = sql.query_as<OperationSnapRow>(
+        "SELECT seq, sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at FROM operations ORDER BY seq",
+        [],
+    )?
+    out.push("operations:")
+    for i in 0..operations.len() {
+        let r = operations[i].clone()
+        out.push("${r.seq}|${r.sequence_id}|${r.revision}|${r.op_id}|${r.kind}|${r.payload_json}|${mig_opt_i(r.target_seq)}|${mig_opt_s(r.label)}|${r.state_json}|${r.created_at}\n")
+    }
+    let freezes = sql.query_as<FreezeSnapRow>(
+        "SELECT id, sequence_id, revision, fingerprint, cutlist_json, created_at FROM freezes ORDER BY id",
+        [],
+    )?
+    out.push("freezes:")
+    for i in 0..freezes.len() {
+        let r = freezes[i].clone()
+        out.push("${r.id}|${mig_opt_s(r.sequence_id)}|${r.revision}|${r.fingerprint}|${r.cutlist_json}|${r.created_at}\n")
+    }
+    let tables = list_table_names()?
+    out.push("takes:")
+    if mig_table_names_contain(tables.clone(), "takes") && mig_columns_contain(list_columns("takes")?, "draft_step") {
+        let takes = sql.query_as<TakeSnapRow>(
+            "SELECT id, source_id, upload_path, normalized_path, script_json, script_revision, language, recorded_seconds, draft_step, draft_error, draft_transcript_version, draft_first_revision, draft_last_revision, created_at FROM takes ORDER BY id",
+            [],
+        )?
+        for i in 0..takes.len() {
+            let r = takes[i].clone()
+            out.push("${r.id}|${mig_opt_s(r.source_id)}|${r.upload_path}|${mig_opt_s(r.normalized_path)}|${r.script_json}|${r.script_revision}|${r.language}|${r.recorded_seconds}|${r.draft_step}|${mig_opt_s(r.draft_error)}|${mig_opt_i(r.draft_transcript_version)}|${mig_opt_i(r.draft_first_revision)}|${mig_opt_i(r.draft_last_revision)}|${r.created_at}\n")
+        }
+    }
+    out.push("take_markers:")
+    if mig_table_names_contain(tables.clone(), "take_markers") {
+        let markers = sql.query_as<MarkerSnapRow>(
+            "SELECT take_id, seq, kind, beat_id, attempt, recorded_seconds FROM take_markers ORDER BY take_id, seq",
+            [],
+        )?
+        for i in 0..markers.len() {
+            let r = markers[i].clone()
+            out.push("${r.take_id}|${r.seq}|${r.kind}|${r.beat_id}|${r.attempt}|${r.recorded_seconds}\n")
+        }
+    }
+    out.push("review_decisions:")
+    if mig_table_names_contain(tables, "review_decisions") {
+        let decisions = sql.query_as<DecisionSnapRow>(
+            "SELECT take_id, script_revision, beat_id, choice, ranges_fingerprint, decided_at FROM review_decisions ORDER BY take_id, script_revision, beat_id",
+            [],
+        )?
+        for i in 0..decisions.len() {
+            let r = decisions[i].clone()
+            out.push("${r.take_id}|${r.script_revision}|${r.beat_id}|${r.choice}|${r.ranges_fingerprint}|${r.decided_at}\n")
+        }
+    }
+    out
+}
+
+fn mig_write_v2_rows() -> () needs { sql.Db } fails { sql.Error } {
+    let hash_a = std.text.repeat("1", 64u64)
+    let hash_b = std.text.repeat("2", 64u64)
+    let source_a = "src_${hash_a[0..12]}"
+    let source_b = "src_${hash_b[0..12]}"
+    sql.exec_script(VERSION_2_SCHEMA_SQL)?
+    let _ = sql.exec(
+        "INSERT INTO sources (id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds, has_video, has_audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(source_a.clone()),
+            sql.text(hash_a.clone()),
+            sql.text("assets/sources/${hash_a}.mp4"),
+            sql.text("copy"),
+            sql.int(2048),
+            sql.int(1700000000000),
+            sql.real(120.5),
+            sql.int(1),
+            sql.int(1),
+            sql.text("2026-11-01T08:00:00.000Z"),
+        ],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO sources (id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds, has_video, has_audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(source_b.clone()),
+            sql.text(hash_b.clone()),
+            sql.text("assets/sources/${hash_b}.mp4"),
+            sql.text("copy"),
+            sql.int(4096),
+            sql.int(1700000100000),
+            sql.real(60.0),
+            sql.int(1),
+            sql.int(1),
+            sql.text("2026-11-02T08:00:00.000Z"),
+        ],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO project (id, name, created_at, active_source_id) VALUES (?, ?, ?, ?)",
+        [
+            sql.text("p-v2"),
+            sql.text("Legacy project"),
+            sql.text("2026-11-01T08:00:00.000Z"),
+            sql.text(source_a.clone()),
+        ],
+    )?
+    let words = "[{\"id\":\"w0\",\"text\":\"hello\",\"start\":0.5,\"end\":1},{\"id\":\"w1\",\"text\":\"world\",\"start\":1.5,\"end\":2}]"
+    let _ = sql.exec(
+        "INSERT INTO transcripts (id, source_id, version, engine, language, words_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text("${source_a}:t1"),
+            sql.text(source_a.clone()),
+            sql.int(1),
+            sql.text("whisper"),
+            sql.text("en"),
+            sql.text(words),
+            sql.text("2026-11-01T08:10:00.000Z"),
+        ],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO transcripts (id, source_id, version, engine, language, words_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text("${source_a}:t2"),
+            sql.text(source_a.clone()),
+            sql.int(2),
+            sql.text("whisper"),
+            sql.text("en"),
+            sql.text(words),
+            sql.text("2026-11-01T08:20:00.000Z"),
+        ],
+    )?
+    let state = "{\"items\":[{\"kind\":\"clip\",\"id\":\"${source_a}:c0\",\"inSeconds\":0,\"outSeconds\":120.5}],\"paragraphBreaks\":[]}"
+    let seq_a = "seq_${hash_a[0..12]}"
+    let seq_b = "seq_${hash_b[0..12]}"
+    let _ = sql.exec(
+        "INSERT INTO sequences (id, source_id, revision, state_json, updated_at) VALUES (?, ?, ?, ?, ?)",
+        [
+            sql.text(seq_a.clone()),
+            sql.text(source_a.clone()),
+            sql.int(2),
+            sql.text(state),
+            sql.text("2026-11-01T08:20:00.000Z"),
+        ],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO sequences (id, source_id, revision, state_json, updated_at) VALUES (?, ?, ?, ?, ?)",
+        [
+            sql.text(seq_b.clone()),
+            sql.text(source_b),
+            sql.int(0),
+            sql.text(state),
+            sql.text("2026-11-02T08:00:00.000Z"),
+        ],
+    )?
+    let payload = "{\"kind\":\"cut\",\"targets\":[{\"itemId\":\"${source_a}:c0\",\"inSeconds\":1,\"outSeconds\":2}]}"
+    for revision in 1i64..3i64 {
+        let _ = sql.exec(
+            "INSERT INTO operations (sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(seq_a.clone()),
+                sql.int(revision),
+                sql.text("op-${revision}"),
+                sql.text("cut"),
+                sql.text(payload),
+                sql.Val.Null,
+                sql.text("cut ${revision}"),
+                sql.text(state),
+                sql.text("2026-11-01T08:1${revision}:00.000Z"),
+            ],
+        )?
+    }
+    let _ = sql.exec(
+        "INSERT INTO freezes (id, sequence_id, revision, fingerprint, cutlist_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            sql.text("frz_1"),
+            sql.text(seq_a),
+            sql.int(2),
+            sql.text("fp-2"),
+            sql.text("{\"cuts\":[]}"),
+            sql.text("2026-11-01T08:30:00.000Z"),
+        ],
+    )?
+    let _ = sql.exec("PRAGMA user_version = 2", [])?
+}
+
+fn mig_build_v2(root: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root.clone())?
+    let path = std.path.join(root, PROJECT_DB_FILE)
+    provide { sql.sqlite.Open(path.clone(), .{}) } {
+        mig_write_v2_rows()?
+    }
+}
+
+fn mig_build_v3(root: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    mig_build_v2(root.clone())?
+    let path = std.path.join(root, PROJECT_DB_FILE)
+    let hash_a = std.text.repeat("1", 64u64)
+    let source_a = "src_${hash_a[0..12]}"
+    let script_rev = std.text.repeat("a", 64u64)
+    provide { sql.sqlite.Open(path, .{}) } {
+        sql.exec_script(VERSION_3_EXTRA_SQL)?
+        let _ = sql.exec("UPDATE project SET language = 'en'", [])?
+        let _ = sql.exec(
+            "INSERT INTO takes (id, source_id, upload_path, normalized_path, script_json, script_revision, language, recorded_seconds, draft_step, draft_error, draft_transcript_version, draft_first_revision, draft_last_revision, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
+            [
+                sql.text("take-v3"),
+                sql.text(source_a),
+                sql.text("takes/take-v3.0b9e6c1e-7f2a-4c3d-9e8f-1a2b3c4d5e6f.upload"),
+                sql.text("takes/take-v3.mp4"),
+                sql.text("[{\"beatId\":\"b0\",\"text\":\"Hello\"}]"),
+                sql.text(script_rev.clone()),
+                sql.text("en"),
+                sql.real(5.0),
+                sql.text("registered"),
+                sql.text("Source registration failed, so retry the take."),
+                sql.text("2026-11-29T08:00:00.000Z"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO take_markers (take_id, seq, kind, beat_id, attempt, recorded_seconds) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                sql.text("take-v3"),
+                sql.int(0),
+                sql.text("start"),
+                sql.text("b0"),
+                sql.int(1),
+                sql.real(0.0),
+            ],
+        )?
+        let _ = sql.exec("PRAGMA user_version = 3", [])?
+    }
+}
+
+fn mig_build_v4(root: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    mig_build_v3(root.clone())?
+    let path = std.path.join(root, PROJECT_DB_FILE)
+    let script_rev = std.text.repeat("a", 64u64)
+    provide { sql.sqlite.Open(path, .{}) } {
+        let _ = sql.exec("ALTER TABLE takes ADD COLUMN draft_error_code TEXT", [])?
+        let _ = sql.exec(
+            "INSERT INTO review_decisions (take_id, script_revision, beat_id, choice, ranges_fingerprint, decided_at) VALUES (?, ?, ?, 'keep', ?, ?)",
+            [
+                sql.text("take-v3"),
+                sql.text(script_rev),
+                sql.text("b0"),
+                sql.text("fp-v4"),
+                sql.text("2026-11-30T08:00:00.000Z"),
+            ],
+        )?
+        let _ = sql.exec("PRAGMA user_version = 4", [])?
+    }
+}
+
+fn mig_golden_path() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("sample/golden/project.db")? {
+        "sample/golden/project.db"
+    } else {
+        "../../sample/golden/project.db"
+    }
+}
+
+fn mig_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+fn mig_side_files_exist(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let db = std.path.join(root.clone(), PROJECT_DB_FILE)
+    if std.sys.Fs.exists("${db}-wal")? { return true }
+    if std.sys.Fs.exists("${db}-shm")? { return true }
+    std.sys.Fs.exists("${db}-journal")?
+}
+
+fn mig_expect_guard_error(root: str, want: ProjectOpenError) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let result = guard_project_folder(root)?
+    match result {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == want,
+    }
+    assert project_error_message(want) == mig_expected_message(want)
+}
+
+fn mig_expected_message(e: ProjectOpenError) -> str {
+    match e {
+        .NotFound => "no project at this folder",
+        .OldProject => OLD_PROJECT_MESSAGE,
+        .UnsupportedVersion => UNSUPPORTED_VERSION_MESSAGE,
+        .Unreadable => UNREADABLE_DATABASE_MESSAGE,
+    }
+}
+
+fn mig_wal_cksum(data: [u8], s1_in: u32, s2_in: u32, big_endian: bool) -> (u32, u32) {
+    let s1 = s1_in
+    let s2 = s2_in
+    let i: u64 = 0
+    while i + 8u64 <= data.len() {
+        let x0 = std.bytes.load_u32_le(data, i)
+        let x1 = std.bytes.load_u32_le(data, i + 4u64)
+        if big_endian {
+            x0 = x0.swap_bytes()
+            x1 = x1.swap_bytes()
+        }
+        s1 = s1.wrapping_add(x0).wrapping_add(s2)
+        s2 = s2.wrapping_add(x1).wrapping_add(s1)
+        i += 8u64
+    }
+    (s1, s2)
+}
+
+fn mig_wal_start(mut wal: std.bytes.Bytes, page_size: u64, salt1: u32, salt2: u32) -> (u32, u32) {
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(0x377f0682u32)
+    header.push_u32_be(3007000u32)
+    header.push_u32_be(page_size.to_u32())
+    header.push_u32_be(0u32)
+    header.push_u32_be(salt1)
+    header.push_u32_be(salt2)
+    let first = header.into_vec()
+    let (s1, s2) = mig_wal_cksum(first.view_of(), 0u32, 0u32, false)
+    wal.push_bytes(first.view_of())
+    wal.push_u32_be(s1)
+    wal.push_u32_be(s2)
+    (s1, s2)
+}
+
+fn mig_wal_append(mut wal: std.bytes.Bytes, page: [u8], pgno: u32, db_pages: u32, salt1: u32, salt2: u32, sum1: u32, sum2: u32) -> (u32, u32) {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(pgno)
+    head.push_u32_be(db_pages)
+    let (a, b) = mig_wal_cksum(head.view_of(), sum1, sum2, false)
+    let (c, d) = mig_wal_cksum(page, a, b, false)
+    let frame = std.bytes.Bytes.new()
+    frame.push_bytes(head.view_of())
+    frame.push_u32_be(salt1)
+    frame.push_u32_be(salt2)
+    frame.push_u32_be(c)
+    frame.push_u32_be(d)
+    frame.push_bytes(page)
+    let frame_bytes = frame.into_vec()
+    wal.push_bytes(frame_bytes.view_of())
+    (c, d)
+}
+
+fn mig_golden_layout(golden: [u8]) -> (u64, i64) needs { std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let raw_page_size = std.bytes.load_u16_be(golden, 16).to_u64()
+    let page_size = if raw_page_size == 1u64 { 65536u64 } else { raw_page_size }
+    let rootpage = provide { sql.sqlite.OpenBytes(golden.to_vec(), .{}) } {
+        sql.scalar<i64>("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'project'", [])?
+    }
+    (page_size, rootpage)
+}
+
+
+priv layer MigRaceDb(path: str, target: i64): sql.Db needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let injected: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let (_, first) = injected.compare_exchange(0u8, 1u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+        if first && (mode is sql.TxMode.Immediate) {
+            provide { sql.sqlite.Open(path.clone(), .{}) } {
+                let _ = sql.exec("UPDATE project SET name = ?", [sql.text("Other writer committed")])?
+                if target == 5i64 {
+                    let _ = migrate_database()?
+                } else {
+                    let _ = sql.exec("PRAGMA user_version = 6", [])?
+                }
+            }
+        }
+        sql.Db.begin(mode)?
+    }
+    ..
+}
+
+test "guard exposes exact messages and constants" {
+    assert PROJECT_DB_VERSION == 5
+    assert UNSUPPORTED_VERSION_MESSAGE == "This project database was made by a different build of Verbal and cannot be opened."
+    assert UNREADABLE_DATABASE_MESSAGE == "This project database is damaged and cannot be opened."
+    assert OLD_PROJECT_MESSAGE == "This project was made with an older version of Verbal and cannot be opened."
+    assert project_error_message(.UnsupportedVersion) == UNSUPPORTED_VERSION_MESSAGE
+    assert project_error_message(.Unreadable) == UNREADABLE_DATABASE_MESSAGE
+    assert project_error_message(.OldProject) == OLD_PROJECT_MESSAGE
+}
+
+test "migrates a populated version 2 database in place and changes no row" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_v2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v2(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        let before = provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            mig_snapshot_rows()?
+        }
+        let before_entries = mig_dir_names(std.sys.Fs.list(td.path())?)
+        assert guard_project_folder(td.path())? is .Ok(2)
+
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            assert migrate_database()? is .Ok(_)
+            assert read_user_version()? == 5
+            assert read_project()?.id == "p-v2"
+            assert read_project()?.active_source_id == .Some("src_111111111111")
+            assert sql.scalar_opt<i64>("SELECT MAX(version) FROM transcripts WHERE source_id = ?", [sql.text("src_111111111111")])? == .Some(2)
+            match read_sequence("seq_111111111111")? {
+                .Some(seq) => assert seq.revision == 2,
+                .None => assert false,
+            }
+            assert mig_snapshot_rows()? == before
+            assert mig_columns_contain(list_columns("project")?, "language")
+            assert mig_columns_contain(list_columns("project")?, "voice_id")
+            assert mig_columns_contain(list_columns("project")?, "voice_consent_at")
+            assert mig_columns_contain(list_columns("sources")?, "origin")
+            assert mig_columns_contain(list_columns("sources")?, "media_hash")
+            assert mig_columns_contain(list_columns("takes")?, "draft_error_code")
+            assert mig_columns_contain(list_columns("speech_requests")?, "failure_revision")
+            assert mig_schema_matches_fresh()?
+        }
+        assert guard_project_folder(td.path())? is .Ok(5)
+        let after_entries = mig_dir_names(std.sys.Fs.list(td.path())?)
+        assert after_entries == before_entries
+    }
+}
+
+test "does not migrate a second time" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_twice")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v2(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            assert migrate_database()? is .Ok(_)
+        }
+        let migrated = provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            mig_snapshot_rows()?
+        }
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert migrate_database()? is .Ok(_)
+            assert read_user_version()? == 5
+            assert mig_snapshot_rows()? == migrated
+        }
+    }
+}
+
+test "rolls back a failed migration and leaves a valid version 2 file" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_rollback")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v2(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let _ = sql.exec("CREATE TABLE takes (stray TEXT)", [])?
+            let before = mig_snapshot_rows()?
+            let tables_before = list_table_names()?
+            assert migrate_database()? is .Err(.Unreadable)
+            assert project_error_message(.Unreadable) == UNREADABLE_DATABASE_MESSAGE
+            assert read_user_version()? == 2
+            assert !mig_columns_contain(list_columns("project")?, "language")
+            assert !mig_table_names_contain(list_table_names()?, "take_markers")
+            assert !mig_table_names_contain(list_table_names()?, "review_decisions")
+            assert !mig_table_names_contain(list_table_names()?, "speech_quotes")
+            assert list_table_names()? == tables_before
+            assert mig_snapshot_rows()? == before
+            let _ = sql.exec("DROP TABLE takes", [])?
+            assert migrate_database()? is .Ok(_)
+            assert read_user_version()? == 5
+            assert mig_snapshot_rows()? == before
+        }
+    }
+}
+
+test "refuses versions 1 and 6 as before" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_versions")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v2(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let _ = sql.exec("PRAGMA user_version = 1", [])?
+        }
+        let before = mig_read_bytes(db_path.clone())?
+        let entries_before = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .UnsupportedVersion)?
+        assert mig_bytes_same(mig_read_bytes(db_path.clone())?.view_of(), before.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before
+        assert !mig_side_files_exist(td.path())?
+
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let _ = sql.exec("PRAGMA user_version = 6", [])?
+        }
+        let before_newer = mig_read_bytes(db_path.clone())?
+        let entries_newer = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .UnsupportedVersion)?
+        assert mig_bytes_same(mig_read_bytes(db_path.clone())?.view_of(), before_newer.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_newer
+        assert !mig_side_files_exist(td.path())?
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert read_user_version()? == 6
+        }
+    }
+}
+
+test "migrates a populated version 3 database to 5 and changes no row" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_v3")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v3(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        let before = provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            mig_snapshot_rows()?
+        }
+        assert guard_project_folder(td.path())? is .Ok(3)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert migrate_database()? is .Ok(_)
+            assert read_user_version()? == 5
+            assert read_project()?.language == .Some("en")
+            let take = sql.query_opt<TakeSnapRow>(
+                "SELECT id, source_id, upload_path, normalized_path, script_json, script_revision, language, recorded_seconds, draft_step, draft_error, draft_transcript_version, draft_first_revision, draft_last_revision, created_at FROM takes WHERE id = ?",
+                [sql.text("take-v3")],
+            )?
+            match take {
+                .Some(t) => {
+                    assert t.draft_step == "registered"
+                    assert t.draft_error == .Some("Source registration failed, so retry the take.")
+                    assert t.source_id == .Some("src_111111111111")
+                },
+                .None => assert false,
+            }
+            let markers = sql.scalar<i64>("SELECT COUNT(*) FROM take_markers WHERE take_id = ?", [sql.text("take-v3")])?
+            assert markers == 1
+            assert mig_columns_contain(list_columns("takes")?, "draft_error_code")
+            assert mig_snapshot_rows()? == before
+            assert mig_schema_matches_fresh()?
+        }
+    }
+}
+
+test "does not migrate a version 3 database a second time" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_v3_twice")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v3(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            assert migrate_database()? is .Ok(_)
+        }
+        let migrated = provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            mig_snapshot_rows()?
+        }
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert migrate_database()? is .Ok(_)
+            assert read_user_version()? == 5
+            assert mig_snapshot_rows()? == migrated
+        }
+    }
+}
+
+test "rolls back a failed version 3 to 4 step" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_v3_fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v3(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let _ = sql.exec("ALTER TABLE takes ADD COLUMN draft_error_code TEXT", [])?
+            let before = mig_snapshot_rows()?
+            assert migrate_database()? is .Err(.Unreadable)
+            assert read_user_version()? == 3
+            assert mig_snapshot_rows()? == before
+            let _ = sql.exec("ALTER TABLE takes DROP COLUMN draft_error_code", [])?
+            assert migrate_database()? is .Ok(_)
+            assert read_user_version()? == 5
+            assert mig_snapshot_rows()? == before
+        }
+    }
+}
+
+test "migrates a version 2 database through 3 and 4 to 5" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_v2_through")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v2(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert migrate_database()? is .Ok(_)
+            assert read_user_version()? == 5
+            assert read_project()?.language is .None
+            assert mig_columns_contain(list_columns("project")?, "language")
+            assert mig_columns_contain(list_columns("takes")?, "draft_error_code")
+            assert mig_columns_contain(list_columns("sources")?, "origin")
+        }
+    }
+}
+
+test "migrates a populated version 4 database to 5 and preserves takes and decisions" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_v4")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v4(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        let before = provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            mig_snapshot_rows()?
+        }
+        assert guard_project_folder(td.path())? is .Ok(4)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert migrate_database()? is .Ok(_)
+            assert read_user_version()? == 5
+            let project = read_project()?
+            assert project.voice_id is .None
+            assert project.voice_consent_at is .None
+            let origin = sql.scalar_opt<str>("SELECT origin FROM sources WHERE id = ?", [sql.text("src_111111111111")])?
+            assert origin == .Some("recording")
+            let media_hash = sql.scalar_opt<str>("SELECT media_hash FROM sources WHERE id = ?", [sql.text("src_111111111111")])?
+            assert media_hash is .None
+            let decisions = sql.scalar<i64>("SELECT COUNT(*) FROM review_decisions WHERE take_id = ?", [sql.text("take-v3")])?
+            assert decisions == 1
+            let fingerprint = sql.scalar_opt<str>("SELECT ranges_fingerprint FROM review_decisions WHERE take_id = ?", [sql.text("take-v3")])?
+            assert fingerprint == .Some("fp-v4")
+            assert mig_snapshot_rows()? == before
+            assert mig_schema_matches_fresh()?
+        }
+    }
+}
+
+test "rolls back a failed version 4 to 5 step" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_v4_fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v4(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let _ = sql.exec("CREATE TABLE editor_scripts (stray TEXT)", [])?
+            let before = mig_snapshot_rows()?
+            assert migrate_database()? is .Err(.Unreadable)
+            assert read_user_version()? == 4
+            assert !mig_columns_contain(list_columns("project")?, "voice_id")
+            assert !mig_columns_contain(list_columns("sources")?, "origin")
+            assert !mig_table_names_contain(list_table_names()?, "speech_quotes")
+            assert mig_snapshot_rows()? == before
+            let _ = sql.exec("DROP TABLE editor_scripts", [])?
+            assert migrate_database()? is .Ok(_)
+            assert read_user_version()? == 5
+            assert mig_snapshot_rows()? == before
+        }
+    }
+}
+
+test "leaves legacy take files on disk unchanged" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_legacy_takes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v2(td.path())?
+        let takes_file = td.join("takes.json")?
+        let legacy_json = "[{\"id\":\"take-1\",\"durationSeconds\":12}]\n"
+        std.sys.Fs.write(takes_file.clone(), std.bytes.of_str(legacy_json))?
+
+        let takes_dir = td.join("takes")?
+        std.sys.Fs.make_dir_all(takes_dir.clone())?
+        let media_file = std.path.join(takes_dir.clone(), "take-1.mp4")
+        let media_bytes = std.bytes.of_str("legacy take media")
+        std.sys.Fs.write(media_file.clone(), media_bytes.clone())?
+
+        let transcript_file = std.path.join(takes_dir, "take-1.transcript.json")
+        let legacy_transcript = "{\"words\":[{\"text\":\"hello\",\"start\":0.5,\"end\":1}]}\n"
+        std.sys.Fs.write(transcript_file.clone(), std.bytes.of_str(legacy_transcript))?
+
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert migrate_database()? is .Ok(_)
+            assert count_rows("takes")? == 0
+        }
+
+        assert mig_bytes_same(mig_read_bytes(takes_file)?.view_of(), std.bytes.of_str(legacy_json).view_of())
+        assert mig_bytes_same(mig_read_bytes(media_file)?.view_of(), media_bytes.view_of())
+        assert mig_bytes_same(mig_read_bytes(transcript_file)?.view_of(), std.bytes.of_str(legacy_transcript).view_of())
+    }
+}
+
+test "checks version 6 committed just before the migration lock" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_race_v6")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v4(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path.clone(), .{}), MigRaceDb(db_path.clone(), 6i64) } {
+            assert migrate_database()? is .Err(.UnsupportedVersion)
+        }
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert read_user_version()? == 6
+            assert sql.scalar_opt<str>("SELECT name FROM project", [])? == .Some("Other writer committed")
+            assert sql.scalar_opt<str>("SELECT language FROM project", [])? == .Some("en")
+            assert !mig_columns_contain(list_columns("project")?, "voice_id")
+            assert !mig_columns_contain(list_columns("project")?, "voice_consent_at")
+            assert !mig_columns_contain(list_columns("sources")?, "origin")
+            assert !mig_columns_contain(list_columns("sources")?, "media_hash")
+            assert !mig_table_names_contain(list_table_names()?, "speech_quotes")
+            assert !mig_table_names_contain(list_table_names()?, "preview_sources")
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM take_markers WHERE take_id = ?", [sql.text("take-v3")])? == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM review_decisions WHERE take_id = ? AND ranges_fingerprint = ?", [sql.text("take-v3"), sql.text("fp-v4")])? == 1
+        }
+    }
+}
+
+test "checks version 5 committed just before the migration lock" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_mig_race_v5")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v4(td.path())?
+        let db_path = td.join(PROJECT_DB_FILE)?
+        provide { sql.sqlite.Open(db_path.clone(), .{}), MigRaceDb(db_path.clone(), 5i64) } {
+            assert migrate_database()? is .Ok(_)
+        }
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert read_user_version()? == 5
+            assert sql.scalar_opt<str>("SELECT name FROM project", [])? == .Some("Other writer committed")
+            assert sql.scalar_opt<str>("SELECT language FROM project", [])? == .Some("en")
+            assert mig_columns_contain(list_columns("project")?, "voice_id")
+            assert mig_columns_contain(list_columns("project")?, "voice_consent_at")
+            assert mig_columns_contain(list_columns("sources")?, "origin")
+            assert mig_columns_contain(list_columns("sources")?, "media_hash")
+            assert mig_table_names_contain(list_table_names()?, "speech_quotes")
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM take_markers WHERE take_id = ?", [sql.text("take-v3")])? == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM review_decisions WHERE take_id = ? AND ranges_fingerprint = ?", [sql.text("take-v3"), sql.text("fp-v4")])? == 1
+        }
+    }
+}
+
+test "damaged required table page gets unreadable message and keeps file" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_page_damage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = mig_read_bytes(mig_golden_path()?)?
+        let golden_image = golden.clone()
+        let rootpage = provide { sql.sqlite.OpenBytes(move golden_image, .{}) } {
+            sql.scalar<i64>("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'project'", [])?
+        }
+        assert rootpage > 1i64
+        let bytes = golden.clone()
+        let raw_page_size = std.bytes.load_u16_be(bytes.view_of(), 16).to_u64()
+        let page_size = if raw_page_size == 1u64 { 65536u64 } else { raw_page_size }
+        let page_start = (rootpage.to_u64() - 1u64) * page_size
+        let damaged = bytes.clone()
+        let zeros = Vec.filled<u8>(page_size, 0u8)
+        std.Vec.copy_from_slice(mut damaged, page_start, zeros.view_of(), 0u64, page_size)
+        assert mig_bytes_same(damaged.view_of()[0..page_size], bytes.view_of()[0..page_size])
+        assert std.bytes.load_u32_be(damaged.view_of(), 60).to_i64() == 5
+        let db_path = td.join(PROJECT_DB_FILE)?
+        std.sys.Fs.write(db_path.clone(), damaged.clone())?
+        let entries_before = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .Unreadable)?
+        assert mig_bytes_same(mig_read_bytes(db_path.clone())?.view_of(), damaged.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before
+        assert !mig_side_files_exist(td.path())?
+    }
+}
+
+test "damaged database gets unreadable message and keeps hash and entries" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_damaged")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join(PROJECT_DB_FILE)?
+        let damaged = std.bytes.of_str("not a database")
+        std.sys.Fs.write(db_path.clone(), damaged.clone())?
+        let entries_before = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .Unreadable)?
+        assert mig_bytes_same(mig_read_bytes(db_path.clone())?.view_of(), damaged.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before
+        assert !mig_side_files_exist(td.path())?
+    }
+}
+
+test "truncated SQLite header gets unreadable message and keeps file" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_truncated")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join(PROJECT_DB_FILE)?
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("SQLite format 3")
+        bytes.push_byte(0u8)
+        for _ in 0u64..84u64 {
+            bytes.push_byte(0u8)
+        }
+        bytes.put_u16_be(16u64, 4096u16)
+        bytes.put_u32_be(60u64, 5u32)
+        // A 100-byte header with version 5 and no page cannot be a valid database.
+        let damaged = bytes.into_vec()
+        assert damaged.len() == 100u64
+        std.sys.Fs.write(db_path.clone(), damaged.clone())?
+        let entries_before = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .Unreadable)?
+        assert mig_bytes_same(mig_read_bytes(db_path.clone())?.view_of(), damaged.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before
+        assert !mig_side_files_exist(td.path())?
+    }
+}
+
+test "legacy project.json folder gets old-project message and no marks" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let json_path = td.join("project.json")?
+        let legacy_json = "{\"schemaVersion\":1,\"id\":\"old-1\",\"name\":\"Old\",\"createdAt\":\"2026-11-19T00:00:00.000Z\"}\n"
+        std.sys.Fs.write(json_path.clone(), std.bytes.of_str(legacy_json))?
+        let entries_before = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .OldProject)?
+        assert mig_bytes_same(mig_read_bytes(json_path)?.view_of(), std.bytes.of_str(legacy_json).view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before
+        assert !std.sys.Fs.exists(td.join(PROJECT_DB_FILE)?)?
+        assert !mig_side_files_exist(td.path())?
+    }
+}
+
+test "project.json beside project.db uses the database and is not an old project" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_both")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_build_v2(td.path())?
+        let json_path = td.join("project.json")?
+        std.sys.Fs.write(json_path, std.bytes.of_str("{}\n"))?
+        assert guard_project_folder(td.path())? is .Ok(2)
+    }
+}
+
+test "missing folder reports not-found and creates nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        mig_expect_guard_error(td.path(), .NotFound)?
+        assert std.sys.Fs.list(td.path())?.len() == 0u64
+    }
+}
+
+test "refuses a required page damaged only in a committed WAL and keeps files" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_wal_page_damage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = mig_read_bytes(mig_golden_path()?)?
+        let (page_size, rootpage) = mig_golden_layout(golden.view_of())?
+        assert rootpage > 1i64
+        let main_pages = golden.len() / page_size
+        let db_path = td.join(PROJECT_DB_FILE)?
+        std.sys.Fs.write(db_path.clone(), golden.clone())?
+        let salt1 = 0x11223344u32
+        let salt2 = 0x55667788u32
+        let wal = std.bytes.Bytes.new()
+        let (sum1, sum2) = mig_wal_start(mut wal, page_size, salt1, salt2)
+        let damaged_page = Vec.filled<u8>(page_size, 0u8)
+        let _ = mig_wal_append(
+            mut wal,
+            damaged_page.view_of(),
+            rootpage.to_u32(),
+            main_pages.to_u32(),
+            salt1,
+            salt2,
+            sum1,
+            sum2,
+        )
+        let wal_path = "${db_path}-wal"
+        std.sys.Fs.write(wal_path.clone(), wal.into_vec())?
+        let wal_before = mig_read_bytes(wal_path.clone())?
+        let entries_before = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .Unreadable)?
+        assert mig_bytes_same(mig_read_bytes(db_path)?.view_of(), golden.view_of())
+        assert mig_bytes_same(mig_read_bytes(wal_path)?.view_of(), wal_before.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before
+    }
+}
+
+test "ignores uncommitted WAL tail damage and version" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_wal_uncommitted")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = mig_read_bytes(mig_golden_path()?)?
+        let (page_size, rootpage) = mig_golden_layout(golden.view_of())?
+        assert rootpage > 1i64
+        let main_pages = golden.len() / page_size
+        let db_path = td.join(PROJECT_DB_FILE)?
+        std.sys.Fs.write(db_path.clone(), golden.clone())?
+        let salt1 = 0x01020304u32
+        let salt2 = 0x05060708u32
+        let wal = std.bytes.Bytes.new()
+        let (sum1, sum2) = mig_wal_start(mut wal, page_size, salt1, salt2)
+        let root_start = (rootpage.to_u64() - 1u64) * page_size
+        let root_page = golden.slice(root_start, root_start + page_size)
+        let (c1, c2) = mig_wal_append(
+            mut wal,
+            root_page.view_of(),
+            rootpage.to_u32(),
+            main_pages.to_u32(),
+            salt1,
+            salt2,
+            sum1,
+            sum2,
+        )
+        let page1_builder = std.bytes.Bytes.new()
+        page1_builder.push_bytes(golden.view_of()[0..page_size])
+        page1_builder.put_u32_be(60u64, 6u32)
+        let page1_v6 = page1_builder.into_vec()
+        let (c3, c4) = mig_wal_append(
+            mut wal,
+            page1_v6.view_of(),
+            1u32,
+            0u32,
+            salt1,
+            salt2,
+            c1,
+            c2,
+        )
+        let zeros = Vec.filled<u8>(page_size, 0u8)
+        let (c5, c6) = mig_wal_append(
+            mut wal,
+            zeros.view_of(),
+            rootpage.to_u32(),
+            0u32,
+            salt1,
+            salt2,
+            c3,
+            c4,
+        )
+        let _ = mig_wal_append(
+            mut wal,
+            zeros.view_of(),
+            0xffffffffu32,
+            0u32,
+            salt1,
+            salt2,
+            c5,
+            c6,
+        )
+        let wal_path = "${db_path}-wal"
+        std.sys.Fs.write(wal_path.clone(), wal.into_vec())?
+        let wal_before = mig_read_bytes(wal_path.clone())?
+        let entries_before = mig_dir_names(std.sys.Fs.list(td.path())?)
+        assert guard_project_folder(td.path())? is .Ok(5)
+        assert mig_bytes_same(mig_read_bytes(db_path)?.view_of(), golden.view_of())
+        assert mig_bytes_same(mig_read_bytes(wal_path)?.view_of(), wal_before.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before
+    }
+}
+
+test "refuses newer schema held in a committed WAL page and keeps files" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_wal_newer")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = mig_read_bytes(mig_golden_path()?)?
+        let (page_size, _) = mig_golden_layout(golden.view_of())?
+        let main_pages = golden.len() / page_size
+        let db_path = td.join(PROJECT_DB_FILE)?
+        std.sys.Fs.write(db_path.clone(), golden.clone())?
+        let salt1 = 0x10203040u32
+        let salt2 = 0x50607080u32
+        let wal = std.bytes.Bytes.new()
+        let (sum1, sum2) = mig_wal_start(mut wal, page_size, salt1, salt2)
+        let page1_builder = std.bytes.Bytes.new()
+        page1_builder.push_bytes(golden.view_of()[0..page_size])
+        page1_builder.put_u32_be(60u64, 6u32)
+        let page1_v6 = page1_builder.into_vec()
+        let _ = mig_wal_append(
+            mut wal,
+            page1_v6.view_of(),
+            1u32,
+            main_pages.to_u32(),
+            salt1,
+            salt2,
+            sum1,
+            sum2,
+        )
+        let wal_path = "${db_path}-wal"
+        std.sys.Fs.write(wal_path.clone(), wal.into_vec())?
+        let wal_before = mig_read_bytes(wal_path.clone())?
+        let entries_before = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .UnsupportedVersion)?
+        assert mig_bytes_same(mig_read_bytes(db_path)?.view_of(), golden.view_of())
+        assert mig_bytes_same(mig_read_bytes(wal_path)?.view_of(), wal_before.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before
+    }
+}
+
+test "refuses committed WAL page numbers and sizes that exceed the snapshot" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_guard_wal_pgno")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = mig_read_bytes(mig_golden_path()?)?
+        let (page_size, rootpage) = mig_golden_layout(golden.view_of())?
+        assert rootpage > 1i64
+        let main_pages = golden.len() / page_size
+        let db_path = td.join(PROJECT_DB_FILE)?
+        std.sys.Fs.write(db_path.clone(), golden.clone())?
+        let salt1 = 0x0a0b0c0du32
+        let salt2 = 0x0e0f1011u32
+        let root_start = (rootpage.to_u64() - 1u64) * page_size
+        let root_page = golden.slice(root_start, root_start + page_size)
+
+        let wal_huge_pgno = std.bytes.Bytes.new()
+        let (p1, p2) = mig_wal_start(mut wal_huge_pgno, page_size, salt1, salt2)
+        let _ = mig_wal_append(
+            mut wal_huge_pgno,
+            root_page.view_of(),
+            0xffffffffu32,
+            main_pages.to_u32(),
+            salt1,
+            salt2,
+            p1,
+            p2,
+        )
+        let wal_path = "${db_path}-wal"
+        std.sys.Fs.write(wal_path.clone(), wal_huge_pgno.into_vec())?
+        let wal_before = mig_read_bytes(wal_path.clone())?
+        let entries_before = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .Unreadable)?
+        assert mig_bytes_same(mig_read_bytes(db_path.clone())?.view_of(), golden.view_of())
+        assert mig_bytes_same(mig_read_bytes(wal_path.clone())?.view_of(), wal_before.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before
+
+        let wal_huge_size = std.bytes.Bytes.new()
+        let (p3, p4) = mig_wal_start(mut wal_huge_size, page_size, salt1, salt2)
+        let _ = mig_wal_append(
+            mut wal_huge_size,
+            root_page.view_of(),
+            rootpage.to_u32(),
+            0xffffffffu32,
+            salt1,
+            salt2,
+            p3,
+            p4,
+        )
+        std.sys.Fs.write(wal_path.clone(), wal_huge_size.into_vec())?
+        let wal_before_size = mig_read_bytes(wal_path.clone())?
+        let entries_before_size = mig_dir_names(std.sys.Fs.list(td.path())?)
+        mig_expect_guard_error(td.path(), .Unreadable)?
+        assert mig_bytes_same(mig_read_bytes(db_path)?.view_of(), golden.view_of())
+        assert mig_bytes_same(mig_read_bytes(wal_path)?.view_of(), wal_before_size.view_of())
+        assert mig_dir_names(std.sys.Fs.list(td.path())?) == entries_before_size
+    }
+}

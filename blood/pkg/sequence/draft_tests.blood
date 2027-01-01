@@ -1,0 +1,200 @@
+namespace sequence
+
+priv fn draft_clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn draft_removed(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: .None,
+    })
+}
+
+priv fn draft_state(items: Vec<SequenceItem>) -> SequenceState {
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items.clone(),
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn draft_targets(step: DraftStep) -> Vec<Target> {
+    match step.op {
+        EditOperation.Cut(cut) => cut.targets.clone(),
+        _ => {
+            assert false
+            let empty: Vec<Target> = []
+            empty
+        }
+    }
+}
+
+test "merge_ranges sorts joins touching ranges and drops empty ones" {
+    let merged = merge_ranges([
+        DraftRange { start: 4.0, end: 6.0 },
+        DraftRange { start: 1.0, end: 2.0 },
+        DraftRange { start: 2.0, end: 3.5 },
+        DraftRange { start: 3.0, end: 2.5 },
+    ])
+    assert merged.len() == 2u64
+    assert merged[0u64] == DraftRange { start: 1.0, end: 3.5 }
+    assert merged[1u64] == DraftRange { start: 4.0, end: 6.0 }
+}
+
+test "merge_ranges rounds to whole microseconds and joins after rounding" {
+    let single = merge_ranges([
+        DraftRange { start: 0.0000004, end: 0.0000006 },
+    ])
+    assert single.len() == 1u64
+    assert single[0u64].start == 0.0
+    assert single[0u64].end == 0.000001
+    let merged = merge_ranges([
+        DraftRange { start: 1.0000004, end: 1.0000006 },
+        DraftRange { start: 1.0000008, end: 2.0 },
+    ])
+    assert merged.len() == 1u64
+    assert merged[0u64].start == 1.0
+    assert merged[0u64].end == 2.0
+}
+
+test "attempt_cut_step maps ranges to cut targets on the clip of a one-clip state" {
+    let state = create_sequence("seq", "src", 10.0)
+    let builder = attempt_cut_step("take1", [
+        DraftRange { start: 0.0, end: 0.85 },
+        DraftRange { start: 4.05, end: 10.0 },
+    ])
+    let step = match build_draft(builder, state) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            DraftStep { op_id: "", op: EditOperation.Cut(CutOperation { targets: [], card: .None, cleanup: false }), label: "" }
+        }
+    }
+    assert step.op_id == "draft:take1:attempts"
+    assert step.label == "draft attempts"
+    let targets = draft_targets(step)
+    assert targets.len() == 2u64
+    assert targets[0u64] == Target.Range { item_id: "seq:c0", in_seconds: 0.0, out_seconds: 0.85 }
+    assert targets[1u64] == Target.Range { item_id: "seq:c0", in_seconds: 4.05, out_seconds: 10.0 }
+}
+
+test "attempt_cut_step splits a range that spans two clips into one target per clip" {
+    let base = create_sequence("seq", "src", 10.0)
+    let cut = apply(base, EditOperation.Cut(CutOperation {
+        targets: [Target.Range { item_id: "seq:c0", in_seconds: 4.0, out_seconds: 6.0 }],
+        card: .None,
+        cleanup: false,
+    }), "x")
+    let state = match cut {
+        .Applied(s) => s.clone(),
+        .Refused(_) => {
+            assert false
+            create_sequence("seq", "src", 10.0)
+        }
+    }
+    let step = match build_draft(attempt_cut_step("take1", [DraftRange { start: 3.0, end: 7.0 }]), state) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            DraftStep { op_id: "", op: EditOperation.Cut(CutOperation { targets: [], card: .None, cleanup: false }), label: "" }
+        }
+    }
+    let targets = draft_targets(step)
+    assert targets.len() == 2u64
+    assert targets[0u64] == Target.Range { item_id: "seq:c0", in_seconds: 3.0, out_seconds: 4.0 }
+    assert targets[1u64] == Target.Range { item_id: "x:2", in_seconds: 6.0, out_seconds: 7.0 }
+}
+
+test "attempt_cut_step skips a range that is already removed and returns null when nothing is left" {
+    let base = create_sequence("seq", "src", 10.0)
+    let cut = apply(base, EditOperation.Cut(CutOperation {
+        targets: [Target.Range { item_id: "seq:c0", in_seconds: 0.0, out_seconds: 5.0 }],
+        card: .None,
+        cleanup: false,
+    }), "x")
+    let state = match cut {
+        .Applied(s) => s.clone(),
+        .Refused(_) => {
+            assert false
+            create_sequence("seq", "src", 10.0)
+        }
+    }
+    assert build_draft(attempt_cut_step("take1", [DraftRange { start: 1.0, end: 2.0 }]), state) is .None
+}
+
+test "attempt_cut_step returns null for an empty range list" {
+    assert build_draft(attempt_cut_step("take1", []), create_sequence("seq", "src", 10.0)) is .None
+}
+
+test "pause_cut_step resolves pause targets against the state after the attempt cut" {
+    let initial = create_sequence("seq", "src", 10.0)
+    let attempts = match build_draft(attempt_cut_step("take1", [
+        DraftRange { start: 0.0, end: 5.0 },
+        DraftRange { start: 7.0, end: 10.0 },
+    ]), initial.clone()) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let after_attempts = match apply(initial, attempts.op.clone(), attempts.op_id.clone()) {
+        .Applied(s) => s.clone(),
+        .Refused(_) => {
+            assert false
+            return
+        }
+    }
+    let kept_id = ""
+    let found_kept = false
+    for item in after_attempts.items.clone() {
+        match item {
+            .Clip(clip) => {
+                if !found_kept {
+                    kept_id = clip.id.clone()
+                    found_kept = true
+                }
+            }
+            _ => {},
+        }
+    }
+    assert found_kept
+    assert kept_id != "seq:c0"
+    let step = match build_draft(pause_cut_step("take1", [DraftRange { start: 5.5, end: 6.0 }]), after_attempts.clone()) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert step.op_id == "draft:take1:pauses"
+    assert step.label == "draft pauses"
+    let targets = draft_targets(step)
+    assert targets.len() == 1u64
+    assert targets[0u64] == Target.Range { item_id: kept_id, in_seconds: 5.5, out_seconds: 6.0 }
+    let applied = apply(after_attempts, step.op, step.op_id)
+    assert applied is .Applied(_)
+}
+
+test "pause_cut_step returns null when the pause range is already removed" {
+    let base = create_sequence("seq", "src", 10.0)
+    let cut = apply(base, EditOperation.Cut(CutOperation {
+        targets: [Target.Range { item_id: "seq:c0", in_seconds: 0.0, out_seconds: 5.0 }],
+        card: .None,
+        cleanup: false,
+    }), "x")
+    let state = match cut {
+        .Applied(s) => s.clone(),
+        .Refused(_) => {
+            assert false
+            create_sequence("seq", "src", 10.0)
+        }
+    }
+    assert build_draft(pause_cut_step("take1", [DraftRange { start: 1.0, end: 2.0 }]), state) is .None
+}

@@ -1,0 +1,1141 @@
+namespace sequence
+
+@derive(Eq, Show)
+pub struct SequenceView {
+    pub sequence_id: str,
+    pub source_id: str,
+    pub revision: i64,
+    pub state: SequenceState,
+    pub projection: Vec<ProjectedWord>,
+    pub transcript_version: Option<i64>,
+    pub undo: Option<str>,
+    pub redo: Option<str>,
+}
+
+@derive(Eq, Show)
+pub enum ApplyOutcome {
+    Applied { view: SequenceView, replayed: bool },
+    Stale { revision: i64 },
+    Conflict { code: str, message: str },
+    Refused { code: str, message: str },
+}
+
+@derive(Eq, Show)
+pub enum CardCheckResult {
+    Pass,
+    Invalid { message: str },
+    Typed { code: str, message: str },
+}
+
+@derive(Eq, Show)
+pub enum DraftOutcome {
+    Applied { first_revision: i64, last_revision: i64, replayed: bool },
+    Stale { revision: i64 },
+    Refused { message: str },
+}
+
+@derive(sql.Row)
+priv struct ProjectActiveRow {
+    pub active_source_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SourceRow {
+    pub id: str,
+    pub duration_seconds: f64,
+}
+
+@derive(sql.Row)
+priv struct SeqRow {
+    pub id: str,
+    pub source_id: str,
+    pub revision: i64,
+    pub state_json: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct TranscriptRow {
+    pub version: i64,
+    pub words_json: str,
+}
+
+@derive(sql.Row)
+priv struct LogRow {
+    pub seq: i64,
+    pub op_id: str,
+    pub payload_json: str,
+    pub label: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct OpIdRow {
+    pub revision: i64,
+}
+
+@derive(sql.Row)
+priv struct KnownOpRow {
+    pub sequence_id: str,
+    pub revision: i64,
+}
+
+@derive(sql.Row)
+priv struct StateJsonRow {
+    pub state_json: str,
+}
+
+@derive(sql.Row)
+priv struct RevisionRow {
+    pub revision: i64,
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    pub id: str,
+}
+
+@derive(sql.Row)
+priv struct TakeDraftRow {
+    pub source_id: Option<str>,
+    pub draft_step: str,
+    pub draft_transcript_version: Option<i64>,
+    pub draft_first_revision: Option<i64>,
+    pub draft_last_revision: Option<i64>,
+}
+
+@derive(Eq, Show)
+priv struct PreparedEdit {
+    pub revision: i64,
+    pub state: SequenceState,
+    pub payload_json: str,
+    pub state_json: str,
+    pub kind: str,
+}
+
+@derive(Eq, Show)
+priv enum EditAttempt {
+    Ready(PreparedEdit),
+    Refused { code: str, message: str },
+}
+
+@derive(Eq, Show)
+priv struct PendingRow {
+    pub op_id: str,
+    pub revision: i64,
+    pub kind: str,
+    pub payload_json: str,
+    pub state_json: str,
+    pub label: Option<str>,
+}
+
+priv fn store_query(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let builder: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for index in 0..parts.len() {
+        builder.lit(parts[index])
+        if index < params.len() {
+            builder.push_val(params[index].clone())
+        }
+    }
+    builder.finish()
+}
+
+priv fn store_opt_text(value: Option<str>) -> sql.Val {
+    match value {
+        .Some(text) => sql.text(text),
+        .None => sql.Val.Null,
+    }
+}
+
+priv fn store_opt_int(value: Option<i64>) -> sql.Val {
+    match value {
+        .Some(number) => sql.int(number),
+        .None => sql.Val.Null,
+    }
+}
+
+priv fn store_contains(values: Vec<str>, needle: str) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn store_state(text: str) -> SequenceState fails { sql.Error } {
+    match try decode_sequence_state(text) {
+        .Ok(state) => state,
+        .Err(_) => fail sql.Error.Decode,
+    }
+}
+
+priv fn store_words(text: str) -> Vec<SourceWord> fails { sql.Error } {
+    match try decode_source_words(text) {
+        .Ok(words) => words,
+        .Err(_) => fail sql.Error.Decode,
+    }
+}
+
+priv fn store_logged_operation(payload_json: str) -> LoggedOperation fails { sql.Error } {
+    match try decode_logged_operation(payload_json) {
+        .Ok(operation) => operation,
+        .Err(_) => fail sql.Error.Decode,
+    }
+}
+
+priv fn store_required_text(value: str) -> str fails { sql.Error } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        fail sql.Error.Usage
+    }
+    trimmed
+}
+
+priv fn store_edit_card(op: EditOperation) -> Option<CardIdentity> {
+    match op {
+        .Cut(cut) => cut.card,
+        .Swap(swap) => swap.card,
+        .PunchIn(punch) => punch.card,
+        _ => .None,
+    }
+}
+
+pub fn delete_keep_decision(take_id: str, script_revision: str, beat_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let take = store_required_text(take_id)?
+    let revision = store_required_text(script_revision)?
+    let beat = store_required_text(beat_id)?
+    let _ = sql.exec(
+        "DELETE FROM review_decisions WHERE take_id = ? AND script_revision = ? AND beat_id = ?",
+        [sql.text(take), sql.text(revision), sql.text(beat)],
+    )?
+}
+
+priv fn tx_delete_keep_decision(
+    tx: sql.Tx,
+    take_id: str,
+    script_revision: str,
+    beat_id: str,
+) needs { sql.Db } fails { sql.Error } {
+    let take = store_required_text(take_id)?
+    let revision = store_required_text(script_revision)?
+    let beat = store_required_text(beat_id)?
+    let _ = tx.exec(store_query(
+        "DELETE FROM review_decisions WHERE take_id = ? AND script_revision = ? AND beat_id = ?",
+        [sql.text(take), sql.text(revision), sql.text(beat)],
+    ))?
+}
+
+priv fn store_edit_kind_text(op: EditOperation) -> str {
+    match op {
+        .Cut(_) => "cut",
+        .Restore(_) => "restore",
+        .Swap(_) => "swap",
+        .Move(_) => "move",
+        .InsertGap(_) => "insertGap",
+        .SetParagraphBreak(_) => "setParagraphBreak",
+        .PunchIn(_) => "punchIn",
+    }
+}
+
+priv fn store_empty_view() -> SequenceView {
+    let items: Vec<SequenceItem> = []
+    let breaks: Vec<f64> = []
+    let projection: Vec<ProjectedWord> = []
+    SequenceView {
+        sequence_id: "",
+        source_id: "",
+        revision: 0,
+        state: SequenceState {
+            sequence_id: "",
+            source_id: "",
+            source_duration_seconds: 0.0,
+            items: items,
+            paragraph_breaks: breaks,
+        },
+        projection: projection,
+        transcript_version: .None,
+        undo: .None,
+        redo: .None,
+    }
+}
+
+priv fn store_undo_label(log: Vec<LogEntry>) -> Option<str> fails { sql.Error } {
+    let check = match try check_undo(log) {
+        .Ok(found) => found,
+        .Err(_) => fail sql.Error.Internal,
+    }
+    match check {
+        .Ok(target) => .Some(target.label),
+        .Err(_) => .None,
+    }
+}
+
+priv fn store_redo_label(log: Vec<LogEntry>) -> Option<str> fails { sql.Error } {
+    let check = match try check_redo(log) {
+        .Ok(found) => found,
+        .Err(_) => fail sql.Error.Internal,
+    }
+    match check {
+        .Ok(target) => .Some(target.label),
+        .Err(_) => .None,
+    }
+}
+
+priv fn store_build_view(
+    source: SourceRow,
+    sequence: SeqRow,
+    transcript: Option<TranscriptRow>,
+    log: Vec<LogEntry>,
+) -> SequenceView fails { sql.Error } {
+    let state = store_state(sequence.state_json.clone())?
+    let projection: Vec<ProjectedWord> = match transcript.clone() {
+        .Some(found) => {
+            let words = store_words(found.words_json.clone())?
+            project(state.clone(), words)
+        }
+        .None => {
+            let empty: Vec<ProjectedWord> = []
+            empty
+        }
+    }
+    let transcript_version: Option<i64> = match transcript {
+        .Some(found) => .Some(found.version),
+        .None => .None,
+    }
+    let undo = store_undo_label(log.clone())?
+    let redo = store_redo_label(log)?
+    SequenceView {
+        sequence_id: sequence.id.clone(),
+        source_id: source.id.clone(),
+        revision: sequence.revision,
+        state: state,
+        projection: projection,
+        transcript_version: transcript_version,
+        undo: undo,
+        redo: redo,
+    }
+}
+
+priv fn store_active_source() -> Option<SourceRow> needs { sql.Db } fails { sql.Error } {
+    let project = match sql.query_opt<ProjectActiveRow>("SELECT active_source_id FROM project", [])? {
+        .Some(row) => row,
+        .None => return .None,
+    };
+    let source_id = match project.active_source_id {
+        .Some(id) => id,
+        .None => return .None,
+    };
+    sql.query_opt<SourceRow>(
+        "SELECT id, duration_seconds FROM sources WHERE id = ?",
+        [sql.text(source_id)],
+    )?
+}
+
+priv fn store_sequence_for_source(source_id: str) -> Option<SeqRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<SeqRow>(
+        "SELECT id, source_id, revision, state_json, updated_at FROM sequences WHERE source_id = ?",
+        [sql.text(source_id)],
+    )?
+}
+
+priv fn store_sequence_by_id(sequence_id: str) -> Option<SeqRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<SeqRow>(
+        "SELECT id, source_id, revision, state_json, updated_at FROM sequences WHERE id = ?",
+        [sql.text(sequence_id)],
+    )?
+}
+
+priv fn store_latest_transcript(source_id: str) -> Option<TranscriptRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<TranscriptRow>(
+        "SELECT version, words_json FROM transcripts WHERE source_id = ? ORDER BY version DESC LIMIT 1",
+        [sql.text(source_id)],
+    )?
+}
+
+priv fn store_log_entries(sequence_id: str) -> Vec<LogEntry> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<LogRow>(
+        "SELECT seq, op_id, payload_json, label FROM operations WHERE sequence_id = ? ORDER BY seq",
+        [sql.text(sequence_id)],
+    )?
+    let entries: Vec<LogEntry> = []
+    for row in rows {
+        entries.push(LogEntry {
+            seq: row.seq,
+            op_id: row.op_id.clone(),
+            op: store_logged_operation(row.payload_json.clone())?,
+            label: row.label.clone(),
+        })
+    }
+    entries
+}
+
+pub fn read_view() -> SequenceView needs { sql.Db } fails { sql.Error } {
+    let source = match store_active_source()? {
+        .Some(found) => found,
+        .None => return store_empty_view(),
+    }
+    let sequence = match store_sequence_for_source(source.id.clone())? {
+        .Some(found) => found,
+        .None => return store_empty_view(),
+    }
+    let transcript = store_latest_transcript(source.id.clone())?
+    let log = store_log_entries(sequence.id.clone())?
+    store_build_view(source, sequence, transcript, log)?
+}
+
+pub fn state_at(sequence_id: str, revision: i64) -> Option<SequenceState> needs { sql.Db } fails { sql.Error } {
+    if revision < 0i64 {
+        return .None
+    }
+    let sequence = match store_sequence_by_id(sequence_id.clone())? {
+        .Some(found) => found,
+        .None => return .None,
+    };
+    if revision > sequence.revision {
+        return .None
+    }
+    let source = match sql.query_opt<SourceRow>(
+        "SELECT id, duration_seconds FROM sources WHERE id = ?",
+        [sql.text(sequence.source_id.clone())],
+    )? {
+        .Some(found) => found,
+        .None => return .None,
+    };
+    if revision == 0i64 {
+        return .Some(create_sequence(sequence_id, source.id, source.duration_seconds))
+    }
+    match sql.query_opt<StateJsonRow>(
+        "SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?",
+        [sql.text(sequence_id), sql.int(revision)],
+    )? {
+        .Some(row) => .Some(store_state(row.state_json.clone())?),
+        .None => .None,
+    }
+}
+
+pub fn read_transcript_document() -> Option<TranscriptDocumentResult> needs { sql.Db } fails { sql.Error } {
+    let source = match store_active_source()? {
+        .Some(found) => found,
+        .None => return .None,
+    };
+    let sequence = match store_sequence_for_source(source.id.clone())? {
+        .Some(found) => found,
+        .None => return .None,
+    };
+    let transcript = match store_latest_transcript(source.id.clone())? {
+        .Some(found) => found,
+        .None => return .None,
+    };
+    let state = store_state(sequence.state_json.clone())?
+    let words = store_words(transcript.words_json.clone())?
+    let projection = project(state.clone(), words)
+    .Some(to_transcript_document(state, projection))
+}
+
+priv fn tx_active_source(tx: sql.Tx) -> Option<SourceRow> needs { sql.Db } fails { sql.Error } {
+    let project = match tx.query_opt<ProjectActiveRow>(store_query("SELECT active_source_id FROM project", []))? {
+        .Some(row) => row,
+        .None => return .None,
+    };
+    let source_id = match project.active_source_id {
+        .Some(id) => id,
+        .None => return .None,
+    };
+    tx.query_opt<SourceRow>(store_query(
+        "SELECT id, duration_seconds FROM sources WHERE id = ?",
+        [sql.text(source_id)],
+    ))?
+}
+
+priv fn tx_sequence_for_source(tx: sql.Tx, source_id: str) -> Option<SeqRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<SeqRow>(store_query(
+        "SELECT id, source_id, revision, state_json, updated_at FROM sequences WHERE source_id = ?",
+        [sql.text(source_id)],
+    ))?
+}
+
+priv fn tx_sequence_by_id(tx: sql.Tx, sequence_id: str) -> Option<SeqRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<SeqRow>(store_query(
+        "SELECT id, source_id, revision, state_json, updated_at FROM sequences WHERE id = ?",
+        [sql.text(sequence_id)],
+    ))?
+}
+
+priv fn tx_latest_transcript(tx: sql.Tx, source_id: str) -> Option<TranscriptRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<TranscriptRow>(store_query(
+        "SELECT version, words_json FROM transcripts WHERE source_id = ? ORDER BY version DESC LIMIT 1",
+        [sql.text(source_id)],
+    ))?
+}
+
+priv fn tx_log_entries(tx: sql.Tx, sequence_id: str) -> Vec<LogEntry> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<LogRow>(store_query(
+        "SELECT seq, op_id, payload_json, label FROM operations WHERE sequence_id = ? ORDER BY seq",
+        [sql.text(sequence_id)],
+    ))?
+    let entries: Vec<LogEntry> = []
+    for row in rows {
+        entries.push(LogEntry {
+            seq: row.seq,
+            op_id: row.op_id.clone(),
+            op: store_logged_operation(row.payload_json.clone())?,
+            label: row.label.clone(),
+        })
+    }
+    entries
+}
+
+priv fn tx_view(tx: sql.Tx) -> SequenceView needs { sql.Db } fails { sql.Error } {
+    let source = match tx_active_source(tx)? {
+        .Some(found) => found,
+        .None => return store_empty_view(),
+    };
+    let sequence = match tx_sequence_for_source(tx, source.id.clone())? {
+        .Some(found) => found,
+        .None => return store_empty_view(),
+    };
+    let transcript = tx_latest_transcript(tx, source.id.clone())?
+    let log = tx_log_entries(tx, sequence.id.clone())?
+    store_build_view(source, sequence, transcript, log)?
+}
+
+priv fn tx_latest_words(tx: sql.Tx, source_id: str) -> Vec<SourceWord> needs { sql.Db } fails { sql.Error } {
+    match tx_latest_transcript(tx, source_id)? {
+        .Some(transcript) => store_words(transcript.words_json.clone())?,
+        .None => {
+            let empty: Vec<SourceWord> = []
+            empty
+        }
+    }
+}
+
+priv fn tx_prepare_edit(
+    tx: sql.Tx,
+    source_id: str,
+    revision_before: i64,
+    before: SequenceState,
+    op: EditOperation,
+    op_id: str,
+) -> EditAttempt needs { sql.Db } fails { sql.Error } {
+    let applied = apply(before.clone(), op.clone(), op_id.clone())
+    let state = match applied {
+        .Applied(next) => next.clone(),
+        .Refused(refusal) => return EditAttempt.Refused {
+            code: refusal.code.text(),
+            message: refusal.message.clone(),
+        },
+    }
+    match validate_state(state.clone()) {
+        .Some(message) => return EditAttempt.Refused {
+            code: "invalid-operation",
+            message: message.clone(),
+        },
+        .None => {},
+    }
+    let words = tx_latest_words(tx, source_id)?
+    let facts = describe_edit(before, words, op.clone())
+    let payload_json = encode_stored_edit_operation(op.clone(), facts)
+    let state_json = encode_sequence_state(state.clone())
+    EditAttempt.Ready(PreparedEdit {
+        revision: revision_before + 1i64,
+        state: state,
+        payload_json: payload_json,
+        state_json: state_json,
+        kind: store_edit_kind_text(op).clone(),
+    })
+}
+
+priv fn tx_insert_operation(
+    tx: sql.Tx,
+    sequence_id: str,
+    revision: i64,
+    op_id: str,
+    kind: str,
+    payload_json: str,
+    target_seq: Option<i64>,
+    label: Option<str>,
+    state_json: str,
+    created_at: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(store_query(
+        "INSERT INTO operations (sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(sequence_id),
+            sql.int(revision),
+            sql.text(op_id),
+            sql.text(kind),
+            sql.text(payload_json),
+            store_opt_int(target_seq),
+            store_opt_text(label),
+            sql.text(state_json),
+            sql.text(created_at),
+        ],
+    ))?
+}
+
+priv fn tx_update_sequence(
+    tx: sql.Tx,
+    sequence_id: str,
+    revision: i64,
+    state_json: str,
+    created_at: str,
+) needs { sql.Db } fails { sql.Error } {
+    let changed = tx.exec(store_query(
+        "UPDATE sequences SET revision = ?, state_json = ?, updated_at = ? WHERE id = ?",
+        [
+            sql.int(revision),
+            sql.text(state_json),
+            sql.text(created_at),
+            sql.text(sequence_id),
+        ],
+    ))?
+    if changed != 1i64 {
+        fail sql.Error.NotFound
+    }
+}
+
+priv fn tx_append_operation(
+    tx: sql.Tx,
+    sequence_id: str,
+    revision: i64,
+    op_id: str,
+    kind: str,
+    payload_json: str,
+    target_seq: Option<i64>,
+    label: Option<str>,
+    state_json: str,
+    created_at: str,
+) needs { sql.Db } fails { sql.Error } {
+    tx_insert_operation(
+        tx,
+        sequence_id.clone(),
+        revision,
+        op_id,
+        kind,
+        payload_json,
+        target_seq,
+        label,
+        state_json.clone(),
+        created_at.clone(),
+    )?
+    tx_update_sequence(tx, sequence_id, revision, state_json, created_at)?
+}
+
+priv fn tx_history_state(
+    tx: sql.Tx,
+    source: SourceRow,
+    sequence_id: str,
+    kind: str,
+    target_seq: i64,
+) -> SequenceState needs { sql.Db } fails { sql.Error } {
+    if kind == "redo" {
+        match tx.query_opt<StateJsonRow>(store_query(
+            "SELECT state_json FROM operations WHERE sequence_id = ? AND seq = ?",
+            [sql.text(sequence_id), sql.int(target_seq)],
+        ))? {
+            .Some(row) => return store_state(row.state_json.clone())?,
+            .None => fail sql.Error.NotFound,
+        }
+    }
+    let target = match tx.query_opt<RevisionRow>(store_query(
+        "SELECT revision FROM operations WHERE sequence_id = ? AND seq = ?",
+        [sql.text(sequence_id.clone()), sql.int(target_seq)],
+    ))? {
+        .Some(row) => row,
+        .None => fail sql.Error.NotFound,
+    };
+    let previous_revision = target.revision - 1i64
+    if previous_revision >= 1i64 {
+        match tx.query_opt<StateJsonRow>(store_query(
+            "SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?",
+            [sql.text(sequence_id.clone()), sql.int(previous_revision)],
+        ))? {
+            .Some(row) => return store_state(row.state_json.clone())?,
+            .None => {},
+        }
+    }
+    create_sequence(sequence_id, source.id.clone(), source.duration_seconds)
+}
+
+priv fn apply_jump_tx(
+    tx: sql.Tx,
+    source: SourceRow,
+    sequence: SeqRow,
+    op_id: str,
+    jump: JumpOperation,
+    created_at: str,
+) -> ApplyOutcome needs { sql.Db } fails { sql.Error } {
+    let _ = store_state(sequence.state_json.clone())?
+    let log = tx_log_entries(tx, sequence.id.clone())?
+    let plan_result = match try plan_jump(log, jump.target_seq) {
+        .Ok(found) => found,
+        .Err(_) => fail sql.Error.Internal,
+    }
+    let steps = match plan_result {
+        .Ok(plan) => plan.steps.clone(),
+        .Err(refusal) => return ApplyOutcome.Refused {
+            code: refusal.code.text(),
+            message: refusal.message.clone(),
+        },
+    };
+    let revision = sequence.revision
+    let stored = sequence.state_json.clone()
+    let sequence_id = sequence.id.clone()
+    for index in 0..steps.len() {
+        let step = steps[index]
+        let kind = match step.kind {
+            .Undo => "undo",
+            .Redo => "redo",
+        }
+        let state = tx_history_state(tx, source, sequence_id, kind, step.target_seq)?
+        match validate_state(state.clone()) {
+            .Some(message) => return ApplyOutcome.Refused {
+                code: "invalid-operation",
+                message: message.clone(),
+            },
+            .None => {},
+        }
+        revision = revision + 1i64
+        stored = encode_sequence_state(state)
+        let step_op_id = if index == 0u64 {
+            "${op_id}"
+        } else {
+            "${op_id}:${index}"
+        }
+        let payload = if kind == "undo" {
+            "{\"kind\":\"undo\"}"
+        } else {
+            "{\"kind\":\"redo\"}"
+        }
+        tx_insert_operation(
+            tx,
+            sequence_id,
+            revision,
+            step_op_id,
+            kind.clone(),
+            payload.clone(),
+            .Some(step.target_seq),
+            .None,
+            stored,
+            created_at,
+        )?
+    }
+    tx_update_sequence(tx, sequence_id, revision, stored, created_at)?
+    ApplyOutcome.Applied { view: tx_view(tx)?, replayed: false }
+}
+
+priv fn apply_operation_tx(
+    tx: sql.Tx,
+    request: OperationRequest,
+    label: Option<str>,
+    created_at: str,
+    card_check: sql.Tx -> CardCheckResult fails E,
+) -> ApplyOutcome needs { sql.Db } fails { sql.Error, E } {
+    let known = tx.query_opt<OpIdRow>(store_query(
+        "SELECT revision FROM operations WHERE op_id = ?",
+        [sql.text(request.op_id.clone())],
+    ))?
+    if known is .Some(_) {
+        return ApplyOutcome.Applied { view: tx_view(tx)?, replayed: true }
+    }
+    let source = match tx_active_source(tx)? {
+        .Some(found) => found,
+        .None => return ApplyOutcome.Refused {
+            code: "no-source",
+            message: "The project has no active source.",
+        },
+    };
+    let sequence = match tx_sequence_for_source(tx, source.id.clone())? {
+        .Some(found) => found,
+        .None => return ApplyOutcome.Refused {
+            code: "no-source",
+            message: "The project has no active source.",
+        },
+    };
+    if request.sequence_id != sequence.id {
+        return ApplyOutcome.Refused {
+            code: "invalid-operation",
+            message: "The sequence is not the active sequence.",
+        }
+    }
+    if request.expected_revision != sequence.revision {
+        return ApplyOutcome.Stale { revision: sequence.revision }
+    }
+    let verdict = card_check(tx)?
+    match verdict {
+        .Pass => {},
+        .Invalid { message } => return ApplyOutcome.Refused {
+            code: "invalid-operation",
+            message: message,
+        },
+        .Typed { code, message } => {
+            if code == "limit-duration" {
+                return ApplyOutcome.Refused { code: code, message: message }
+            }
+            return ApplyOutcome.Conflict { code: code, message: message }
+        }
+    }
+    match request.op.clone() {
+        .Jump(jump) => apply_jump_tx(tx, source, sequence, request.op_id.clone(), jump, created_at)?,
+        .Undo => {
+            let _ = store_state(sequence.state_json.clone())?
+            let log = tx_log_entries(tx, sequence.id.clone())?
+            let check = match try check_undo(log) {
+                .Ok(found) => found,
+                .Err(_) => fail sql.Error.Internal,
+            }
+            let target = match check {
+                .Ok(found) => found,
+                .Err(refusal) => return ApplyOutcome.Refused {
+                    code: refusal.code.text(),
+                    message: refusal.message.clone(),
+                },
+            }
+            let state = tx_history_state(tx, source, sequence.id.clone(), "undo", target.target_seq)?
+            match validate_state(state.clone()) {
+                .Some(message) => return ApplyOutcome.Refused {
+                    code: "invalid-operation",
+                    message: message.clone(),
+                },
+                .None => {},
+            }
+            let revision = sequence.revision + 1i64
+            let state_json = encode_sequence_state(state)
+            tx_append_operation(
+                tx,
+                sequence.id.clone(),
+                revision,
+                request.op_id.clone(),
+                "undo",
+                "{\"kind\":\"undo\"}",
+                .Some(target.target_seq),
+                .None,
+                state_json,
+                created_at,
+            )?
+            ApplyOutcome.Applied { view: tx_view(tx)?, replayed: false }
+        }
+        .Redo => {
+            let _ = store_state(sequence.state_json.clone())?
+            let log = tx_log_entries(tx, sequence.id.clone())?
+            let check = match try check_redo(log) {
+                .Ok(found) => found,
+                .Err(_) => fail sql.Error.Internal,
+            }
+            let target = match check {
+                .Ok(found) => found,
+                .Err(refusal) => return ApplyOutcome.Refused {
+                    code: refusal.code.text(),
+                    message: refusal.message.clone(),
+                },
+            }
+            let state = tx_history_state(tx, source, sequence.id.clone(), "redo", target.target_seq)?
+            match validate_state(state.clone()) {
+                .Some(message) => return ApplyOutcome.Refused {
+                    code: "invalid-operation",
+                    message: message.clone(),
+                },
+                .None => {},
+            }
+            let revision = sequence.revision + 1i64
+            let state_json = encode_sequence_state(state)
+            tx_append_operation(
+                tx,
+                sequence.id.clone(),
+                revision,
+                request.op_id.clone(),
+                "redo",
+                "{\"kind\":\"redo\"}",
+                .Some(target.target_seq),
+                .None,
+                state_json,
+                created_at,
+            )?
+            ApplyOutcome.Applied { view: tx_view(tx)?, replayed: false }
+        }
+        .Edit(op) => {
+            let punch: Option<PunchInOperation> = match op.clone() {
+                .PunchIn(found) => .Some(found),
+                _ => .None,
+            };
+            if punch is .Some(stored) {
+                if stored.asset_duration_seconds is .None || stored.words is .None || stored.cover_source_seconds is .None || stored.provider_asset_id is .None {
+                    return ApplyOutcome.Refused {
+                        code: "invalid-operation",
+                        message: "The punch-in needs its heard clip before it can be inserted.",
+                    }
+                }
+                let words = match tx_latest_transcript(tx, source.id.clone())? {
+                    .Some(transcript) => store_words(transcript.words_json.clone())?,
+                    .None => {
+                        let empty: Vec<SourceWord> = []
+                        empty
+                    }
+                };
+                let has_word = false
+                let punch_targets = stored.targets.clone()
+                for word in words {
+                    let middle = (word.start + word.end) / 2.0
+                    for target_index in 0..punch_targets.len() {
+                        match punch_targets[target_index].clone() {
+                            .Range { in_seconds, out_seconds, .. } => {
+                                if middle >= in_seconds && middle < out_seconds {
+                                    has_word = true
+                                }
+                            }
+                            _ => {},
+                        }
+                    }
+                }
+                if !has_word {
+                    return ApplyOutcome.Refused {
+                        code: "invalid-operation",
+                        message: "The punch-in needs at least one word.",
+                    }
+                }
+            }
+            let card = store_edit_card(op.clone())
+            let before = store_state(sequence.state_json.clone())?
+            let attempt = tx_prepare_edit(
+                tx,
+                source.id.clone(),
+                sequence.revision,
+                before,
+                op,
+                request.op_id.clone(),
+            )?
+            match attempt {
+                .Refused { code, message } => ApplyOutcome.Refused { code: code, message: message },
+                .Ready(prepared) => {
+                    tx_append_operation(
+                        tx,
+                        sequence.id.clone(),
+                        prepared.revision,
+                        request.op_id.clone(),
+                        prepared.kind.clone(),
+                        prepared.payload_json.clone(),
+                        .None,
+                        label,
+                        prepared.state_json.clone(),
+                        created_at,
+                    )?
+                    match card {
+                        .Some(identity) => {
+                            tx_delete_keep_decision(
+                                tx,
+                                identity.take_id,
+                                identity.script_revision,
+                                identity.beat_id,
+                            )?
+                        }
+                        .None => {},
+                    }
+                    ApplyOutcome.Applied { view: tx_view(tx)?, replayed: false }
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_operation_with_card_check(
+    request: OperationRequest,
+    label: Option<str>,
+    created_at: str,
+    card_check: sql.Tx -> CardCheckResult fails E,
+) -> ApplyOutcome needs { sql.Db } fails { sql.Error, E } {
+    let result = sql.tx_write(|mut tx: sql.Tx| -> ApplyOutcome {
+        apply_operation_tx(tx, request.clone(), label.clone(), created_at.clone(), card_check)?
+    })?
+    result
+}
+
+pub fn apply_operation(
+    request: OperationRequest,
+    label: Option<str>,
+    created_at: str,
+) -> ApplyOutcome needs { sql.Db } fails { sql.Error } {
+    let result = sql.tx_write(|mut tx: sql.Tx| -> ApplyOutcome {
+        apply_operation_tx(tx, request.clone(), label.clone(), created_at.clone(), { _ => CardCheckResult.Pass })?
+    })?
+    result
+}
+
+priv fn apply_draft_tx(
+    tx: sql.Tx,
+    take_id: str,
+    sequence_id: str,
+    expected_revision: i64,
+    transcript_version: i64,
+    steps: Vec<DraftBuilder>,
+    created_at: str,
+) -> DraftOutcome needs { sql.Db } fails { sql.Error } {
+    let take = match tx.query_opt<TakeDraftRow>(store_query(
+        "SELECT source_id, draft_step, draft_transcript_version, draft_first_revision, draft_last_revision FROM takes WHERE id = ?",
+        [sql.text(take_id.clone())],
+    ))? {
+        .Some(found) => found,
+        .None => return DraftOutcome.Refused { message: "The take does not exist." },
+    };
+    if steps.len() > 2u64 {
+        return DraftOutcome.Refused { message: "A draft can contain at most two steps." }
+    }
+    if take.draft_step != "transcribed" && take.draft_step != "drafted" {
+        return DraftOutcome.Refused { message: "The take is not ready for drafting." }
+    }
+    if take.draft_transcript_version is .None || take.draft_transcript_version != .Some(transcript_version) {
+        return DraftOutcome.Refused { message: "The transcript version is not the take's draft transcript." }
+    }
+    let take_source = match take.source_id.clone() {
+        .Some(found) => found,
+        .None => return DraftOutcome.Refused { message: "The take has no source." },
+    };
+    let transcript_exists = tx.query_opt<IdRow>(store_query(
+        "SELECT id FROM transcripts WHERE source_id = ? AND version = ?",
+        [sql.text(take_source.clone()), sql.int(transcript_version)],
+    ))?
+    if transcript_exists is .None {
+        return DraftOutcome.Refused { message: "The take's transcript version is missing." }
+    }
+    let sequence = match tx_sequence_by_id(tx, sequence_id.clone())? {
+        .Some(found) => found,
+        .None => return DraftOutcome.Refused { message: "The sequence does not exist." },
+    };
+    if sequence.source_id != take_source {
+        return DraftOutcome.Refused { message: "The sequence does not belong to this take." }
+    }
+    if take.draft_step == "drafted" {
+        let first = match take.draft_first_revision {
+            .Some(found) => found,
+            .None => 0i64,
+        };
+        let last = match take.draft_last_revision {
+            .Some(found) => found,
+            .None => 0i64,
+        };
+        return DraftOutcome.Applied { first_revision: first, last_revision: last, replayed: true }
+    }
+    if sequence.revision != 0i64 {
+        return DraftOutcome.Refused { message: "The source has edits, so the draft was not applied." }
+    }
+    if sequence.revision != expected_revision {
+        return DraftOutcome.Stale { revision: sequence.revision }
+    }
+    let state = store_state(sequence.state_json.clone())?
+    let revision = sequence.revision
+    let first_revision: Option<i64> = .None
+    let used_ids: Vec<str> = []
+    let pending: Vec<PendingRow> = []
+    let sequence_id = sequence.id.clone()
+    let sequence_source_id = sequence.source_id.clone()
+    for builder in steps {
+        let built = build_draft(builder.clone(), state.clone())
+        let step = match built {
+            .Some(found) => found,
+            .None => continue,
+        };
+        if store_contains(used_ids.clone(), step.op_id.clone()) {
+            return DraftOutcome.Refused { message: "A draft cannot use one operation id twice." }
+        }
+        used_ids.push(step.op_id.clone())
+        let known = tx.query_opt<KnownOpRow>(store_query(
+            "SELECT sequence_id, revision FROM operations WHERE op_id = ?",
+            [sql.text(step.op_id.clone())],
+        ))?
+        if known is .Some(row) {
+            if row.sequence_id != sequence_id {
+                return DraftOutcome.Refused { message: "The operation id belongs to another sequence." }
+            }
+            match tx.query_opt<StateJsonRow>(store_query(
+                "SELECT state_json FROM operations WHERE sequence_id = ? AND revision = ?",
+                [sql.text(sequence_id), sql.int(row.revision)],
+            ))? {
+                .Some(saved) => state = store_state(saved.state_json.clone())?,
+                .None => {},
+            }
+            if row.revision > revision {
+                revision = row.revision
+            }
+            continue
+        }
+        let attempt = tx_prepare_edit(
+            tx,
+            sequence_source_id,
+            revision,
+            state.clone(),
+            step.op.clone(),
+            step.op_id.clone(),
+        )?
+        match attempt {
+            .Refused { message, .. } => return DraftOutcome.Refused { message: message },
+            .Ready(prepared) => {
+                state = prepared.state.clone()
+                revision = prepared.revision
+                if first_revision is .None {
+                    first_revision = .Some(revision)
+                }
+                pending.push(PendingRow {
+                    op_id: step.op_id.clone(),
+                    revision: prepared.revision,
+                    kind: prepared.kind.clone(),
+                    payload_json: prepared.payload_json.clone(),
+                    state_json: prepared.state_json.clone(),
+                    label: .Some(step.label.clone()),
+                })
+            }
+        }
+    }
+    let final_first = match first_revision {
+        .Some(found) => found,
+        .None => revision,
+    };
+    for row in pending {
+        tx_append_operation(
+            tx,
+            sequence_id,
+            row.revision,
+            row.op_id.clone(),
+            row.kind.clone(),
+            row.payload_json.clone(),
+            .None,
+            row.label.clone(),
+            row.state_json.clone(),
+            created_at,
+        )?
+    }
+    let changed = tx.exec(store_query(
+        "UPDATE takes SET draft_transcript_version = ?, draft_first_revision = ?, draft_last_revision = ?, draft_step = 'drafted', draft_error = NULL, draft_error_code = NULL WHERE id = ?",
+        [
+            sql.int(transcript_version),
+            sql.int(final_first),
+            sql.int(revision),
+            sql.text(take_id.clone()),
+        ],
+    ))?
+    if changed != 1i64 {
+        fail sql.Error.NotFound
+    }
+    DraftOutcome.Applied { first_revision: final_first, last_revision: revision, replayed: false }
+}
+
+pub fn apply_draft(
+    take_id: str,
+    sequence_id: str,
+    expected_revision: i64,
+    transcript_version: i64,
+    steps: Vec<DraftBuilder>,
+    created_at: str,
+) -> DraftOutcome needs { sql.Db } fails { sql.Error } {
+    let result = sql.tx_write(|mut tx: sql.Tx| -> DraftOutcome {
+        apply_draft_tx(
+            tx,
+            take_id.clone(),
+            sequence_id.clone(),
+            expected_revision,
+            transcript_version,
+            steps.clone(),
+            created_at.clone(),
+        )?
+    })?
+    result
+}

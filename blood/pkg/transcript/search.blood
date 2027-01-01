@@ -1,0 +1,318 @@
+namespace sequence
+
+/// An inclusive range of word indices that matched a query.
+@derive(Eq, Show)
+pub struct MatchRange {
+    pub from_index: u64,
+    pub to_index: u64,
+}
+
+priv struct SearchEntry {
+    index: u64,
+    text: str,
+}
+
+priv struct SearchHaystack {
+    chars: Vec<u32>,
+    owner: Vec<i64>,
+}
+
+priv fn search_keep_char(c: std.text.Char) -> bool {
+    if std.text.is_alphanumeric(c) {
+        return true
+    }
+    match std.text.mark_kind(c) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn search_dot_above_char() -> std.text.Char {
+    std.text.decode_char("\u{307}", 0u64).c
+}
+
+priv fn search_final_sigma_char() -> std.text.Char {
+    std.text.decode_char("\u{3c2}", 0u64).c
+}
+
+priv fn search_is_cased(c: std.text.Char) -> bool {
+    std.text.lower_char(c) != c || std.text.upper_char(c) != c || std.text.fold_char(c) != c
+}
+
+priv fn search_is_case_ignorable(c: std.text.Char) -> bool {
+    match std.text.mark_kind(c) {
+        .Some(kind) => match kind {
+            .Nonspacing => true,
+            .Enclosing => true,
+            .SpacingCombining => false,
+        },
+        .None => false,
+    }
+}
+
+/// True when the sigma at index is final sigma under Unicode default casing.
+priv fn search_is_final_sigma(chars: Vec<std.text.Char>, index: u64) -> bool {
+    let before_cased = false
+    let at = index
+    while at > 0u64 {
+        at = at - 1u64
+        let candidate = chars[at]
+        if search_is_case_ignorable(candidate) {
+            continue
+        }
+        before_cased = search_is_cased(candidate)
+        break
+    }
+    if !before_cased {
+        return false
+    }
+    let after_cased = false
+    let next = index + 1u64
+    while next < chars.len() {
+        let candidate = chars[next]
+        if search_is_case_ignorable(candidate) {
+            next = next + 1u64
+            continue
+        }
+        after_cased = search_is_cased(candidate)
+        break
+    }
+    !after_cased
+}
+
+/// Unicode default full lowercase, including U+0130 expansion and final sigma.
+priv fn search_lower_chars(text: str) -> Vec<std.text.Char> {
+    let chars: Vec<std.text.Char> = []
+    for ch in text.chars() {
+        chars.push(ch)
+    }
+    let lowered: Vec<std.text.Char> = []
+    for index in 0..chars.len() {
+        let ch = chars[index]
+        let code: u32 = ch
+        if code == 0x0130u32 {
+            lowered.push(std.text.lower_char(ch))
+            lowered.push(search_dot_above_char())
+        } else if code == 0x03A3u32 && search_is_final_sigma(chars, index) {
+            lowered.push(search_final_sigma_char())
+        } else {
+            lowered.push(std.text.lower_char(ch))
+        }
+    }
+    lowered
+}
+
+/// Lowercases and reduces every run of non-letter, non-mark and non-digit
+/// characters to one space.
+fn search_normalise(text: str) -> str {
+    let out = ""
+    let pending_space = false
+    for lower in search_lower_chars(text) {
+        if search_keep_char(lower) {
+            if pending_space && out.len() > 0u64 {
+                out.push(" ")
+            }
+            pending_space = false
+            std.text.push_char(mut out, lower)
+        } else {
+            pending_space = out.len() > 0u64
+        }
+    }
+    out
+}
+
+priv fn search_build_haystack(entries: Vec<SearchEntry>, separator: str) -> SearchHaystack {
+    let chars: Vec<u32> = []
+    let owner: Vec<i64> = []
+    for ordinal in 0..entries.len() {
+        let entry = entries[ordinal].clone()
+        if chars.len() > 0u64 && separator.len() > 0u64 {
+            for sep_ch in separator.chars() {
+                let code: u32 = sep_ch
+                chars.push(code)
+                owner.push(-1i64)
+            }
+        }
+        for ch in entry.text.chars() {
+            let code: u32 = ch
+            chars.push(code)
+            owner.push(ordinal.to_i64())
+        }
+    }
+    SearchHaystack { chars: chars, owner: owner }
+}
+
+priv fn search_chars_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in text.chars() {
+        let code: u32 = ch
+        out.push(code)
+    }
+    out
+}
+
+priv fn search_push_range(
+    mut results: Vec<MatchRange>,
+    mut seen: Vec<str>,
+    range: MatchRange,
+) {
+    let key = "${range.from_index}:${range.to_index}"
+    for entry in seen.clone() {
+        if entry == key {
+            return
+        }
+    }
+    seen.push(key)
+    results.push(MatchRange { from_index: range.from_index, to_index: range.to_index })
+}
+
+priv fn search_collect_matches(
+    haystack: SearchHaystack,
+    needle: Vec<u32>,
+    kept: Vec<SearchEntry>,
+    mut results: Vec<MatchRange>,
+    mut seen: Vec<str>,
+) {
+    if needle.len() == 0u64 || haystack.chars.len() < needle.len() {
+        return
+    }
+    let last_start = haystack.chars.len() - needle.len()
+    let cursor: u64 = 0
+    while cursor <= last_start {
+        let at = cursor
+        let found_at: Option<u64> = .None
+        while at <= last_start {
+            let same = true
+            for offset in 0..needle.len() {
+                if haystack.chars[at + offset] != needle[offset] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                found_at = .Some(at)
+                break
+            }
+            at = at + 1u64
+        }
+        let at = match found_at {
+            .Some(value) => value,
+            .None => break,
+        }
+        let first: i64 = -1i64
+        let last: i64 = -1i64
+        for position in at..at + needle.len() {
+            let ordinal = haystack.owner[position]
+            if ordinal < 0i64 {
+                continue
+            }
+            if first == -1i64 {
+                first = ordinal
+            }
+            last = ordinal
+        }
+        if first != -1i64 {
+            let from = kept[first.to_u64()].index
+            let to = kept[last.to_u64()].index
+            search_push_range(
+                mut results,
+                mut seen,
+                MatchRange { from_index: from, to_index: to },
+            )
+        }
+        cursor = at + 1u64
+    }
+}
+
+priv fn search_matches_in_segment(
+    entries: Vec<SearchEntry>,
+    needle_text: str,
+    needle: Vec<u32>,
+    mut results: Vec<MatchRange>,
+    mut seen: Vec<str>,
+) {
+    let kept: Vec<SearchEntry> = []
+    for entry in entries {
+        let normalised = search_normalise(entry.text.clone())
+        if normalised.len() > 0u64 {
+            kept.push(SearchEntry { index: entry.index, text: normalised })
+        }
+    }
+    if kept.len() == 0u64 {
+        return
+    }
+    let spaced = search_build_haystack(kept.clone(), " ")
+    search_collect_matches(spaced, needle.clone(), kept.clone(), mut results, mut seen)
+    if kept.len() > 1u64 && !needle_text.contains(" ") && search_is_thai_text(needle_text.clone()) {
+        let joined = search_build_haystack(kept.clone(), "")
+        search_collect_matches(joined, needle, kept, mut results, mut seen)
+    }
+}
+
+priv fn search_is_thai_text(text: str) -> bool {
+    for ch in text.chars() {
+        let code: u32 = ch
+        if (code >= 0x0E01u32 && code <= 0x0E3Au32) || (code >= 0x0E3Fu32 && code <= 0x0E5Bu32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn search_contains(values: Vec<str>, needle: str) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Every place a query occurs in the transcript, as inclusive word ranges.
+///
+/// Matching spans word boundaries and ignores case and punctuation. A Thai
+/// query with no spaces also matches the concatenation of consecutive words.
+/// Removed words are hard breaks.
+pub fn search_transcript(transcript: TranscriptDocument, query: str) -> Vec<MatchRange> {
+    let needle_text = search_normalise(query)
+    if needle_text == "" {
+        return Vec.new<MatchRange>()
+    }
+    let needle = search_chars_of(needle_text.clone())
+    let removed = transcript.removed_word_ids.clone()
+    let results: Vec<MatchRange> = []
+    let seen: Vec<str> = []
+    let segment: Vec<SearchEntry> = []
+    for index in 0..transcript.words.len() {
+        let word = transcript.words[index].clone()
+        if search_contains(removed.clone(), word.id.clone()) {
+            search_matches_in_segment(
+                segment.clone(),
+                needle_text.clone(),
+                needle.clone(),
+                mut results,
+                mut seen,
+            )
+            segment.clear()
+            continue
+        }
+        segment.push(SearchEntry { index: index, text: word.text.clone() })
+    }
+    search_matches_in_segment(segment, needle_text, needle, mut results, mut seen)
+    results.sort_by(search_cmp_range)
+    results
+}
+
+priv fn search_cmp_range(a: MatchRange, b: MatchRange) -> std.Ordering {
+    if a.from_index < b.from_index {
+        std.Ordering.Less
+    } else if a.from_index > b.from_index {
+        std.Ordering.Greater
+    } else if a.to_index < b.to_index {
+        std.Ordering.Less
+    } else if a.to_index > b.to_index {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}

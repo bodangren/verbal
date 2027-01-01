@@ -1,0 +1,98 @@
+namespace core
+
+/// A project's media reference: a copied asset path or an external path.
+@derive(Eq, Show)
+pub struct ProjectMedia {
+    pub asset_path: Option<str>,
+    pub external_path: Option<str>,
+}
+
+/// The project document fields needed to resolve media.
+@derive(Eq, Show)
+pub struct ProjectDocument {
+    pub schema_version: i64,
+    pub id: str,
+    pub name: str,
+    pub created_at: str,
+    pub media: Option<ProjectMedia>,
+}
+
+/// The project-relative and absolute path of a copied, hash-named asset.
+@derive(Eq, Show)
+pub struct AssetLocation {
+    pub asset_path: str,
+    pub absolute_path: str,
+    pub hash: str,
+}
+
+/// Resolves the file a project plays, or none when it references no media.
+pub fn resolve_media_path(
+    project: ProjectDocument,
+    project_root: str,
+) -> Result<Option<str>, ProjectError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let media = match project.media {
+        .Some(value) => value,
+        .None => return .Ok(.None),
+    }
+    match media.asset_path.clone() {
+        .Some(asset_path) => {
+            match resolve_inside_project(project_root, asset_path)? {
+                .Ok(resolved) => .Ok(.Some(resolved)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .None => {
+            match media.external_path.clone() {
+                .Some(external_path) => {
+                    if !path_is_absolute(external_path.clone()) {
+                        return .Err(ProjectError {
+                            code: "invalid-path".clone(),
+                            message: "external media path must be absolute: ${external_path}",
+                        })
+                    }
+                    .Ok(.Some(external_path))
+                },
+                .None => .Ok(.None),
+            }
+        },
+    }
+}
+
+/// Validates a file name that must not contain a path.
+priv fn safe_file_name(candidate: str) -> Result<str, ProjectError> {
+    if candidate.trim() == "" {
+        return .Err(ProjectError {
+            code: "invalid-filename".clone(),
+            message: "file name must not be empty".clone(),
+        })
+    }
+    let base = path_basename(candidate.clone())
+    if base != candidate || base == "." || base == ".." {
+        return .Err(ProjectError {
+            code: "invalid-filename".clone(),
+            message: "file name must not contain a path: ${candidate}",
+        })
+    }
+    .Ok(base)
+}
+
+/// Names a copied asset under `assets/sources/` by its content hash.
+pub fn copy_asset_location(
+    project_root: str,
+    content_hash: str,
+    file_name: str,
+) -> Result<AssetLocation, ProjectError> {
+    let safe = match safe_file_name(file_name) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e),
+    }
+    let extension = path_extname(safe)
+    let stored = "${content_hash}${extension}"
+    let paths = project_paths(project_root)
+    let sources = path_join_lexical(paths.assets, "sources")
+    .Ok(AssetLocation {
+        asset_path: "assets/sources/${stored}",
+        absolute_path: path_join_lexical(sources, stored),
+        hash: content_hash.clone(),
+    })
+}

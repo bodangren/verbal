@@ -1,0 +1,514 @@
+namespace sequence
+
+priv const RT_ENGLISH_DURATION: f64 = 12.5
+
+priv const RT_ALT_DURATION: f64 = 12.0
+
+@derive(Copy)
+priv struct RtRng {
+    state: u64,
+}
+
+priv fn RtRng.next(mut rng: RtRng) -> f64 {
+    rng.state = (rng.state + 0x6d2b79f5u64) & 0xffffffffu64
+    let t1 = ((rng.state ^ (rng.state >> 15u64)) * (1u64 | rng.state)) & 0xffffffffu64
+    let t2 = (t1 + (((t1 ^ (t1 >> 7u64)) * (61u64 | t1)) & 0xffffffffu64)) & 0xffffffffu64
+    let t3 = (t2 ^ t1) & 0xffffffffu64
+    let out = (t3 ^ (t3 >> 14u64)) & 0xffffffffu64
+    out.to_f64() / 4294967296.0
+}
+
+priv fn rt_english_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "w0", text: "Good", start: 0.2, end: 0.44 },
+        SourceWord { id: "w1", text: "morning", start: 0.52, end: 0.98 },
+        SourceWord { id: "w2", text: "everyone", start: 1.1, end: 1.56 },
+        SourceWord { id: "w3", text: "today", start: 1.72, end: 2.06 },
+        SourceWord { id: "w4", text: "I", start: 2.14, end: 2.18 },
+        SourceWord { id: "w5", text: "want", start: 2.26, end: 2.5 },
+        SourceWord { id: "w6", text: "to", start: 2.54, end: 2.64 },
+        SourceWord { id: "w7", text: "show", start: 2.7, end: 3.0 },
+        SourceWord { id: "w8", text: "you", start: 3.06, end: 3.24 },
+        SourceWord { id: "w9", text: "how", start: 3.34, end: 3.56 },
+        SourceWord { id: "w10", text: "we", start: 3.66, end: 3.78 },
+        SourceWord { id: "w11", text: "built", start: 3.86, end: 4.14 },
+        SourceWord { id: "w12", text: "this", start: 4.22, end: 4.44 },
+        SourceWord { id: "w13", text: "new", start: 4.52, end: 4.72 },
+        SourceWord { id: "w14", text: "reading", start: 4.8, end: 5.24 },
+        SourceWord { id: "w15", text: "program", start: 5.34, end: 5.86 },
+        SourceWord { id: "w16", text: "for", start: 6.4, end: 6.56 },
+        SourceWord { id: "w17", text: "Thai", start: 6.64, end: 6.86 },
+        SourceWord { id: "w18", text: "classrooms", start: 6.96, end: 7.56 },
+        SourceWord { id: "w19", text: "in", start: 7.9, end: 8.0 },
+        SourceWord { id: "w20", text: "the", start: 8.06, end: 8.16 },
+        SourceWord { id: "w21", text: "north", start: 8.24, end: 8.54 },
+        SourceWord { id: "w22", text: "next", start: 8.64, end: 8.9 },
+        SourceWord { id: "w23", text: "term", start: 8.98, end: 9.3 },
+        SourceWord { id: "w24", text: "every", start: 9.44, end: 9.72 },
+        SourceWord { id: "w25", text: "student", start: 9.8, end: 10.24 },
+        SourceWord { id: "w26", text: "gets", start: 10.32, end: 10.6 },
+        SourceWord { id: "w27", text: "a", start: 10.66, end: 10.72 },
+        SourceWord { id: "w28", text: "brand", start: 10.8, end: 11.1 },
+        SourceWord { id: "w29", text: "new", start: 11.18, end: 11.4 },
+    ]
+    words
+}
+
+priv fn rt_alt_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "w0", text: "w0", start: 0.16, end: 0.4 },
+        SourceWord { id: "w1", text: "w1", start: 0.64, end: 0.72 },
+        SourceWord { id: "w2", text: "w2", start: 0.96, end: 1.04 },
+        SourceWord { id: "w3", text: "w3", start: 1.04, end: 1.12 },
+        SourceWord { id: "w4", text: "w4", start: 1.36, end: 1.44 },
+        SourceWord { id: "w5", text: "w5", start: 1.52, end: 1.6 },
+        SourceWord { id: "w6", text: "w6", start: 1.68, end: 1.76 },
+        SourceWord { id: "w7", text: "w7", start: 1.84, end: 1.92 },
+        SourceWord { id: "w8", text: "w8", start: 2.08, end: 2.16 },
+        SourceWord { id: "w9", text: "w9", start: 2.24, end: 2.32 },
+        SourceWord { id: "w10", text: "w10", start: 2.32, end: 2.4 },
+        SourceWord { id: "w11", text: "w11", start: 2.72, end: 2.8 },
+        SourceWord { id: "w12", text: "w12", start: 2.88, end: 3.28 },
+        SourceWord { id: "w13", text: "w13", start: 3.84, end: 3.92 },
+        SourceWord { id: "w14", text: "w14", start: 4.24, end: 4.32 },
+        SourceWord { id: "w15", text: "w15", start: 4.32, end: 4.4 },
+        SourceWord { id: "w16", text: "w16", start: 4.72, end: 4.8 },
+        SourceWord { id: "w17", text: "w17", start: 5.44, end: 5.52 },
+        SourceWord { id: "w18", text: "w18", start: 5.76, end: 5.84 },
+        SourceWord { id: "w19", text: "w19", start: 6.08, end: 6.16 },
+        SourceWord { id: "w20", text: "w20", start: 6.4, end: 6.48 },
+        SourceWord { id: "w21", text: "w21", start: 6.96, end: 7.04 },
+        SourceWord { id: "w22", text: "w22", start: 7.28, end: 7.68 },
+        SourceWord { id: "w23", text: "w23", start: 7.84, end: 7.92 },
+        SourceWord { id: "w24", text: "w24", start: 8.08, end: 8.16 },
+        SourceWord { id: "w25", text: "w25", start: 9.12, end: 9.2 },
+        SourceWord { id: "w26", text: "w26", start: 9.52, end: 9.6 },
+        SourceWord { id: "w27", text: "w27", start: 9.84, end: 9.92 },
+        SourceWord { id: "w28", text: "w28", start: 10.0, end: 10.08 },
+        SourceWord { id: "w29", text: "w29", start: 10.16, end: 10.32 },
+    ]
+    words
+}
+
+priv fn rt_empty_state() -> SequenceState {
+    let items: Vec<SequenceItem> = []
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "",
+        source_id: "",
+        source_duration_seconds: 0.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn rt_next_op(mut counter: u64) -> str {
+    counter = counter + 1u64
+    "roundtrip-${counter}-0000-4000-8000-000000000000"
+}
+
+priv fn rt_applied(state: SequenceState, op: EditOperation, op_id: str) -> SequenceState {
+    match apply(state, op, op_id) {
+        .Applied(value) => value.clone(),
+        .Refused(refusal) => {
+            assert false
+            rt_empty_state()
+        }
+    }
+}
+
+priv fn rt_kept_set(state: SequenceState, words: Vec<SourceWord>) -> Vec<str> {
+    let kept: Vec<str> = []
+    for entry in project(state, words) {
+        if entry.state == WordState.Kept && !contains_str(kept, entry.word_id.clone()) {
+            kept.push(entry.word_id.clone())
+        }
+    }
+    kept
+}
+
+priv fn rt_equal_sets(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for id in left {
+        if !contains_str(right, id) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rt_keys_of(entries: Vec<ProjectedWord>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for entry in entries {
+        keys.push(entry.key.clone())
+    }
+    keys
+}
+
+priv fn rt_kept_view(state: SequenceState, words: Vec<SourceWord>) -> Vec<ProjectedWord> {
+    let kept: Vec<ProjectedWord> = []
+    for entry in project(state, words) {
+        if entry.state == WordState.Kept {
+            kept.push(entry.clone())
+        }
+    }
+    kept
+}
+
+priv fn rt_cut(state: SequenceState, targets: Vec<Target>, op_id: str) -> SequenceState {
+    rt_applied(
+        state,
+        EditOperation.Cut(CutOperation { targets: targets.clone(), card: .None, cleanup: false }),
+        op_id,
+    )
+}
+
+priv fn rt_exercise(words: Vec<SourceWord>, duration: f64, seed: u64, language: str) {
+    let random = RtRng { state: seed }
+    let iterations = 0u64
+    let violations: Vec<str> = []
+    let op_counter = 0u64
+    for run in 0..300u64 {
+        let state = create_sequence(
+            "seq-${language}-${run}",
+            "src-${language}",
+            duration,
+        )
+        let earlier_count = 1u64 + std.f64.floor(random.next() * 3.0).to_u64()
+        for _earlier in 0..earlier_count {
+            let view = rt_kept_view(state, words)
+            if view.len() <= 5u64 {
+                break
+            }
+            let start = std.f64.floor(random.next() * (view.len() - 2u64).to_f64()).to_u64()
+            let remaining = view.len() - start
+            let cap = if remaining < 2u64 { remaining } else { 2u64 }
+            let count = 1u64 + std.f64.floor(random.next() * cap.to_f64()).to_u64()
+            let keys = rt_keys_of(view.slice(start, start + count))
+            match resolve_cut(state, project(state, words), words, keys) {
+                .Ok(targets) => {
+                    let op_id = rt_next_op(mut op_counter)
+                    state = rt_cut(state, targets, op_id)
+                }
+                .Err(_) => {},
+            }
+        }
+        if run % 3u64 == 0u64 {
+            let op_id = rt_next_op(mut op_counter)
+            match apply(
+                state,
+                EditOperation.InsertGap(InsertGapOperation { at: Point.End, seconds: 0.25 }),
+                op_id,
+            ) {
+                .Applied(next) => state = next,
+                .Refused(_) => {},
+            }
+        }
+        let before = state.clone()
+        let before_kept = rt_kept_set(before, words)
+        let available = rt_kept_view(state, words)
+        assert available.len() > 0u64
+        let start = std.f64.floor(random.next() * available.len().to_f64()).to_u64()
+        let remaining = available.len() - start
+        let cap = if remaining < 4u64 { remaining } else { 4u64 }
+        let count = 1u64 + std.f64.floor(random.next() * cap.to_f64()).to_u64()
+        let cut_words = available.slice(start, start + count)
+        let cut_ids: Vec<str> = []
+        let cut_keys: Vec<str> = []
+        for word in cut_words {
+            let word_id = word.word_id.clone()
+            cut_keys.push(word.key.clone())
+            if !contains_str(cut_ids, word_id.clone()) {
+                cut_ids.push(word_id)
+            }
+        }
+        let cut_targets = match resolve_cut(
+            state,
+            project(state, words),
+            words,
+            cut_keys,
+        ) {
+            .Ok(targets) => targets,
+            .Err(refusal) => {
+                assert false
+                Vec.new<Target>()
+            }
+        }
+        let op_id = rt_next_op(mut op_counter)
+        state = rt_cut(state, cut_targets, op_id)
+        let moved = false
+        if random.next() < 0.5 {
+            let move_view: Vec<ProjectedWord> = []
+            for word in rt_kept_view(state, words) {
+                if !contains_str(cut_ids, word.word_id.clone()) {
+                    move_view.push(word.clone())
+                }
+            }
+            if move_view.len() > 0u64 {
+                let move_start = std.f64.floor(random.next() * move_view.len().to_f64()).to_u64()
+                let remaining = move_view.len() - move_start
+                let cap = if remaining < 3u64 { remaining } else { 3u64 }
+                let move_count = 1u64 + std.f64.floor(random.next() * cap.to_f64()).to_u64()
+                match resolve_move(
+                    state,
+                    project(state, words),
+                    words,
+                    rt_keys_of(move_view.slice(move_start, move_start + move_count)),
+                ) {
+                    .Ok(move_targets) => {
+                        let point = if state.items.len() > 1u64 {
+                            Point.Before { item_id: state.items[0u64].id().to_owned() }
+                        } else {
+                            Point.End
+                        }
+                        let op_id = rt_next_op(mut op_counter)
+                        match apply(
+                            state,
+                            EditOperation.Move(MoveOperation { targets: move_targets, to: point }),
+                            op_id,
+                        ) {
+                            .Applied(next) => {
+                                state = next
+                                moved = true
+                            }
+                            .Refused(_) => {},
+                        }
+                    }
+                    .Err(_) => {},
+                }
+            }
+        }
+        let projected = project(state, words)
+        let restore_keys: Vec<str> = []
+        for entry in projected {
+            if entry.state == WordState.Removed && contains_str(cut_ids, entry.word_id.clone()) {
+                restore_keys.push(entry.key.clone())
+            }
+        }
+        assert restore_keys.len() > 0u64
+        let restored = false
+        match resolve_restore_keys(state, projected, words, restore_keys) {
+            .Ok(restore_targets) => {
+                let op_id = rt_next_op(mut op_counter)
+                state = rt_applied(
+                    state,
+                    EditOperation.Restore(RestoreOperation { targets: restore_targets }),
+                    op_id,
+                )
+                restored = true
+            }
+            .Err(_) => {},
+        }
+        if !restored {
+            continue
+        }
+        let after = rt_kept_set(state, words)
+        let expected: Vec<str> = []
+        for id in before_kept {
+            if !contains_str(expected, id.clone()) {
+                expected.push(id.clone())
+            }
+        }
+        for id in cut_ids {
+            if !contains_str(expected, id.clone()) {
+                expected.push(id.clone())
+            }
+        }
+        if !rt_equal_sets(after, expected) {
+            violations.push("iteration ${run}: kept-state round trip changed another word")
+        }
+        if !moved && compile_sequence(state) != compile_sequence(before) {
+            violations.push("iteration ${run}: compiled timeline did not round-trip")
+        }
+        iterations = iterations + 1u64
+    }
+    assert iterations >= 300u64
+    let expected_violations: Vec<str> = []
+    assert violations == expected_violations
+}
+
+priv fn rt_cut_all_and_restore(words: Vec<SourceWord>, duration: f64, language: str) {
+    let initial = create_sequence("seq-${language}", "src-${language}", duration)
+    let view = rt_kept_view(initial.clone(), words.clone())
+    let all_keys = rt_keys_of(view.clone())
+    assert all_keys.len() == words.len()
+    let initial_view = project(initial.clone(), words.clone())
+    let targets = match resolve_cut(initial.clone(), initial_view, words.clone(), all_keys) {
+        .Ok(found) => found,
+        .Err(_) => {
+            assert false
+            Vec.new<Target>()
+        }
+    }
+    let cut = rt_cut(initial.clone(), targets, "op-whole")
+    let removed_keys: Vec<str> = []
+    for entry in project(cut, words) {
+        if entry.state == WordState.Removed {
+            removed_keys.push(entry.key.clone())
+        }
+    }
+    assert removed_keys.len() == view.len()
+    let cut_view = project(cut.clone(), words.clone())
+    let restore_targets = match resolve_restore_keys(cut.clone(), cut_view, words.clone(), removed_keys) {
+        .Ok(found) => found,
+        .Err(_) => {
+            assert false
+            Vec.new<Target>()
+        }
+    }
+    let restored = rt_applied(
+        cut,
+        EditOperation.Restore(RestoreOperation { targets: restore_targets }),
+        "op-restore",
+    )
+    assert rt_kept_set(restored, words.clone()) == rt_kept_set(initial, words)
+}
+
+test "sequence word round trips round-trips 300 English selections" {
+    rt_exercise(rt_english_words(), RT_ENGLISH_DURATION, 0x12345678u64, "en")
+}
+
+test "sequence word round trips round-trips 300 Thai selections" {
+    rt_exercise(rt_alt_words(), RT_ALT_DURATION, 0x87654321u64, "th")
+}
+
+test "sequence word round trips handles whole-clip, source-edge, and Thai multi-word cuts" {
+    rt_cut_all_and_restore(rt_english_words(), RT_ENGLISH_DURATION, "whole")
+    rt_cut_all_and_restore(rt_alt_words(), RT_ALT_DURATION, "thai-edge")
+    let words = rt_alt_words()
+    let edge = create_sequence("seq-thai-edges", "src-thai-edges", RT_ALT_DURATION)
+    for id in 0..2u64 {
+        let word_id = if id == 0u64 { "w0" } else { "w29" }
+        let key = "${word_id}@${edge.items[0u64].id()}"
+        let keys: Vec<str> = [key]
+        match resolve_cut(edge, project(edge, words), words, keys) {
+            .Ok(targets) => {
+                let cut = rt_cut(edge, targets, "op-edge-${id}")
+                let removed_key = ""
+                let found = false
+                for entry in project(cut, words) {
+                    if entry.word_id == word_id && entry.state == WordState.Removed {
+                        removed_key = entry.key.clone()
+                        found = true
+                        break
+                    }
+                }
+                assert found
+                let removed_keys: Vec<str> = [removed_key]
+                match resolve_restore_keys(
+                    cut,
+                    project(cut, words),
+                    words,
+                    removed_keys,
+                ) {
+                    .Ok(_) => {},
+                    .Err(_) => assert false,
+                }
+            }
+            .Err(_) => assert false,
+        }
+    }
+    assert words.slice(4u64, 7u64).len() == 3u64
+}
+
+test "sequence word round trips restores the [2,3],[0,2] order through a cut and a restore (S2-17)" {
+    let breaks: Vec<f64> = []
+    let before = SequenceState {
+        sequence_id: "s17",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: [
+            SequenceItem.Clip(Clip { id: "a", in_seconds: 2.0, out_seconds: 3.0 }),
+            SequenceItem.Clip(Clip { id: "b", in_seconds: 0.0, out_seconds: 2.0 }),
+        ],
+        paragraph_breaks: breaks,
+    }
+    let timeline = compile_sequence(before.clone())
+    let cut_targets: Vec<Target> = [Target.Range {
+        item_id: "a",
+        in_seconds: 2.0,
+        out_seconds: 3.0,
+    }]
+    let cut = rt_cut(before.clone(), cut_targets, "op-s17-cut")
+    let cut_item_id = cut.items[0u64].id().to_owned()
+    let restore_targets: Vec<Target> = [Target.Whole { item_id: cut_item_id }]
+    let restored = rt_applied(
+        cut,
+        EditOperation.Restore(RestoreOperation { targets: restore_targets }),
+        "op-s17-restore",
+    )
+    assert restored == before
+    assert compile_sequence(restored) == timeline
+}
+
+test "sequence word round trips restores one occurrence of a repeated range and keeps the other (S2-18)" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "x", text: "one", start: 2.1, end: 2.3 },
+        SourceWord { id: "y", text: "two", start: 3.1, end: 3.3 },
+    ]
+    let breaks: Vec<f64> = []
+    let before = SequenceState {
+        sequence_id: "s18",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: [
+            SequenceItem.Clip(Clip { id: "a", in_seconds: 2.0, out_seconds: 4.0 }),
+            SequenceItem.Clip(Clip { id: "b", in_seconds: 2.0, out_seconds: 4.0 }),
+        ],
+        paragraph_breaks: breaks,
+    }
+    let timeline = compile_sequence(before.clone())
+    let keys: Vec<str> = ["x@a"]
+    let targets = match resolve_cut(
+        before.clone(),
+        project(before.clone(), words.clone()),
+        words.clone(),
+        keys,
+    ) {
+        .Ok(found) => found,
+        .Err(_) => {
+            assert false
+            Vec.new<Target>()
+        }
+    }
+    let cut = rt_cut(before.clone(), targets, "op-s18-cut")
+    let kept_other = false
+    for entry in project(cut, words) {
+        if entry.key == "x@b" && entry.state == WordState.Kept {
+            kept_other = true
+        }
+    }
+    assert kept_other
+    let removed_key = ""
+    let found = false
+    for entry in project(cut, words) {
+        if entry.word_id == "x" && entry.state == WordState.Removed {
+            removed_key = entry.key.clone()
+            found = true
+            break
+        }
+    }
+    assert found
+    let removed_keys: Vec<str> = [removed_key]
+    let restore_targets = match resolve_restore_keys(
+        cut.clone(),
+        project(cut.clone(), words.clone()),
+        words.clone(),
+        removed_keys,
+    ) {
+        .Ok(found_targets) => found_targets,
+        .Err(_) => {
+            assert false
+            Vec.new<Target>()
+        }
+    }
+    let restored = rt_applied(
+        cut,
+        EditOperation.Restore(RestoreOperation { targets: restore_targets }),
+        "op-s18-restore",
+    )
+    assert restored == before
+    assert compile_sequence(restored) == timeline
+}

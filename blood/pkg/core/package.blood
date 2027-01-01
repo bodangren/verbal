@@ -1,0 +1,20 @@
+Package {
+    name: "core"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["verbal_collate_compare"]
+        linux: Link {
+            c_sources: ["collate_linux.c"]
+            libs: ["pthread", "dl"]
+        }
+        macos: Link {
+            c_sources: ["collate_macos.c"]
+            frameworks: ["CoreFoundation"]
+        }
+    }
+    deps: [
+        Dep { name: "transcript", source: .Path { path: "../transcript" }, caps: [] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+}

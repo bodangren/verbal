@@ -1,0 +1,148 @@
+namespace sequence
+
+priv fn sm_base() -> SequenceState {
+    create_sequence("s", "src", 10.0)
+}
+
+priv fn sm_applied(state: SequenceState, op: EditOperation, op_id: str) -> SequenceState {
+    match apply(state, op, op_id) {
+        .Applied(value) => value.clone(),
+        .Refused(refusal) => {
+            assert false
+            sm_base()
+        }
+    }
+}
+
+priv fn sm_cut(state: SequenceState, in_seconds: f64, out_seconds: f64, op_id: str) -> SequenceState {
+    let clip_id = ""
+    let found = false
+    for item in state.items {
+        match item {
+            .Clip(clip) => {
+                if clip.in_seconds <= in_seconds && out_seconds <= clip.out_seconds {
+                    clip_id = clip.id.clone()
+                    found = true
+                    break
+                }
+            }
+            _ => {},
+        }
+    }
+    if !found {
+        assert false
+    }
+    let targets: Vec<Target> = [Target.Range {
+        item_id: clip_id,
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+    }]
+    sm_applied(
+        state,
+        EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false }),
+        op_id,
+    )
+}
+
+priv fn sm_span(start: f64, end: f64) -> SourceSpan {
+    SourceSpan { start_seconds: start, end_seconds: end }
+}
+
+test "summarizeEdit reports no cuts and the whole source for an unedited sequence" {
+    let summary = summarize_edit(sm_base())
+    assert summary.cuts == 0u64
+    assert summary.removed_seconds == 0.0
+    assert summary.kept_seconds == 10.0
+}
+
+test "summarizeEdit counts one cut and its removed time" {
+    let summary = summarize_edit(sm_cut(sm_base(), 2.0, 4.0, "a"))
+    assert summary.cuts == 1u64
+    assert summary.removed_seconds == 2.0
+    assert summary.kept_seconds == 8.0
+}
+
+test "summarizeEdit counts two adjacent removed ranges as one cut" {
+    let state = sm_cut(sm_cut(sm_base(), 2.0, 4.0, "a"), 4.0, 6.0, "b")
+    let removed_count = 0u64
+    for item in state.items {
+        match item {
+            .Removed(_) => removed_count = removed_count + 1u64,
+            _ => {},
+        }
+    }
+    assert removed_count == 2u64
+    let summary = summarize_edit(state)
+    assert summary.cuts == 1u64
+    assert summary.removed_seconds == 4.0
+    assert summary.kept_seconds == 6.0
+}
+
+test "summarizeEdit counts two separate runs as two cuts" {
+    let state = sm_cut(sm_cut(sm_base(), 2.0, 4.0, "a"), 6.0, 8.0, "b")
+    let summary = summarize_edit(state)
+    assert summary.cuts == 2u64
+    assert summary.removed_seconds == 4.0
+    assert summary.kept_seconds == 6.0
+}
+
+test "summarizeEdit counts a removed first word" {
+    let summary = summarize_edit(sm_cut(sm_base(), 0.0, 2.0, "a"))
+    assert summary.cuts == 1u64
+    assert summary.removed_seconds == 2.0
+    assert summary.kept_seconds == 8.0
+}
+
+test "summarizeEdit counts a removed last word" {
+    let summary = summarize_edit(sm_cut(sm_base(), 8.0, 10.0, "a"))
+    assert summary.cuts == 1u64
+    assert summary.removed_seconds == 2.0
+    assert summary.kept_seconds == 8.0
+}
+
+test "summarizeEdit counts inserted gaps in the kept time" {
+    let gapped = sm_applied(
+        sm_base(),
+        EditOperation.InsertGap(InsertGapOperation { at: Point.End, seconds: 1.5 }),
+        "g",
+    )
+    let summary = summarize_edit(gapped.clone())
+    assert summary.cuts == 0u64
+    assert summary.removed_seconds == 0.0
+    assert summary.kept_seconds == 11.5
+    let cut_summary = summarize_edit(sm_cut(gapped, 2.0, 4.0, "a"))
+    assert cut_summary.cuts == 1u64
+    assert cut_summary.removed_seconds == 2.0
+    assert cut_summary.kept_seconds == 9.5
+}
+
+test "summarizeEdit rounds the times to microseconds" {
+    let state = sm_cut(sm_cut(sm_base(), 2.0, 2.1, "a"), 6.0, 6.2, "b")
+    let summary = summarize_edit(state)
+    assert summary.removed_seconds == 0.3
+    assert summary.kept_seconds == 9.7
+}
+
+test "sourceCutSpans merges the kept ranges and returns what none covers" {
+    let kept: Vec<SourceSpan> = [
+        sm_span(8.0, 9.95),
+        sm_span(0.0, 2.0),
+        sm_span(1.0, 3.0),
+        sm_span(3.0, 4.0),
+        sm_span(0.0, 2.0),
+    ]
+    let expected: Vec<SourceSpan> = [sm_span(4.0, 8.0), sm_span(9.95, 10.0)]
+    assert source_cut_spans(kept, 10.0) == expected
+}
+
+test "sourceCutSpans reports the whole source when nothing is kept" {
+    let kept: Vec<SourceSpan> = []
+    let expected: Vec<SourceSpan> = [sm_span(0.0, 10.0)]
+    assert source_cut_spans(kept, 10.0) == expected
+}
+
+test "sourceCutSpans treats ranges that differ only by floating point rounding as touching" {
+    let kept: Vec<SourceSpan> = [sm_span(0.0, 0.1 + 0.2), sm_span(0.3, 1.0)]
+    let expected: Vec<SourceSpan> = []
+    assert source_cut_spans(kept, 1.0) == expected
+}

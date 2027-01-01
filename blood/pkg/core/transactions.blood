@@ -1,0 +1,25 @@
+namespace core
+
+/// Runs body in one deferred read transaction. Commits on success and rolls back on failure.
+@inline
+pub fn read_transaction<T, E>(
+    body: |mut sql.Tx| -> T from { body } fails E,
+) -> T needs { sql.Db } fails { sql.Error, E } {
+    try {
+        sql.tx(body)?
+    } catch {
+        _ => ?
+    }
+}
+
+/// Runs body in one immediate write transaction. Commits on success and rolls back on failure.
+@inline
+pub fn write_transaction<T, E>(
+    body: |mut sql.Tx| -> T from { body } fails E,
+) -> T needs { sql.Db } fails { sql.Error, E } {
+    try {
+        sql.tx_write(body)?
+    } catch {
+        _ => ?
+    }
+}

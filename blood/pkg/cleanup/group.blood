@@ -1,0 +1,27 @@
+namespace cleanup
+
+@derive(Eq, Show)
+pub struct ProposalGroup {
+    pub category: ProposalCategory,
+    pub proposals: Vec<CleanupProposal>,
+}
+
+pub fn group_proposals(proposals: Vec<CleanupProposal>) -> Vec<ProposalGroup> {
+    let groups: Vec<ProposalGroup> = []
+    for category in proposal_categories() {
+        let matching: Vec<CleanupProposal> = []
+        for index in 0..proposals.len() {
+            let proposal = proposals[index].clone()
+            if proposal.category == category {
+                matching.push(proposal.clone())
+            }
+        }
+        if matching.len() > 0u64 {
+            groups.push(ProposalGroup {
+                category: category,
+                proposals: matching,
+            })
+        }
+    }
+    groups
+}

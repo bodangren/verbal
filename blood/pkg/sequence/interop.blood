@@ -1,0 +1,724 @@
+namespace sequence.interop
+
+@derive(sql.Row)
+priv struct InteropProjectRow {
+    pub active_source_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct InteropSeqRow {
+    pub id: str,
+    pub source_id: str,
+    pub revision: i64,
+    pub state_json: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct InteropOpRow {
+    pub seq: i64,
+    pub sequence_id: str,
+    pub revision: i64,
+    pub op_id: str,
+    pub kind: str,
+    pub payload_json: str,
+    pub target_seq: Option<i64>,
+    pub label: Option<str>,
+    pub state_json: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct InteropTakeRow {
+    pub id: str,
+    pub source_id: Option<str>,
+    pub draft_step: str,
+    pub draft_transcript_version: Option<i64>,
+    pub draft_first_revision: Option<i64>,
+    pub draft_last_revision: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct InteropTranscriptRow {
+    pub version: i64,
+    pub engine: str,
+    pub language: str,
+    pub words_json: str,
+}
+
+fn write_line(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))?
+}
+
+@derive(sql.Row)
+priv struct InteropCountRow {
+    pub total: i64,
+}
+
+@derive(sql.Row)
+priv struct InteropReviewRow {
+    pub take_id: str,
+    pub script_revision: str,
+    pub beat_id: str,
+    pub choice: str,
+    pub ranges_fingerprint: str,
+    pub decided_at: str,
+}
+
+priv fn interop_query(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let builder: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for index in 0..parts.len() {
+        builder.lit(parts[index])
+        if index < params.len() {
+            builder.push_val(params[index].clone())
+        }
+    }
+    builder.finish()
+}
+
+fn fmt_opt_str(value: Option<str>) -> str {
+    match value {
+        .Some(text) => text.clone(),
+        .None => "NULL",
+    }
+}
+
+fn fmt_opt_i64(value: Option<i64>) -> str {
+    match value {
+        .Some(number) => {
+            let out = ""
+            std.text.push_i64(mut out, number)
+            out
+        }
+        .None => "NULL",
+    }
+}
+
+fn clip_covering(state: sequence.SequenceState, from: f64, to: f64) -> str fails { std.Malformed } {
+    for item in state.items.clone() {
+        match item {
+            .Clip(clip) => {
+                if clip.in_seconds <= from && clip.out_seconds >= to {
+                    return clip.id.clone()
+                }
+            }
+            _ => {},
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+fn clip_containing(state: sequence.SequenceState, at: f64) -> str fails { std.Malformed } {
+    for item in state.items.clone() {
+        match item {
+            .Clip(clip) => {
+                if clip.in_seconds < at && clip.out_seconds > at {
+                    return clip.id.clone()
+                }
+            }
+            _ => {},
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+fn removed_covering(state: sequence.SequenceState, from: f64, to: f64) -> str fails { std.Malformed } {
+    for item in state.items.clone() {
+        match item {
+            .Removed(removed) => {
+                if removed.in_seconds <= from && removed.out_seconds >= to {
+                    return removed.id.clone()
+                }
+            }
+            _ => {},
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+fn apply_step(
+    request: sequence.OperationRequest,
+    label: Option<str>,
+    created_at: str,
+) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    match sequence.apply_operation(request, label, created_at)? {
+        .Applied { .. } => 0u8,
+        .Stale { revision } => {
+            write_line("FAIL stale ${revision}")?
+            1u8
+        }
+        .Conflict { code, message } => {
+            write_line("FAIL ${code} ${message}")?
+            1u8
+        }
+        .Refused { code, message } => {
+            write_line("FAIL ${code} ${message}")?
+            1u8
+        }
+    }
+}
+
+fn range_target(item_id: str, from: f64, to: f64) -> sequence.Target {
+    sequence.Target.Range { item_id: item_id.clone(), in_seconds: from, out_seconds: to }
+}
+
+fn run_journey() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError, std.Malformed } {
+    let view = sequence.read_view()?
+    let cut_clip = clip_covering(view.state.clone(), 3.1, 3.5)?
+    let status1 = apply_step(
+        sequence.OperationRequest {
+            op_id: "journey-cut-1",
+            sequence_id: view.sequence_id.clone(),
+            expected_revision: view.revision,
+            op: sequence.Operation.Edit(sequence.EditOperation.Cut(sequence.CutOperation {
+                targets: [range_target(cut_clip, 3.1, 3.5)],
+                card: .None,
+                cleanup: false,
+            })),
+        },
+        .Some("cut \"for\""),
+        "2027-01-01T12:00:00.001Z",
+    )?
+    if status1 != 0u8 { return status1 }
+
+    let view = sequence.read_view()?
+    let move_clip = clip_covering(view.state.clone(), 1.45, 2.5)?
+    let dest_clip = clip_containing(view.state.clone(), 0.5)?
+    let status2 = apply_step(
+        sequence.OperationRequest {
+            op_id: "journey-move-1",
+            sequence_id: view.sequence_id.clone(),
+            expected_revision: view.revision,
+            op: sequence.Operation.Edit(sequence.EditOperation.Move(sequence.MoveOperation {
+                targets: [range_target(move_clip, 1.45, 2.5)],
+                to: sequence.Point.At { item_id: dest_clip, at_seconds: 0.5 },
+            })),
+        },
+        .Some("move \"golden demo\""),
+        "2027-01-01T12:00:00.002Z",
+    )?
+    if status2 != 0u8 { return status2 }
+
+    let view = sequence.read_view()?
+    let gap_clip = clip_containing(view.state.clone(), 4.5)?
+    let status3 = apply_step(
+        sequence.OperationRequest {
+            op_id: "journey-gap-1",
+            sequence_id: view.sequence_id.clone(),
+            expected_revision: view.revision,
+            op: sequence.Operation.Edit(sequence.EditOperation.InsertGap(sequence.InsertGapOperation {
+                at: sequence.Point.At { item_id: gap_clip, at_seconds: 4.5 },
+                seconds: 0.25,
+            })),
+        },
+        .Some("insert gap"),
+        "2027-01-01T12:00:00.003Z",
+    )?
+    if status3 != 0u8 { return status3 }
+
+    let view = sequence.read_view()?
+    let status4 = apply_step(
+        sequence.OperationRequest {
+            op_id: "journey-split-1",
+            sequence_id: view.sequence_id.clone(),
+            expected_revision: view.revision,
+            op: sequence.Operation.Edit(sequence.EditOperation.SetParagraphBreak(sequence.SetParagraphBreakOperation {
+                at_seconds: 1.5,
+                on: true,
+            })),
+        },
+        .Some("paragraph split"),
+        "2027-01-01T12:00:00.004Z",
+    )?
+    if status4 != 0u8 { return status4 }
+
+    let view = sequence.read_view()?
+    let status5 = apply_step(
+        sequence.OperationRequest {
+            op_id: "journey-undo-1",
+            sequence_id: view.sequence_id.clone(),
+            expected_revision: view.revision,
+            op: sequence.Operation.Undo,
+        },
+        .None,
+        "2027-01-01T12:00:00.005Z",
+    )?
+    if status5 != 0u8 { return status5 }
+
+    let view = sequence.read_view()?
+    let status6 = apply_step(
+        sequence.OperationRequest {
+            op_id: "journey-redo-1",
+            sequence_id: view.sequence_id.clone(),
+            expected_revision: view.revision,
+            op: sequence.Operation.Redo,
+        },
+        .None,
+        "2027-01-01T12:00:00.006Z",
+    )?
+    if status6 != 0u8 { return status6 }
+
+    let view = sequence.read_view()?
+    let removed_id = removed_covering(view.state.clone(), 3.1, 3.5)?
+    let status7 = apply_step(
+        sequence.OperationRequest {
+            op_id: "journey-restore-1",
+            sequence_id: view.sequence_id.clone(),
+            expected_revision: view.revision,
+            op: sequence.Operation.Edit(sequence.EditOperation.Restore(sequence.RestoreOperation {
+                targets: [sequence.Target.Whole { item_id: removed_id }],
+            })),
+        },
+        .Some("restore \"for\""),
+        "2027-01-01T12:00:00.007Z",
+    )?
+    if status7 != 0u8 { return status7 }
+
+    let view = sequence.read_view()?
+    let cleanup_clip = clip_covering(view.state.clone(), 0.85, 1.05)?
+    let status8 = apply_step(
+        sequence.OperationRequest {
+            op_id: "journey-cleanup-1",
+            sequence_id: view.sequence_id.clone(),
+            expected_revision: view.revision,
+            op: sequence.Operation.Edit(sequence.EditOperation.Cut(sequence.CutOperation {
+                targets: [range_target(cleanup_clip, 0.85, 1.05)],
+                card: .None,
+                cleanup: true,
+            })),
+        },
+        .Some("Removed 1 Cleanup Word"),
+        "2027-01-01T12:00:00.008Z",
+    )?
+    if status8 != 0u8 { return status8 }
+
+    write_line("JOURNEY OK")?
+    0u8
+}
+
+fn card_trace(outcome: sequence.ApplyOutcome) -> str {
+    match outcome {
+        .Applied { view, replayed } => {
+            let flag = if replayed { "true" } else { "false" }
+            "OK ${view.revision} ${flag}"
+        }
+        .Stale { revision } => "STALE ${revision}",
+        .Conflict { code, message } => "CONFLICT ${code} ${message}",
+        .Refused { code, message } => "REFUSED ${code} ${message}",
+    }
+}
+
+fn card_identity(take_id: str, script_revision: str, beat_id: str) -> sequence.CardIdentity {
+    sequence.CardIdentity {
+        take_id: take_id.clone(),
+        script_revision: script_revision.clone(),
+        beat_id: beat_id.clone(),
+        attempt_index: .None,
+    }
+}
+
+fn card_cut_request(
+    sequence_id: str,
+    expected_revision: i64,
+    op_id: str,
+    item_id: str,
+    in_seconds: f64,
+    out_seconds: f64,
+    take_id: str,
+    script_revision: str,
+    beat_id: str,
+) -> sequence.OperationRequest {
+    sequence.OperationRequest {
+        op_id: op_id.clone(),
+        sequence_id: sequence_id.clone(),
+        expected_revision: expected_revision,
+        op: sequence.Operation.Edit(sequence.EditOperation.Cut(sequence.CutOperation {
+            targets: [range_target(item_id, in_seconds, out_seconds)],
+            card: .Some(card_identity(take_id, script_revision, beat_id)),
+            cleanup: false,
+        })),
+    }
+}
+
+fn card_swap_request(
+    sequence_id: str,
+    expected_revision: i64,
+    op_id: str,
+    restore_item_id: str,
+    restore_in: f64,
+    restore_out: f64,
+    cut_item_id: str,
+    cut_in: f64,
+    cut_out: f64,
+    take_id: str,
+    script_revision: str,
+    beat_id: str,
+) -> sequence.OperationRequest {
+    sequence.OperationRequest {
+        op_id: op_id.clone(),
+        sequence_id: sequence_id.clone(),
+        expected_revision: expected_revision,
+        op: sequence.Operation.Edit(sequence.EditOperation.Swap(sequence.SwapOperation {
+            restore: [range_target(restore_item_id, restore_in, restore_out)],
+            cut: [range_target(cut_item_id, cut_in, cut_out)],
+            card: .Some(card_identity(take_id, script_revision, beat_id)),
+        })),
+    }
+}
+
+fn card_punch_request(
+    sequence_id: str,
+    expected_revision: i64,
+    op_id: str,
+    item_id: str,
+    in_seconds: f64,
+    out_seconds: f64,
+    take_id: str,
+    script_revision: str,
+    beat_id: str,
+) -> sequence.OperationRequest {
+    sequence.OperationRequest {
+        op_id: op_id.clone(),
+        sequence_id: sequence_id.clone(),
+        expected_revision: expected_revision,
+        op: sequence.Operation.Edit(sequence.EditOperation.PunchIn(sequence.PunchInOperation {
+            targets: [range_target(item_id, in_seconds, out_seconds)],
+            asset_id: "asset-sha",
+            heard_id: "heard-1",
+            transcript_version: 1,
+            heard_settings_hash: "settings-hash",
+            text: "fixed words",
+            cover: sequence.Cover.Auto,
+            card: .Some(card_identity(take_id, script_revision, beat_id)),
+            asset_duration_seconds: .Some(1.2),
+            words: .Some([sequence.SourceWord { id: "pw0", text: "fixed", start: 0.0, end: 0.5 }]),
+            cover_source_seconds: .Some(1.0),
+            provider_asset_id: .Some("provider-sha"),
+        })),
+    }
+}
+
+fn card_step_revision(outcome: sequence.ApplyOutcome, current: i64) -> i64 {
+    match outcome {
+        .Applied { view, .. } => view.revision,
+        _ => current,
+    }
+}
+
+fn run_card_journey() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError, std.Malformed } {
+    let view = sequence.read_view()?
+    let seq = view.sequence_id.clone()
+    let rev = view.revision
+    let cut_clip = clip_covering(view.state.clone(), 0.2, 0.4)?
+    let outcome1 = sequence.apply_operation_with_card_check(
+        card_cut_request(seq.clone(), rev, "card-cut-1", cut_clip, 0.2, 0.4, "take-golden-card", "rev-1", "b0"),
+        .Some("Cut beat 1"),
+        "2027-01-01T12:00:10.001Z",
+        { tx =>
+            let row = tx.query_one<InteropCountRow>(interop_query(
+                "SELECT COUNT(*) AS total FROM review_decisions WHERE take_id = ?",
+                [sql.text("take-golden-card")],
+            ))?
+            if row.total == 4i64 {
+                sequence.CardCheckResult.Pass
+            } else {
+                sequence.CardCheckResult.Invalid { message: "bad card state" }
+            }
+        },
+    )?
+    write_line(card_trace(outcome1.clone()))?
+    let rev = card_step_revision(outcome1, rev)
+    let outcome2 = sequence.apply_operation_with_card_check(
+        card_cut_request(seq.clone(), rev, "card-cut-refused", "card-cut-1:2", 0.4, 0.5, "take-golden-card", "rev-1", "b1"),
+        .Some("Cut beat 1"),
+        "2027-01-01T12:00:10.002Z",
+        { _ => sequence.CardCheckResult.Invalid { message: "The card is not open." } },
+    )?
+    write_line(card_trace(outcome2.clone()))?
+    let rev = card_step_revision(outcome2, rev)
+    let outcome3 = sequence.apply_operation_with_card_check(
+        card_cut_request(seq.clone(), rev, "card-cut-limit", "card-cut-1:2", 0.4, 0.5, "take-golden-card", "rev-1", "b1"),
+        .Some("Cut beat 1"),
+        "2027-01-01T12:00:10.003Z",
+        { _ => sequence.CardCheckResult.Typed { code: "limit-duration", message: "The clip is too long." } },
+    )?
+    write_line(card_trace(outcome3.clone()))?
+    let rev = card_step_revision(outcome3, rev)
+    let outcome4 = sequence.apply_operation_with_card_check(
+        card_cut_request(seq.clone(), rev, "card-cut-changed", "card-cut-1:2", 0.4, 0.5, "take-golden-card", "rev-1", "b1"),
+        .Some("Cut beat 1"),
+        "2027-01-01T12:00:10.004Z",
+        { _ => sequence.CardCheckResult.Typed { code: "card-changed", message: "The card changed." } },
+    )?
+    write_line(card_trace(outcome4.clone()))?
+    let rev = card_step_revision(outcome4, rev)
+    let outcome5 = sequence.apply_operation_with_card_check(
+        card_cut_request(seq.clone(), rev - 1i64, "card-cut-stale", "card-cut-1:2", 0.4, 0.5, "take-golden-card", "rev-1", "b1"),
+        .Some("Cut beat 1"),
+        "2027-01-01T12:00:10.005Z",
+        { _ => sequence.CardCheckResult.Invalid { message: "The card is not open." } },
+    )?
+    write_line(card_trace(outcome5.clone()))?
+    let rev = card_step_revision(outcome5, rev)
+    let outcome6 = sequence.apply_operation_with_card_check(
+        card_cut_request(seq.clone(), rev, "card-cut-1", "card-cut-1:2", 0.4, 0.5, "take-golden-card", "rev-1", "b1"),
+        .Some("Replayed cut"),
+        "2027-01-01T12:00:10.006Z",
+        { _ => sequence.CardCheckResult.Invalid { message: "The card is not open." } },
+    )?
+    write_line(card_trace(outcome6.clone()))?
+    let rev = card_step_revision(outcome6, rev)
+    let outcome7 = sequence.apply_operation_with_card_check(
+        card_swap_request(seq.clone(), rev, "card-swap-1", "card-cut-1:1", 0.2, 0.4, "card-cut-1:2", 0.4, 0.5, "take-golden-card", "rev-1", "b1"),
+        .Some("Swap beat 1"),
+        "2027-01-01T12:00:10.007Z",
+        { _ => sequence.CardCheckResult.Pass },
+    )?
+    write_line(card_trace(outcome7.clone()))?
+    let rev = card_step_revision(outcome7, rev)
+    let view = sequence.read_view()?
+    let punch_clip = clip_covering(view.state.clone(), 1.6, 1.8)?
+    let outcome8 = sequence.apply_operation_with_card_check(
+        card_punch_request(seq.clone(), rev, "card-punch-1", punch_clip, 1.6, 1.8, "take-golden-other", "rev-1", "b0"),
+        .Some("punch in"),
+        "2027-01-01T12:00:10.008Z",
+        { _ => sequence.CardCheckResult.Pass },
+    )?
+    write_line(card_trace(outcome8.clone()))?
+    let rev = card_step_revision(outcome8, rev)
+    let outcome9 = sequence.apply_operation_with_card_check(
+        card_cut_request("seq_other", rev, "card-cut-other", "card-cut-1:2", 0.4, 0.5, "take-golden-card", "rev-1", "b1"),
+        .Some("Cut beat 1"),
+        "2027-01-01T12:00:10.009Z",
+        { _ => sequence.CardCheckResult.Invalid { message: "The card is not open." } },
+    )?
+    write_line(card_trace(outcome9))?
+    0u8
+}
+
+fn run_card_rollback() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError, std.Malformed } {
+    let view = sequence.read_view()?
+    let seq = view.sequence_id.clone()
+    let cut_clip = clip_covering(view.state.clone(), 0.2, 0.4)?
+    let result: Result<sequence.ApplyOutcome, sql.Error> = try sequence.apply_operation_with_card_check(
+        card_cut_request(seq, view.revision, "card-rollback", cut_clip, 0.2, 0.4, "take-golden-card", "rev-1", "b0"),
+        .Some("Cut beat 1"),
+        "2027-01-01T12:00:11.000Z",
+        { _ => sequence.CardCheckResult.Pass },
+    )
+    match result {
+        .Err(_) => {
+            write_line("ROLLBACK OK")?
+            0u8
+        }
+        .Ok(outcome) => {
+            write_line("FAIL ${card_trace(outcome)}")?
+            1u8
+        }
+    }
+}
+
+fn run_add_transcript() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let project = match sql.query_opt<InteropProjectRow>("SELECT active_source_id FROM project", [])? {
+        .Some(row) => row,
+        .None => {
+            write_line("FAIL no project")?
+            return 1u8
+        }
+    };
+    let source_id = match project.active_source_id {
+        .Some(id) => id,
+        .None => {
+            write_line("FAIL no active source")?
+            return 1u8
+        }
+    };
+    let latest = match sql.query_opt<InteropTranscriptRow>(
+        "SELECT version, engine, language, words_json FROM transcripts WHERE source_id = ? ORDER BY version DESC LIMIT 1",
+        [sql.text(source_id.clone())],
+    )? {
+        .Some(row) => row,
+        .None => {
+            write_line("FAIL no transcript")?
+            return 1u8
+        }
+    };
+    let version = latest.version + 1i64
+    let _ = sql.exec(
+        "INSERT INTO transcripts (id, source_id, version, engine, language, words_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text("${source_id}:t${version}"),
+            sql.text(source_id.clone()),
+            sql.int(version),
+            sql.text(latest.engine.clone()),
+            sql.text(latest.language.clone()),
+            sql.text(latest.words_json.clone()),
+            sql.text("2027-01-01T12:00:05.000Z"),
+        ],
+    )?
+    write_line("ACK ${version}")?
+    0u8
+}
+
+fn run_draft_journey() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let _ = sql.exec(
+        "INSERT INTO takes (id, source_id, upload_path, normalized_path, script_json, script_revision, language, recorded_seconds, draft_step, draft_error, draft_error_code, draft_transcript_version, draft_first_revision, draft_last_revision, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 10, ?, NULL, NULL, ?, NULL, NULL, ?)",
+        [
+            sql.text("take-golden-draft"),
+            sql.text("src_3884b930f625"),
+            sql.text("assets/takes/take-golden-draft.webm"),
+            sql.text("cache/take-golden-draft.wav"),
+            sql.text("[{\"beatId\":\"b0\",\"text\":\"hello\"}]"),
+            sql.text("rev-1"),
+            sql.text("en"),
+            sql.text("transcribed"),
+            sql.int(1),
+            sql.text("2027-01-01T12:00:00.000Z"),
+        ],
+    )?
+    let outcome = sequence.apply_draft(
+        "take-golden-draft",
+        "seq_3884b930f625",
+        0,
+        1,
+        [
+            sequence.attempt_cut_step("golden-draft", [
+                sequence.DraftRange { start: 0.0, end: 1.0 },
+                sequence.DraftRange { start: 4.0, end: 5.004 },
+            ]),
+            sequence.pause_cut_step("golden-draft", [
+                sequence.DraftRange { start: 2.0, end: 2.5 },
+            ]),
+        ],
+        "2027-01-01T12:00:06.000Z",
+    )?
+    match outcome {
+        .Applied { first_revision, last_revision, .. } => {
+            write_line("DRAFT OK ${first_revision} ${last_revision}")?
+            0u8
+        }
+        .Refused { message } => {
+            write_line("FAIL draft ${message}")?
+            1u8
+        }
+        .Stale { revision } => {
+            write_line("FAIL stale ${revision}")?
+            1u8
+        }
+    }
+}
+
+fn run_kill_writer() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    for index in 0i64..200i64 {
+        let view = sequence.read_view()?
+        let turn_on = true
+        for value in view.state.paragraph_breaks.clone() {
+            if value == 1.5 {
+                turn_on = false
+            }
+        }
+        let request = sequence.OperationRequest {
+            op_id: "kill-${index}".clone(),
+            sequence_id: view.sequence_id.clone(),
+            expected_revision: view.revision,
+            op: sequence.Operation.Edit(sequence.EditOperation.SetParagraphBreak(sequence.SetParagraphBreakOperation {
+                at_seconds: 1.5,
+                on: turn_on,
+            })),
+        }
+        match sequence.apply_operation(request, .Some("toggle paragraph"), "2027-01-01T00:00:00.000Z")? {
+            .Applied { view: applied, .. } => write_line("ACK ${applied.revision}")?,
+            .Stale { revision } => {
+                write_line("FAIL stale ${revision}")?
+                return 1u8
+            }
+            .Conflict { code, message } => {
+                write_line("FAIL ${code} ${message}")?
+                return 1u8
+            }
+            .Refused { code, message } => {
+                write_line("FAIL ${code} ${message}")?
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+
+fn run_dump() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    match sql.query_opt<InteropProjectRow>("SELECT active_source_id FROM project", [])? {
+        .Some(project) => write_line("PROJECT\t${fmt_opt_str(project.active_source_id.clone())}")?,
+        .None => write_line("PROJECT\tMISSING")?,
+    }
+    let sequences = sql.query_as<InteropSeqRow>(
+        "SELECT id, source_id, revision, state_json, updated_at FROM sequences ORDER BY id",
+        [],
+    )?
+    for row in sequences {
+        write_line("SEQ\t${row.id}\t${row.source_id}\t${row.revision}\t${row.state_json}\t${row.updated_at}")?
+    }
+    let operations = sql.query_as<InteropOpRow>(
+        "SELECT seq, sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at FROM operations ORDER BY seq",
+        [],
+    )?
+    for row in operations {
+        write_line("ROW\t${row.seq}\t${row.sequence_id}\t${row.revision}\t${row.op_id}\t${row.kind}\t${row.payload_json}\t${fmt_opt_i64(row.target_seq)}\t${fmt_opt_str(row.label.clone())}\t${row.state_json}\t${row.created_at}")?
+    }
+    let takes = sql.query_as<InteropTakeRow>(
+        "SELECT id, source_id, draft_step, draft_transcript_version, draft_first_revision, draft_last_revision FROM takes ORDER BY id",
+        [],
+    )?
+    for row in takes {
+        write_line("TAKE\t${row.id}\t${fmt_opt_str(row.source_id.clone())}\t${row.draft_step}\t${fmt_opt_i64(row.draft_transcript_version)}\t${fmt_opt_i64(row.draft_first_revision)}\t${fmt_opt_i64(row.draft_last_revision)}")?
+    }
+    let reviews = sql.query_as<InteropReviewRow>(
+        "SELECT take_id, script_revision, beat_id, choice, ranges_fingerprint, decided_at FROM review_decisions ORDER BY take_id, script_revision, beat_id",
+        [],
+    )?
+    for row in reviews {
+        write_line("REVIEW\t${row.take_id}\t${row.script_revision}\t${row.beat_id}\t${row.choice}\t${row.ranges_fingerprint}\t${row.decided_at}")?
+    }
+    let view = sequence.read_view()?
+    write_line("VIEW\t${view.sequence_id}\t${view.revision}\t${fmt_opt_str(view.undo.clone())}\t${fmt_opt_str(view.redo.clone())}\t${fmt_opt_i64(view.transcript_version)}")?
+    match sequence.read_transcript_document()? {
+        .Some(result) => {
+            let document = sequence.encode_transcript_document(result.document.clone())
+            write_line("DOC\t${document}")?
+        }
+        .None => write_line("DOC\tNULL")?,
+    }
+    0u8
+}
+
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2u64 {
+            write_line("FAIL usage")?
+            return 2u8
+        }
+        let mode = args[0u64].clone()
+        let path = args[1u64].clone()
+        return provide { sql.sqlite.Open(path, .{}) } {
+            if mode == "journey" {
+                run_journey()?
+            } else if mode == "dump" {
+                run_dump()?
+            } else if mode == "add-transcript" {
+                run_add_transcript()?
+            } else if mode == "draft-journey" {
+                run_draft_journey()?
+            } else if mode == "card-journey" {
+                run_card_journey()?
+            } else if mode == "card-rollback" {
+                run_card_rollback()?
+            } else if mode == "kill-writer" {
+                run_kill_writer()?
+            } else {
+                write_line("FAIL unknown mode ${mode}")?
+                2u8
+            }
+        }
+    }
+}

@@ -1,0 +1,519 @@
+namespace sequence
+
+priv fn vt_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+priv fn vt_str(text: str) -> std.json.Value {
+    std.json.Value.Str { value: text.clone() }
+}
+
+priv fn vt_num(text: str) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: text.clone() } }
+}
+
+priv fn vt_obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for pair in pairs {
+        o.push(pair.0.clone(), pair.1.clone())
+    }
+    o.finish()
+}
+
+priv fn vt_one_list(value: std.json.Value) -> std.json.Value {
+    std.json.Value.List { items: std.buf.one(value.clone()) }
+}
+
+priv fn vt_ok(result: Result<Operation, Refusal>) -> Operation {
+    match result {
+        .Ok(op) => op.clone(),
+        .Err(_) => {
+            assert false
+            Operation.Undo
+        }
+    }
+}
+
+priv fn vt_refusal(result: Result<Operation, Refusal>) -> Refusal {
+    match result {
+        .Err(refusal) => refusal.clone(),
+        .Ok(_) => {
+            assert false
+            Refusal { code: RefusalCode.InvalidOperation, message: "" }
+        }
+    }
+}
+
+priv fn vt_refuses(result: Result<Operation, Refusal>, field: str) {
+    match result {
+        .Err(refusal) => {
+            assert refusal.code == RefusalCode.InvalidOperation
+            assert refusal.message.contains(field)
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn vt_ok_request(result: Result<OperationRequest, Refusal>) -> OperationRequest {
+    match result {
+        .Ok(request) => request.clone(),
+        .Err(_) => {
+            assert false
+            OperationRequest {
+                op_id: "",
+                sequence_id: "",
+                expected_revision: 0,
+                op: Operation.Undo,
+            }
+        }
+    }
+}
+
+priv fn vt_request_refuses(result: Result<OperationRequest, Refusal>, field: str) {
+    match result {
+        .Err(refusal) => {
+            assert refusal.code == RefusalCode.InvalidOperation
+            assert refusal.message.contains(field)
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn vt_cut(targets: Vec<Target>, card: Option<CardIdentity>, cleanup: bool) -> Operation {
+    Operation.Edit(EditOperation.Cut(CutOperation { targets: targets.clone(), card: card.clone(), cleanup: cleanup }))
+}
+
+priv fn vt_restore(targets: Vec<Target>) -> Operation {
+    Operation.Edit(EditOperation.Restore(RestoreOperation { targets: targets.clone() }))
+}
+
+priv fn vt_swap(restore: Vec<Target>, cut: Vec<Target>, card: Option<CardIdentity>) -> Operation {
+    Operation.Edit(EditOperation.Swap(SwapOperation { restore: restore.clone(), cut: cut.clone(), card: card.clone() }))
+}
+
+priv fn vt_move(targets: Vec<Target>, to: Point) -> Operation {
+    Operation.Edit(EditOperation.Move(MoveOperation { targets: targets.clone(), to: to.clone() }))
+}
+
+priv fn vt_insert_gap(at: Point, seconds: f64) -> Operation {
+    Operation.Edit(EditOperation.InsertGap(InsertGapOperation { at: at.clone(), seconds: seconds }))
+}
+
+priv fn vt_paragraph(at_seconds: f64, on: bool) -> Operation {
+    Operation.Edit(EditOperation.SetParagraphBreak(SetParagraphBreakOperation {
+        at_seconds: at_seconds,
+        on: on,
+    }))
+}
+
+priv fn vt_jump(target_seq: i64) -> Operation {
+    Operation.Jump(JumpOperation { target_seq: target_seq })
+}
+
+priv fn vt_punch_client() -> PunchInOperation {
+    PunchInOperation {
+        targets: [Target.Range { item_id: "c1", in_seconds: 1.0, out_seconds: 2.0 }],
+        asset_id: "asset-sha",
+        heard_id: "heard-1",
+        transcript_version: 2,
+        heard_settings_hash: "hash",
+        text: "fixed words",
+        cover: Cover.KeepPicture,
+        card: .None,
+        asset_duration_seconds: .None,
+        words: .None,
+        cover_source_seconds: .None,
+        provider_asset_id: .None,
+    }
+}
+
+priv fn vt_punch_stored() -> PunchInOperation {
+    PunchInOperation {
+        targets: [Target.Range { item_id: "c1", in_seconds: 1.0, out_seconds: 2.0 }],
+        asset_id: "asset-sha",
+        heard_id: "heard-1",
+        transcript_version: 2,
+        heard_settings_hash: "hash",
+        text: "fixed words",
+        cover: Cover.Auto,
+        card: .None,
+        asset_duration_seconds: .Some(1.2),
+        words: .Some([SourceWord { id: "w1", text: "fixed", start: 0.1, end: 0.5 }]),
+        cover_source_seconds: .Some(1.0),
+        provider_asset_id: .Some("provider-sha"),
+    }
+}
+
+test "validateOperation accepts cut with a clip part and a whole gap" {
+    let op = vt_ok(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":"c1","inSeconds":1,"outSeconds":2},{"itemId":"g1"}]}"#)?))
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "c1", in_seconds: 1.0, out_seconds: 2.0 },
+        Target.Whole { item_id: "g1" },
+    ]
+    assert op == vt_cut(targets, .None, false)
+}
+
+test "validateOperation accepts restore with a whole and a part target and drops extra keys" {
+    let op = vt_ok(validate_operation(vt_json(r#"{"kind":"restore","targets":[{"itemId":"r1"},{"itemId":"r2","inSeconds":1,"outSeconds":4.5,"junk":1}]}"#)?))
+    let targets: Vec<Target> = [
+        Target.Whole { item_id: "r1" },
+        Target.Range { item_id: "r2", in_seconds: 1.0, out_seconds: 4.5 },
+    ]
+    assert op == vt_restore(targets)
+}
+
+test "validateOperation accepts move to the end, to a whole item, and to a point inside a clip" {
+    let target: Vec<Target> = [Target.Whole { item_id: "c1" }]
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"move","targets":[{"itemId":"c1"}],"to":null}"#)?)) == vt_move(target, Point.End)
+    let target: Vec<Target> = [Target.Whole { item_id: "c1" }]
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"move","targets":[{"itemId":"c1"}],"to":{"itemId":"c2"}}"#)?)) == vt_move(target, Point.Before { item_id: "c2" })
+    let target: Vec<Target> = [Target.Whole { item_id: "c1" }]
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"move","targets":[{"itemId":"c1"}],"to":{"itemId":"c2","atSeconds":3}}"#)?)) == vt_move(target, Point.At { item_id: "c2", at_seconds: 3.0 })
+}
+
+test "validateOperation accepts insertGap at the end and at an item" {
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"insertGap","at":null,"seconds":60}"#)?)) == vt_insert_gap(Point.End, 60.0)
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"insertGap","at":{"itemId":"c1"},"seconds":0.5}"#)?)) == vt_insert_gap(Point.Before { item_id: "c1" }, 0.5)
+}
+
+test "validateOperation accepts setParagraphBreak in both states" {
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"setParagraphBreak","atSeconds":2,"on":true}"#)?)) == vt_paragraph(2.0, true)
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"setParagraphBreak","atSeconds":0,"on":false}"#)?)) == vt_paragraph(0.0, false)
+}
+
+test "validateOperation accepts a swap with one empty list and a card, and drops extra keys" {
+    let op = vt_ok(validate_operation(vt_json(r#"{"kind":"swap","restore":[],"cut":[{"itemId":"c1","inSeconds":1,"outSeconds":2,"junk":1}],"card":{"takeId":"take-1","scriptRevision":"rev-1","beatId":"b2","junk":1},"junk":1}"#)?))
+    let restore: Vec<Target> = []
+    let cut: Vec<Target> = [Target.Range { item_id: "c1", in_seconds: 1.0, out_seconds: 2.0 }]
+    let card = CardIdentity {
+        take_id: "take-1",
+        script_revision: "rev-1",
+        beat_id: "b2",
+        attempt_index: .None,
+    }
+    assert op == vt_swap(restore, cut, .Some(card))
+}
+
+test "validateOperation accepts a client punchIn and drops a client-sent server field set unless complete" {
+    let client = vt_json(r#"{"kind":"punchIn","targets":[{"itemId":"c1","inSeconds":1,"outSeconds":2}],"assetId":"asset-sha","heardId":"heard-1","transcriptVersion":2,"heardSettingsHash":"hash","text":"fixed words","cover":"keep-picture"}"#)?
+    let expected = Operation.Edit(EditOperation.PunchIn(vt_punch_client()))
+    assert vt_ok(validate_operation(client)) == expected
+
+    let partial = vt_json(r#"{"kind":"punchIn","targets":[{"itemId":"c1","inSeconds":1,"outSeconds":2}],"assetId":"asset-sha","heardId":"heard-1","transcriptVersion":2,"heardSettingsHash":"hash","text":"fixed words","cover":"keep-picture","assetDurationSeconds":1.2}"#)?
+    vt_refuses(validate_operation(partial), "stored punchIn")
+}
+
+test "validateOperation accepts a stored punchIn with every server-owned fact" {
+    let raw = vt_json(r#"{"kind":"punchIn","targets":[{"itemId":"c1","inSeconds":1,"outSeconds":2}],"assetId":"asset-sha","heardId":"heard-1","transcriptVersion":2,"heardSettingsHash":"hash","text":"fixed words","cover":"auto","assetDurationSeconds":1.2,"words":[{"id":"w1","text":"fixed","start":0.1,"end":0.5}],"coverSourceSeconds":1,"providerAssetId":"provider-sha"}"#)?
+    assert vt_ok(validate_operation(raw)) == Operation.Edit(EditOperation.PunchIn(vt_punch_stored()))
+}
+
+test "validateOperation refuses a punchIn with a bad cover, bad transcript version or empty text" {
+    let base = r#"{"kind":"punchIn","targets":[{"itemId":"c1","inSeconds":1,"outSeconds":2}],"assetId":"asset-sha","heardId":"heard-1","transcriptVersion":1,"heardSettingsHash":"hash","text":"fixed","cover":"auto"}"#;
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"punchIn","targets":[{"itemId":"c1","inSeconds":1,"outSeconds":2}],"assetId":"asset-sha","heardId":"heard-1","transcriptVersion":1,"heardSettingsHash":"hash","text":"fixed","cover":"blur"}"#)?), "cover")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"punchIn","targets":[{"itemId":"c1","inSeconds":1,"outSeconds":2}],"assetId":"asset-sha","heardId":"heard-1","transcriptVersion":0,"heardSettingsHash":"hash","text":"fixed","cover":"auto"}"#)?), "transcriptVersion")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"punchIn","targets":[],"assetId":"asset-sha","heardId":"heard-1","transcriptVersion":1,"heardSettingsHash":"hash","text":"fixed","cover":"auto"}"#)?), "must not be empty")
+    let _ = base
+}
+
+test "validateOperation accepts a card with the chosen alternative attempt" {
+    let op = vt_ok(validate_operation(vt_json(r#"{"kind":"swap","restore":[],"cut":[{"itemId":"c1","inSeconds":1,"outSeconds":2}],"card":{"takeId":"take-1","scriptRevision":"rev-1","beatId":"b0","attemptIndex":2}}"#)?))
+    let restore: Vec<Target> = []
+    let cut: Vec<Target> = [Target.Range { item_id: "c1", in_seconds: 1.0, out_seconds: 2.0 }]
+    let card = CardIdentity {
+        take_id: "take-1",
+        script_revision: "rev-1",
+        beat_id: "b0",
+        attempt_index: .Some(2),
+    }
+    assert op == vt_swap(restore, cut, .Some(card))
+}
+
+test "validateOperation accepts a cut with a card" {
+    let op = vt_ok(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":"c1","inSeconds":1,"outSeconds":2}],"card":{"takeId":"take-1","scriptRevision":"rev-1","beatId":"b0"}}"#)?))
+    let targets: Vec<Target> = [Target.Range { item_id: "c1", in_seconds: 1.0, out_seconds: 2.0 }]
+    let card = CardIdentity {
+        take_id: "take-1",
+        script_revision: "rev-1",
+        beat_id: "b0",
+        attempt_index: .None,
+    }
+    assert op == vt_cut(targets, .Some(card), false)
+}
+
+test "validateOperation accepts undo and redo with no fields" {
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"undo"}"#)?)) == Operation.Undo
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"redo"}"#)?)) == Operation.Redo
+}
+
+test "validateOperation refuses a value that is not an object" {
+    vt_refuses(validate_operation(vt_json("null")?), "op")
+    vt_refuses(validate_operation(vt_json("[]")?), "op")
+    vt_refuses(validate_operation(vt_json("\"cut\"")?), "op")
+}
+
+test "validateOperation refuses an unknown or missing kind" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"delete"}"#)?), "kind")
+    vt_refuses(validate_operation(vt_json("{}")?), "kind")
+}
+
+test "validateOperation refuses an empty targets list" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[]}"#)?), "targets must not be empty")
+}
+
+test "validateOperation refuses targets that are not an array" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":{"itemId":"c1"}}"#)?), "targets")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"move","targets":"c1","to":null}"#)?), "targets")
+}
+
+test "validateOperation refuses a target with an empty or missing itemId" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":""}]}"#)?), "itemId")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[{}]}"#)?), "itemId")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":4}]}"#)?), "itemId")
+}
+
+test "validateOperation refuses a target with only one of inSeconds and outSeconds" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":"c1","inSeconds":1}]}"#)?), "outSeconds")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":"c1","outSeconds":2}]}"#)?), "inSeconds")
+}
+
+test "validateOperation refuses a target where inSeconds is not less than outSeconds" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":"c1","inSeconds":2,"outSeconds":2}]}"#)?), "inSeconds")
+}
+
+test "validateOperation refuses a non-finite or negative target time" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":"c1","inSeconds":-1,"outSeconds":2}]}"#)?), "inSeconds")
+    let target = vt_obj([
+        ("itemId", vt_str("c1")),
+        ("inSeconds", vt_num("0")),
+        ("outSeconds", vt_num("Infinity")),
+    ])
+    let op = vt_obj([
+        ("kind", vt_str("cut")),
+        ("targets", vt_one_list(target)),
+    ])
+    vt_refuses(validate_operation(op), "outSeconds")
+}
+
+test "validateOperation refuses a swap with a missing or non-array list and an empty cut list on a cut" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"swap","cut":[]}"#)?), "restore")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"swap","restore":[],"cut":"no"}"#)?), "cut")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"swap","restore":[],"cut":[{}]}"#)?), "itemId")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[],"card":{"takeId":"t","scriptRevision":"r","beatId":"b0"}}"#)?), "targets")
+}
+
+test "validateOperation refuses an attempt index that is not a positive integer" {
+    for attemptIndex in 0..4u64 {
+        let card = match attemptIndex {
+            0u64 => r#"{"takeId":"t","scriptRevision":"r","beatId":"b0","attemptIndex":0}"#,
+            1u64 => r#"{"takeId":"t","scriptRevision":"r","beatId":"b0","attemptIndex":-1}"#,
+            2u64 => r#"{"takeId":"t","scriptRevision":"r","beatId":"b0","attemptIndex":1.5}"#,
+            _ => r#"{"takeId":"t","scriptRevision":"r","beatId":"b0","attemptIndex":"2"}"#,
+        }
+        let op = vt_obj([
+            ("kind", vt_str("cut")),
+            ("targets", vt_one_list(vt_obj([("itemId", vt_str("c1"))]))),
+            ("card", vt_json(card)?),
+        ])
+        vt_refuses(validate_operation(op), "attemptIndex")
+    }
+}
+
+test "validateOperation refuses a card that is not an object or misses a field" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":"c1"}],"card":"take-1"}"#)?), "card")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"swap","restore":[{"itemId":"r1"}],"cut":[],"card":{"takeId":"take-1","scriptRevision":"rev-1"}}"#)?), "beatId")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"swap","restore":[{"itemId":"r1"}],"cut":[],"card":{"takeId":"","scriptRevision":"rev-1","beatId":"b0"}}"#)?), "takeId")
+}
+
+test "validateOperation refuses a restore with no targets, or targets that are not an array" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"restore","targets":[]}"#)?), "targets must not be empty")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"restore"}"#)?), "targets must be an array")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"restore","targets":{"itemId":"r1"}}"#)?), "targets must be an array")
+}
+
+test "validateOperation refuses a restore target that is not an object" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"restore","targets":[1]}"#)?), "target must be an object")
+}
+
+test "validateOperation refuses a restore target with inSeconds not less than outSeconds" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"restore","targets":[{"itemId":"r1","inSeconds":3,"outSeconds":3}]}"#)?), "inSeconds")
+}
+
+test "validateOperation refuses a restore target with a missing or non-number time" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"restore","targets":[{"itemId":"r1","inSeconds":0}]}"#)?), "outSeconds")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"restore","targets":[{"itemId":"r1","inSeconds":"0","outSeconds":1}]}"#)?), "inSeconds")
+}
+
+test "validateOperation refuses a restore target with a NaN time" {
+    let target = vt_obj([
+        ("itemId", vt_str("r1")),
+        ("inSeconds", vt_num("NaN")),
+        ("outSeconds", vt_num("1")),
+    ])
+    let op = vt_obj([
+        ("kind", vt_str("restore")),
+        ("targets", vt_one_list(target)),
+    ])
+    vt_refuses(validate_operation(op), "inSeconds")
+}
+
+test "validateOperation refuses a move with a missing to field" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"move","targets":[{"itemId":"c1"}]}"#)?), "to")
+}
+
+test "validateOperation refuses a move whose to point is malformed" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"move","targets":[{"itemId":"c1"}],"to":"c2"}"#)?), "to")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"move","targets":[{"itemId":"c1"}],"to":{"itemId":""}}"#)?), "itemId")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"move","targets":[{"itemId":"c1"}],"to":{"itemId":"c2","atSeconds":-1}}"#)?), "atSeconds")
+    let at = vt_obj([
+        ("itemId", vt_str("c2")),
+        ("atSeconds", vt_num("NaN")),
+    ])
+    let op = vt_obj([
+        ("kind", vt_str("move")),
+        ("targets", vt_one_list(vt_obj([("itemId", vt_str("c1"))]))),
+        ("to", at),
+    ])
+    vt_refuses(validate_operation(op), "atSeconds")
+}
+
+test "validateOperation refuses a move with invalid targets" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"move","targets":[],"to":null}"#)?), "targets must not be empty")
+}
+
+test "validateOperation refuses an insertGap with seconds of zero or less" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"insertGap","at":null,"seconds":0}"#)?), "seconds")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"insertGap","at":null,"seconds":-1}"#)?), "seconds")
+}
+
+test "validateOperation refuses an insertGap with seconds above the gap maximum" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"insertGap","at":null,"seconds":60.001}"#)?), "seconds")
+}
+
+test "validateOperation refuses an insertGap with a non-finite seconds value" {
+    let op = vt_obj([
+        ("kind", vt_str("insertGap")),
+        ("at", std.json.Value.Null),
+        ("seconds", vt_num("NaN")),
+    ])
+    vt_refuses(validate_operation(op), "seconds")
+}
+
+test "validateOperation refuses an insertGap without an at field" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"insertGap","seconds":1}"#)?), "at")
+}
+
+test "validateOperation refuses a setParagraphBreak with a negative or non-finite time" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"setParagraphBreak","atSeconds":-0.5,"on":true}"#)?), "atSeconds")
+    let op = vt_obj([
+        ("kind", vt_str("setParagraphBreak")),
+        ("atSeconds", vt_num("Infinity")),
+        ("on", std.json.Value.Bool { value: true }),
+    ])
+    vt_refuses(validate_operation(op), "atSeconds")
+}
+
+test "validateOperation refuses a setParagraphBreak whose on field is not a boolean" {
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"setParagraphBreak","atSeconds":1,"on":"yes"}"#)?), "on")
+    vt_refuses(validate_operation(vt_json(r#"{"kind":"setParagraphBreak","atSeconds":1}"#)?), "on")
+}
+
+test "validateOperation returns a clean object without unknown keys at any level" {
+    let op = vt_ok(validate_operation(vt_json(r#"{"kind":"cut","extra":"x","targets":[{"itemId":"c1","inSeconds":1,"outSeconds":2,"note":"y"}]}"#)?))
+    let targets: Vec<Target> = [Target.Range { item_id: "c1", in_seconds: 1.0, out_seconds: 2.0 }]
+    assert op == vt_cut(targets, .None, false)
+}
+
+test "validateOperation drops unknown keys from a point and from undo" {
+    let target: Vec<Target> = [Target.Whole { item_id: "c1" }]
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"move","targets":[{"itemId":"c1"}],"to":{"itemId":"c2","z":1},"q":2}"#)?)) == vt_move(target, Point.Before { item_id: "c2" })
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"undo","extra":true}"#)?)) == Operation.Undo
+}
+
+test "validateRequest accepts a valid request and returns a clean object" {
+    let request = vt_ok_request(validate_request(vt_json(r#"{"opId":"3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c","sequenceId":"seq-1","expectedRevision":3,"op":{"kind":"redo","junk":1},"extra":"dropped"}"#)?))
+    assert request.op_id == "3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c"
+    assert request.sequence_id == "seq-1"
+    assert request.expected_revision == 3
+    assert request.op == Operation.Redo
+}
+
+test "validateRequest refuses a request that is not an object" {
+    vt_request_refuses(validate_request(vt_json("null")?), "request")
+    vt_request_refuses(validate_request(vt_json("[\"x\"]")?), "request")
+}
+
+test "validateRequest refuses an empty or missing opId" {
+    vt_request_refuses(validate_request(vt_json(r#"{"opId":"","sequenceId":"seq-1","expectedRevision":0,"op":{"kind":"undo"}}"#)?), "opId")
+    vt_request_refuses(validate_request(vt_json(r#"{"sequenceId":"s","expectedRevision":0,"op":{"kind":"undo"}}"#)?), "opId")
+}
+
+test "validateRequest refuses an opId that is not a UUID" {
+    let ids: Vec<str> = [
+        "a",
+        "3f2c9a1e8b4d4e6a9c1f2d3e4f5a6b7c",
+        "3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7",
+        "3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7z",
+        "3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c-1",
+    ]
+    for id in ids {
+        let request = vt_obj([
+            ("opId", vt_str(id)),
+            ("sequenceId", vt_str("seq-1")),
+            ("expectedRevision", vt_num("0")),
+            ("op", vt_obj([("kind", vt_str("undo"))])),
+        ])
+        vt_request_refuses(validate_request(request), "opId")
+    }
+}
+
+test "validateRequest accepts a UUID in upper and lower case" {
+    let request = vt_ok_request(validate_request(vt_json(r#"{"opId":"3F2C9A1E-8B4D-4E6A-9C1F-2D3E4F5A6B7C","sequenceId":"seq-1","expectedRevision":0,"op":{"kind":"undo"}}"#)?))
+    assert request.op == Operation.Undo
+}
+
+test "validateRequest refuses an empty or missing sequenceId" {
+    vt_request_refuses(validate_request(vt_json(r#"{"opId":"3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c","sequenceId":"","expectedRevision":0,"op":{"kind":"undo"}}"#)?), "sequenceId")
+    vt_request_refuses(validate_request(vt_json(r#"{"opId":"3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c","expectedRevision":0,"op":{"kind":"undo"}}"#)?), "sequenceId")
+}
+
+test "validateRequest refuses an expectedRevision that is negative, fractional or not a number" {
+    vt_request_refuses(validate_request(vt_json(r#"{"opId":"3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c","sequenceId":"seq-1","expectedRevision":-1,"op":{"kind":"undo"}}"#)?), "expectedRevision")
+    vt_request_refuses(validate_request(vt_json(r#"{"opId":"3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c","sequenceId":"seq-1","expectedRevision":1.5,"op":{"kind":"undo"}}"#)?), "expectedRevision")
+    vt_request_refuses(validate_request(vt_json(r#"{"opId":"3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c","sequenceId":"seq-1","expectedRevision":"1","op":{"kind":"undo"}}"#)?), "expectedRevision")
+    vt_request_refuses(validate_request(vt_json(r#"{"opId":"3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c","sequenceId":"s","op":{"kind":"undo"}}"#)?), "expectedRevision")
+}
+
+test "validateRequest refuses a request whose op is invalid" {
+    vt_request_refuses(validate_request(vt_json(r#"{"opId":"3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c","sequenceId":"seq-1","expectedRevision":0,"op":{"kind":"cut","targets":[]}}"#)?), "targets must not be empty")
+    vt_request_refuses(validate_request(vt_json(r#"{"opId":"3f2c9a1e-8b4d-4e6a-9c1f-2d3e4f5a6b7c","sequenceId":"s","expectedRevision":0}"#)?), "op")
+}
+
+test "validateOperation accepts a jump to a log number and keeps a cleanup cut marked" {
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"jump","targetSeq":4,"junk":1}"#)?)) == vt_jump(4)
+    let targets: Vec<Target> = [Target.Whole { item_id: "c1" }]
+    assert vt_ok(validate_operation(vt_json(r#"{"kind":"cut","targets":[{"itemId":"c1"}],"cleanup":true}"#)?)) == vt_cut(targets, .None, true)
+}
+
+test "validateOperation refuses a jump with no log number and a cleanup mark that is not a boolean" {
+    for raw in 0..6u64 {
+        let op = if raw == 0u64 {
+            vt_json(r#"{"kind":"jump"}"#)?
+        } else if raw == 1u64 {
+            vt_json(r#"{"kind":"jump","targetSeq":0}"#)?
+        } else if raw == 2u64 {
+            vt_json(r#"{"kind":"jump","targetSeq":-1}"#)?
+        } else if raw == 3u64 {
+            vt_json(r#"{"kind":"jump","targetSeq":1.5}"#)?
+        } else if raw == 4u64 {
+            vt_json(r#"{"kind":"jump","targetSeq":"2"}"#)?
+        } else {
+            vt_json(r#"{"kind":"cut","targets":[{"itemId":"c1"}],"cleanup":"yes"}"#)?
+        }
+        if raw < 5u64 {
+            vt_refuses(validate_operation(op), "targetSeq")
+        } else {
+            vt_refuses(validate_operation(op), "cleanup")
+        }
+    }
+}

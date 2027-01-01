@@ -1,0 +1,499 @@
+namespace sequence
+
+/// Schema version written by this build. Newer versions are refused, not guessed at.
+pub const TRANSCRIPT_SCHEMA_VERSION: i64 = 1
+
+/// A silence longer than this starts a new segment.
+pub const DEFAULT_SEGMENT_GAP_SECONDS: f64 = 0.75
+
+@derive(Copy, Eq, Show)
+pub enum WordOrigin {
+    Source,
+    Generated,
+}
+
+@derive(Eq, Show)
+pub struct TranscriptWord {
+    pub id: str,
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+    pub origin: Option<WordOrigin>,
+}
+
+@derive(Eq, Show)
+pub struct TranscriptSegment {
+    pub id: str,
+    pub word_ids: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct TranscriptSilence {
+    pub after_word_id: str,
+    pub seconds: f64,
+}
+
+@derive(Eq, Show)
+pub struct TranscriptDocument {
+    pub schema_version: i64,
+    pub words: Vec<TranscriptWord>,
+    pub segments: Vec<TranscriptSegment>,
+    pub removed_word_ids: Vec<str>,
+    pub silences: Vec<TranscriptSilence>,
+}
+
+@derive(Eq, Show)
+pub struct TranscriptError {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub struct SpokenWord {
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+}
+
+priv fn transcript_error(code: str, message: str) -> TranscriptError {
+    TranscriptError { code: code.clone(), message: message.clone() }
+}
+
+priv fn transcript_contains(values: Vec<str>, needle: str) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Splits words into segments wherever the silence between them exceeds gap_seconds.
+pub fn group_segments(words: Vec<TranscriptWord>, gap_seconds: f64) -> Vec<TranscriptSegment> {
+    let segments: Vec<TranscriptSegment> = []
+    let current: Vec<str> = []
+    let previous_end: f64 = 0.0
+    let has_previous = false
+    for word in words {
+        if has_previous && word.start - previous_end > gap_seconds && current.len() > 0u64 {
+            segments.push(TranscriptSegment {
+                id: "s${segments.len()}",
+                word_ids: current.clone(),
+            })
+            current.clear()
+        }
+        current.push(word.id.clone())
+        previous_end = word.end
+        has_previous = true
+    }
+    if current.len() > 0u64 {
+        segments.push(TranscriptSegment {
+            id: "s${segments.len()}",
+            word_ids: current,
+        })
+    }
+    segments
+}
+
+/// Builds a transcript document from ASR output, assigning stable ids.
+pub fn create_transcript(input: Vec<SpokenWord>) -> TranscriptDocument fails { TranscriptError } {
+    if input.len() == 0u64 {
+        fail transcript_error("invalid-document", "transcript must not be empty")
+    }
+    let words: Vec<TranscriptWord> = []
+    for index in 0..input.len() {
+        let word = input[index].clone()
+        if word.text.trim() == "" {
+            fail transcript_error("invalid-document", "word ${index} has empty text")
+        }
+        if !std.f64.is_finite(word.start) || !std.f64.is_finite(word.end) {
+            fail transcript_error("invalid-document", "word ${index} has a non-finite timestamp")
+        }
+        if word.end < word.start {
+            fail transcript_error("invalid-document", "word ${index} ends before it starts")
+        }
+        words.push(TranscriptWord {
+            id: "w${index}",
+            text: word.text.clone(),
+            start: word.start,
+            end: word.end,
+            origin: .None,
+        })
+    }
+    let segments = group_segments(words.clone(), DEFAULT_SEGMENT_GAP_SECONDS)
+    TranscriptDocument {
+        schema_version: TRANSCRIPT_SCHEMA_VERSION,
+        words: words,
+        segments: segments,
+        removed_word_ids: [],
+        silences: [],
+    }
+}
+
+/// Validates a typed transcript and returns the normalized document.
+pub fn validate_transcript(document: TranscriptDocument) -> TranscriptDocument fails { TranscriptError } {
+    if document.schema_version > TRANSCRIPT_SCHEMA_VERSION {
+        fail transcript_error(
+            "unsupported-version",
+            "transcript schemaVersion ${document.schema_version} is newer than supported version ${TRANSCRIPT_SCHEMA_VERSION}",
+        )
+    }
+    if document.schema_version < 1i64 {
+        fail transcript_error("invalid-document", "schemaVersion must be at least 1")
+    }
+    if document.words.len() == 0u64 {
+        fail transcript_error("invalid-document", "transcript must not be empty")
+    }
+    let parsed_words: Vec<TranscriptWord> = []
+    let word_ids: Vec<str> = []
+    for word in document.words.clone() {
+        if word.id.trim() == "" {
+            fail transcript_error("invalid-document", "word id must be a non-empty string")
+        }
+        if transcript_contains(word_ids.clone(), word.id.clone()) {
+            fail transcript_error("invalid-document", "word ids must be unique")
+        }
+        if word.text.trim() == "" {
+            fail transcript_error("invalid-document", "word ${word.id} has empty text")
+        }
+        if !std.f64.is_finite(word.start) || !std.f64.is_finite(word.end) {
+            fail transcript_error("invalid-document", "word ${word.id} has a non-finite timestamp")
+        }
+        if word.end < word.start {
+            fail transcript_error("invalid-document", "word ${word.id} ends before it starts")
+        }
+        word_ids.push(word.id.clone())
+        parsed_words.push(word.clone())
+    }
+    let parsed_segments: Vec<TranscriptSegment> = []
+    for segment in document.segments.clone() {
+        if segment.id.trim() == "" {
+            fail transcript_error("invalid-document", "segment id must be a non-empty string")
+        }
+        if segment.word_ids.len() == 0u64 {
+            fail transcript_error("invalid-document", "segment ${segment.id} must contain words")
+        }
+        let ids: Vec<str> = []
+        for entry in segment.word_ids.clone() {
+            if !transcript_contains(word_ids.clone(), entry.clone()) {
+                fail transcript_error("unknown-word", "unknown word id: ${entry}")
+            }
+            ids.push(entry.clone())
+        }
+        parsed_segments.push(TranscriptSegment { id: segment.id.clone(), word_ids: ids })
+    }
+    for entry in document.removed_word_ids.clone() {
+        if !transcript_contains(word_ids.clone(), entry.clone()) {
+            fail transcript_error("unknown-word", "unknown word id: ${entry}")
+        }
+    }
+    let ordered_removed: Vec<str> = []
+    for word in parsed_words.clone() {
+        if transcript_contains(document.removed_word_ids.clone(), word.id.clone()) {
+            if !transcript_contains(ordered_removed.clone(), word.id.clone()) {
+                ordered_removed.push(word.id.clone())
+            }
+        }
+    }
+    let parsed_silences: Vec<TranscriptSilence> = []
+    for silence in document.silences.clone() {
+        if !transcript_contains(word_ids.clone(), silence.after_word_id.clone()) {
+            fail transcript_error(
+                "invalid-document",
+                "silence has an unknown word id: ${silence.after_word_id}",
+            )
+        }
+        if !std.f64.is_finite(silence.seconds) || silence.seconds <= 0.0 {
+            fail transcript_error(
+                "invalid-document",
+                "silence after ${silence.after_word_id} has invalid seconds",
+            )
+        }
+        parsed_silences.push(silence.clone())
+    }
+    TranscriptDocument {
+        schema_version: document.schema_version,
+        words: parsed_words,
+        segments: parsed_segments,
+        removed_word_ids: ordered_removed,
+        silences: parsed_silences,
+    }
+}
+
+priv fn transcript_json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn transcript_json_required(value: std.json.Value, key: str) -> std.json.Value {
+    match transcript_json_field(value, key) {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn transcript_json_value_text(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Number { value: number } => "${number}",
+        .Str { value: text } => text.clone(),
+        .List { .. } => "[object Array]",
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn transcript_json_string_field(value: std.json.Value, key: str) -> Option<str> {
+    match transcript_json_field(value, key) {
+        .Some(found) => match found {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn transcript_json_number_field(value: std.json.Value, key: str) -> Option<f64> {
+    match transcript_json_field(value, key) {
+        .Some(found) => found.as_f64(),
+        .None => .None,
+    }
+}
+
+/// Validates untrusted JSON text and returns a typed transcript.
+pub fn validate_transcript_json(text: str) -> TranscriptDocument fails { TranscriptError } {
+    let value = match try std.json.Value.parse(text) {
+        .Ok(found) => found,
+        .Err(_) => fail transcript_error("invalid-document", "transcript document must be an object"),
+    }
+    if !value.is_object() {
+        fail transcript_error("invalid-document", "transcript document must be an object")
+    }
+    let schema_value = transcript_json_required(value.clone(), "schemaVersion")
+    let schema_number = match schema_value.as_f64() {
+        .Some(found) => found,
+        .None => fail transcript_error("invalid-document", "schemaVersion must be an integer"),
+    }
+    if !std.f64.is_finite(schema_number) || std.f64.trunc(schema_number) != schema_number {
+        fail transcript_error("invalid-document", "schemaVersion must be an integer")
+    }
+    if schema_number > 1.0 {
+        let shown = std.text.show(schema_number)
+        if schema_number >= -9007199254740992.0 && schema_number <= 9007199254740992.0 {
+            shown = "${schema_number.to_i64()}"
+        }
+        fail transcript_error(
+            "unsupported-version",
+            "transcript schemaVersion ${shown} is newer than supported version ${TRANSCRIPT_SCHEMA_VERSION}",
+        )
+    }
+    if schema_number < 1.0 {
+        fail transcript_error("invalid-document", "schemaVersion must be at least 1")
+    }
+    let schema_version: i64 = 1i64
+    let words_value = transcript_json_required(value.clone(), "words")
+    if !words_value.is_array() || words_value.len() == 0u64 {
+        fail transcript_error("invalid-document", "transcript must not be empty")
+    }
+    let parsed_words: Vec<TranscriptWord> = []
+    let word_ids: Vec<str> = []
+    for index in 0..words_value.len() {
+        let entry = match words_value.at_view(index) {
+            .Some(found) => found.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        if !entry.is_object() {
+            fail transcript_error("invalid-document", "transcript word must be an object")
+        }
+        let id = match transcript_json_string_field(entry.clone(), "id") {
+            .Some(value) => value,
+            .None => fail transcript_error("invalid-document", "word id must be a non-empty string"),
+        }
+        if id.trim() == "" {
+            fail transcript_error("invalid-document", "word id must be a non-empty string")
+        }
+        let word_text = match transcript_json_string_field(entry.clone(), "text") {
+            .Some(value) => value,
+            .None => fail transcript_error("invalid-document", "word ${id} has empty text"),
+        }
+        if word_text.trim() == "" {
+            fail transcript_error("invalid-document", "word ${id} has empty text")
+        }
+        let start = match transcript_json_number_field(entry.clone(), "start") {
+            .Some(value) => value,
+            .None => fail transcript_error("invalid-document", "word ${id} has a non-finite timestamp"),
+        }
+        let end = match transcript_json_number_field(entry.clone(), "end") {
+            .Some(value) => value,
+            .None => fail transcript_error("invalid-document", "word ${id} has a non-finite timestamp"),
+        }
+        if !std.f64.is_finite(start) || !std.f64.is_finite(end) {
+            fail transcript_error("invalid-document", "word ${id} has a non-finite timestamp")
+        }
+        if end < start {
+            fail transcript_error("invalid-document", "word ${id} ends before it starts")
+        }
+        let origin: Option<WordOrigin> = match transcript_json_field(entry.clone(), "origin") {
+            .Some(found) => match found {
+                .Str { value: text } => {
+                    if text == "source" {
+                        .Some(WordOrigin.Source)
+                    } else if text == "generated" {
+                        .Some(WordOrigin.Generated)
+                    } else {
+                        fail transcript_error("invalid-document", "word ${id} has an unknown origin")
+                    }
+                },
+                _ => fail transcript_error("invalid-document", "word ${id} has an unknown origin"),
+            },
+            .None => .None,
+        }
+        if transcript_contains(word_ids.clone(), id.clone()) {
+            fail transcript_error("invalid-document", "word ids must be unique")
+        }
+        word_ids.push(id.clone())
+        parsed_words.push(TranscriptWord {
+            id: id,
+            text: word_text,
+            start: start,
+            end: end,
+            origin: origin,
+        })
+    }
+
+    let segments_value = transcript_json_required(value.clone(), "segments")
+    if !segments_value.is_array() {
+        fail transcript_error("invalid-document", "segments must be an array")
+    }
+    let parsed_segments: Vec<TranscriptSegment> = []
+    for index in 0..segments_value.len() {
+        let entry = match segments_value.at_view(index) {
+            .Some(found) => found.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        if !entry.is_object() {
+            fail transcript_error("invalid-document", "segment must be an object")
+        }
+        let id = match transcript_json_string_field(entry.clone(), "id") {
+            .Some(value) => value,
+            .None => fail transcript_error("invalid-document", "segment id must be a non-empty string"),
+        }
+        if id.trim() == "" {
+            fail transcript_error("invalid-document", "segment id must be a non-empty string")
+        }
+        let ids_value = transcript_json_required(entry, "wordIds")
+        if !ids_value.is_array() || ids_value.len() == 0u64 {
+            fail transcript_error("invalid-document", "segment ${id} must contain words")
+        }
+        let ids: Vec<str> = []
+        for pos in 0..ids_value.len() {
+            let word_value = match ids_value.at_view(pos) {
+                .Some(found) => found.to_owned(),
+                .None => std.json.Value.Null,
+            };
+            let word_id = match word_value {
+                .Str { value: text } => text.clone(),
+                _ => fail transcript_error(
+                    "unknown-word",
+                    "unknown word id: ${transcript_json_value_text(word_value)}",
+                ),
+            }
+            if !transcript_contains(word_ids.clone(), word_id.clone()) {
+                fail transcript_error("unknown-word", "unknown word id: ${word_id}")
+            }
+            ids.push(word_id)
+        }
+        parsed_segments.push(TranscriptSegment { id: id, word_ids: ids })
+    }
+
+    let removed_value = transcript_json_required(value.clone(), "removedWordIds")
+    if !removed_value.is_array() {
+        fail transcript_error("invalid-document", "removedWordIds must be an array")
+    }
+    let removed_input: Vec<str> = []
+    for index in 0..removed_value.len() {
+        let entry = match removed_value.at_view(index) {
+            .Some(found) => found.to_owned(),
+            .None => std.json.Value.Null,
+        };
+        let removed_id = match entry {
+            .Str { value: text } => text.clone(),
+            _ => fail transcript_error(
+                "unknown-word",
+                "unknown word id: ${transcript_json_value_text(entry)}",
+            ),
+        }
+        if !transcript_contains(word_ids.clone(), removed_id.clone()) {
+            fail transcript_error("unknown-word", "unknown word id: ${removed_id}")
+        }
+        removed_input.push(removed_id)
+    }
+    let ordered_removed: Vec<str> = []
+    for word in parsed_words.clone() {
+        if transcript_contains(removed_input.clone(), word.id.clone()) {
+            if !transcript_contains(ordered_removed.clone(), word.id.clone()) {
+                ordered_removed.push(word.id.clone())
+            }
+        }
+    }
+
+    let parsed_silences: Vec<TranscriptSilence> = []
+    let silences_value = transcript_json_field(value.clone(), "silences")
+    if silences_value is .Some(found_silences) {
+        if !found_silences.is_array() {
+            fail transcript_error("invalid-document", "silences must be an array")
+        }
+        for index in 0..found_silences.len() {
+            let entry = match found_silences.at_view(index) {
+                .Some(found) => found.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            if !entry.is_object() {
+                fail transcript_error("invalid-document", "silence entry must be an object")
+            }
+            let after_word_id = match transcript_json_field(entry.clone(), "afterWordId") {
+                .Some(found) => match found.as_str() {
+                    .Some(text) => text,
+                    .None => fail transcript_error(
+                        "invalid-document",
+                        "silence has an unknown word id: ${transcript_json_value_text(found)}",
+                    ),
+                },
+                .None => fail transcript_error("invalid-document", "silence has an unknown word id: undefined"),
+            }
+            if !transcript_contains(word_ids.clone(), after_word_id.clone()) {
+                fail transcript_error(
+                    "invalid-document",
+                    "silence has an unknown word id: ${after_word_id}",
+                )
+            }
+            let seconds = match transcript_json_number_field(entry.clone(), "seconds") {
+                .Some(value) => value,
+                .None => fail transcript_error(
+                    "invalid-document",
+                    "silence after ${after_word_id} has invalid seconds",
+                ),
+            }
+            if !std.f64.is_finite(seconds) || seconds <= 0.0 {
+                fail transcript_error(
+                    "invalid-document",
+                    "silence after ${after_word_id} has invalid seconds",
+                )
+            }
+            parsed_silences.push(TranscriptSilence {
+                after_word_id: after_word_id,
+                seconds: seconds,
+            })
+        }
+    }
+
+    TranscriptDocument {
+        schema_version: schema_version,
+        words: parsed_words,
+        segments: parsed_segments,
+        removed_word_ids: ordered_removed,
+        silences: parsed_silences,
+    }
+}

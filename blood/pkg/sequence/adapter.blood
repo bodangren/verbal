@@ -1,0 +1,185 @@
+namespace sequence
+
+@derive(Eq, Show)
+pub struct TranscriptDocumentResult {
+    pub document: TranscriptDocument,
+    pub dropped_leading_gap_seconds: f64,
+}
+
+priv struct AdapterKeptOccurrence {
+    doc_id: str,
+    view_index: u64,
+    item_id: str,
+}
+
+priv struct AdapterIdMicro {
+    id: str,
+    micro: f64,
+}
+
+pub fn to_transcript_document(
+    state: SequenceState,
+    projection: Vec<ProjectedWord>,
+) -> TranscriptDocumentResult {
+    let words: Vec<TranscriptWord> = Vec.with_capacity<TranscriptWord>(projection.len())
+    let removed_word_ids: Vec<str> = []
+    let doc_ids: Vec<str> = Vec.with_capacity<str>(projection.len())
+    let kept_occurrences: Vec<AdapterKeptOccurrence> = []
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    let used_ids: Map<str, bool> = Map.new<str, bool>()
+
+    for projected in projection {
+        if !used_ids.contains_str(projected.word_id) {
+            used_ids.insert_str_view(projected.word_id, true)
+        }
+    }
+
+    for projected in projection {
+        let previous = if counts.contains_str(projected.word_id) {
+            counts.get_str(projected.word_id) ?? 0u64
+        } else {
+            0u64
+        }
+        let count = previous + 1u64
+        counts.insert_str_view(projected.word_id, count)
+        let id = projected.word_id.clone()
+        if count > 1u64 {
+            let suffix: u64 = 2u64
+            while used_ids.contains_str("${projected.word_id}#${suffix}") {
+                suffix = suffix + 1u64
+            }
+            id = "${projected.word_id}#${suffix}"
+            used_ids.insert(id.clone(), true)
+        }
+        if projected.state == WordState.Removed {
+            removed_word_ids.push(id.clone())
+        }
+        let view_index = doc_ids.len()
+        doc_ids.push(id.clone())
+        let origin: Option<WordOrigin> = match projected.origin {
+            .Generated => .Some(WordOrigin.Generated),
+            _ => .None,
+        }
+        words.push(TranscriptWord {
+            id: id.clone(),
+            text: projected.text.clone(),
+            start: projected.start,
+            end: projected.end,
+            origin: origin,
+        })
+        if projected.state == WordState.Kept {
+            if projected.item_id is .Some(item_id) {
+                kept_occurrences.push(AdapterKeptOccurrence {
+                    doc_id: id.clone(),
+                    view_index: view_index,
+                    item_id: item_id.clone(),
+                })
+            }
+        }
+    }
+
+    let segments: Vec<TranscriptSegment> = []
+    let current: Vec<str> = []
+    for index in 0..projection.len() {
+        if current.len() > 0u64 && projection[index].paragraph_start {
+            segments.push(TranscriptSegment {
+                id: "s${segments.len()}",
+                word_ids: current.clone(),
+            })
+            current.clear()
+        }
+        current.push(doc_ids[index].clone())
+    }
+    if current.len() > 0u64 {
+        segments.push(TranscriptSegment {
+            id: "s${segments.len()}",
+            word_ids: current.clone(),
+        })
+    }
+
+    let kept_index_by_id: Map<str, i64> = Map.new<str, i64>()
+    for index in 0..state.items.len() {
+        let item = state.items[index].clone()
+        match item {
+            .Clip(clip) => kept_index_by_id.insert(clip.id.clone(), index.to_i64()),
+            .Generated(generated) => kept_index_by_id.insert(generated.id.clone(), index.to_i64()),
+            _ => {},
+        }
+    }
+
+    let item_count = state.items.len()
+    let best_occurrence: Vec<Option<AdapterKeptOccurrence>> = Vec.with_capacity<Option<AdapterKeptOccurrence>>(item_count)
+    for _ in 0..item_count {
+        best_occurrence.push(Option<AdapterKeptOccurrence>.None)
+    }
+    for occurrence in kept_occurrences {
+        if kept_index_by_id.contains_str(occurrence.item_id) {
+            let kept_index = kept_index_by_id.get_str(occurrence.item_id) ?? 0i64
+            if kept_index >= 0i64 && kept_index.to_u64() < item_count {
+                best_occurrence[kept_index.to_u64()] = .Some(AdapterKeptOccurrence {
+                    doc_id: occurrence.doc_id.clone(),
+                    view_index: occurrence.view_index,
+                    item_id: occurrence.item_id.clone(),
+                })
+            }
+        }
+    }
+
+    let silence_micro: Vec<AdapterIdMicro> = []
+    let silence_index: Map<str, u64> = Map.new<str, u64>()
+    let dropped_leading_gap_micro: f64 = 0.0
+    let best_view: i64 = -1i64
+    let best_doc_id = ""
+
+    for gap_index in 0..state.items.len() {
+        if gap_index > 0u64 {
+            match best_occurrence[gap_index - 1u64] {
+                .Some(occurrence) => {
+                    if occurrence.view_index.to_i64() > best_view {
+                        best_view = occurrence.view_index.to_i64()
+                        best_doc_id = occurrence.doc_id.clone()
+                    }
+                }
+                .None => {},
+            }
+        }
+        let item = state.items[gap_index].clone()
+        match item {
+            .Gap(gap) => {
+                if best_view < 0i64 {
+                    dropped_leading_gap_micro = dropped_leading_gap_micro + to_microseconds(gap.seconds)
+                } else {
+                    let micro = to_microseconds(gap.seconds)
+                    if silence_index.contains_str(best_doc_id) {
+                        let position = silence_index.get_str(best_doc_id) ?? 0u64
+                        silence_micro[position].micro = silence_micro[position].micro + micro
+                    } else {
+                        let position = silence_micro.len()
+                        silence_index.insert(best_doc_id.clone(), position)
+                        silence_micro.push(AdapterIdMicro { id: best_doc_id.clone(), micro: micro })
+                    }
+                }
+            }
+            _ => {},
+        }
+    }
+
+    let silences: Vec<TranscriptSilence> = []
+    for entry in silence_micro {
+        silences.push(TranscriptSilence {
+            after_word_id: entry.id.clone(),
+            seconds: entry.micro / SEQUENCE_MICROSECONDS,
+        })
+    }
+
+    TranscriptDocumentResult {
+        document: TranscriptDocument {
+            schema_version: 1,
+            words: words,
+            segments: segments,
+            removed_word_ids: removed_word_ids,
+            silences: silences,
+        },
+        dropped_leading_gap_seconds: dropped_leading_gap_micro / SEQUENCE_MICROSECONDS,
+    }
+}

@@ -1,0 +1,21 @@
+namespace core
+
+/// An inclusive range of word indices that matched a query.
+@derive(Eq, Show)
+pub struct MatchRange {
+    pub from_index: u64,
+    pub to_index: u64,
+}
+
+/// Every place a query occurs in the transcript, as inclusive word ranges.
+pub fn search_transcript(
+    transcript: sequence.TranscriptDocument,
+    query: str,
+) -> Vec<MatchRange> {
+    let ranges = sequence.search_transcript(transcript, query)
+    let out: Vec<MatchRange> = []
+    for range in ranges {
+        out.push(MatchRange { from_index: range.from_index, to_index: range.to_index })
+    }
+    out
+}

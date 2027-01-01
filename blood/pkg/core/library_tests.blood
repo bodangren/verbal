@@ -1,0 +1,307 @@
+namespace core
+
+priv fn lib_create_project(
+    root: str,
+    name: str,
+    created_at: str,
+    with_words: bool,
+    removed_all: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+    std.sys.Fs.make_dir_all(root.clone())?
+    let db_path = std.path.join(root, "project.db")
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        sql.exec_script(SCHEMA_SQL)?
+        let _ = sql.exec("PRAGMA user_version = 5", [])?
+        let _ = sql.exec(
+            "INSERT INTO project (id, name, created_at, active_source_id, single_row, language) VALUES (?, ?, ?, NULL, 1, 'auto')",
+            [sql.text("p-${name}"), sql.text(name.clone()), sql.text(created_at.clone())],
+        )?
+        if with_words {
+            let hash = std.text.repeat("a", 64u64)
+            let _ = sql.exec(
+                "INSERT INTO sources (id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds, has_video, has_audio, origin, media_hash, created_at) VALUES (?, ?, ?, 'copy', 1024, 1700000000000, 10, 1, 1, 'recording', NULL, ?)",
+                [
+                    sql.text("src1"),
+                    sql.text(hash.clone()),
+                    sql.text("assets/sources/${hash}.mp4"),
+                    sql.text(created_at.clone()),
+                ],
+            )?
+            let _ = sql.exec(
+                "UPDATE project SET active_source_id = ?",
+                [sql.text("src1")],
+            )?
+            let state_json = if removed_all {
+                "{\"sequenceId\":\"seq1\",\"sourceId\":\"src1\",\"sourceDurationSeconds\":10,\"items\":[{\"kind\":\"removed\",\"id\":\"seq1:r0\",\"inSeconds\":0,\"outSeconds\":10}],\"paragraphBreaks\":[]}"
+            } else {
+                "{\"sequenceId\":\"seq1\",\"sourceId\":\"src1\",\"sourceDurationSeconds\":10,\"items\":[{\"kind\":\"clip\",\"id\":\"seq1:c0\",\"inSeconds\":0,\"outSeconds\":10}],\"paragraphBreaks\":[]}"
+            }
+            let _ = sql.exec(
+                "INSERT INTO sequences (id, source_id, revision, state_json, updated_at) VALUES (?, ?, 0, ?, ?)",
+                [
+                    sql.text("seq1"),
+                    sql.text("src1"),
+                    sql.text(state_json),
+                    sql.text(created_at.clone()),
+                ],
+            )?
+            let words_json = "[{\"id\":\"w0\",\"text\":\"one\",\"start\":0,\"end\":0.3},{\"id\":\"w1\",\"text\":\"two\",\"start\":0.4,\"end\":0.7},{\"id\":\"w2\",\"text\":\"three\",\"start\":0.8,\"end\":1.1}]"
+            let _ = sql.exec(
+                "INSERT INTO transcripts (id, source_id, version, engine, language, words_json, created_at) VALUES (?, ?, 1, 'test', 'en', ?, ?)",
+                [
+                    sql.text("src1:t1"),
+                    sql.text("src1"),
+                    sql.text(words_json),
+                    sql.text(created_at),
+                ],
+            )?
+        }
+    }
+}
+
+priv fn lib_find(summaries: Vec<ProjectSummary>, name: str) -> Option<ProjectSummary> {
+    for summary in summaries {
+        if summary.name == name {
+            return .Some(summary.clone())
+        }
+    }
+    .None
+}
+
+priv fn lib_find_damaged(summaries: Vec<ProjectSummary>) -> Option<ProjectSummary> {
+    for summary in summaries {
+        if summary.damaged {
+            return .Some(summary.clone())
+        }
+    }
+    .None
+}
+
+priv fn lib_names(summaries: Vec<ProjectSummary>) -> Vec<str> {
+    let out: Vec<str> = []
+    for summary in summaries {
+        out.push(summary.name.clone())
+    }
+    out
+}
+
+priv fn lib_entries(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(folder)?
+    let out: Vec<str> = []
+    for entry in entries {
+        out.push(entry.name.clone())
+    }
+    out
+}
+
+priv fn lib_create_tied_names(folder: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+    let names: Vec<str> = [
+        "alpha",
+        "Alpha",
+        "ecole",
+        "\u{e9}cole",
+        "zebra",
+        "2 project",
+        "10 project",
+        "project!",
+        "project_2",
+        "project-2",
+        "projecta",
+        "projectA",
+    ]
+    let entries: Vec<str> = []
+    for index in 0..names.len() {
+        let entry = "n${index}"
+        lib_create_project(
+            std.path.join(folder.clone(), entry.clone()),
+            names[index].clone(),
+            "2026-11-21T00:00:00.000Z",
+            false,
+            false,
+        )?
+        entries.push(entry)
+    }
+    entries
+}
+
+priv fn lib_assert_tied_name_order() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Collator } fails { std.sys.IoError, sql.Error, CollationError } {
+    let td = std.r#test.TempDir.with_prefix("core_lib_order")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let folder = td.path().clone()
+    let entries = lib_create_tied_names(folder.clone())?
+    let summaries = scan_library_entries(folder, entries)?
+    assert lib_names(summaries) == [
+        "10 project",
+        "2 project",
+        "alpha",
+        "Alpha",
+        "ecole",
+        "\u{e9}cole",
+        "project_2",
+        "project-2",
+        "project!",
+        "projecta",
+        "projectA",
+        "zebra",
+    ]
+    assert compare_names("alpha".clone(), "Alpha".clone())? == std.Ordering.Less
+    assert compare_names("project_2".clone(), "project-2".clone())? == std.Ordering.Less
+    assert compare_names("alpha".clone(), "alpha".clone())? == std.Ordering.Equal
+}
+
+@target(os: "linux")
+test "scanLibrary orders equal-date names with native collation on Linux" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        lib_assert_tied_name_order()?
+    }
+}
+
+@target(os: "macos")
+test "scanLibrary orders equal-date names with native collation on macOS" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        lib_assert_tied_name_order()?
+    }
+}
+
+test "scanLibrary summarises each project in the folder" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        let td = std.r#test.TempDir.with_prefix("core_lib_summary")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.path().clone()
+        lib_create_project(std.path.join(folder.clone(), "alpha"), "Alpha", "2026-11-20T00:00:00.000Z", false, false)?
+        lib_create_project(std.path.join(folder.clone(), "beta"), "Beta", "2026-11-21T00:00:00.000Z", true, false)?
+        let summaries = scan_library_entries(folder.clone(), ["alpha".clone(), "beta".clone()])?
+        let beta = match lib_find(summaries.clone(), "Beta") { .Some(value) => value, .None => { assert false; return } }
+        assert beta.root == std.path.join(folder.clone(), "beta")
+        assert beta.has_media
+        assert beta.transcript_words == 3u64
+        assert beta.removed_words == 0u64
+        assert beta.duration_seconds == 10.0
+        let alpha = match lib_find(summaries, "Alpha") { .Some(value) => value, .None => { assert false; return } }
+        assert !alpha.has_media
+        assert alpha.transcript_words == 0u64
+        assert alpha.removed_words == 0u64
+        assert alpha.duration_seconds == 0.0
+    }
+}
+
+test "scanLibrary counts kept and removed words from the transcript view" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        let td = std.r#test.TempDir.with_prefix("core_lib_removed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.path().clone()
+        lib_create_project(std.path.join(folder.clone(), "beta"), "Beta", "2026-11-21T00:00:00.000Z", true, true)?
+        let summaries = scan_library_entries(folder, ["beta".clone()])?
+        assert summaries.len() == 1u64
+        assert summaries[0u64].transcript_words == 0u64
+        assert summaries[0u64].removed_words == 3u64
+        assert summaries[0u64].duration_seconds == 0.0
+    }
+}
+
+test "scanLibrary lists an old project with its old-version flag" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        let td = std.r#test.TempDir.with_prefix("core_lib_old")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.path().clone()
+        let old = std.path.join(folder.clone(), "old")
+        std.sys.Fs.make_dir_all(old.clone())?
+        std.sys.write_text(
+            std.path.join(old, "project.json"),
+            "{\"schemaVersion\":1,\"id\":\"old-1\",\"name\":\"Old\",\"createdAt\":\"2026-11-19T00:00:00.000Z\"}",
+        )?
+        let summaries = scan_library_entries(folder, ["old".clone()])?
+        assert summaries.len() == 1u64
+        assert summaries[0u64].name == "Old"
+        assert summaries[0u64].old_version
+        assert !summaries[0u64].has_media
+        assert summaries[0u64].transcript_words == 0u64
+        assert summaries[0u64].removed_words == 0u64
+        assert summaries[0u64].duration_seconds == 0.0
+    }
+}
+
+test "scanLibrary falls back to the folder name when the old document is unreadable" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        let td = std.r#test.TempDir.with_prefix("core_lib_old_bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.path().clone()
+        let old = std.path.join(folder.clone(), "old")
+        std.sys.Fs.make_dir_all(old.clone())?
+        std.sys.write_text(std.path.join(old, "project.json"), "{ not json")?
+        let summaries = scan_library_entries(folder, ["old".clone()])?
+        assert summaries.len() == 1u64
+        assert summaries[0u64].name == "old"
+        assert summaries[0u64].old_version
+        assert summaries[0u64].created_at == "1970-01-01T00:00:00.000Z"
+    }
+}
+
+test "scanLibrary skips a folder that is not a project" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        let td = std.r#test.TempDir.with_prefix("core_lib_skip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.path().clone()
+        lib_create_project(std.path.join(folder.clone(), "alpha"), "Alpha", "2026-11-20T00:00:00.000Z", false, false)?
+        std.sys.Fs.make_dir_all(std.path.join(folder.clone(), "not-a-project"))?
+        let summaries = scan_library_entries(folder, ["alpha".clone(), "not-a-project".clone()])?
+        assert lib_names(summaries) == ["Alpha"]
+    }
+}
+
+test "scanLibrary lists the newest project first, then by name" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        let td = std.r#test.TempDir.with_prefix("core_lib_sort")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.path().clone()
+        lib_create_project(std.path.join(folder.clone(), "old"), "Old", "2026-01-01T00:00:00.000Z", false, false)?
+        lib_create_project(std.path.join(folder.clone(), "new"), "New", "2026-11-01T00:00:00.000Z", false, false)?
+        lib_create_project(std.path.join(folder.clone(), "zed"), "Zed", "2026-11-01T00:00:00.000Z", false, false)?
+        let summaries = scan_library_entries(folder, ["old".clone(), "zed".clone(), "new".clone()])?
+        assert lib_names(summaries) == ["New", "Zed", "Old"]
+    }
+}
+
+test "scanLibrary lists a damaged database instead of failing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        let td = std.r#test.TempDir.with_prefix("core_lib_damaged")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.path().clone()
+        lib_create_project(std.path.join(folder.clone(), "good"), "Good", "2026-11-20T00:00:00.000Z", false, false)?
+        let bad = std.path.join(folder.clone(), "bad")
+        std.sys.Fs.make_dir_all(bad.clone())?
+        std.sys.write_text(std.path.join(bad.clone(), "project.db"), "not a database")?
+        let summaries = scan_library_entries(folder.clone(), ["good".clone(), "bad".clone()])?
+        assert lib_find(summaries.clone(), "Good").is_some()
+        let damaged = match lib_find_damaged(summaries) { .Some(value) => value, .None => { assert false; return } }
+        assert damaged.root == std.path.join(folder.clone(), "bad")
+        assert damaged.name == "bad"
+        assert damaged.damaged
+        assert !damaged.has_media
+        assert damaged.transcript_words == 0u64
+        assert damaged.duration_seconds == 0.0
+        match damaged.error {
+            .Some(message) => assert message.len() > 0u64,
+            .None => assert false,
+        }
+    }
+}
+
+test "scanLibrary leaves project files and folder entries unchanged" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, Collator } {
+        let td = std.r#test.TempDir.with_prefix("core_lib_readonly")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.path().clone()
+        let root = std.path.join(folder.clone(), "beta")
+        lib_create_project(root.clone(), "Beta", "2026-11-21T00:00:00.000Z", true, false)?
+        let db_path = std.path.join(root.clone(), "project.db")
+        let before_entries = lib_entries(root.clone())?
+        let before_bytes = std.sys.Fs.read(db_path.clone())?
+        let summaries = scan_library_entries(folder, ["beta".clone()])?
+        assert summaries.len() == 1u64
+        assert lib_entries(root.clone())? == before_entries
+        let after_bytes = std.sys.Fs.read(db_path)?
+        assert after_bytes.len() == before_bytes.len()
+        assert std.bytes.common_prefix_len(after_bytes.view_of(), before_bytes.view_of()) == before_bytes.len()
+    }
+}

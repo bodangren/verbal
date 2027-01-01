@@ -1,0 +1,101 @@
+namespace cleanup
+
+priv fn accept_min(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        std.f64.NAN
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn accept_max(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        std.f64.NAN
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn clamp(value: f64, min: f64, max: f64) -> f64 {
+    accept_min(max, accept_max(min, value))
+}
+
+pub fn threshold_for(aggressiveness: f64) -> f64 {
+    1.0 - clamp(aggressiveness, 0.0, 1.0)
+}
+
+pub fn is_enabled(proposal: CleanupProposal, acceptance: Acceptance) -> bool {
+    acceptance.categories.contains(proposal.category)
+        || acceptance.ids.contains(proposal.id.clone())
+}
+
+pub fn resolve_accepted(
+    proposals: Vec<CleanupProposal>,
+    acceptance: Acceptance,
+) -> Vec<CleanupProposal> {
+    let threshold = threshold_for(acceptance.aggressiveness)
+    let accepted: Vec<CleanupProposal> = []
+    for proposal in proposals {
+        if is_enabled(proposal, acceptance) && proposal.confidence >= threshold {
+            accepted.push(proposal.clone())
+        }
+    }
+    accepted
+}
+
+pub fn toggle_category(
+    acceptance: Acceptance,
+    category: ProposalCategory,
+) -> Acceptance {
+    let categories: Vec<ProposalCategory> = []
+    if acceptance.categories.contains(category) {
+        for entry in acceptance.categories.clone() {
+            if entry != category {
+                categories.push(entry)
+            }
+        }
+    } else {
+        for entry in acceptance.categories.clone() {
+            categories.push(entry)
+        }
+        categories.push(category)
+    }
+    Acceptance {
+        categories: categories,
+        ids: acceptance.ids.clone(),
+        aggressiveness: acceptance.aggressiveness,
+    }
+}
+
+pub fn toggle_proposal(acceptance: Acceptance, id: str) -> Acceptance {
+    let ids: Vec<str> = []
+    if acceptance.ids.contains(id.clone()) {
+        for entry in acceptance.ids.clone() {
+            if entry != id {
+                ids.push(entry.clone())
+            }
+        }
+    } else {
+        for entry in acceptance.ids.clone() {
+            ids.push(entry.clone())
+        }
+        ids.push(id.clone())
+    }
+    Acceptance {
+        categories: acceptance.categories.clone(),
+        ids: ids,
+        aggressiveness: acceptance.aggressiveness,
+    }
+}
+
+pub fn with_aggressiveness(acceptance: Acceptance, value: f64) -> Acceptance {
+    Acceptance {
+        categories: acceptance.categories.clone(),
+        ids: acceptance.ids.clone(),
+        aggressiveness: clamp(value, 0.0, 1.0),
+    }
+}

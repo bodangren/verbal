@@ -1,0 +1,128 @@
+namespace sequence
+
+priv struct WordOrder {
+    word: SourceWord,
+    order: u64,
+}
+
+priv fn word_order_cmp(a: WordOrder, b: WordOrder) -> std.Ordering {
+    if a.word.start < b.word.start { return std.Ordering.Less }
+    if a.word.start > b.word.start { return std.Ordering.Greater }
+    if a.word.end < b.word.end { return std.Ordering.Less }
+    if a.word.end > b.word.end { return std.Ordering.Greater }
+    if a.order < b.order { return std.Ordering.Less }
+    if a.order > b.order { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn word_is_thai_code(code: u32) -> bool {
+    (code >= 0x0E01u32 && code <= 0x0E3Au32) || (code >= 0x0E40u32 && code <= 0x0E5Bu32)
+}
+
+priv fn word_first_is_thai(text: str) -> bool {
+    for ch in text.chars() {
+        let code: u32 = ch
+        return word_is_thai_code(code)
+    }
+    false
+}
+
+priv fn word_last_is_thai(text: str) -> bool {
+    let last: u32 = 0u32
+    let found = false
+    for ch in text.chars() {
+        let code: u32 = ch
+        last = code
+        found = true
+    }
+    if !found {
+        return false
+    }
+    word_is_thai_code(last)
+}
+
+priv fn word_joins_without_space(left: str, right: str) -> bool {
+    word_last_is_thai(left) && word_first_is_thai(right)
+}
+
+priv struct MicroWord {
+    id: str,
+    text: str,
+    start_us: f64,
+    end_us: f64,
+}
+
+pub fn normalize_words(words: Vec<SourceWord>) -> Vec<SourceWord> {
+    let ordered: Vec<WordOrder> = []
+    for index in 0..words.len() {
+        ordered.push(WordOrder { word: words[index].clone(), order: index })
+    }
+    ordered.sort_by(word_order_cmp)
+
+    let merged: Vec<MicroWord> = []
+    for entry in ordered {
+        let word = entry.word.clone()
+        let start_us = to_microseconds(word.start)
+        let end_us = to_microseconds(word.end)
+        if merged.len() == 0u64 {
+            merged.push(MicroWord {
+                id: word.id.clone(),
+                text: word.text.clone(),
+                start_us: start_us,
+                end_us: end_us,
+            })
+            continue
+        }
+        let last_index = merged.len() - 1u64
+        let previous = merged[last_index].clone()
+        if (start_us + end_us) - (previous.start_us + previous.end_us) >= 2.0 {
+            merged.push(MicroWord {
+                id: word.id.clone(),
+                text: word.text.clone(),
+                start_us: start_us,
+                end_us: end_us,
+            })
+            continue
+        }
+        let next_text = if word_joins_without_space(previous.text.clone(), word.text.clone()) {
+            "${previous.text}${word.text}"
+        } else {
+            "${previous.text} ${word.text}"
+        }
+        merged[last_index].start_us = min_f64(previous.start_us, start_us)
+        merged[last_index].end_us = max_f64(previous.end_us, end_us)
+        merged[last_index].text = next_text
+    }
+
+    let result: Vec<SourceWord> = []
+    for word in merged {
+        result.push(SourceWord {
+            id: word.id.clone(),
+            text: word.text.clone(),
+            start: round_seconds(word.start_us / SEQUENCE_MICROSECONDS),
+            end: round_seconds(word.end_us / SEQUENCE_MICROSECONDS),
+        })
+    }
+    result
+}
+
+pub fn is_normalized(words: Vec<SourceWord>) -> bool {
+    for index in 0..words.len() {
+        let word = words[index]
+        if word.start != round_seconds(word.start) || word.end != round_seconds(word.end) {
+            return false
+        }
+        if index > 0u64 {
+            let previous = words[index - 1u64]
+            if previous.start > word.start || (previous.start == word.start && previous.end > word.end) {
+                return false
+            }
+            let gap = (to_microseconds(word.start) + to_microseconds(word.end))
+                - (to_microseconds(previous.start) + to_microseconds(previous.end));
+            if gap < 2.0 {
+                return false
+            }
+        }
+    }
+    true
+}

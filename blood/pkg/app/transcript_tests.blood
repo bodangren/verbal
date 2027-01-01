@@ -1,0 +1,798 @@
+namespace app
+
+priv fn three_words() -> sequence.TranscriptDocument {
+    sequence.TranscriptDocument {
+        schema_version: 1,
+        words: [
+            sequence.TranscriptWord { id: "w0", text: "hello", start: 0.0, end: 0.4, origin: .None },
+            sequence.TranscriptWord { id: "w1", text: "world", start: 0.45, end: 0.9, origin: .None },
+            sequence.TranscriptWord { id: "w2", text: "again", start: 1.8, end: 2.2, origin: .None },
+        ],
+        segments: [sequence.TranscriptSegment { id: "s0", word_ids: ["w0", "w1", "w2"] }],
+        removed_word_ids: [],
+        silences: [],
+    }
+}
+
+priv fn source_word(id: str, text: str, index: u64) -> sequence.SourceWord {
+    let start = index.to_f64()
+    sequence.SourceWord { id: id.clone(), text: text.clone(), start: start, end: start + 0.4 }
+}
+
+priv fn six_words() -> Vec<sequence.SourceWord> {
+    [
+        source_word("w0", "one", 0),
+        source_word("w1", "two", 1),
+        source_word("w2", "three", 2),
+        source_word("w3", "four", 3),
+        source_word("w4", "five", 4),
+        source_word("w5", "six", 5),
+    ]
+}
+
+priv fn editor_of_six() -> Editor {
+    let state = sequence.create_sequence("seq-1", "src-1", 60.0)
+    editor_from_state(state, six_words())
+}
+
+priv fn page_of(editor: Editor) -> Page {
+    Page { project_name: "Demo", editor: editor.clone() }
+}
+
+priv fn word_path(index: u64) -> ui.Id {
+    ui.key("root").child("transcript").child("scroll").child("words").child("w${index}")
+}
+
+priv fn word_body_path(index: u64) -> ui.Id {
+    word_path(index).child("word")
+}
+
+priv fn focus_path() -> ui.Id {
+    ui.key("root").child("transcript").child("transcript-focus")
+}
+
+priv fn scroll_path() -> ui.Id {
+    ui.key("root").child("transcript").child("scroll")
+}
+
+priv fn render_window(mut w: ui.Scene<Msg>, page: Page, mut sh: ui.Window) {
+    w.invalidate()
+    let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+}
+
+priv fn rectangle_inside(inner: ui.Rect, outer: ui.Rect) -> bool {
+    inner.x >= outer.x - 0.5
+        && inner.y >= outer.y - 0.5
+        && inner.x + inner.w <= outer.x + outer.w + 0.5
+        && inner.y + inner.h <= outer.y + outer.h + 0.5
+}
+
+priv fn word_visible(mut w: ui.Scene<Msg>, index: u64) -> bool {
+    let .Some(word) = w.rect_of(word_body_path(index)) else { return false }
+    let .Some(vp) = w.rect_of(scroll_path()) else { return false }
+    rectangle_inside(word, vp)
+}
+
+priv fn long_source_words(count: u64) -> Vec<sequence.SourceWord> {
+    let out: Vec<sequence.SourceWord> = []
+    for index in 0..count {
+        let start = index.to_f64() * 0.25
+        out.push(sequence.SourceWord {
+            id: "lw${index}",
+            text: "word${index}",
+            start: start,
+            end: start + 0.2,
+        })
+    }
+    out
+}
+
+priv fn editable_editor_of_long(count: u64) -> Editor {
+    let duration = if count > 0u64 { count.to_f64() * 0.25 + 1.0 } else { 1.0 }
+    let state = sequence.create_sequence("seq-long", "src-long", duration)
+    editor_from_state(state, long_source_words(count))
+}
+
+priv fn long_document(count: u64) -> sequence.TranscriptDocument {
+    let words: Vec<sequence.TranscriptWord> = []
+    let ids: Vec<str> = []
+    for index in 0..count {
+        let start = index.to_f64() * 0.25
+        words.push(sequence.TranscriptWord {
+            id: "lw${index}",
+            text: "word${index}",
+            start: start,
+            end: start + 0.2,
+            origin: .None,
+        })
+        ids.push("lw${index}")
+    }
+    let segments: Vec<sequence.TranscriptSegment> = []
+    if count > 1u64 {
+        let half = count / 2u64
+        let first: Vec<str> = []
+        for index in 0..half {
+            first.push("lw${index}")
+        }
+        let second: Vec<str> = []
+        for index in half..count {
+            second.push("lw${index}")
+        }
+        segments.push(sequence.TranscriptSegment { id: "s0", word_ids: first })
+        segments.push(sequence.TranscriptSegment { id: "s1", word_ids: second })
+    } else if count == 1u64 {
+        segments.push(sequence.TranscriptSegment { id: "s0", word_ids: ids })
+    }
+    sequence.TranscriptDocument {
+        schema_version: 1,
+        words: words,
+        segments: segments,
+        removed_word_ids: [],
+        silences: [],
+    }
+}
+
+priv fn memory_on(mut s: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let sink = cmds
+    app.update_memory(mut s.editor, msg, mut sink)
+    sink
+}
+
+priv fn render(mut w: ui.Scene<Msg>, page: Page) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+}
+
+priv fn press(mut w: ui.Scene<Msg>, mut page: Page, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut page, ui.Input.Key { key: key, mods: mods }, draw, memory_on)
+}
+
+priv fn focus_transcript(mut w: ui.Scene<Msg>, mut page: Page) {
+    w.input_with(mut page, ui.Input.Focus { id: focus_path() }, draw, memory_on)
+}
+
+priv fn click_word(mut w: ui.Scene<Msg>, mut page: Page, index: u64) {
+    let id = word_body_path(index)
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut page, ui.Input.Down { x: x, y: y }, draw, memory_on)
+    w.input_with(mut page, ui.Input.Up { x: x, y: y }, draw, memory_on)
+}
+
+test "draw renders one transcript tab stop, word spans, and the status region" {
+    let editor = editor_of_six()
+    let page = page_of(editor)
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    let kind = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert w.rect_of(focus_path()) is .Some(_)
+    for i in 0u64..6u64 {
+        assert w.rect_of(word_path(i)) is .Some(_)
+    }
+    assert w.rect_of(ui.key("root").child("status")) is .Some(_)
+}
+
+test "one tab stop focuses the transcript and a word click returns focus to it" {
+    let editor = editor_of_six()
+    let page_v = page_of(editor)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    render(mut w, page)
+    press(mut w, mut page, ui.KeyIn.Tab, ui.Mods {})
+    assert w.focused() == focus_path()
+    click_word(mut w, mut page, 1)
+    render(mut w, page)
+    assert page.editor.selected_range == .Some(WordSelection { from_index: 1, to_index: 1 })
+    assert page.editor.selection.caret == 1
+    assert w.focused() == focus_path()
+}
+
+test "keyboard caret keys, range extension, select all, clear, Home and End" {
+    let editor = editor_of_six()
+    let page_v = page_of(editor)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    render(mut w, page)
+    focus_transcript(mut w, mut page)
+    press(mut w, mut page, ui.KeyIn.Right, ui.Mods {})
+    assert page.editor.selection.caret == 1
+    press(mut w, mut page, ui.KeyIn.Right, ui.Mods { shift: true })
+    assert page.editor.selected_range == .Some(WordSelection { from_index: 1, to_index: 2 })
+    press(mut w, mut page, ui.KeyIn.Char { ch: 'a' }, ui.Mods { ctrl: true })
+    assert page.editor.selected_range == .Some(WordSelection { from_index: 0, to_index: 5 })
+    press(mut w, mut page, ui.KeyIn.Escape, ui.Mods {})
+    assert derive_selection(page.editor.selection, page.editor.selected_range) is .None
+    press(mut w, mut page, ui.KeyIn.End, ui.Mods {})
+    assert page.editor.selection.caret == 5
+    press(mut w, mut page, ui.KeyIn.Home, ui.Mods {})
+    assert page.editor.selection.caret == 0
+    press(mut w, mut page, ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true })
+    assert page.editor.selected_range == .Some(WordSelection { from_index: 0, to_index: 5 })
+}
+
+test "controlled range extends from Home, shrinks, collapses past the anchor, and re-extends" {
+    let editor = editor_of_six()
+    let page_v = page_of(editor)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    render(mut w, page)
+    focus_transcript(mut w, mut page)
+    press(mut w, mut page, ui.KeyIn.Home, ui.Mods {})
+    for _ in 0u64..5u64 {
+        press(mut w, mut page, ui.KeyIn.Right, ui.Mods { shift: true })
+    }
+    assert page.editor.selected_range == .Some(WordSelection { from_index: 0, to_index: 5 })
+    for _ in 0u64..4u64 {
+        press(mut w, mut page, ui.KeyIn.Left, ui.Mods { shift: true })
+    }
+    assert page.editor.selected_range == .Some(WordSelection { from_index: 0, to_index: 1 })
+    press(mut w, mut page, ui.KeyIn.Left, ui.Mods { shift: true })
+    assert derive_selection(page.editor.selection, page.editor.selected_range) is .None
+    press(mut w, mut page, ui.KeyIn.Right, ui.Mods { shift: true })
+    assert derive_selection(page.editor.selection, page.editor.selected_range) == .Some(WordSelection { from_index: 0, to_index: 1 })
+}
+
+test "shift-click extends from the clicked word" {
+    let editor = editor_of_six()
+    handle_navigation(mut editor, Msg.WordDown { index: 0, shift: false })
+    handle_navigation(mut editor, Msg.WordDown { index: 3, shift: true })
+    assert editor.selected_range == .Some(WordSelection { from_index: 0, to_index: 3 })
+    assert editor.selection.caret == 3
+    assert editor.selection.anchor == .Some(0)
+}
+
+test "removed words stay visible and struck, and restored words lose the strike" {
+    let editor = editor_of_six()
+    handle_navigation(mut editor, Msg.WordDown { index: 1, shift: false })
+    perform_memory(mut editor, Msg.Cut)
+    assert editor.status == "Removed 1 word"
+    let doc = editor.document.clone()
+    assert doc.removed_word_ids == ["w1"]
+    let flags = editor_word_flags(editor, 1)
+    assert flags.removed && !flags.generated
+    assert word_accessible_label(doc.words[1]) == "two"
+
+    let page = page_of(editor)
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    render(mut w, page)
+    assert w.rect_of(word_path(1)) is .Some(_)
+    assert w.rect_of(word_body_path(1).child("strike")) is .Some(_)
+}
+
+test "delete moves the caret to the next kept word and reports the removal" {
+    let editor = editor_of_six()
+    let page_v = page_of(editor)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    render(mut w, page)
+    focus_transcript(mut w, mut page)
+    handle_navigation(mut page.editor, Msg.WordDown { index: 1, shift: false })
+    handle_navigation(mut page.editor, Msg.WordDown { index: 2, shift: true })
+    press(mut w, mut page, ui.KeyIn.Delete, ui.Mods {})
+    assert page.editor.document.removed_word_ids == ["w1", "w2"]
+    assert page.editor.selection.caret == 3
+    assert page.editor.selected_range is .None
+    assert page.editor.status == "Removed 2 words"
+}
+
+test "deleting the last words falls back to the previous kept word" {
+    let editor = editor_of_six()
+    handle_navigation(mut editor, Msg.WordDown { index: 4, shift: false })
+    handle_navigation(mut editor, Msg.WordDown { index: 5, shift: true })
+    perform_memory(mut editor, Msg.Cut)
+    assert editor.selection.caret == 3
+    assert editor.status == "Removed 2 words"
+}
+
+test "deleting a single word reports one word" {
+    let editor = editor_of_six()
+    handle_navigation(mut editor, Msg.WordDown { index: 1, shift: false })
+    perform_memory(mut editor, Msg.Cut)
+    assert editor.status == "Removed 1 word"
+}
+
+test "Backspace cuts the selected word" {
+    let editor = editor_of_six()
+    let page_v = page_of(editor)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    render(mut w, page)
+    focus_transcript(mut w, mut page)
+    handle_navigation(mut page.editor, Msg.WordDown { index: 1, shift: false })
+    press(mut w, mut page, ui.KeyIn.Backspace, ui.Mods {})
+    assert page.editor.document.removed_word_ids == ["w1"]
+    assert page.editor.status == "Removed 1 word"
+    assert page.editor.selection.caret == 2
+}
+
+test "Space restores a deleted range" {
+    let editor = editor_of_six()
+    let page_v = page_of(editor)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    render(mut w, page)
+    focus_transcript(mut w, mut page)
+    press(mut w, mut page, ui.KeyIn.Home, ui.Mods {})
+    press(mut w, mut page, ui.KeyIn.Right, ui.Mods { shift: true })
+    press(mut w, mut page, ui.KeyIn.Delete, ui.Mods {})
+    assert word_removed(page.editor, "w0") && word_removed(page.editor, "w1")
+    assert page.editor.selected_range is .None
+    press(mut w, mut page, ui.KeyIn.Home, ui.Mods {})
+    press(mut w, mut page, ui.KeyIn.Right, ui.Mods { shift: true })
+    press(mut w, mut page, ui.KeyIn.Space, ui.Mods {})
+    assert !word_removed(page.editor, "w0") && !word_removed(page.editor, "w1")
+    assert page.editor.status == "Restored 2 words"
+}
+
+test "Delete and Backspace ignore a missing selection" {
+    let editor = editor_of_six()
+    perform_memory(mut editor, Msg.Cut)
+    perform_memory(mut editor, Msg.Cut)
+    assert editor.document.removed_word_ids.len() == 0u64
+    assert editor.status == ""
+}
+
+test "move forward and back moves the selected block and selection follows" {
+    let editor = editor_of_six()
+    handle_navigation(mut editor, Msg.WordDown { index: 1, shift: false })
+    handle_navigation(mut editor, Msg.WordDown { index: 2, shift: true })
+    perform_memory(mut editor, Msg.MoveForward)
+    let ids = document_texts(editor.document.clone())
+    assert ids == ["one", "four", "five", "two", "three", "six"]
+    assert editor.selected_range == .Some(WordSelection { from_index: 3, to_index: 4 })
+    assert editor.status == "Moved 2 words"
+    perform_memory(mut editor, Msg.MoveBack)
+    assert document_texts(editor.document.clone()) == ["one", "two", "three", "four", "five", "six"]
+    assert editor.selected_range == .Some(WordSelection { from_index: 1, to_index: 2 })
+}
+
+test "insert gap reports the silence and shows a silence chip" {
+    let editor = editor_of_six()
+    handle_navigation(mut editor, Msg.WordDown { index: 1, shift: false })
+    perform_memory(mut editor, Msg.InsertGap)
+    assert editor.status == "Inserted 1s of silence"
+    assert editor.document.silences.len() == 1u64
+    assert editor.document.silences[0].after_word_id == "w1"
+    assert editor.document.silences[0].seconds == 1.0
+    assert silence_visible(1.0) == "1 s silence"
+    assert silence_label(1.0) == "1 second of silence"
+    let page = page_of(editor)
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    render(mut w, page)
+    assert w.rect_of(word_path(1).child("silence")) is .Some(_)
+}
+
+test "split paragraph starts a new segment" {
+    let editor = editor_of_six()
+    handle_navigation(mut editor, Msg.WordDown { index: 3, shift: false })
+    perform_memory(mut editor, Msg.Split)
+    assert editor.status == "Started a new segment"
+    assert editor.document.segments.len() == 2u64
+    assert editor.document.segments[0].word_ids == ["w0", "w1", "w2"]
+    assert editor.document.segments[1].word_ids == ["w3", "w4", "w5"]
+}
+
+test "a refused edit shows an honest failure and announces it" {
+    let editor = editor_of_six()
+    handle_navigation(mut editor, Msg.WordDown { index: 1, shift: false })
+    perform_memory(mut editor, Msg.Cut)
+    handle_navigation(mut editor, Msg.WordDown { index: 1, shift: false })
+    perform_memory(mut editor, Msg.InsertGap)
+    assert editor.status.contains("Could not insert silence")
+    assert editor.announcement == editor.status
+    assert editor.document.silences.len() == 0u64
+}
+
+test "active word, search matches, generated labels, and the selected range are flagged" {
+    let doc = three_words()
+    let editor = editor_from_document(doc)
+    let flags = word_flags(editor.document.clone(), .Some(WordSelection { from_index: 0, to_index: 1 }), "w1", 1u64, [WordSelection { from_index: 1, to_index: 2 }], 1u64)
+    assert flags.selected && flags.active && flags.caret && flags.matched
+    let plain = word_flags(editor.document.clone(), .None, "", 0u64, [], 2u64)
+    assert !plain.selected && !plain.active && !plain.matched && !plain.caret
+
+    let generated_doc = sequence.TranscriptDocument {
+        schema_version: 1,
+        words: [
+            sequence.TranscriptWord { id: "w0", text: "alpha", start: 0.0, end: 0.4, origin: .None },
+            sequence.TranscriptWord { id: "gw1", text: "fixed", start: 0.1, end: 0.5, origin: .Some(sequence.WordOrigin.Generated) },
+        ],
+        segments: [sequence.TranscriptSegment { id: "s0", word_ids: ["w0", "gw1"] }],
+        removed_word_ids: [],
+        silences: [],
+    }
+    assert word_accessible_label(generated_doc.words[0]) == "alpha"
+    assert word_accessible_label(generated_doc.words[1]) == "fixed (generated)"
+    assert search_match_label(generated_doc.clone(), WordSelection { from_index: 1, to_index: 1 }, 0u64, 2u64) == "Match 1 of 2 (generated)"
+    assert search_match_label(generated_doc.clone(), WordSelection { from_index: 0, to_index: 0 }, 0u64, 2u64) == "Match 1 of 2"
+    let gen_flags = word_flags(generated_doc.clone(), .None, "", 0u64, [], 1u64)
+    assert gen_flags.generated
+    let source_flags = word_flags(generated_doc, .None, "", 0u64, [], 0u64)
+    assert !source_flags.generated
+}
+
+test "the window marks a generated word and its search match" {
+    let generated_doc = sequence.TranscriptDocument {
+        schema_version: 1,
+        words: [
+            sequence.TranscriptWord { id: "w0", text: "alpha", start: 0.0, end: 0.4, origin: .None },
+            sequence.TranscriptWord { id: "gw1", text: "fixed", start: 0.1, end: 0.5, origin: .Some(sequence.WordOrigin.Generated) },
+        ],
+        segments: [sequence.TranscriptSegment { id: "s0", word_ids: ["w0", "gw1"] }],
+        removed_word_ids: [],
+        silences: [],
+    }
+    let editor = editor_from_document(generated_doc)
+    let page_v = page_of(editor)
+    let page = page_v
+    page.editor.matched_ranges = [WordSelection { from_index: 0, to_index: 1 }]
+    assert editor_word_flags(page.editor, 0).matched
+    assert editor_word_flags(page.editor, 1).matched
+    assert editor_word_flags(page.editor, 1).generated
+    assert !editor_word_flags(page.editor, 0).generated
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    let sh = CaptureShell {}
+    w.invalidate()
+    let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+    assert sh.tree.contains("fixed (generated)")
+    assert sh.tree.contains("alpha")
+}
+
+test "selected words carry the selected flag in the window" {
+    let editor = editor_of_six()
+    let page_v = page_of(editor)
+    let page = page_v
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    render(mut w, page)
+    focus_transcript(mut w, mut page)
+    handle_navigation(mut page.editor, Msg.WordDown { index: 1, shift: false })
+    handle_navigation(mut page.editor, Msg.WordDown { index: 2, shift: true })
+    render(mut w, page)
+    assert editor_word_flags(page.editor, 0).selected == false
+    assert editor_word_flags(page.editor, 1).selected
+    assert editor_word_flags(page.editor, 2).selected
+    assert editor_word_flags(page.editor, 3).selected == false
+}
+
+test "silence chips render after the word they follow" {
+    let doc = sequence.TranscriptDocument {
+        schema_version: 1,
+        words: [
+            sequence.TranscriptWord { id: "w0", text: "hello", start: 0.0, end: 0.4, origin: .None },
+            sequence.TranscriptWord { id: "w1", text: "world", start: 0.45, end: 0.9, origin: .None },
+            sequence.TranscriptWord { id: "w2", text: "again", start: 1.8, end: 2.2, origin: .None },
+        ],
+        segments: [sequence.TranscriptSegment { id: "s0", word_ids: ["w0", "w1", "w2"] }],
+        removed_word_ids: [],
+        silences: [
+            sequence.TranscriptSilence { after_word_id: "w0", seconds: 1.0 },
+            sequence.TranscriptSilence { after_word_id: "w1", seconds: 2.0 },
+        ],
+    }
+    assert silence_after(doc.clone(), "w0") == .Some(1.0)
+    assert silence_after(doc.clone(), "w1") == .Some(2.0)
+    assert silence_after(doc.clone(), "w2") is .None
+    assert silence_label(1.0) == "1 second of silence"
+    assert silence_label(2.0) == "2 seconds of silence"
+    assert silence_visible(2.0) == "2 s silence"
+}
+
+test "generated word, search highlight, and live status reach the accessibility tree" {
+    let state = sequence.create_sequence("seq-1", "src-1", 60.0)
+    let editor = editor_from_state(state, six_words())
+    handle_navigation(mut editor, Msg.WordDown { index: 1, shift: false })
+    perform_memory(mut editor, Msg.Cut)
+    let page = page_of(editor)
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    let sh = CaptureShell {}
+    w.invalidate()
+    let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+    assert sh.tree.contains("Removed 1 word")
+    assert sh.status.contains("Removed 1 word")
+}
+
+test "the golden project transcript edits in the window, persists, and reopens" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_golden_edit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = if std.sys.Fs.exists("sample/golden/project.db")? { "sample/golden/project.db" } else { "../../sample/golden/project.db" }
+        let original = std.sys.Fs.read(golden)?
+        let path = td.join("project.db")?
+        let _ = std.sys.Fs.copy_file(golden, path.clone())?
+        let first: Editor = editor_from_document(three_words())
+        let first_revision = 0i64
+        let after_cut: Vec<str> = []
+        let after_reopen: Vec<str> = []
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let loaded_opt = load_editor() ?? Option<Editor>.None
+            let loaded = match loaded_opt {
+                .Some(found) => found,
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            first_revision = loaded.revision
+            let page_v = page_of(loaded)
+            let page = page_v
+            let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+            render(mut w, page)
+            focus_transcript(mut w, mut page)
+            handle_navigation(mut page.editor, Msg.WordDown { index: 1, shift: false })
+            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Delete, mods: ui.Mods {} }, draw, db_on)
+            after_cut = page.editor.document.removed_word_ids.clone()
+            assert after_cut == ["en_w3", "en_w2"]
+            assert page.editor.status == "Removed 1 word"
+            handle_navigation(mut page.editor, Msg.WordDown { index: 1, shift: false })
+            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Space, mods: ui.Mods {} }, draw, db_on)
+            assert page.editor.status == "Restored 1 word"
+            assert page.editor.document.removed_word_ids == ["en_w2"]
+            handle_navigation(mut page.editor, Msg.WordDown { index: 0, shift: false })
+            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Right, mods: ui.Mods { opt: true } }, draw, db_on)
+            assert page.editor.status == "Moved 1 word"
+            assert document_texts(page.editor.document.clone()) == ["golden", "Welcome", "demo", "to", "this", "project", "for", "Verbal"]
+            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Left, mods: ui.Mods { opt: true } }, draw, db_on)
+            assert document_texts(page.editor.document.clone()) == ["Welcome", "golden", "demo", "to", "this", "project", "for", "Verbal"]
+            handle_navigation(mut page.editor, Msg.WordDown { index: 2, shift: false })
+            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Up, mods: ui.Mods { opt: true } }, draw, db_on)
+            assert page.editor.status == "Inserted 1s of silence"
+            assert page.editor.document.silences.len() == 2u64
+            assert silence_after(page.editor.document.clone(), "en_w4") == .Some(1.0)
+            handle_navigation(mut page.editor, Msg.WordDown { index: 3, shift: false })
+            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Down, mods: ui.Mods { opt: true } }, draw, db_on)
+            assert page.editor.status == "Started a new segment"
+            assert page.editor.document.segments.len() == 2u64
+            first = page.editor.clone()
+        }
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let reopened_opt = load_editor() ?? Option<Editor>.None
+            let reopened = match reopened_opt {
+                .Some(found) => found,
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert reopened.revision == first_revision + 6i64
+            after_reopen = reopened.document.removed_word_ids.clone()
+            assert after_reopen == ["en_w2"]
+            assert reopened.state.items == first.state.items
+            assert reopened.document.silences == first.document.silences
+            assert reopened.document.segments == first.document.segments
+            assert reopened.document.segments.len() == 2u64
+        }
+        let after_golden = std.sys.Fs.read(golden)?
+        assert after_golden.len() == original.len()
+        assert std.bytes.common_prefix_len(original.view_of(), after_golden.view_of()) == original.len()
+    }
+}
+
+test "a long transcript keeps the caret visible across Home, End, arrows, and Shift extension" {
+    let count = 200u64
+    let page_v = page_of(editable_editor_of_long(count))
+    let page = page_v
+    let w = ui.Scene.open<Msg>(4096u64, 800.0, 500.0)
+    let sh = ui.Window.headless(.Dark)
+    render_window(mut w, page, mut sh)
+    let .Some(vp) = w.rect_of(scroll_path()) else { assert false; return }
+    assert vp.h < 450.0
+    focus_transcript(mut w, mut page)
+    press(mut w, mut page, ui.KeyIn.End, ui.Mods {})
+    render_window(mut w, page, mut sh)
+    assert page.editor.selection.caret == count - 1u64
+    assert w.focused() == focus_path()
+    assert word_visible(mut w, count - 1u64)
+    let .Some(caret_body) = w.rect_of(word_body_path(count - 1u64)) else {
+        assert false
+        return
+    }
+    let has_caret_run = false
+    for run in sh.core.fb.runs {
+        let rr = std.simd.f32x4.to_array(run.rect)
+        if rr[0] >= caret_body.x - 1.0 && rr[0] <= caret_body.x + caret_body.w
+            && rr[1] >= caret_body.y - 1.0 && rr[1] <= caret_body.y + caret_body.h
+        {
+            has_caret_run = true
+        }
+    }
+    assert has_caret_run
+    assert sh.core.fb.quads.len() > 0u64
+
+    press(mut w, mut page, ui.KeyIn.Left, ui.Mods {})
+    render_window(mut w, page, mut sh)
+    assert page.editor.selection.caret == count - 2u64
+    assert word_visible(mut w, count - 2u64)
+
+    press(mut w, mut page, ui.KeyIn.Home, ui.Mods {})
+    render_window(mut w, page, mut sh)
+    assert page.editor.selection.caret == 0u64
+    assert word_visible(mut w, 0u64)
+
+    press(mut w, mut page, ui.KeyIn.End, ui.Mods { shift: true })
+    render_window(mut w, page, mut sh)
+    assert page.editor.selected_range == .Some(WordSelection { from_index: 0u64, to_index: count - 1u64 })
+    assert page.editor.selection.caret == count - 1u64
+    assert word_visible(mut w, count - 1u64)
+    assert w.focused() == focus_path()
+
+    press(mut w, mut page, ui.KeyIn.Escape, ui.Mods {})
+    press(mut w, mut page, ui.KeyIn.End, ui.Mods {})
+    press(mut w, mut page, ui.KeyIn.Left, ui.Mods { shift: true })
+    press(mut w, mut page, ui.KeyIn.Left, ui.Mods { shift: true })
+    render_window(mut w, page, mut sh)
+    assert page.editor.selected_range == .Some(WordSelection { from_index: count - 3u64, to_index: count - 1u64 })
+    assert word_visible(mut w, count - 3u64)
+    assert word_visible(mut w, count - 1u64)
+}
+
+test "cut follow and move follow keep the caret visible on a long transcript" {
+    let count = 200u64
+    let page_v = page_of(editable_editor_of_long(count))
+    let page = page_v
+    let w = ui.Scene.open<Msg>(4096u64, 800.0, 500.0)
+    let sh = ui.Window.headless(.Dark)
+    render_window(mut w, page, mut sh)
+    focus_transcript(mut w, mut page)
+    press(mut w, mut page, ui.KeyIn.End, ui.Mods {})
+    press(mut w, mut page, ui.KeyIn.Left, ui.Mods { shift: true })
+    assert page.editor.selected_range == .Some(WordSelection { from_index: count - 2u64, to_index: count - 1u64 })
+    press(mut w, mut page, ui.KeyIn.Delete, ui.Mods {})
+    render_window(mut w, page, mut sh)
+    assert page.editor.status == "Removed 2 words"
+    assert page.editor.selection.caret == count - 3u64
+    assert page.editor.selected_range is .None
+    assert word_visible(mut w, count - 3u64)
+    assert w.focused() == focus_path()
+
+    let moved = page_of(editable_editor_of_long(count))
+    let page2 = moved
+    let w2 = ui.Scene.open<Msg>(4096u64, 800.0, 500.0)
+    let sh2 = ui.Window.headless(.Dark)
+    render_window(mut w2, page2, mut sh2)
+    focus_transcript(mut w2, mut page2)
+    handle_navigation(mut page2.editor, Msg.WordDown { index: 180u64, shift: false })
+    handle_navigation(mut page2.editor, Msg.WordDown { index: 181u64, shift: true })
+    press(mut w2, mut page2, ui.KeyIn.Right, ui.Mods { opt: true })
+    render_window(mut w2, page2, mut sh2)
+    assert page2.editor.status == "Moved 2 words"
+    let .Some(followed) = page2.editor.selected_range else {
+        assert false
+        return
+    }
+    assert followed == WordSelection { from_index: 182u64, to_index: 183u64 }
+    assert page2.editor.selection.caret == 183u64
+    assert word_visible(mut w2, followed.from_index)
+    assert word_visible(mut w2, followed.to_index)
+    assert w2.focused() == focus_path()
+}
+
+test "a long transcript keeps its transcript control and visible word labels accessible" {
+    let count = 200u64
+    let page_v = page_of(editable_editor_of_long(count))
+    let page = page_v
+    let w = ui.Scene.open<Msg>(4096u64, 800.0, 500.0)
+    render(mut w, page)
+    let sh = CaptureShell {}
+    w.invalidate()
+    focus_transcript(mut w, mut page)
+    press(mut w, mut page, ui.KeyIn.End, ui.Mods {})
+    w.invalidate()
+    let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+    assert sh.tree.contains("Transcript")
+    assert sh.tree.contains("word${count - 1u64}")
+    assert w.focused() == focus_path()
+}
+
+test "source_words_from_projection keeps the first duplicate and sorts by time" {
+    let projection: Vec<sequence.ProjectedWord> = [
+        sequence.ProjectedWord {
+            key: "k-b", word_id: "b", text: "second", start: 2.0, end: 2.5,
+            state: .Kept, item_id: .None, paragraph_start: false, origin: .Source,
+        },
+        sequence.ProjectedWord {
+            key: "k-a", word_id: "a", text: "first", start: 1.0, end: 1.5,
+            state: .Kept, item_id: .None, paragraph_start: false, origin: .Source,
+        },
+        sequence.ProjectedWord {
+            key: "k-a2", word_id: "a", text: "duplicate", start: 1.0, end: 1.2,
+            state: .Kept, item_id: .None, paragraph_start: false, origin: .Source,
+        },
+        sequence.ProjectedWord {
+            key: "k-c", word_id: "c", text: "tie", start: 2.0, end: 2.1,
+            state: .Kept, item_id: .None, paragraph_start: false, origin: .Source,
+        },
+    ]
+    let words = source_words_from_projection(projection)
+    assert words.len() == 3u64
+    assert words[0u64].id == "a" && words[0u64].text == "first"
+    assert words[1u64].id == "c" && words[1u64].text == "tie"
+    assert words[2u64].id == "b" && words[2u64].text == "second"
+}
+
+test "wheel scroll moves the long transcript viewport and arrows reveal the caret" {
+    let count = 200u64
+    let page_v = page_of(editable_editor_of_long(count))
+    let page = page_v
+    let w = ui.Scene.open<Msg>(4096u64, 800.0, 500.0)
+    let sh = ui.Window.headless(.Dark)
+    render_window(mut w, page, mut sh)
+    let .Some(vp) = w.rect_of(scroll_path()) else { assert false; return }
+    let wheel_x = vp.x + vp.w * 0.5
+    let wheel_y = vp.y + vp.h * 0.5
+    w.input_with(mut page, ui.Input.Wheel { x: wheel_x, y: wheel_y, dy: 120.0 }, draw, memory_on)
+    render_window(mut w, page, mut sh)
+    assert page.editor.scroll_top_row > 0u64
+    assert w.rect_of(word_body_path(0u64)) is .None
+    focus_transcript(mut w, mut page)
+    press(mut w, mut page, ui.KeyIn.Right, ui.Mods {})
+    render_window(mut w, page, mut sh)
+    assert page.editor.selection.caret == 1u64
+    assert word_visible(mut w, 1u64)
+}
+
+test "a five thousand word transcript renders only a bounded visible window" {
+    let count = 5000u64
+    let page_v = page_of(editor_from_document(long_document(count)))
+    let page = page_v
+    let w = ui.Scene.open<Msg>(1024u64, 900.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    render_window(mut w, page, mut sh)
+    assert w.node_count() < 400u64
+    assert w.rect_of(word_body_path(0u64)) is .Some(_)
+    assert w.rect_of(word_path(count - 1u64)) is .None
+    focus_transcript(mut w, mut page)
+    press(mut w, mut page, ui.KeyIn.End, ui.Mods {})
+    render_window(mut w, page, mut sh)
+    assert page.editor.selection.caret == count - 1u64
+    assert word_visible(mut w, count - 1u64)
+    assert w.rect_of(word_body_path(0u64)) is .None
+    assert w.node_count() < 400u64
+    assert w.focused() == focus_path()
+}
+
+priv fn db_on(mut s: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { sql.Db, std.sys.Clock } {
+    let sink = cmds
+    app.handle(mut s, msg, mut sink)
+    sink
+}
+
+priv struct CaptureShell {
+    pub presented: u64 = 0u64,
+    pub tree: str = "",
+    pub status: str = "",
+}
+
+impl ui.engine.Backend for CaptureShell {
+    fn present(mut sh: CaptureShell, decl: ui.engine.Decl, shown: ui.engine.Shown, out: ui.engine.Projected, kind: ui.engine.FrameKind) {
+        sh.presented = sh.presented + 1u64
+    }
+    fn access(mut sh: CaptureShell, a: ui.engine.Access) {
+        sh.tree = std.text.from_utf8_lossy(a.curr.name_bytes())
+        sh.status = ui.engine.Access.speak(a, ui.key("root").child("status"))
+    }
+    fn fullscreen(mut sh: CaptureShell) {}
+    fn projects_paint() -> bool { true }
+}
+
+priv fn document_texts(doc: sequence.TranscriptDocument) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in doc.words {
+        out.push(word.text.clone())
+    }
+    out
+}
+
+priv fn word_removed(editor: Editor, id: str) -> bool {
+    for removed in editor.document.removed_word_ids {
+        if removed == id {
+            return true
+        }
+    }
+    false
+}

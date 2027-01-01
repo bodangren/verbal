@@ -1,0 +1,1756 @@
+namespace sequence
+
+priv const STORE_NOW: str = "2026-11-28T09:00:00.000Z"
+
+priv const HASH_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const HASH_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv const WORDS_JSON: str = "[{\"id\":\"w0\",\"text\":\"one\",\"start\":0.5,\"end\":1},{\"id\":\"w1\",\"text\":\"two\",\"start\":1.5,\"end\":2},{\"id\":\"w2\",\"text\":\"three\",\"start\":2.5,\"end\":3},{\"id\":\"w3\",\"text\":\"four\",\"start\":3.5,\"end\":4}]"
+
+priv const STORE_SCHEMA_SQL: str = """
+CREATE TABLE project (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  active_source_id TEXT,
+  single_row INTEGER NOT NULL DEFAULT 1 CHECK (single_row = 1) UNIQUE,
+  language TEXT CHECK (language IN ('th', 'en', 'auto')),
+  voice_id TEXT,
+  voice_consent_at TEXT
+);
+CREATE TABLE sources (
+  id TEXT PRIMARY KEY,
+  content_hash TEXT UNIQUE NOT NULL,
+  path TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('copy', 'external')),
+  size_bytes INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL,
+  duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
+  has_video INTEGER NOT NULL CHECK (has_video IN (0, 1)),
+  has_audio INTEGER NOT NULL CHECK (has_audio IN (0, 1)),
+  origin TEXT NOT NULL DEFAULT 'recording' CHECK (origin IN ('recording', 'preview')),
+  media_hash TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE transcripts (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL REFERENCES sources(id),
+  version INTEGER NOT NULL CHECK (version >= 1),
+  engine TEXT NOT NULL,
+  language TEXT NOT NULL,
+  words_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (source_id, version)
+);
+CREATE TABLE sequences (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL UNIQUE REFERENCES sources(id),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  state_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE operations (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  sequence_id TEXT NOT NULL REFERENCES sequences(id),
+  revision INTEGER NOT NULL,
+  op_id TEXT UNIQUE NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  target_seq INTEGER,
+  label TEXT,
+  state_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (sequence_id, revision)
+);
+CREATE TABLE takes (
+  id TEXT PRIMARY KEY,
+  source_id TEXT REFERENCES sources(id),
+  upload_path TEXT NOT NULL,
+  normalized_path TEXT,
+  script_json TEXT NOT NULL,
+  script_revision TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en', 'auto')),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds > 0),
+  draft_step TEXT NOT NULL CHECK (draft_step IN
+    ('uploaded', 'normalized', 'registered', 'transcribed', 'drafted', 'skipped')),
+  draft_error TEXT,
+  draft_error_code TEXT,
+  draft_transcript_version INTEGER,
+  draft_first_revision INTEGER,
+  draft_last_revision INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE review_decisions (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  script_revision TEXT NOT NULL,
+  beat_id TEXT NOT NULL,
+  choice TEXT NOT NULL CHECK (choice IN ('keep')),
+  ranges_fingerprint TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (take_id, script_revision, beat_id)
+);
+"""
+
+@derive(Copy, sql.Row)
+priv struct StoreCountRow {
+    pub total: i64,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct StoredOpRow {
+    pub seq: i64,
+    pub revision: i64,
+    pub op_id: str,
+    pub kind: str,
+    pub label: Option<str>,
+    pub target_seq: Option<i64>,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct TestTakeDraftRow {
+    pub draft_step: str,
+    pub draft_transcript_version: Option<i64>,
+    pub draft_first_revision: Option<i64>,
+    pub draft_last_revision: Option<i64>,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct StoredDecisionRow {
+    pub take_id: str,
+    pub script_revision: str,
+    pub beat_id: str,
+    pub choice: str,
+    pub ranges_fingerprint: str,
+    pub decided_at: str,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct ActiveSourceRow {
+    pub active_source_id: Option<str>,
+}
+
+@derive(Eq, Show)
+priv struct Fixture {
+    sequence_id: str,
+    source_id: str,
+}
+
+fn store_clip_item(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+fn store_removed_item(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: .None,
+    })
+}
+
+fn store_insert_source(id: str, hash: str, active: bool) -> Fixture needs { sql.Db } fails { sql.Error } {
+    let sequence_id = "seq_${hash[0..12]}"
+    let _ = sql.exec(
+        "INSERT INTO sources (id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds, has_video, has_audio, origin, media_hash, created_at) VALUES (?, ?, ?, 'copy', 100, 1, 10, 1, 1, 'recording', NULL, ?)",
+        [sql.text(id.clone()), sql.text(hash.clone()), sql.text("assets/sources/${hash}.mp4"), sql.text(STORE_NOW.clone())],
+    )?
+    let state = create_sequence(sequence_id.clone(), id.clone(), 10.0)
+    let _ = sql.exec(
+        "INSERT INTO sequences (id, source_id, revision, state_json, updated_at) VALUES (?, ?, 0, ?, ?)",
+        [
+            sql.text(sequence_id.clone()),
+            sql.text(id.clone()),
+            sql.text(encode_sequence_state(state)),
+            sql.text(STORE_NOW.clone()),
+        ],
+    )?
+    if active {
+        let _ = sql.exec(
+            "UPDATE project SET active_source_id = ? WHERE id = ?",
+            [sql.text(id.clone()), sql.text("p-draft")],
+        )?
+    }
+    Fixture { sequence_id: sequence_id, source_id: id.clone() }
+}
+
+fn store_setup() -> Fixture needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(STORE_SCHEMA_SQL)?
+    let _ = sql.exec(
+        "INSERT INTO project (id, name, created_at, active_source_id, single_row, language, voice_id, voice_consent_at) VALUES (?, ?, ?, NULL, 1, NULL, NULL, NULL)",
+        [sql.text("p-draft"), sql.text("Draft"), sql.text(STORE_NOW.clone())],
+    )?
+    let fixture = store_insert_source("src_aaaaaaaaaaaa", HASH_A.clone(), true)?
+    let source_id = fixture.source_id.clone()
+    let _ = sql.exec(
+        "INSERT INTO transcripts (id, source_id, version, engine, language, words_json, created_at) VALUES (?, ?, 1, ?, ?, ?, ?)",
+        [
+            sql.text("${source_id}:t1"),
+            sql.text(source_id.clone()),
+            sql.text("whisper"),
+            sql.text("en"),
+            sql.text(WORDS_JSON.clone()),
+            sql.text(STORE_NOW.clone()),
+        ],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO takes (id, source_id, upload_path, normalized_path, script_json, script_revision, language, recorded_seconds, draft_step, draft_error, draft_error_code, draft_transcript_version, draft_first_revision, draft_last_revision, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 10, ?, NULL, NULL, ?, NULL, NULL, ?)",
+        [
+            sql.text("take-draft"),
+            sql.text(source_id.clone()),
+            sql.text("assets/takes/take-draft.webm"),
+            sql.text("cache/take.wav"),
+            sql.text("[{\"beatId\":\"b0\",\"text\":\"hello\"}]"),
+            sql.text("rev-1"),
+            sql.text("en"),
+            sql.text("transcribed"),
+            sql.int(1),
+            sql.text(STORE_NOW.clone()),
+        ],
+    )?
+    fixture
+}
+
+fn store_add_other_source() -> Fixture needs { sql.Db } fails { sql.Error } {
+    store_insert_source("src_bbbbbbbbbbbb", HASH_B.clone(), true)?
+}
+
+fn store_insert_other_take(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO takes (id, source_id, upload_path, normalized_path, script_json, script_revision, language, recorded_seconds, draft_step, draft_error, draft_error_code, draft_transcript_version, draft_first_revision, draft_last_revision, created_at) VALUES (?, NULL, ?, NULL, ?, ?, ?, 10, ?, NULL, NULL, NULL, NULL, NULL, ?)",
+        [
+            sql.text(id.clone()),
+            sql.text("assets/takes/${id}.webm"),
+            sql.text("[{\"beatId\":\"b0\",\"text\":\"hello\"}]"),
+            sql.text("rev-1"),
+            sql.text("en"),
+            sql.text("drafted"),
+            sql.text(STORE_NOW.clone()),
+        ],
+    )?
+}
+
+fn store_insert_decision(take_id: str, script_revision: str, beat_id: str, fingerprint: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO review_decisions (take_id, script_revision, beat_id, choice, ranges_fingerprint, decided_at) VALUES (?, ?, ?, 'keep', ?, ?)",
+        [
+            sql.text(take_id.clone()),
+            sql.text(script_revision.clone()),
+            sql.text(beat_id.clone()),
+            sql.text(fingerprint.clone()),
+            sql.text(STORE_NOW.clone()),
+        ],
+    )?
+}
+
+fn store_review_decisions() -> Vec<StoredDecisionRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<StoredDecisionRow>(
+        "SELECT take_id, script_revision, beat_id, choice, ranges_fingerprint, decided_at FROM review_decisions ORDER BY take_id, script_revision, beat_id",
+        [],
+    )?
+}
+
+fn store_callback_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.query_one<StoreCountRow>("SELECT COUNT(*) AS total FROM callback_log", [])?.total
+}
+
+fn store_create_callback_log() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TABLE callback_log (note TEXT NOT NULL)", [])?
+}
+
+fn store_mark_callback(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(store_query("INSERT INTO callback_log (note) VALUES (?)", [sql.text("checked")]))?
+}
+
+fn store_card(take_id: str, script_revision: str, beat_id: str) -> CardIdentity {
+    CardIdentity {
+        take_id: take_id.clone(),
+        script_revision: script_revision.clone(),
+        beat_id: beat_id.clone(),
+        attempt_index: .None,
+    }
+}
+
+fn store_carded_cut_request(
+    sequence_id: str,
+    expected_revision: i64,
+    op_id: str,
+    item_id: str,
+    in_seconds: f64,
+    out_seconds: f64,
+    take_id: str,
+    script_revision: str,
+    beat_id: str,
+) -> OperationRequest {
+    OperationRequest {
+        op_id: op_id.clone(),
+        sequence_id: sequence_id.clone(),
+        expected_revision: expected_revision,
+        op: Operation.Edit(EditOperation.Cut(CutOperation {
+            targets: [Target.Range {
+                item_id: item_id.clone(),
+                in_seconds: in_seconds,
+                out_seconds: out_seconds,
+            }],
+            card: .Some(store_card(take_id, script_revision, beat_id)),
+            cleanup: false,
+        })),
+    }
+}
+
+fn store_carded_swap_request(
+    sequence_id: str,
+    expected_revision: i64,
+    op_id: str,
+    restore_item_id: str,
+    restore_in: f64,
+    restore_out: f64,
+    cut_item_id: str,
+    cut_in: f64,
+    cut_out: f64,
+    take_id: str,
+    script_revision: str,
+    beat_id: str,
+) -> OperationRequest {
+    OperationRequest {
+        op_id: op_id.clone(),
+        sequence_id: sequence_id.clone(),
+        expected_revision: expected_revision,
+        op: Operation.Edit(EditOperation.Swap(SwapOperation {
+            restore: [Target.Range {
+                item_id: restore_item_id.clone(),
+                in_seconds: restore_in,
+                out_seconds: restore_out,
+            }],
+            cut: [Target.Range {
+                item_id: cut_item_id.clone(),
+                in_seconds: cut_in,
+                out_seconds: cut_out,
+            }],
+            card: .Some(store_card(take_id, script_revision, beat_id)),
+        })),
+    }
+}
+
+fn store_carded_punch_request(
+    sequence_id: str,
+    expected_revision: i64,
+    op_id: str,
+    item_id: str,
+    in_seconds: f64,
+    out_seconds: f64,
+    take_id: str,
+    script_revision: str,
+    beat_id: str,
+) -> OperationRequest {
+    OperationRequest {
+        op_id: op_id.clone(),
+        sequence_id: sequence_id.clone(),
+        expected_revision: expected_revision,
+        op: Operation.Edit(EditOperation.PunchIn(PunchInOperation {
+            targets: [Target.Range {
+                item_id: item_id.clone(),
+                in_seconds: in_seconds,
+                out_seconds: out_seconds,
+            }],
+            asset_id: "asset-sha",
+            heard_id: "heard-1",
+            transcript_version: 1,
+            heard_settings_hash: "settings-hash",
+            text: "fixed words",
+            cover: Cover.Auto,
+            card: .Some(store_card(take_id, script_revision, beat_id)),
+            asset_duration_seconds: .Some(1.2),
+            words: .Some([SourceWord { id: "pw0", text: "fixed", start: 0.0, end: 0.5 }]),
+            cover_source_seconds: .Some(1.0),
+            provider_asset_id: .Some("provider-sha"),
+        })),
+    }
+}
+
+fn store_operation_count(sequence_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_one<StoreCountRow>(
+        "SELECT COUNT(*) AS total FROM operations WHERE sequence_id = ?",
+        [sql.text(sequence_id)],
+    )?
+    row.total
+}
+
+fn store_stored_operations() -> Vec<StoredOpRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<StoredOpRow>(
+        "SELECT seq, revision, op_id, kind, label, target_seq FROM operations ORDER BY seq",
+        [],
+    )?
+}
+
+fn store_take_draft(take_id: str) -> TestTakeDraftRow needs { sql.Db } fails { sql.Error } {
+    match sql.query_opt<TestTakeDraftRow>(
+        "SELECT draft_step, draft_transcript_version, draft_first_revision, draft_last_revision FROM takes WHERE id = ?",
+        [sql.text(take_id)],
+    )? {
+        .Some(row) => row,
+        .None => TestTakeDraftRow {
+            draft_step: "missing",
+            draft_transcript_version: .None,
+            draft_first_revision: .None,
+            draft_last_revision: .None,
+        },
+    }
+}
+
+fn store_active_source_id() -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.query_one<ActiveSourceRow>("SELECT active_source_id FROM project", [])?.active_source_id
+}
+
+fn store_cut_request(sequence_id: str, expected_revision: i64, op_id: str, item_id: str, in_seconds: f64, out_seconds: f64) -> OperationRequest {
+    OperationRequest {
+        op_id: op_id.clone(),
+        sequence_id: sequence_id.clone(),
+        expected_revision: expected_revision,
+        op: Operation.Edit(EditOperation.Cut(CutOperation {
+            targets: [Target.Range {
+                item_id: item_id.clone(),
+                in_seconds: in_seconds,
+                out_seconds: out_seconds,
+            }],
+            card: .None,
+            cleanup: false,
+        })),
+    }
+}
+
+fn store_cut_builder(op_id: str, in_seconds: f64, out_seconds: f64) -> DraftBuilder {
+    cut_step(op_id.clone(), op_id.clone(), [DraftRange { start: in_seconds, end: out_seconds }])
+}
+
+fn store_invalid_cut_builder(op_id: str) -> DraftBuilder {
+    DraftBuilder.CutLiteral {
+        op_id: op_id.clone(),
+        label: "invalid",
+        cut: CutOperation {
+            targets: [Target.Whole { item_id: "missing" }],
+            card: .None,
+            cleanup: false,
+        },
+    }
+}
+
+fn store_applied(outcome: ApplyOutcome) -> SequenceView {
+    match outcome.clone() {
+        .Applied { view, .. } => view,
+        _ => {
+            assert false
+            let items: Vec<SequenceItem> = []
+            let breaks: Vec<f64> = []
+            let projection: Vec<ProjectedWord> = []
+            SequenceView {
+                sequence_id: "",
+                source_id: "",
+                revision: 0,
+                state: SequenceState {
+                    sequence_id: "",
+                    source_id: "",
+                    source_duration_seconds: 0.0,
+                    items: items,
+                    paragraph_breaks: breaks,
+                },
+                projection: projection,
+                transcript_version: .None,
+                undo: .None,
+                redo: .None,
+            }
+        }
+    }
+}
+
+test "refuses one operation id twice in one draft request" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let outcome = apply_draft(
+            "take-draft",
+            fixture.sequence_id.clone(),
+            0,
+            1,
+            [store_cut_builder("draft:same", 2.0, 3.0), store_cut_builder("draft:same", 5.0, 6.0)],
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Refused { message } => assert message == "A draft cannot use one operation id twice.",
+            _ => assert false,
+        }
+        assert read_view()?.revision == 0
+        assert store_operation_count(fixture.sequence_id.clone())? == 0
+    }
+}
+
+test "refuses a draft whose first operation already exists" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let manual = apply_operation(
+            store_cut_request(fixture.sequence_id.clone(), 0, "draft:take-draft:attempts", "${fixture.sequence_id}:c0", 2.0, 3.0),
+            .Some("manual"),
+            STORE_NOW.clone(),
+        )?
+        assert store_applied(manual).revision == 1
+        let outcome = apply_draft(
+            "take-draft",
+            fixture.sequence_id.clone(),
+            0,
+            1,
+            [store_cut_builder("draft:take-draft:attempts", 5.0, 6.0)],
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Refused { message } => assert message == "The source has edits, so the draft was not applied.",
+            _ => assert false,
+        }
+        assert read_view()?.revision == 1
+    }
+}
+
+test "commits both steps atomically and undoes them in reverse order" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let clip = "${seq}:c0"
+        let initial: Vec<SequenceItem> = [store_clip_item(clip.clone(), 0.0, 10.0)]
+        let after_attempts: Vec<SequenceItem> = [
+            store_clip_item(clip.clone(), 0.0, 2.0),
+            store_removed_item("draft:take-draft:attempts:1", 2.0, 3.0),
+            store_clip_item("draft:take-draft:attempts:2", 3.0, 10.0),
+        ]
+        let after_pauses: Vec<SequenceItem> = [
+            store_clip_item(clip.clone(), 0.0, 2.0),
+            store_removed_item("draft:take-draft:attempts:1", 2.0, 3.0),
+            store_clip_item("draft:take-draft:attempts:2", 3.0, 6.0),
+            store_removed_item("draft:take-draft:pauses:1", 6.0, 7.0),
+            store_clip_item("draft:take-draft:pauses:2", 7.0, 10.0),
+        ]
+        let outcome = apply_draft(
+            "take-draft",
+            seq.clone(),
+            0,
+            1,
+            [
+                store_cut_builder("draft:take-draft:attempts", 2.0, 3.0),
+                store_cut_builder("draft:take-draft:pauses", 6.0, 7.0),
+            ],
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Applied { first_revision, last_revision, replayed } => {
+                assert first_revision == 1
+                assert last_revision == 2
+                assert !replayed
+            }
+            _ => assert false,
+        }
+        let take = store_take_draft("take-draft")?
+        assert take.draft_step == "drafted"
+        assert take.draft_first_revision == .Some(1)
+        assert take.draft_last_revision == .Some(2)
+        let view = read_view()?
+        assert view.state.items == after_pauses
+        assert view.revision == 2
+
+        let undo_pause = store_applied(apply_operation(
+            OperationRequest {
+                op_id: "undo-pause",
+                sequence_id: seq.clone(),
+                expected_revision: 2,
+                op: Operation.Undo,
+            },
+            .None,
+            STORE_NOW.clone(),
+        )?)
+        assert undo_pause.revision == 3
+        assert undo_pause.state.items == after_attempts
+        assert undo_pause.undo == .Some("draft:take-draft:attempts")
+        assert undo_pause.redo == .Some("draft:take-draft:pauses")
+
+        let undo_attempt = store_applied(apply_operation(
+            OperationRequest {
+                op_id: "undo-attempt",
+                sequence_id: seq.clone(),
+                expected_revision: 3,
+                op: Operation.Undo,
+            },
+            .None,
+            STORE_NOW.clone(),
+        )?)
+        assert undo_attempt.revision == 4
+        assert undo_attempt.state.items == initial
+        assert undo_attempt.undo is .None
+        assert undo_attempt.redo == .Some("draft:take-draft:attempts")
+
+        let redo_attempt = store_applied(apply_operation(
+            OperationRequest {
+                op_id: "redo-attempt",
+                sequence_id: seq.clone(),
+                expected_revision: 4,
+                op: Operation.Redo,
+            },
+            .None,
+            STORE_NOW.clone(),
+        )?)
+        assert redo_attempt.revision == 5
+        assert redo_attempt.state.items == after_attempts
+        assert redo_attempt.undo == .Some("draft:take-draft:attempts")
+        assert redo_attempt.redo == .Some("draft:take-draft:pauses")
+
+        let redo_pause = store_applied(apply_operation(
+            OperationRequest {
+                op_id: "redo-pause",
+                sequence_id: seq.clone(),
+                expected_revision: 5,
+                op: Operation.Redo,
+            },
+            .None,
+            STORE_NOW.clone(),
+        )?)
+        assert redo_pause.revision == 6
+        assert redo_pause.state.items == after_pauses
+        assert redo_pause.redo is .None
+
+        let rows = store_stored_operations()?
+        assert rows.len() == 6u64
+        assert rows[0u64] == StoredOpRow { seq: 1, revision: 1, op_id: "draft:take-draft:attempts", kind: "cut", label: .Some("draft:take-draft:attempts"), target_seq: .None }
+        assert rows[1u64] == StoredOpRow { seq: 2, revision: 2, op_id: "draft:take-draft:pauses", kind: "cut", label: .Some("draft:take-draft:pauses"), target_seq: .None }
+        assert rows[2u64] == StoredOpRow { seq: 3, revision: 3, op_id: "undo-pause", kind: "undo", label: .None, target_seq: .Some(2) }
+        assert rows[3u64] == StoredOpRow { seq: 4, revision: 4, op_id: "undo-attempt", kind: "undo", label: .None, target_seq: .Some(1) }
+        assert rows[4u64] == StoredOpRow { seq: 5, revision: 5, op_id: "redo-attempt", kind: "redo", label: .None, target_seq: .Some(1) }
+        assert rows[5u64] == StoredOpRow { seq: 6, revision: 6, op_id: "redo-pause", kind: "redo", label: .None, target_seq: .Some(2) }
+    }
+}
+
+test "refuses a replay for a sequence of another source" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let _ = apply_draft("take-draft", fixture.sequence_id.clone(), 0, 1, [], STORE_NOW.clone())?
+        let other = store_add_other_source()?
+        let before = store_take_draft("take-draft")?
+        let outcome = apply_draft("take-draft", other.sequence_id.clone(), 0, 1, [], STORE_NOW.clone())?
+        match outcome {
+            .Refused { message } => assert message == "The sequence does not belong to this take.",
+            _ => assert false,
+        }
+        assert store_take_draft("take-draft")? == before
+    }
+}
+
+test "refuses an opId that another sequence owns" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let other = store_add_other_source()?
+        let manual = apply_operation(
+            store_cut_request(other.sequence_id.clone(), 0, "draft:take-draft:pauses", "${other.sequence_id}:c0", 2.0, 3.0),
+            .Some("manual"),
+            STORE_NOW.clone(),
+        )?
+        assert store_applied(manual).revision == 1
+
+        let first = apply_draft(
+            "take-draft",
+            fixture.sequence_id.clone(),
+            0,
+            1,
+            [store_cut_builder("draft:take-draft:pauses", 2.0, 3.0)],
+            STORE_NOW.clone(),
+        )?
+        match first {
+            .Refused { message } => assert message == "The operation id belongs to another sequence.",
+            _ => assert false,
+        }
+        assert store_operation_count(fixture.sequence_id.clone())? == 0
+
+        let second = apply_draft(
+            "take-draft",
+            fixture.sequence_id.clone(),
+            0,
+            1,
+            [
+                store_cut_builder("draft:take-draft:attempts", 2.0, 3.0),
+                store_cut_builder("draft:take-draft:pauses", 6.0, 7.0),
+            ],
+            STORE_NOW.clone(),
+        )?
+        match second {
+            .Refused { message } => assert message == "The operation id belongs to another sequence.",
+            _ => assert false,
+        }
+        assert store_operation_count(fixture.sequence_id.clone())? == 0
+        assert state_at(fixture.sequence_id.clone(), 1)? is .None
+        let take = store_take_draft("take-draft")?
+        assert take.draft_step == "transcribed"
+        assert take.draft_first_revision is .None
+        assert take.draft_last_revision is .None
+    }
+}
+
+test "refuses a transcript version that is not the take's transcript" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let before = store_take_draft("take-draft")?
+        let first = apply_draft("take-draft", fixture.sequence_id.clone(), 0, 2, [], STORE_NOW.clone())?
+        match first {
+            .Refused { message } => assert message == "The transcript version is not the take's draft transcript.",
+            _ => assert false,
+        }
+        assert store_take_draft("take-draft")? == before
+        assert store_operation_count(fixture.sequence_id.clone())? == 0
+
+        let ok = apply_draft("take-draft", fixture.sequence_id.clone(), 0, 1, [], STORE_NOW.clone())?
+        match ok {
+            .Applied { first_revision, last_revision, .. } => {
+                assert first_revision == 0
+                assert last_revision == 0
+            }
+            _ => assert false,
+        }
+        let drafted = store_take_draft("take-draft")?
+        let mismatch = apply_draft("take-draft", fixture.sequence_id.clone(), 0, 2, [], STORE_NOW.clone())?
+        match mismatch {
+            .Refused { message } => assert message == "The transcript version is not the take's draft transcript.",
+            _ => assert false,
+        }
+        assert store_take_draft("take-draft")? == drafted
+    }
+}
+
+test "refuses a transcript version the source does not have" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let _ = sql.exec("DELETE FROM transcripts", [])?
+        let outcome = apply_draft("take-draft", fixture.sequence_id.clone(), 0, 1, [], STORE_NOW.clone())?
+        match outcome {
+            .Refused { message } => assert message == "The take's transcript version is missing.",
+            _ => assert false,
+        }
+        let take = store_take_draft("take-draft")?
+        assert take.draft_step == "transcribed"
+        assert take.draft_transcript_version == .Some(1)
+        assert store_operation_count(fixture.sequence_id.clone())? == 0
+    }
+}
+
+test "replays a committed request and records a zero-operation draft" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let first = apply_draft("take-draft", fixture.sequence_id.clone(), 0, 1, [], STORE_NOW.clone())?
+        match first {
+            .Applied { first_revision, last_revision, replayed } => {
+                assert first_revision == 0
+                assert last_revision == 0
+                assert !replayed
+            }
+            _ => assert false,
+        }
+        let replay = apply_draft("take-draft", fixture.sequence_id.clone(), 0, 1, [], STORE_NOW.clone())?
+        match replay {
+            .Applied { first_revision, last_revision, replayed } => {
+                assert first_revision == 0
+                assert last_revision == 0
+                assert replayed
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "omits a null builder and applies the later step" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let outcome = apply_draft(
+            "take-draft",
+            fixture.sequence_id.clone(),
+            0,
+            1,
+            [DraftBuilder.Null, store_cut_builder("draft:take-draft:pauses", 6.0, 7.0)],
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Applied { first_revision, last_revision, .. } => {
+                assert first_revision == 1
+                assert last_revision == 1
+            }
+            _ => assert false,
+        }
+        let take = store_take_draft("take-draft")?
+        assert take.draft_step == "drafted"
+        assert take.draft_first_revision == .Some(1)
+        assert take.draft_last_revision == .Some(1)
+    }
+}
+
+test "refuses a source with manual edits without changing the take" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let _ = store_applied(apply_operation(
+            store_cut_request(fixture.sequence_id.clone(), 0, "manual", "${fixture.sequence_id}:c0", 2.0, 3.0),
+            .Some("manual"),
+            STORE_NOW.clone(),
+        )?)
+        let before = store_take_draft("take-draft")?
+        let outcome = apply_draft("take-draft", fixture.sequence_id.clone(), 0, 1, [], STORE_NOW.clone())?
+        match outcome {
+            .Refused { message } => assert message == "The source has edits, so the draft was not applied.",
+            _ => assert false,
+        }
+        assert store_take_draft("take-draft")? == before
+    }
+}
+
+test "passes the state after the first cut to the next builder" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let _ = apply_draft(
+            "take-draft",
+            fixture.sequence_id.clone(),
+            0,
+            1,
+            [
+                store_cut_builder("draft:take-draft:attempts", 2.0, 3.0),
+                store_cut_builder("draft:take-draft:pauses", 6.0, 7.0),
+            ],
+            STORE_NOW.clone(),
+        )?
+        let state = match state_at(fixture.sequence_id.clone(), 1)? {
+            .Some(found) => found,
+            .None => {
+                assert false
+                create_sequence("", "", 1.0)
+            }
+        }
+        let seen_removed = false
+        let seen_new_clip = false
+        for item in state.items.clone() {
+            if item.id() == "draft:take-draft:attempts:1" {
+                seen_removed = true
+            }
+            if item.id() == "draft:take-draft:attempts:2" {
+                seen_new_clip = true
+            }
+        }
+        assert seen_removed
+        assert seen_new_clip
+        let doc = match read_transcript_document()? {
+            .Some(found) => found,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert doc.document.words.len() == 4u64
+    }
+}
+
+test "isolates the named sequence from the active source" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let other = store_add_other_source()?
+        let active_before = store_active_source_id()?
+        let outcome = apply_draft(
+            "take-draft",
+            fixture.sequence_id.clone(),
+            0,
+            1,
+            [store_cut_builder("draft:take-draft:attempts", 2.0, 3.0)],
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Applied { last_revision, .. } => assert last_revision == 1,
+            _ => assert false,
+        }
+        assert store_active_source_id()? == active_before
+        assert read_view()?.sequence_id == other.sequence_id
+        let state = match state_at(fixture.sequence_id.clone(), 1)? {
+            .Some(found) => found,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let has_removed = false
+        for item in state.items {
+            match item {
+                .Removed(_) => has_removed = true,
+                _ => {},
+            }
+        }
+        assert has_removed
+    }
+}
+
+test "rolls back earlier steps when a later step is invalid" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let before = store_take_draft("take-draft")?
+        let outcome = apply_draft(
+            "take-draft",
+            fixture.sequence_id.clone(),
+            0,
+            1,
+            [
+                store_cut_builder("draft:take-draft:attempts", 2.0, 3.0),
+                store_invalid_cut_builder("draft:take-draft:pauses"),
+            ],
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Refused { message } => assert message == "Item missing does not exist.",
+            _ => assert false,
+        }
+        let state0 = match state_at(fixture.sequence_id.clone(), 0)? {
+            .Some(found) => found,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert state0.items == read_view()?.state.items
+        assert store_take_draft("take-draft")? == before
+        assert store_operation_count(fixture.sequence_id.clone())? == 0
+    }
+}
+
+test "refuses a take that is not transcribed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let _ = sql.exec(
+            "INSERT INTO takes (id, source_id, upload_path, normalized_path, script_json, script_revision, language, recorded_seconds, draft_step, draft_error, draft_error_code, draft_transcript_version, draft_first_revision, draft_last_revision, created_at) VALUES (?, NULL, ?, NULL, ?, ?, ?, 10, ?, NULL, NULL, NULL, NULL, NULL, ?)",
+            [
+                sql.text("take-other"),
+                sql.text("assets/takes/other.webm"),
+                sql.text("[{\"beatId\":\"b0\",\"text\":\"hello\"}]"),
+                sql.text("rev-1"),
+                sql.text("en"),
+                sql.text("uploaded"),
+                sql.text(STORE_NOW.clone()),
+            ],
+        )?
+        let outcome = apply_draft("take-other", fixture.sequence_id.clone(), 0, 1, [], STORE_NOW.clone())?
+        match outcome {
+            .Refused { message } => assert message == "The take is not ready for drafting.",
+            _ => assert false,
+        }
+        assert store_take_draft("take-other")?.draft_step == "uploaded"
+    }
+}
+
+test "applies a cut in one revision" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let outcome = apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut \"three\""),
+            STORE_NOW.clone(),
+        )?
+        let view = store_applied(outcome)
+        assert view.revision == 1
+        let expected: Vec<SequenceItem> = [
+            store_clip_item("${seq}:c0", 0.0, 2.0),
+            store_removed_item("op-cut:1", 2.0, 3.0),
+            store_clip_item("op-cut:2", 3.0, 10.0),
+        ]
+        assert view.state.items == expected
+        assert view.undo == .Some("cut \"three\"")
+        assert view.redo is .None
+        assert store_operation_count(seq)? == 1
+    }
+}
+
+test "answers 409 and changes no log entry for a stale revision" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let _ = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?)
+        let stale = apply_operation(
+            store_cut_request(seq.clone(), 0, "op-stale", "${seq}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?
+        match stale {
+            .Stale { revision } => assert revision == 1,
+            _ => assert false,
+        }
+        assert store_operation_count(seq.clone())? == 1
+        assert read_view()?.revision == 1
+        assert read_view()?.state.items.len() == 3u64
+    }
+}
+
+test "answers 422 and changes no log entry for a refused operation" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let refused = apply_operation(
+            store_cut_request(seq.clone(), 0, "op-outside", "${seq}:c0", 20.0, 21.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?
+        match refused {
+            .Refused { code, .. } => assert code == "invalid-operation",
+            _ => assert false,
+        }
+        assert store_operation_count(seq.clone())? == 0
+        assert read_view()?.revision == 0
+    }
+}
+
+test "answers 422 for a request on another sequence" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let outcome = apply_operation(
+            store_cut_request("seq_other", 0, "op-other", "${fixture.sequence_id}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Refused { code, .. } => assert code == "invalid-operation",
+            _ => assert false,
+        }
+        assert store_operation_count(fixture.sequence_id.clone())? == 0
+        assert state_at(fixture.sequence_id.clone(), 0)? is .Some(_)
+    }
+}
+
+test "answers 422 no-source for a project with no active source" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store_setup()?
+        let _ = sql.exec("UPDATE project SET active_source_id = NULL", [])?
+        let outcome = apply_operation(
+            store_cut_request("seq_none", 0, "op-none", "seq_none:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Refused { code, message } => {
+                assert code == "no-source"
+                assert message == "The project has no active source."
+            }
+            _ => assert false,
+        }
+        assert store_operation_count("seq_none")? == 0
+    }
+}
+
+test "replays a known opId and appends nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let request = store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0)
+        let first = apply_operation(request.clone(), .Some("cut"), STORE_NOW.clone())?
+        assert store_applied(first).revision == 1
+        let replay = apply_operation(request, .Some("cut"), STORE_NOW.clone())?
+        match replay {
+            .Applied { view, replayed } => {
+                assert replayed
+                assert view.revision == 1
+            }
+            _ => assert false,
+        }
+        assert store_operation_count(seq)? == 1
+    }
+}
+
+test "refuses undo with nothing to undo and redo with nothing to redo" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let undo = apply_operation(
+            OperationRequest { op_id: "op-undo", sequence_id: seq.clone(), expected_revision: 0, op: Operation.Undo },
+            .None,
+            STORE_NOW.clone(),
+        )?
+        match undo {
+            .Refused { code, .. } => assert code == "nothing-to-undo",
+            _ => assert false,
+        }
+        let _ = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?)
+        let redo = apply_operation(
+            OperationRequest { op_id: "op-redo", sequence_id: seq.clone(), expected_revision: 1, op: Operation.Redo },
+            .None,
+            STORE_NOW.clone(),
+        )?
+        match redo {
+            .Refused { code, .. } => assert code == "nothing-to-redo",
+            _ => assert false,
+        }
+        assert store_operation_count(seq)? == 1
+    }
+}
+
+test "clears redo after a new edit" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let _ = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?)
+        let _ = store_applied(apply_operation(
+            OperationRequest { op_id: "op-undo", sequence_id: seq.clone(), expected_revision: 1, op: Operation.Undo },
+            .None,
+            STORE_NOW.clone(),
+        )?)
+        assert read_view()?.redo == .Some("cut")
+        let fresh = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 2, "op-cut-2", "${seq}:c0", 5.0, 6.0),
+            .Some("cut again"),
+            STORE_NOW.clone(),
+        )?)
+        assert fresh.redo is .None
+        assert fresh.undo == .Some("cut again")
+        assert fresh.revision == 3
+    }
+}
+
+test "refuses an invalid saved state and saves a legal moved state" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let initial = create_sequence(seq.clone(), fixture.source_id.clone(), 10.0)
+        let invalid = SequenceState {
+            source_duration_seconds: 11.0,
+            ..initial
+        }
+        let _ = sql.exec(
+            "UPDATE sequences SET state_json = ? WHERE id = ?",
+            [sql.text(encode_sequence_state(invalid)), sql.text(seq.clone())],
+        )?
+        let refused = apply_operation(
+            store_cut_request(seq.clone(), 0, "invalid-state", "${seq}:c0", 2.0, 3.0),
+            .Some("move"),
+            STORE_NOW.clone(),
+        )?
+        match refused {
+            .Refused { code, message } => {
+                assert code == "invalid-operation"
+                assert message == "Clips and removed ranges must cover the source exactly once."
+            }
+            _ => assert false,
+        }
+        assert read_view()?.revision == 0
+        assert store_operation_count(seq.clone())? == 0
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let saved = store_applied(apply_operation(
+            OperationRequest {
+                op_id: "legal-move",
+                sequence_id: seq.clone(),
+                expected_revision: 0,
+                op: Operation.Edit(EditOperation.Move(MoveOperation {
+                    targets: [Target.Range { item_id: "${seq}:c0", in_seconds: 0.0, out_seconds: 2.0 }],
+                    to: Point.End,
+                })),
+            },
+            .Some("move"),
+            STORE_NOW.clone(),
+        )?)
+        assert saved.revision == 1
+        assert saved.state.items.len() == 2u64
+    }
+}
+
+test "folds each recorded revision and refuses an unknown one" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let initial = match state_at(seq.clone(), 0)? {
+            .Some(found) => found,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert initial.items.len() == 1u64
+        let cut = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?)
+        let after_cut = match state_at(seq.clone(), 1)? {
+            .Some(found) => found,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert after_cut.items == cut.state.items
+        let _ = store_applied(apply_operation(
+            OperationRequest { op_id: "op-undo", sequence_id: seq.clone(), expected_revision: 1, op: Operation.Undo },
+            .None,
+            STORE_NOW.clone(),
+        )?)
+        let after_undo = match state_at(seq.clone(), 2)? {
+            .Some(found) => found,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert after_undo.items == initial.items
+        assert state_at(seq.clone(), 3)? is .None
+        assert state_at("seq_unknown", 0)? is .None
+    }
+}
+
+test "reads a validated transcript view after a cut" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let _ = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut \"three\""),
+            STORE_NOW.clone(),
+        )?)
+        let result = match read_transcript_document()? {
+            .Some(found) => found,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert result.document.schema_version == 1
+        assert result.document.removed_word_ids == ["w2"]
+        assert result.document.words.len() == 4u64
+    }
+}
+
+test "keeps undo and redo through close and open" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("sequence_store_reopen")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("project.db")?
+        let seq_id: str = ""
+        let source_id: str = ""
+        let cut_items: Vec<SequenceItem> = []
+        let transcript_before: str = ""
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let fixture = store_setup()?
+            seq_id = fixture.sequence_id.clone()
+            source_id = fixture.source_id.clone()
+            let cut = store_applied(apply_operation(
+                store_cut_request(fixture.sequence_id.clone(), 0, "op-cut", "${fixture.sequence_id}:c0", 2.0, 3.0),
+                .Some("cut \"three\""),
+                STORE_NOW.clone(),
+            )?)
+            cut_items = cut.state.items.clone()
+            let doc = match read_transcript_document()? {
+                .Some(found) => found,
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            transcript_before = encode_transcript_document(doc.document)
+            let undone = store_applied(apply_operation(
+                OperationRequest { op_id: "op-undo", sequence_id: seq_id.clone(), expected_revision: 1, op: Operation.Undo },
+                .None,
+                STORE_NOW.clone(),
+            )?)
+            assert undone.revision == 2
+            assert undone.undo is .None
+            assert undone.redo == .Some("cut \"three\"")
+            assert undone.state.items == [store_clip_item("${seq_id}:c0", 0.0, 10.0)]
+        }
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let reopened = read_view()?
+            assert reopened.sequence_id == seq_id
+            assert reopened.source_id == source_id
+            assert reopened.revision == 2
+            assert reopened.redo == .Some("cut \"three\"")
+            let redone = store_applied(apply_operation(
+                OperationRequest { op_id: "op-redo", sequence_id: seq_id.clone(), expected_revision: 2, op: Operation.Redo },
+                .None,
+                STORE_NOW.clone(),
+            )?)
+            assert redone.revision == 3
+            assert redone.state.items == cut_items
+            assert redone.redo is .None
+            assert store_operation_count(seq_id.clone())? == 3
+            let doc = match read_transcript_document()? {
+                .Some(found) => found,
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert encode_transcript_document(doc.document) == transcript_before
+        }
+    }
+}
+
+test "rolls back an operation when the sequence update fails" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let _ = sql.exec(
+            "CREATE TRIGGER fail_sequence_update BEFORE UPDATE ON sequences BEGIN SELECT RAISE(ABORT, 'injected sequence failure'); END",
+            [],
+        )?
+        let result = try apply_operation(
+            store_cut_request(seq.clone(), 0, "op-dying", "${seq}:c0", 2.0, 3.0),
+            .Some("dying edit"),
+            STORE_NOW.clone(),
+        )
+        assert result is .Err(_)
+        let _ = sql.exec("DROP TRIGGER fail_sequence_update", [])?
+        assert store_operation_count(seq.clone())? == 0
+        assert read_view()?.revision == 0
+        let after = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-next", "${seq}:c0", 2.0, 3.0),
+            .Some("next edit"),
+            STORE_NOW.clone(),
+        )?)
+        assert after.revision == 1
+        let rows = store_stored_operations()?
+        assert rows.len() == 1u64
+        assert rows[0u64].seq == 1
+        assert rows[0u64].op_id == "op-next"
+    }
+}
+
+test "applies the real attempt and pause draft builders and records their labels" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let outcome = apply_draft(
+            "take-draft",
+            fixture.sequence_id.clone(),
+            0,
+            1,
+            [
+                attempt_cut_step("take1", [
+                    DraftRange { start: 0.0, end: 5.0 },
+                    DraftRange { start: 7.0, end: 10.0 },
+                ]),
+                pause_cut_step("take1", [DraftRange { start: 5.5, end: 6.0 }]),
+            ],
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Applied { first_revision, last_revision, .. } => {
+                assert first_revision == 1
+                assert last_revision == 2
+            }
+            _ => assert false,
+        }
+        let rows = store_stored_operations()?
+        assert rows.len() == 2u64
+        assert rows[0u64].op_id == "draft:take1:attempts"
+        assert rows[0u64].label == .Some("draft attempts")
+        assert rows[1u64].op_id == "draft:take1:pauses"
+        assert rows[1u64].label == .Some("draft pauses")
+        let view = read_view()?
+        assert view.revision == 2
+        assert view.state.items.len() == 5u64
+    }
+}
+
+test "refuses a carded operation when the card check fails inside the transaction" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let outcome = apply_operation_with_card_check(
+            store_carded_cut_request(seq.clone(), 0, "op-card", "${seq}:c0", 2.0, 3.0, "take-draft", "rev-1", "b0"),
+            .Some("Cut beat 1"),
+            STORE_NOW.clone(),
+            { tx =>
+                let seen = tx.query_as<StoredDecisionRow>(
+                    store_query("SELECT take_id, script_revision, beat_id, choice, ranges_fingerprint, decided_at FROM review_decisions WHERE take_id = ? ORDER BY beat_id", [sql.text("take-draft")]),
+                )?
+                assert seen.len() == 1u64
+                CardCheckResult.Invalid { message: "The card is not open." }
+            },
+        )?
+        assert outcome == ApplyOutcome.Refused { code: "invalid-operation", message: "The card is not open." }
+        assert read_view()?.revision == 0
+        assert store_operation_count(seq.clone())? == 0
+        assert store_review_decisions()?.len() == 1u64
+    }
+}
+
+test "applies a carded operation when the card check passes and deletes its decision" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        store_insert_decision("take-draft", "rev-1", "b1", "fp-2")?
+        let outcome = apply_operation_with_card_check(
+            store_carded_cut_request(seq.clone(), 0, "op-card", "${seq}:c0", 2.0, 3.0, "take-draft", "rev-1", "b0"),
+            .Some("Cut beat 1"),
+            STORE_NOW.clone(),
+            { tx =>
+                let seen = tx.query_as<StoredDecisionRow>(
+                    store_query("SELECT take_id, script_revision, beat_id, choice, ranges_fingerprint, decided_at FROM review_decisions WHERE take_id = ? ORDER BY beat_id", [sql.text("take-draft")]),
+                )?
+                assert seen.len() == 2u64
+                CardCheckResult.Pass
+            },
+        )?
+        match outcome {
+            .Applied { view, replayed } => {
+                assert view.revision == 1
+                assert !replayed
+            }
+            _ => assert false,
+        }
+        let rows = store_review_decisions()?
+        assert rows.len() == 1u64
+        assert rows[0u64].beat_id == "b1"
+        assert store_operation_count(seq.clone())? == 1
+    }
+}
+
+test "uses exact card check refusal variants and keeps the decision" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let text_outcome = apply_operation_with_card_check(
+            store_carded_cut_request(seq.clone(), 0, "op-text", "${seq}:c0", 2.0, 3.0, "take-draft", "rev-1", "b0"),
+            .Some("Cut beat 1"),
+            STORE_NOW.clone(),
+            { _ => CardCheckResult.Invalid { message: "The card is not open." } },
+        )?
+        assert text_outcome == ApplyOutcome.Refused { code: "invalid-operation", message: "The card is not open." }
+        let limit_outcome = apply_operation_with_card_check(
+            store_carded_cut_request(seq.clone(), 0, "op-limit", "${seq}:c0", 2.0, 3.0, "take-draft", "rev-1", "b0"),
+            .Some("Cut beat 1"),
+            STORE_NOW.clone(),
+            { _ => CardCheckResult.Typed { code: "limit-duration", message: "The clip is too long." } },
+        )?
+        assert limit_outcome == ApplyOutcome.Refused { code: "limit-duration", message: "The clip is too long." }
+        let codes: Vec<str> = ["card-changed", "heard-not-ready", "heard-expired", "heard-mismatch", "stale-transcript", "asset-missing"]
+        for code in codes {
+            let narrowed = code.clone()
+            let message = "Refused ${code}."
+            let outcome = apply_operation_with_card_check(
+                store_carded_cut_request(seq, 0, "op-${code}", "${seq}:c0", 2.0, 3.0, "take-draft", "rev-1", "b0"),
+                .Some("Cut beat 1"),
+                STORE_NOW.clone(),
+                { _ => CardCheckResult.Typed { code: narrowed.clone(), message: message.clone() } },
+            )?
+            assert outcome == ApplyOutcome.Conflict { code: code.clone(), message: message.clone() }
+        }
+        assert read_view()?.revision == 0
+        assert store_operation_count(seq.clone())? == 0
+        assert store_review_decisions()?.len() == 1u64
+    }
+}
+
+test "checks stale revision and replay before the card callback and deletion" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        store_create_callback_log()?
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let _ = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?)
+        let stale = apply_operation_with_card_check(
+            store_carded_cut_request(seq.clone(), 0, "op-stale", "${seq}:c0", 5.0, 6.0, "take-draft", "rev-1", "b0"),
+            .Some("stale card"),
+            STORE_NOW.clone(),
+            { tx => store_mark_callback(tx)?; CardCheckResult.Invalid { message: "The card is not open." } },
+        )?
+        assert stale == ApplyOutcome.Stale { revision: 1 }
+        assert store_callback_count()? == 0
+        assert store_review_decisions()?.len() == 1u64
+        let replay = apply_operation_with_card_check(
+            store_carded_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 5.0, 6.0, "take-draft", "rev-1", "b0"),
+            .Some("replay card"),
+            STORE_NOW.clone(),
+            { tx => store_mark_callback(tx)?; CardCheckResult.Invalid { message: "The card is not open." } },
+        )?
+        match replay {
+            .Applied { view, replayed } => {
+                assert replayed
+                assert view.revision == 1
+            }
+            _ => assert false,
+        }
+        assert store_callback_count()? == 0
+        assert store_review_decisions()?.len() == 1u64
+        assert store_operation_count(seq.clone())? == 1
+    }
+}
+
+test "refuses a carded operation without a source or on another sequence before the card callback" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        store_create_callback_log()?
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let other = apply_operation_with_card_check(
+            store_carded_cut_request("seq_other", 0, "op-other", "${seq}:c0", 2.0, 3.0, "take-draft", "rev-1", "b0"),
+            .Some("other"),
+            STORE_NOW.clone(),
+            { tx => store_mark_callback(tx)?; CardCheckResult.Invalid { message: "The card is not open." } },
+        )?
+        assert other == ApplyOutcome.Refused { code: "invalid-operation", message: "The sequence is not the active sequence." }
+        assert store_callback_count()? == 0
+        let _ = sql.exec("UPDATE project SET active_source_id = NULL", [])?
+        let none = apply_operation_with_card_check(
+            store_carded_cut_request(seq.clone(), 0, "op-none", "${seq}:c0", 2.0, 3.0, "take-draft", "rev-1", "b0"),
+            .Some("none"),
+            STORE_NOW.clone(),
+            { tx => store_mark_callback(tx)?; CardCheckResult.Invalid { message: "The card is not open." } },
+        )?
+        assert none == ApplyOutcome.Refused { code: "no-source", message: "The project has no active source." }
+        assert store_callback_count()? == 0
+        assert store_review_decisions()?.len() == 1u64
+        assert store_operation_count(seq.clone())? == 0
+    }
+}
+
+test "deletes the Keep row of a cut that carries a card" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let outcome = apply_operation(
+            store_carded_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0, "take-draft", "rev-1", "b0"),
+            .Some("Cut beat 1"),
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Applied { view, .. } => assert view.revision == 1,
+            _ => assert false,
+        }
+        assert store_review_decisions()?.len() == 0u64
+        assert store_operation_count(seq.clone())? == 1
+    }
+}
+
+test "deletes the Keep row of a swap and undo does not bring it back" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let _ = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?)
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let swap = apply_operation(
+            store_carded_swap_request(seq.clone(), 1, "op-swap", "op-cut:1", 2.0, 3.0, "op-cut:2", 3.0, 5.0, "take-draft", "rev-1", "b0"),
+            .Some("Swap beat 1"),
+            STORE_NOW.clone(),
+        )?
+        match swap {
+            .Applied { view, .. } => assert view.revision == 2,
+            _ => assert false,
+        }
+        assert store_review_decisions()?.len() == 0u64
+        let undo = apply_operation(
+            OperationRequest { op_id: "op-undo", sequence_id: seq.clone(), expected_revision: 2, op: Operation.Undo },
+            .None,
+            STORE_NOW.clone(),
+        )?
+        match undo {
+            .Applied { view, .. } => assert view.revision == 3,
+            _ => assert false,
+        }
+        assert store_review_decisions()?.len() == 0u64
+        let redo = apply_operation(
+            OperationRequest { op_id: "op-redo", sequence_id: seq.clone(), expected_revision: 3, op: Operation.Redo },
+            .None,
+            STORE_NOW.clone(),
+        )?
+        match redo {
+            .Applied { view, .. } => assert view.revision == 4,
+            _ => assert false,
+        }
+        assert store_review_decisions()?.len() == 0u64
+        assert store_operation_count(seq.clone())? == 4
+    }
+}
+
+test "deletes the Keep row of a punch-in that carries a card" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let outcome = apply_operation(
+            store_carded_punch_request(seq.clone(), 0, "op-punch", "${seq}:c0", 1.0, 2.0, "take-draft", "rev-1", "b0"),
+            .Some("punch in"),
+            STORE_NOW.clone(),
+        )?
+        match outcome {
+            .Applied { view, .. } => assert view.revision == 1,
+            _ => assert false,
+        }
+        assert store_review_decisions()?.len() == 0u64
+        assert store_operation_count(seq.clone())? == 1
+    }
+}
+
+test "deletes only the exact keep decision of the card" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store_setup()?
+        store_insert_other_take("take-other")?
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        store_insert_decision("take-draft", "rev-1", "b1", "fp-2")?
+        store_insert_decision("take-draft", "rev-2", "b0", "fp-3")?
+        store_insert_decision("take-other", "rev-1", "b0", "fp-4")?
+        delete_keep_decision("take-draft", "rev-1", "b0")?
+        let rows = store_review_decisions()?
+        assert rows.len() == 3u64
+        assert rows[0u64] == StoredDecisionRow { take_id: "take-draft", script_revision: "rev-1", beat_id: "b1", choice: "keep", ranges_fingerprint: "fp-2", decided_at: STORE_NOW.clone() }
+        assert rows[1u64] == StoredDecisionRow { take_id: "take-draft", script_revision: "rev-2", beat_id: "b0", choice: "keep", ranges_fingerprint: "fp-3", decided_at: STORE_NOW.clone() }
+        assert rows[2u64] == StoredDecisionRow { take_id: "take-other", script_revision: "rev-1", beat_id: "b0", choice: "keep", ranges_fingerprint: "fp-4", decided_at: STORE_NOW.clone() }
+        delete_keep_decision("take-draft", "rev-1", "b0")?
+        store_insert_decision("take-draft", "rev-1", "b9", "fp-9")?
+        delete_keep_decision(" take-draft ", " rev-1 ", " b9 ")?
+        assert store_review_decisions()?.len() == 3u64
+        let blank = try delete_keep_decision(" ", "rev-1", "b0")
+        assert blank is .Err(_)
+    }
+}
+
+test "rolls back an operation when deleting the Keep row fails" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let _ = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?)
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let _ = sql.exec(
+            "CREATE TRIGGER fail_keep_delete BEFORE DELETE ON review_decisions BEGIN SELECT RAISE(ABORT, 'injected keep delete failure'); END",
+            [],
+        )?
+        let result = try apply_operation(
+            store_carded_swap_request(seq.clone(), 1, "op-swap", "op-cut:1", 2.0, 3.0, "op-cut:2", 3.0, 5.0, "take-draft", "rev-1", "b0"),
+            .Some("Swap beat 1"),
+            STORE_NOW.clone(),
+        )
+        assert result is .Err(_)
+        let _ = sql.exec("DROP TRIGGER fail_keep_delete", [])?
+        assert read_view()?.revision == 1
+        assert store_operation_count(seq.clone())? == 1
+        assert store_review_decisions()?.len() == 1u64
+        let after = apply_operation(
+            store_carded_swap_request(seq.clone(), 1, "op-swap", "op-cut:1", 2.0, 3.0, "op-cut:2", 3.0, 5.0, "take-draft", "rev-1", "b0"),
+            .Some("Swap beat 1"),
+            STORE_NOW.clone(),
+        )?
+        match after {
+            .Applied { view, .. } => assert view.revision == 2,
+            _ => assert false,
+        }
+        assert store_review_decisions()?.len() == 0u64
+        assert store_operation_count(seq.clone())? == 2
+    }
+}
+
+test "rolls back a carded operation when the card callback fails" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        store_create_callback_log()?
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let result = try apply_operation_with_card_check(
+            store_carded_cut_request(seq.clone(), 0, "op-card", "${seq}:c0", 2.0, 3.0, "take-draft", "rev-1", "b0"),
+            .Some("Cut beat 1"),
+            STORE_NOW.clone(),
+            { tx => store_mark_callback(tx)?; fail sql.Error.Internal },
+        )
+        assert result is .Err(_)
+        assert store_callback_count()? == 0
+        assert read_view()?.revision == 0
+        assert store_operation_count(seq.clone())? == 0
+        assert store_review_decisions()?.len() == 1u64
+    }
+}
+
+test "leaves the decision when a carded edit is refused and checks the card before punch-in readiness" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        store_create_callback_log()?
+        store_insert_decision("take-draft", "rev-1", "b0", "fp-1")?
+        let refused = apply_operation_with_card_check(
+            store_carded_cut_request(seq.clone(), 0, "op-outside", "${seq}:c0", 20.0, 21.0, "take-draft", "rev-1", "b0"),
+            .Some("Cut beat 1"),
+            STORE_NOW.clone(),
+            { tx => store_mark_callback(tx)?; CardCheckResult.Pass },
+        )?
+        match refused {
+            .Refused { code, .. } => assert code == "invalid-operation",
+            _ => assert false,
+        }
+        assert store_callback_count()? == 1
+        assert store_review_decisions()?.len() == 1u64
+        let no_word = store_carded_punch_request(seq.clone(), 0, "op-punch-noword", "${seq}:c0", 8.0, 9.0, "take-draft", "rev-1", "b0")
+        let card_first = apply_operation_with_card_check(
+            no_word.clone(),
+            .Some("punch in"),
+            STORE_NOW.clone(),
+            { _ => CardCheckResult.Invalid { message: "The card is not open." } },
+        )?
+        assert card_first == ApplyOutcome.Refused { code: "invalid-operation", message: "The card is not open." }
+        let word_refusal = apply_operation_with_card_check(
+            no_word.clone(),
+            .Some("punch in"),
+            STORE_NOW.clone(),
+            { tx => store_mark_callback(tx)?; CardCheckResult.Pass },
+        )?
+        match word_refusal {
+            .Refused { code, message } => {
+                assert code == "invalid-operation"
+                assert message == "The punch-in needs at least one word."
+            }
+            _ => assert false,
+        }
+        assert store_review_decisions()?.len() == 1u64
+        assert store_operation_count(seq.clone())? == 0
+    }
+}
+
+test "runs the card callback before undo handling" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let fixture = store_setup()?
+        let seq = fixture.sequence_id.clone()
+        let _ = store_applied(apply_operation(
+            store_cut_request(seq.clone(), 0, "op-cut", "${seq}:c0", 2.0, 3.0),
+            .Some("cut"),
+            STORE_NOW.clone(),
+        )?)
+        let refused = apply_operation_with_card_check(
+            OperationRequest { op_id: "op-undo-card", sequence_id: seq.clone(), expected_revision: 1, op: Operation.Undo },
+            .None,
+            STORE_NOW.clone(),
+            { _ => CardCheckResult.Invalid { message: "The card is not open." } },
+        )?
+        assert refused == ApplyOutcome.Refused { code: "invalid-operation", message: "The card is not open." }
+        assert read_view()?.revision == 1
+        let undo = apply_operation_with_card_check(
+            OperationRequest { op_id: "op-undo", sequence_id: seq.clone(), expected_revision: 1, op: Operation.Undo },
+            .None,
+            STORE_NOW.clone(),
+            { _ => CardCheckResult.Pass },
+        )?
+        match undo {
+            .Applied { view, .. } => assert view.revision == 2,
+            _ => assert false,
+        }
+    }
+}

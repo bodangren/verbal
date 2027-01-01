@@ -1,0 +1,190 @@
+namespace sequence
+
+@derive(Eq, Show)
+pub struct CompiledOccurrence {
+    pub item: CompiledItem,
+    pub item_ids: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameBoundary {
+    pub start_frame: f64,
+    pub end_frame: f64,
+}
+
+@derive(Eq, Show)
+pub struct InvalidFps {
+    pub message: str,
+}
+
+priv struct CompileWithIds {
+    items: Vec<CompiledItem>,
+    item_ids: Vec<Vec<str>>,
+}
+
+priv fn compile_default_cover(item: Generated) -> CompiledCover {
+    CompiledCover.TextCard { text: item.text.clone() }
+}
+
+priv fn compile_generated_item(item: Generated, cover: CompiledCover) -> CompiledGenerated {
+    let duration_seconds = (to_microseconds(item.out_seconds)
+        - to_microseconds(item.in_seconds)) / SEQUENCE_MICROSECONDS
+    CompiledGenerated {
+        item_id: item.id.clone(),
+        asset_id: item.asset_id.clone(),
+        in_seconds: item.in_seconds,
+        duration_seconds: duration_seconds,
+        visual_offset_seconds: item.in_seconds,
+        cover: cover.clone(),
+    }
+}
+
+priv fn compile_played_microseconds(item: CompiledItem) -> f64 {
+    match item {
+        .Video { start_seconds, end_seconds } => {
+            to_microseconds(end_seconds) - to_microseconds(start_seconds)
+        }
+        .Silence { duration_seconds } => to_microseconds(duration_seconds),
+        .Generated(piece) => to_microseconds(piece.duration_seconds),
+    }
+}
+
+pub fn compile_sequence(state: SequenceState) -> Vec<CompiledItem> {
+    compile_with_ids(state, compile_default_cover).items
+}
+
+pub fn compile_sequence_with_cover(
+    state: SequenceState,
+    cover_for: fn(Generated) -> CompiledCover,
+) -> Vec<CompiledItem> {
+    compile_with_ids(state, cover_for).items
+}
+
+pub fn compile_occurrences(state: SequenceState) -> Vec<CompiledOccurrence> {
+    let result = compile_with_ids(state, compile_default_cover)
+    let occurrences: Vec<CompiledOccurrence> = []
+    for index in 0..result.items.len() {
+        occurrences.push(CompiledOccurrence {
+            item: result.items[index].clone(),
+            item_ids: result.item_ids[index].clone(),
+        })
+    }
+    occurrences
+}
+
+priv fn compile_with_ids(
+    state: SequenceState,
+    cover_for: fn(Generated) -> CompiledCover,
+) -> CompileWithIds {
+    let items: Vec<CompiledItem> = []
+    let item_ids: Vec<Vec<str>> = []
+    let last_end_us: f64 = 0.0
+    for entry in state.items {
+        match entry {
+            .Removed(_) => {},
+            .Generated(generated) => {
+                let resolved_cover = cover_for(generated.clone())
+                let piece = compile_generated_item(generated.clone(), resolved_cover)
+                if to_microseconds(piece.duration_seconds) < 1.0 {
+                    continue
+                }
+                let id = generated.id.clone()
+                items.push(CompiledItem.Generated(piece))
+                let ids: Vec<str> = [id]
+                item_ids.push(ids)
+                last_end_us = -1.0
+            }
+            .Clip(clip) => {
+                let start_us = to_microseconds(clip.in_seconds)
+                let end_us = to_microseconds(clip.out_seconds)
+                if end_us - start_us < 1.0 {
+                    continue
+                }
+                if items.len() > 0u64 {
+                    let last_index = items.len() - 1u64
+                    match items[last_index].clone() {
+                        .Video { start_seconds, end_seconds } => {
+                            if start_us == last_end_us {
+                                let next_end = max_f64(
+                                    end_seconds,
+                                    end_us / SEQUENCE_MICROSECONDS,
+                                )
+                                items[last_index] = CompiledItem.Video {
+                                    start_seconds: start_seconds,
+                                    end_seconds: next_end,
+                                }
+                                last_end_us = to_microseconds(next_end)
+                                item_ids[last_index].push(clip.id.clone())
+                                continue
+                            }
+                        }
+                        _ => {},
+                    }
+                }
+                items.push(CompiledItem.Video {
+                    start_seconds: start_us / SEQUENCE_MICROSECONDS,
+                    end_seconds: end_us / SEQUENCE_MICROSECONDS,
+                })
+                let ids: Vec<str> = [clip.id.clone()]
+                item_ids.push(ids)
+                last_end_us = end_us
+            }
+            .Gap(gap) => {
+                let us = to_microseconds(gap.seconds)
+                if us < 1.0 {
+                    continue
+                }
+                if items.len() > 0u64 {
+                    let last_index = items.len() - 1u64
+                    match items[last_index].clone() {
+                        .Silence { duration_seconds } => {
+                            let total = to_microseconds(duration_seconds) + us
+                            items[last_index] = CompiledItem.Silence {
+                                duration_seconds: total / SEQUENCE_MICROSECONDS,
+                            }
+                            item_ids[last_index].push(gap.id.clone())
+                            continue
+                        }
+                        _ => {},
+                    }
+                }
+                items.push(CompiledItem.Silence {
+                    duration_seconds: us / SEQUENCE_MICROSECONDS,
+                })
+                let ids: Vec<str> = [gap.id.clone()]
+                item_ids.push(ids)
+            }
+        }
+    }
+    CompileWithIds { items: items, item_ids: item_ids }
+}
+
+pub fn compiled_duration(items: Vec<CompiledItem>) -> f64 {
+    let total_us: f64 = 0.0
+    for item in items {
+        total_us = total_us + compile_played_microseconds(item)
+    }
+    round_seconds(total_us / SEQUENCE_MICROSECONDS)
+}
+
+pub fn frame_boundaries(
+    items: Vec<CompiledItem>,
+    fps: f64,
+) -> Vec<FrameBoundary> fails { InvalidFps } {
+    if !std.f64.is_finite(fps) || fps <= 0.0 {
+        fail InvalidFps { message: "fps must be finite and above zero." }
+    }
+    let bounds: Vec<FrameBoundary> = []
+    let start_frame: f64 = 0.0
+    let end_us: f64 = 0.0
+    for item in items {
+        end_us = end_us + compile_played_microseconds(item)
+        let end_frame = js_round((end_us * fps) / SEQUENCE_MICROSECONDS)
+        bounds.push(FrameBoundary {
+            start_frame: start_frame,
+            end_frame: end_frame,
+        })
+        start_frame = end_frame
+    }
+    bounds
+}

@@ -1,0 +1,757 @@
+namespace core
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum JobKind {
+    Probe,
+    Import,
+    Export,
+    Transcribe,
+    Capture,
+    GenerateVideo,
+    Look,
+    Speech,
+    Preview,
+    Animatic,
+    Playback,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum JobStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+pub fn JobStatus.as_str(status: JobStatus) -> str {
+    match status {
+        .Queued => "queued".clone(),
+        .Running => "running".clone(),
+        .Done => "done".clone(),
+        .Failed => "failed".clone(),
+        .Cancelled => "cancelled".clone(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct JobRecord {
+    pub id: str,
+    pub kind: JobKind,
+    pub status: JobStatus,
+    pub created_at: str,
+    pub updated_at: str,
+    pub progress: f64,
+    pub message: Option<str>,
+    pub result: std.json.Value,
+    pub error: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum JobErrorCode {
+    NotFound,
+    IllegalTransition,
+    Publishing,
+    Store,
+    Internal,
+}
+
+pub fn JobErrorCode.as_str(code: JobErrorCode) -> str {
+    match code {
+        .NotFound => "not-found".clone(),
+        .IllegalTransition => "illegal-transition".clone(),
+        .Publishing => "publishing".clone(),
+        .Store => "store".clone(),
+        .Internal => "internal".clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct JobError {
+    pub code: JobErrorCode,
+    pub message: str,
+}
+
+priv fn job_error(code: JobErrorCode, message: str) -> JobError {
+    JobError { code: code, message: message.clone() }
+}
+
+priv fn not_found_error(id: str) -> JobError {
+    job_error(.NotFound, "unknown job: ${id}")
+}
+
+priv fn illegal_transition_error(id: str, from: JobStatus, to: JobStatus) -> JobError {
+    job_error(
+        .IllegalTransition,
+        "cannot move job ${id} from ${from.as_str()} to ${to.as_str()}",
+    )
+}
+
+priv fn publishing_error() -> JobError {
+    job_error(.Publishing, "The job is already publishing its result.")
+}
+
+priv fn transition_allowed(from: JobStatus, to: JobStatus) -> bool {
+    match from {
+        .Queued => match to {
+            .Running => true,
+            .Cancelled => true,
+            _ => false,
+        },
+        .Running => match to {
+            .Done => true,
+            .Failed => true,
+            .Cancelled => true,
+            _ => false,
+        },
+        .Done => false,
+        .Failed => false,
+        .Cancelled => false,
+    }
+}
+
+priv fn job_timestamp() -> str needs { std.sys.Clock } {
+    let raw = std.time.format_rfc3339(std.sys.Clock.wall())
+    if raw.len() == 0u64 || raw[raw.len() - 1u64..raw.len()] != "Z" {
+        return raw
+    }
+    let body = raw[0u64..raw.len() - 1u64]
+    let dot: Option<u64> = match try body.find(".") {
+        .Ok(index) => .Some(index),
+        .Err(_) => .None,
+    }
+    match dot {
+        .Some(index) => {
+            let whole = body[0u64..index]
+            let frac = body[index + 1u64..body.len()]
+            let three = if frac.len() > 3u64 { frac[0u64..3u64].clone() } else { frac.clone() }
+            let millis = if three.len() == 3u64 {
+                three.clone()
+            } else if three.len() == 2u64 {
+                "${three}0"
+            } else if three.len() == 1u64 {
+                "${three}00"
+            } else {
+                "000".clone()
+            }
+            "${whole}.${millis}Z"
+        },
+        .None => "${body}.000Z",
+    }
+}
+
+pub struct MemoryJobStore {
+    pub records: std.sync.Shared<std.sync.Mutex<Vec<JobRecord>>>,
+}
+
+pub fn MemoryJobStore.new(initial: Vec<JobRecord>) -> MemoryJobStore {
+    MemoryJobStore { records: std.sync.Shared.new_mutex(initial.clone()) }
+}
+
+pub fn MemoryJobStore.share(store: MemoryJobStore) -> MemoryJobStore {
+    MemoryJobStore { records: store.records.share() }
+}
+
+pub fn MemoryJobStore.snapshot(store: MemoryJobStore) -> Vec<JobRecord> {
+    store.records.with_mutex { records => records.clone() }
+}
+
+pub fn MemoryJobStore.close(move store: MemoryJobStore) {
+    std.sync.Shared.release_mutex(move store.records)
+}
+
+pub shareable service JobStore {
+    fn load() -> Vec<JobRecord> fails { JobError }
+    fn save(jobs: Vec<JobRecord>) -> () fails { JobError }
+}
+
+pub layer JobStore.Memory(move store: MemoryJobStore): JobStore {
+    defer MemoryJobStore.close(move store)
+
+    fn load() -> Vec<JobRecord> fails { JobError } {
+        MemoryJobStore.snapshot(store)
+    }
+
+    fn save(jobs: Vec<JobRecord>) -> () fails { JobError } {
+        store.records.with_mutex { mut records =>
+            let old = std.mem.replace(mut records, jobs.clone())
+            let _ = old
+        }
+    }
+}
+
+pub layer JobStore.File(path: str): JobStore needs { std.sys.Fs } {
+    fn load() -> Vec<JobRecord> fails { JobError } {
+        let read_result = try std.sys.Fs.read(path.clone())
+        let bytes = match read_result {
+            .Ok(value) => value,
+            .Err(error) => {
+                if error.kind is .NotFound {
+                    return []
+                }
+                fail job_error(.Store, "cannot read job file: ${std.sys.IoKind.message(error.kind)}")
+            },
+        }
+        let text_result = try std.text.from_utf8(bytes)
+        let text = match text_result {
+            .Ok(value) => value,
+            .Err(_) => return [],
+        }
+        let decoded = try std.json.decode<Vec<JobRecord>>(text)
+        match decoded {
+            .Ok(jobs) => jobs,
+            .Err(_) => [],
+        }
+    }
+
+    fn save(jobs: Vec<JobRecord>) -> () fails { JobError } {
+        let encoded = std.json.encode(jobs)
+        let pretty_result = try std.json.format_pretty(encoded)
+        let pretty = match pretty_result {
+            .Ok(value) => value,
+            .Err(error) => fail job_error(.Store, "cannot encode job file: ${error}"),
+        }
+        let parent_view = std.path.parent_view(path)
+        if parent_view is .Some(value) {
+            let parent = value.to_owned()
+            if parent != "" && parent != "." && parent != "/" {
+                let mkdir_result = try std.sys.Fs.make_dir_all(parent)
+                match mkdir_result {
+                    .Ok(_) => {},
+                    .Err(error) => {
+                        fail job_error(.Store, "cannot create job directory: ${std.sys.IoKind.message(error.kind)}")
+                    },
+                }
+            }
+        }
+        let write_result = try write_file_atomic(path.clone(), "${pretty}\n")
+        match write_result {
+            .Ok(_) => {},
+            .Err(error) => fail job_error(.Store, "cannot write job file: ${std.sys.IoKind.message(error.kind)}"),
+        }
+    }
+}
+
+pub struct JobSignal {
+    pub source: std.tasks.CancelSource,
+}
+
+pub fn JobSignal.aborted(signal: JobSignal) -> bool {
+    signal.source.is_cancelled()
+}
+
+pub fn JobSignal.wait_timeout(signal: JobSignal, timeout_ns: u64) -> bool needs { std.tasks.Tasks } {
+    let token = signal.source.token()
+    token.wait_timeout(timeout_ns)
+}
+
+pub fn JobSignal.close(move signal: JobSignal) {
+    std.tasks.CancelSource.close(move signal.source)
+}
+
+pub struct JobSubscription {
+    pub channel: std.sync.Channel<Vec<JobRecord>>,
+    pub receiver: std.sync.Receiver<Vec<JobRecord>>,
+}
+
+pub fn JobSubscription.next(sub: JobSubscription, timeout_ns: u64) -> Result<Vec<JobRecord>, std.sync.RecvTimeoutError> {
+    sub.receiver.recv_timeout(timeout_ns)
+}
+
+pub fn JobSubscription.close(move sub: JobSubscription) {
+    let JobSubscription { channel, receiver } = move sub
+    std.sync.Receiver.release(move receiver)
+    std.sync.Channel.release(move channel)
+}
+
+priv struct CancelEntry {
+    pub id: str,
+    pub source: std.tasks.CancelSource,
+}
+
+priv struct SubscriptionEntry {
+    pub sink: std.sync.Sink<Vec<JobRecord>>,
+}
+
+priv struct RegistryState {
+    pub jobs: Vec<JobRecord>,
+    pub cancels: Vec<CancelEntry>,
+    pub publishing: Set<str>,
+    pub subscriptions: Vec<SubscriptionEntry>,
+}
+
+pub struct JobRegistry {
+    pub state: std.sync.Shared<std.sync.Mutex<RegistryState>>,
+}
+
+priv fn find_job_index(jobs: Vec<JobRecord>, id: str) -> Option<u64> {
+    for index in 0u64..jobs.len() {
+        if jobs[index].id == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn find_cancel_index(cancels: Vec<CancelEntry>, id: str) -> Option<u64> {
+    let view = cancels.view_linear()
+    for index in 0u64..view.len() {
+        if view[index].id == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn remove_cancel_entry(mut cancels: Vec<CancelEntry>, id: str, cancel_first: bool) {
+    let index = match find_cancel_index(cancels, id) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let entry = match try cancels.remove(index) {
+        .Ok(value) => value,
+        .Err(_) => return,
+    }
+    if cancel_first {
+        entry.source.cancel()
+    }
+    std.tasks.CancelSource.close(move entry.source)
+}
+
+priv fn notify_subscribers(mut st: RegistryState, snapshot: Vec<JobRecord>) {
+    let old = move st.subscriptions
+    let kept: Vec<SubscriptionEntry> = Vec.new_linear<SubscriptionEntry>()
+    old.drain_with { move entry =>
+        let item = snapshot.clone()
+        match move entry.sink.try_send(move item) {
+            .Ok(_) => kept.push_linear(entry),
+            .Err(error) => match move error {
+                .Closed { item } => {
+                    let _ = item
+                    std.sync.Sink.release(move entry.sink)
+                },
+                .Full { item } => {
+                    let _ = item
+                    kept.push_linear(entry)
+                },
+            },
+        }
+    }
+    st.subscriptions = move kept
+}
+
+priv fn persist_snapshot(mut st: RegistryState, snapshot: Vec<JobRecord>) -> () needs { JobStore } fails { JobError } {
+    JobStore.save(snapshot)?
+    notify_subscribers(mut st, snapshot)
+}
+
+pub fn JobRegistry.open() -> JobRegistry needs { JobStore, std.sys.Clock } fails { JobError } {
+    let loaded = JobStore.load()?
+    let jobs: Vec<JobRecord> = []
+    let changed = false
+    for job in move loaded {
+        if job.status is .Running || job.status is .Queued {
+            changed = true
+            let timestamp = job_timestamp()
+            jobs.push(JobRecord {
+                status: .Failed,
+                error: .Some("server restarted".clone()),
+                updated_at: timestamp,
+                ..job
+            })
+        } else {
+            jobs.push(move job)
+        }
+    }
+    if changed {
+        JobStore.save(jobs)?
+    }
+    let state = RegistryState {
+        jobs: jobs,
+        cancels: Vec.new_linear<CancelEntry>(),
+        publishing: Set.new<str>(),
+        subscriptions: Vec.new_linear<SubscriptionEntry>(),
+    }
+    JobRegistry { state: std.sync.Shared.new_mutex(state) }
+}
+
+pub fn JobRegistry.share(registry: JobRegistry) -> JobRegistry {
+    JobRegistry { state: registry.state.share() }
+}
+
+pub fn JobRegistry.close(move registry: JobRegistry) {
+    std.sync.Shared.release_mutex_with(move registry.state) { move st =>
+        let RegistryState { jobs, cancels, publishing, subscriptions } = move st
+        let _ = jobs
+        let _ = publishing
+        cancels.drain_with { move entry =>
+            std.tasks.CancelSource.close(move entry.source)
+        }
+        subscriptions.drain_with { move entry =>
+            std.sync.Sink.release(move entry.sink)
+        }
+    }
+}
+
+pub fn JobRegistry.list(registry: JobRegistry) -> Vec<JobRecord> {
+    registry.state.with_mutex { st => st.jobs.clone() }
+}
+
+pub fn JobRegistry.get(registry: JobRegistry, id: str) -> Option<JobRecord> {
+    registry.state.with_mutex { st =>
+        match find_job_index(st.jobs, id) {
+            .Some(index) => .Some(st.jobs[index].clone()),
+            .None => .None,
+        }
+    }
+}
+
+pub fn JobRegistry.signal_of(registry: JobRegistry, id: str) -> Option<JobSignal> {
+    registry.state.with_mutex { st =>
+        match find_cancel_index(st.cancels, id) {
+            .Some(index) => .Some(JobSignal { source: st.cancels.view_linear()[index].source.share() }),
+            .None => .None,
+        }
+    }
+}
+
+pub fn JobRegistry.begin_publish(registry: JobRegistry, id: str) -> bool {
+    registry.state.with_mutex { mut st =>
+        let index = match find_job_index(st.jobs, id) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        if !(st.jobs[index].status is .Running) {
+            return false
+        }
+        let _ = st.publishing.insert(id.clone())
+        true
+    }
+}
+
+pub fn JobRegistry.end_publish(registry: JobRegistry, id: str) {
+    registry.state.with_mutex { mut st =>
+        let _ = st.publishing.remove(id.clone())
+    }
+}
+
+pub fn JobRegistry.subscribe(registry: JobRegistry) -> JobSubscription {
+    let channel = std.sync.Channel.unbounded<Vec<JobRecord>>()
+    let sink = channel.sink()
+    let receiver = channel.with_receiver { r => r.share() }
+    registry.state.with_mutex { mut st =>
+        st.subscriptions.push_linear(SubscriptionEntry { sink: move sink })
+    }
+    JobSubscription { channel: channel, receiver: receiver }
+}
+
+pub fn JobRegistry.create(registry: JobRegistry, kind: JobKind) -> JobRecord needs { JobStore, std.sys.Clock, std.sys.Random } fails { JobError } {
+    let uuid_result = try std.Uuid.v4()
+    let id = match uuid_result {
+        .Ok(uuid) => uuid.text(),
+        .Err(_) => fail job_error(.Internal, "random bytes unavailable"),
+    }
+    let timestamp = job_timestamp()
+    let job = JobRecord {
+        id: id,
+        kind: kind,
+        status: .Queued,
+        created_at: timestamp.clone(),
+        updated_at: timestamp,
+        progress: 0.0,
+        message: .None,
+        result: std.json.Value.Null,
+        error: .None,
+    }
+    registry.state.with_mutex { mut st =>
+        st.jobs.push(job.clone())
+        st.cancels.push_linear(CancelEntry {
+            id: job.id.clone(),
+            source: std.tasks.CancelSource.new(),
+        })
+        let snapshot = st.jobs.clone()
+        persist_snapshot(mut st, snapshot)?
+        job
+    }
+}
+
+pub fn JobRegistry.start(registry: JobRegistry, id: str) -> JobRecord needs { JobStore, std.sys.Clock } fails { JobError } {
+    let timestamp = job_timestamp()
+    registry.state.with_mutex { mut st =>
+        let index = match find_job_index(st.jobs, id) {
+            .Some(value) => value,
+            .None => fail not_found_error(id),
+        }
+        let current_status = st.jobs[index].status
+        if !transition_allowed(current_status, .Running) {
+            fail illegal_transition_error(id, current_status, .Running)
+        }
+        st.jobs[index].status = .Running
+        st.jobs[index].progress = 0.0
+        st.jobs[index].updated_at = timestamp
+        let snapshot = st.jobs.clone()
+        let updated = st.jobs[index].clone()
+        persist_snapshot(mut st, snapshot)?
+        updated
+    }
+}
+
+pub fn JobRegistry.progress(
+    registry: JobRegistry,
+    id: str,
+    fraction: f64,
+    message: Option<str>,
+) -> JobRecord needs { JobStore, std.sys.Clock } fails { JobError } {
+    let timestamp = job_timestamp()
+    registry.state.with_mutex { mut st =>
+        let index = match find_job_index(st.jobs, id) {
+            .Some(value) => value,
+            .None => fail not_found_error(id),
+        }
+        let current_status = st.jobs[index].status
+        if !(current_status is .Running) {
+            fail job_error(.IllegalTransition, "job ${id} is ${current_status.as_str()}, not running")
+        }
+        let clamped = if !std.f64.is_finite(fraction) {
+            0.0
+        } else if fraction < 0.0 {
+            0.0
+        } else if fraction > 1.0 {
+            1.0
+        } else {
+            fraction
+        }
+        st.jobs[index].progress = clamped
+        if message is .Some(value) {
+            st.jobs[index].message = .Some(value.clone())
+        }
+        st.jobs[index].updated_at = timestamp
+        let snapshot = st.jobs.clone()
+        let updated = st.jobs[index].clone()
+        persist_snapshot(mut st, snapshot)?
+        updated
+    }
+}
+
+pub fn JobRegistry.complete(
+    registry: JobRegistry,
+    id: str,
+    result: std.json.Value,
+) -> JobRecord needs { JobStore, std.sys.Clock } fails { JobError } {
+    let timestamp = job_timestamp()
+    registry.state.with_mutex { mut st =>
+        let index = match find_job_index(st.jobs, id) {
+            .Some(value) => value,
+            .None => fail not_found_error(id),
+        }
+        let current_status = st.jobs[index].status
+        if !transition_allowed(current_status, .Done) {
+            fail illegal_transition_error(id, current_status, .Done)
+        }
+        st.jobs[index].status = .Done
+        st.jobs[index].progress = 1.0
+        st.jobs[index].result = result.clone()
+        st.jobs[index].error = .None
+        st.jobs[index].updated_at = timestamp
+        let _ = st.publishing.remove(id.clone())
+        remove_cancel_entry(mut st.cancels, id.clone(), false)
+        let snapshot = st.jobs.clone()
+        let updated = st.jobs[index].clone()
+        persist_snapshot(mut st, snapshot)?
+        updated
+    }
+}
+
+pub fn JobRegistry.fail(
+    registry: JobRegistry,
+    id: str,
+    error: str,
+) -> JobRecord needs { JobStore, std.sys.Clock } fails { JobError } {
+    let timestamp = job_timestamp()
+    registry.state.with_mutex { mut st =>
+        let index = match find_job_index(st.jobs, id) {
+            .Some(value) => value,
+            .None => fail not_found_error(id),
+        }
+        let current_status = st.jobs[index].status
+        if !transition_allowed(current_status, .Failed) {
+            fail illegal_transition_error(id, current_status, .Failed)
+        }
+        st.jobs[index].status = .Failed
+        st.jobs[index].error = .Some(error.clone())
+        st.jobs[index].updated_at = timestamp
+        let _ = st.publishing.remove(id.clone())
+        remove_cancel_entry(mut st.cancels, id.clone(), false)
+        let snapshot = st.jobs.clone()
+        let updated = st.jobs[index].clone()
+        persist_snapshot(mut st, snapshot)?
+        updated
+    }
+}
+
+pub fn JobRegistry.cancel(registry: JobRegistry, id: str) -> JobRecord needs { JobStore, std.sys.Clock } fails { JobError } {
+    let timestamp = job_timestamp()
+    registry.state.with_mutex { mut st =>
+        let index = match find_job_index(st.jobs, id) {
+            .Some(value) => value,
+            .None => fail not_found_error(id),
+        }
+        if st.publishing.contains(id.clone()) {
+            fail publishing_error()
+        }
+        match find_cancel_index(st.cancels, id) {
+            .Some(cancel_index) => st.cancels.view_linear()[cancel_index].source.cancel(),
+            .None => {},
+        }
+        let current_status = st.jobs[index].status
+        if !transition_allowed(current_status, .Cancelled) {
+            fail illegal_transition_error(id, current_status, .Cancelled)
+        }
+        st.jobs[index].status = .Cancelled
+        st.jobs[index].updated_at = timestamp
+        let _ = st.publishing.remove(id.clone())
+        remove_cancel_entry(mut st.cancels, id.clone(), false)
+        let snapshot = st.jobs.clone()
+        let updated = st.jobs[index].clone()
+        persist_snapshot(mut st, snapshot)?
+        updated
+    }
+}
+
+pub struct JobWorker {
+    pub id: str,
+    pub registry: JobRegistry,
+    pub signal: JobSignal,
+}
+
+pub fn JobWorker.progress(
+    worker: JobWorker,
+    fraction: f64,
+    message: Option<str>,
+) -> Result<(), JobError> needs { JobStore, std.sys.Clock } {
+    match try worker.registry.progress(worker.id.clone(), fraction, message) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(error),
+    }
+}
+
+pub fn JobWorker.begin_publish(worker: JobWorker) -> bool {
+    worker.registry.begin_publish(worker.id.clone())
+}
+
+pub fn JobWorker.end_publish(worker: JobWorker) {
+    worker.registry.end_publish(worker.id.clone())
+}
+
+pub fn JobWorker.cancelled(worker: JobWorker) -> bool {
+    worker.signal.aborted()
+}
+
+pub fn JobWorker.wait_cancel(worker: JobWorker, timeout_ns: u64) -> bool needs { std.tasks.Tasks } {
+    worker.signal.wait_timeout(timeout_ns)
+}
+
+pub fn JobWorker.close(move worker: JobWorker) {
+    let JobWorker { id, registry, signal } = move worker
+    let _ = id
+    JobSignal.close(move signal)
+    JobRegistry.close(move registry)
+}
+
+pub fn run_worker(
+    registry: JobRegistry,
+    id: str,
+    work: |JobWorker| -> Result<std.json.Value, str>,
+) -> JobRecord needs { JobStore, std.sys.Clock, std.tasks.Tasks } fails { JobError } {
+    let current = match registry.get(id.clone()) {
+        .Some(value) => value,
+        .None => fail not_found_error(id),
+    }
+    if current.status is .Cancelled {
+        return current
+    }
+    let started = match try registry.start(id.clone()) {
+        .Ok(value) => value,
+        .Err(error) => {
+            match registry.get(id.clone()) {
+                .Some(latest) => {
+                    if latest.status is .Cancelled {
+                        return latest
+                    }
+                },
+                .None => {},
+            }
+            fail error
+        },
+    }
+    if started.status is .Cancelled {
+        return started
+    }
+    let signal = match registry.signal_of(id.clone()) {
+        .Some(value) => value,
+        .None => {
+            match registry.get(id.clone()) {
+                .Some(latest) => {
+                    if latest.status is .Cancelled {
+                        return latest
+                    }
+                },
+                .None => {},
+            }
+            fail job_error(.Internal, "job signal missing")
+        },
+    }
+    let handle = registry.share()
+    let worker = JobWorker {
+        id: id.clone(),
+        registry: handle,
+        signal: signal,
+    }
+    let outcome = work(worker)
+    JobWorker.close(move worker)
+    match registry.get(id.clone()) {
+        .Some(latest) => {
+            if latest.status is .Cancelled {
+                return latest
+            }
+        },
+        .None => fail not_found_error(id),
+    }
+    match outcome {
+        .Ok(result) => {
+            match try registry.complete(id.clone(), result) {
+                .Ok(record) => record,
+                .Err(error) => {
+                    match registry.get(id.clone()) {
+                        .Some(latest) => {
+                            if latest.status is .Cancelled {
+                                return latest
+                            }
+                        },
+                        .None => {},
+                    }
+                    fail error
+                },
+            }
+        },
+        .Err(message) => {
+            match try registry.fail(id.clone(), message) {
+                .Ok(record) => record,
+                .Err(error) => {
+                    match registry.get(id.clone()) {
+                        .Some(latest) => {
+                            if latest.status is .Cancelled {
+                                return latest
+                            }
+                        },
+                        .None => {},
+                    }
+                    fail error
+                },
+            }
+        },
+    }
+}

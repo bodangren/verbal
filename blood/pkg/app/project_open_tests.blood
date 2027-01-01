@@ -1,0 +1,235 @@
+namespace app
+
+priv fn po_dir_entries(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        let kind = match entries[i].kind {
+            .File => "file",
+            .Dir => "dir",
+            .Symlink => "symlink",
+            .Other => "other",
+        }
+        out.push("${kind}:${entries[i].name}")
+    }
+    out.sort()
+    out
+}
+
+priv fn po_bytes_equal(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.bytes.common_prefix_len(a, b) == a.len()
+}
+
+priv fn po_no_side_files(db_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("${db_path}-wal")? { return false }
+    if std.sys.Fs.exists("${db_path}-shm")? { return false }
+    !(std.sys.Fs.exists("${db_path}-journal")?)
+}
+
+priv fn po_golden_path() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("sample/golden/project.db")? {
+        "sample/golden/project.db"
+    } else {
+        "../../sample/golden/project.db"
+    }
+}
+
+priv fn po_golden_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("sample/golden/project.db")? {
+        "sample/golden"
+    } else {
+        "../../sample/golden"
+    }
+}
+
+priv fn po_render(mut w: ui.Scene<Msg>, page: Page) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+}
+
+priv fn po_db_on(mut s: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { sql.Db, std.sys.Clock } {
+    let sink = cmds
+    handle(mut s, msg, mut sink)
+    sink
+}
+
+test "a missing project path is refused with the exact message and creates nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let before = po_dir_entries(td.path())?
+        let folder = td.join("absent")?
+        let result = guard_project_path(folder.clone())?
+        match result {
+            .Ok(_) => assert false,
+            .Err(problem) => {
+                assert problem.code == "not-found"
+                assert problem.message == core.project_error_message(core.ProjectOpenError.NotFound)
+            },
+        }
+        assert po_dir_entries(td.path())? == before
+        assert !(std.sys.Fs.exists(folder.clone())?)
+        let missing_db = td.join("absent/project.db")?
+        let db_result = guard_project_path(missing_db.clone())?
+        match db_result {
+            .Ok(_) => assert false,
+            .Err(problem) => {
+                assert problem.code == "not-found"
+                assert problem.message == core.project_error_message(core.ProjectOpenError.NotFound)
+            },
+        }
+        assert po_dir_entries(td.path())? == before
+        assert !(std.sys.Fs.exists(missing_db.clone())?)
+        assert po_no_side_files(missing_db)?
+    }
+}
+
+test "a damaged project is refused with the exact message and changes nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_damaged")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("project.db")?
+        std.sys.write_text(path.clone(), "this file is not a sqlite database and has no header at all")?
+        let before_entries = po_dir_entries(td.path())?
+        let before_bytes = std.sys.Fs.read(path.clone())?
+        let result = guard_project_path(path.clone())?
+        match result {
+            .Ok(_) => assert false,
+            .Err(problem) => {
+                assert problem.code == "invalid-document"
+                assert problem.message == core.UNREADABLE_DATABASE_MESSAGE
+            },
+        }
+        assert po_dir_entries(td.path())? == before_entries
+        let after_bytes = std.sys.Fs.read(path.clone())?
+        assert po_bytes_equal(before_bytes.view_of(), after_bytes.view_of())
+        assert po_no_side_files(path)?
+    }
+}
+
+test "a newer project version is refused with the exact message and changes nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_unsupported")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = po_golden_path()?
+        let path = td.join("project.db")?
+        let _ = std.sys.Fs.copy_file(golden, path.clone())?
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let _ = sql.exec("PRAGMA user_version = 6", [])?
+        }
+        let before_entries = po_dir_entries(td.path())?
+        let before_bytes = std.sys.Fs.read(path.clone())?
+        let result = guard_project_path(path.clone())?
+        match result {
+            .Ok(_) => assert false,
+            .Err(problem) => {
+                assert problem.code == "invalid-document"
+                assert problem.message == core.UNSUPPORTED_VERSION_MESSAGE
+            },
+        }
+        assert po_dir_entries(td.path())? == before_entries
+        let after_bytes = std.sys.Fs.read(path.clone())?
+        assert po_bytes_equal(before_bytes.view_of(), after_bytes.view_of())
+        assert po_no_side_files(path)?
+    }
+}
+
+test "a legacy project.json folder is refused with the exact message and changes nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.join("legacy")?
+        std.sys.Fs.make_dir_all(root.clone())?
+        let json_path = std.path.join(root.clone(), core.PROJECT_JSON_FILE)
+        let legacy_text = "{\"schemaVersion\":1,\"id\":\"old-1\",\"name\":\"Old\",\"createdAt\":\"2026-11-19T00:00:00.000Z\"}\n"
+        std.sys.write_text(json_path.clone(), legacy_text)?
+        let before_entries = po_dir_entries(root.clone())?
+        let before_bytes = std.sys.Fs.read(json_path.clone())?
+        let result = guard_project_path(root.clone())?
+        match result {
+            .Ok(_) => assert false,
+            .Err(problem) => {
+                assert problem.code == "old-project"
+                assert problem.message == core.OLD_PROJECT_MESSAGE
+            },
+        }
+        assert po_dir_entries(root.clone())? == before_entries
+        let after_bytes = std.sys.Fs.read(json_path.clone())?
+        assert po_bytes_equal(before_bytes.view_of(), after_bytes.view_of())
+        let db_path = std.path.join(root.clone(), core.PROJECT_DB_FILE)
+        assert !(std.sys.Fs.exists(db_path.clone())?)
+        assert po_no_side_files(db_path)?
+    }
+}
+
+test "a private golden project copy opens through the guard and edits persist" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("app_open_golden")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = po_golden_path()?
+        let golden_dir = po_golden_dir()?
+        let golden_before_entries = po_dir_entries(golden_dir.clone())?
+        let golden_before_bytes = std.sys.Fs.read(golden.clone())?
+        let path = td.join("project.db")?
+        let _ = std.sys.Fs.copy_file(golden.clone(), path.clone())?
+        let guarded = match guard_project_path(path.clone())? {
+            .Ok(found) => found,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert guarded.version == 5i64
+        let removed_after_cut: Vec<str> = []
+        let revision_after_cut = 0i64
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let page = match open_guarded_project() {
+                .Ok(found) => found,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            assert page.project_name == "Golden demo"
+            assert page.editor.revision == 5i64
+            let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+            po_render(mut w, page)
+            w.input_with(mut page, ui.Input.Focus { id: ui.key("root").child("transcript").child("transcript-focus") }, draw, po_db_on)
+            handle_navigation(mut page.editor, Msg.WordDown { index: 1u64, shift: false })
+            w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Delete, mods: ui.Mods {} }, draw, po_db_on)
+            assert page.editor.status == "Removed 1 word"
+            assert page.editor.revision == 6i64
+            assert page.editor.document.removed_word_ids.len() > 0u64
+            removed_after_cut = page.editor.document.removed_word_ids.clone()
+            revision_after_cut = page.editor.revision
+        }
+        let reopened_guard = match guard_project_path(path.clone())? {
+            .Ok(found) => found,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert reopened_guard.version == 5i64
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            let reopened = match open_guarded_project() {
+                .Ok(found) => found,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            assert reopened.editor.revision == revision_after_cut
+            assert reopened.editor.document.removed_word_ids == removed_after_cut
+        }
+        let golden_after_entries = po_dir_entries(golden_dir.clone())?
+        let golden_after_bytes = std.sys.Fs.read(golden.clone())?
+        assert golden_after_entries == golden_before_entries
+        assert po_bytes_equal(golden_before_bytes.view_of(), golden_after_bytes.view_of())
+        let golden_db = golden.clone()
+        assert !(std.sys.Fs.exists("${golden_db}-wal")?)
+        assert !(std.sys.Fs.exists("${golden_db}-shm")?)
+        assert !(std.sys.Fs.exists("${golden_db}-journal")?)
+    }
+}

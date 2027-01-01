@@ -1,0 +1,7 @@
+namespace core.jobs_interop
+
+pub fn main() -> u8 fails { core.JobError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        core.jobs_interop.run_jobs_interop()?
+    }
+}

@@ -1,0 +1,482 @@
+namespace core
+
+@derive(Eq, Show, sql.Row)
+priv struct TakeDraft {
+    pub draft_step: str,
+    pub draft_transcript_version: Option<i64>,
+    pub draft_first_revision: Option<i64>,
+    pub draft_last_revision: Option<i64>,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct IntegrityRow {
+    pub integrity_check: str,
+}
+
+fn tx_query(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for i in 0u64..parts.len() {
+        b.lit(parts[i])
+        if i < params.len() {
+            b.push_val(params[i].clone())
+        }
+    }
+    b.finish()
+}
+
+fn bytes_same(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.bytes.common_prefix_len(a, b) == a.len()
+}
+
+fn ops_golden_path() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("sample/golden/project.db")? {
+        "sample/golden/project.db"
+    } else {
+        "../../sample/golden/project.db"
+    }
+}
+
+fn write_golden_copy(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = std.sys.Fs.read(ops_golden_path()?)?
+    std.sys.Fs.write(path, src)?
+}
+
+fn copy_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+fn new_op(
+    sequence_id: str,
+    revision: i64,
+    op_id: str,
+    kind: str,
+    payload_json: str,
+    target_seq: Option<i64>,
+    label: Option<str>,
+    state_json: str,
+    created_at: str,
+) -> NewOperation {
+    NewOperation {
+        sequence_id: sequence_id.clone(),
+        revision: revision,
+        op_id: op_id.clone(),
+        kind: kind.clone(),
+        payload_json: payload_json.clone(),
+        target_seq: target_seq,
+        label: copy_opt_str(label),
+        state_json: state_json.clone(),
+        created_at: created_at.clone(),
+    }
+}
+
+fn read_take_draft(take_id: str) -> Option<TakeDraft> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<TakeDraft>(
+        "SELECT draft_step, draft_transcript_version, draft_first_revision, draft_last_revision FROM takes WHERE id = ?",
+        [sql.text(take_id)],
+    )?
+}
+
+test "operation log reads the golden project rows in sequence order" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let original = std.sys.Fs.read(ops_golden_path()?)?
+        let image = original.clone()
+        provide { sql.sqlite.OpenBytes(move image, .{}) } {
+            let project = read_project()?
+            let source_id = match project.active_source_id {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let sequence = match read_sequence_for_source(source_id)? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert sequence.id == "seq_d57428a5990e"
+            assert sequence.revision == 5
+
+            let rows = list_operations(sequence.id.clone())?
+            assert rows.len() == 5u64
+            assert rows[0u64].seq == 1
+            assert rows[0u64].revision == 1
+            assert rows[0u64].op_id == "9448bcc6-191f-40cc-8b3c-7c22f58b035b"
+            assert rows[0u64].kind == "cut"
+            assert rows[0u64].label == .Some("cut this")
+            assert rows[0u64].target_seq is .None
+            assert rows[4u64].seq == 5
+            assert rows[4u64].revision == 5
+            assert rows[4u64].op_id == "a44021bc-6f90-4fc2-89f9-d1ba67cce049"
+            assert rows[4u64].kind == "undo"
+            assert rows[4u64].label is .None
+            assert rows[4u64].target_seq == .Some(4)
+
+            let log = list_operation_log(sequence.id.clone())?
+            assert log.len() == 5u64
+            assert log[0u64].seq == 1
+            assert log[0u64].op_id == rows[0u64].op_id
+            assert log[0u64].payload_json.contains("\"kind\":\"cut\"")
+            assert log[0u64].label == .Some("cut this")
+            assert log[4u64].payload_json.contains("\"kind\":\"undo\"")
+
+            let by_op = read_operation_by_op_id("9448bcc6-191f-40cc-8b3c-7c22f58b035b")?
+            let found = match by_op {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert found.revision == 1
+            assert read_operation_by_op_id("missing-op")? is .None
+
+            let at_five = read_operation_at_revision(sequence.id.clone(), 5)?
+            assert at_five is .Some(_)
+            assert read_operation_at_revision(sequence.id, 6)? is .None
+
+            let integrity = sql.query_one<IntegrityRow>("PRAGMA integrity_check", [])?
+            assert integrity.integrity_check == "ok"
+        }
+        let after = std.sys.Fs.read(ops_golden_path()?)?
+        assert bytes_same(after.view_of(), original.view_of())
+    }
+}
+
+test "transaction helper commits an operation and updates the sequence" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_tx_commit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("project.db")?
+        write_golden_copy(path.clone())?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let sequence = match read_sequence("seq_d57428a5990e")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let new_state = sequence.state_json.replace("\"paragraphBreaks\":[]", "\"paragraphBreaks\":[2]")
+            assert new_state != sequence.state_json
+            let input = new_op(
+                sequence.id.clone(),
+                6,
+                "op-split",
+                "setParagraphBreak",
+                "{\"kind\":\"setParagraphBreak\",\"atSeconds\":2,\"on\":true}",
+                .None,
+                .Some("paragraph split"),
+                new_state.clone(),
+                "2027-01-01T00:00:00.000Z",
+            )
+            let inserted_seq = write_transaction<i64, sql.Error>(|mut tx: sql.Tx| -> i64 {
+                append_operation_tx(tx, input.clone())?
+            })?
+            assert inserted_seq == 6
+
+            let after = match read_sequence(sequence.id.clone())? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert after.revision == 6
+            assert after.state_json == new_state
+            assert after.updated_at == "2027-01-01T00:00:00.000Z"
+            let rows = list_operations(sequence.id.clone())?
+            assert rows.len() == 6u64
+            assert rows[5u64].op_id == "op-split"
+            assert rows[5u64].revision == 6
+            assert rows[5u64].label == .Some("paragraph split")
+
+            let reopened = match read_operation_by_op_id("op-split")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert reopened.seq == inserted_seq
+            assert reopened.kind == "setParagraphBreak"
+        }
+    }
+}
+
+test "append_operation writes one operation and read_transaction reads it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_append_wrapper")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("project.db")?
+        write_golden_copy(path.clone())?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let sequence = match read_sequence("seq_d57428a5990e")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let new_state = sequence.state_json.replace("\"paragraphBreaks\":[]", "\"paragraphBreaks\":[2]")
+            let input = new_op(
+                sequence.id.clone(),
+                6,
+                "op-wrapper",
+                "setParagraphBreak",
+                "{\"kind\":\"setParagraphBreak\",\"atSeconds\":2,\"on\":true}",
+                .None,
+                .Some("paragraph split"),
+                new_state,
+                "2027-01-01T00:00:00.000Z",
+            )
+            assert append_operation(input)? == 6
+            let revision = read_transaction<i64, sql.Error>(|mut tx: sql.Tx| -> i64 {
+                tx.scalar<i64>(tx_query("SELECT revision FROM sequences WHERE id = ?", [sql.text("seq_d57428a5990e")]))?
+            })?
+            assert revision == 6
+            assert read_operation_by_op_id("op-wrapper")? is .Some(_)
+        }
+    }
+}
+
+test "interrupted write leaves the last good operation log and sequence state" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_tx_interrupted")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("project.db")?
+        write_golden_copy(path.clone())?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let sequence = match read_sequence("seq_d57428a5990e")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let state_before = sequence.state_json.clone()
+            let input = new_op(
+                sequence.id.clone(),
+                6,
+                "op-dying",
+                "setParagraphBreak",
+                "{\"kind\":\"setParagraphBreak\",\"atSeconds\":2,\"on\":true}",
+                .None,
+                .Some("dying edit"),
+                sequence.state_json.replace("\"paragraphBreaks\":[]", "\"paragraphBreaks\":[2]"),
+                "2027-01-01T00:00:00.000Z",
+            )
+            let result = try write_transaction<i64, sql.Error>(|mut tx: sql.Tx| -> i64 {
+                let _ = append_operation_tx(tx, input.clone())?
+                fail sql.Error.Internal
+            })
+            assert result is .Err(sql.Error.Internal)
+
+            let after = match read_sequence(sequence.id.clone())? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert after.revision == 5
+            assert after.state_json == state_before
+            assert list_operations(sequence.id.clone())?.len() == 5u64
+            assert read_operation_by_op_id("op-dying")? is .None
+            assert sql.query_one<IntegrityRow>("PRAGMA integrity_check", [])?.integrity_check == "ok"
+        }
+    }
+}
+
+test "rolls back earlier draft steps when a later step is invalid" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_draft_rollback")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("project.db")?
+        write_golden_copy(path.clone())?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = sql.exec(
+                "INSERT INTO takes (id, source_id, upload_path, normalized_path, script_json, script_revision, language, recorded_seconds, draft_step, draft_error, draft_error_code, draft_transcript_version, draft_first_revision, draft_last_revision, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, ?)",
+                [
+                    sql.text("take-draft"),
+                    sql.text("src_d57428a5990e"),
+                    sql.text("assets/takes/take-draft.webm"),
+                    sql.text("[{\"beatId\":\"b0\",\"text\":\"hello\"}]"),
+                    sql.text("rev-1"),
+                    sql.text("en"),
+                    sql.real(10.0),
+                    sql.text("transcribed"),
+                    sql.int(1),
+                    sql.text("2027-01-01T00:00:00.000Z"),
+                ],
+            )?
+            let before = match read_take_draft("take-draft")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert before.draft_step == "transcribed"
+            assert before.draft_first_revision is .None
+            assert before.draft_last_revision is .None
+
+            let seq_before = match read_sequence("seq_d57428a5990e")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let first = new_op(
+                "seq_d57428a5990e",
+                6,
+                "draft:take-draft:attempts",
+                "cut",
+                "{\"kind\":\"cut\",\"targets\":[]}",
+                .None,
+                .Some("draft:take-draft:attempts"),
+                seq_before.state_json.clone(),
+                "2027-01-01T00:00:00.000Z",
+            )
+            let second = new_op(
+                "seq_d57428a5990e",
+                7,
+                "draft:take-draft:attempts",
+                "cut",
+                "{\"kind\":\"cut\",\"targets\":[]}",
+                .None,
+                .Some("draft:take-draft:attempts"),
+                seq_before.state_json.clone(),
+                "2027-01-01T00:00:00.000Z",
+            )
+            let failed = try write_transaction<(), sql.Error>(|mut tx: sql.Tx| -> () {
+                let _ = append_operation_tx(tx, first.clone())?
+                let _ = append_operation_tx(tx, second.clone())?
+                let _ = tx.exec(tx_query(
+                    "UPDATE takes SET draft_step = 'drafted', draft_first_revision = 6, draft_last_revision = 7 WHERE id = ?",
+                    [sql.text("take-draft")],
+                ))?
+            })
+            assert failed is .Err(sql.Error.UniqueViolation)
+
+            let after = match read_take_draft("take-draft")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert after == before
+            let seq_after = match read_sequence("seq_d57428a5990e")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert seq_after.revision == 5
+            assert seq_after.state_json == seq_before.state_json
+            assert list_operations("seq_d57428a5990e")?.len() == 5u64
+        }
+    }
+}
+
+test "commits draft steps and marks the take drafted in one transaction" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_draft_commit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("project.db")?
+        write_golden_copy(path.clone())?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = sql.exec(
+                "INSERT INTO takes (id, source_id, upload_path, normalized_path, script_json, script_revision, language, recorded_seconds, draft_step, draft_error, draft_error_code, draft_transcript_version, draft_first_revision, draft_last_revision, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, ?)",
+                [
+                    sql.text("take-draft"),
+                    sql.text("src_d57428a5990e"),
+                    sql.text("assets/takes/take-draft.webm"),
+                    sql.text("[{\"beatId\":\"b0\",\"text\":\"hello\"}]"),
+                    sql.text("rev-1"),
+                    sql.text("en"),
+                    sql.real(10.0),
+                    sql.text("transcribed"),
+                    sql.int(1),
+                    sql.text("2027-01-01T00:00:00.000Z"),
+                ],
+            )?
+            let seq_before = match read_sequence("seq_d57428a5990e")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let state_one = seq_before.state_json.replace("\"paragraphBreaks\":[]", "\"paragraphBreaks\":[2]")
+            let state_two = seq_before.state_json.replace("\"paragraphBreaks\":[]", "\"paragraphBreaks\":[2,3]")
+            let first = new_op(
+                "seq_d57428a5990e",
+                6,
+                "draft:take-draft:attempts",
+                "cut",
+                "{\"kind\":\"cut\",\"targets\":[]}",
+                .None,
+                .Some("draft:take-draft:attempts"),
+                state_one,
+                "2027-01-01T00:00:00.000Z",
+            )
+            let second = new_op(
+                "seq_d57428a5990e",
+                7,
+                "draft:take-draft:pauses",
+                "cut",
+                "{\"kind\":\"cut\",\"targets\":[]}",
+                .None,
+                .Some("draft:take-draft:pauses"),
+                state_two.clone(),
+                "2027-01-01T00:00:00.000Z",
+            )
+            let (seq_a, seq_b) = write_transaction<(i64, i64), sql.Error>(|mut tx: sql.Tx| -> (i64, i64) {
+                let a = append_operation_tx(tx, first.clone())?
+                let b = append_operation_tx(tx, second.clone())?
+                let changed = tx.exec(tx_query(
+                    "UPDATE takes SET draft_step = 'drafted', draft_first_revision = 6, draft_last_revision = 7, draft_error = NULL, draft_error_code = NULL WHERE id = ?",
+                    [sql.text("take-draft")],
+                ))?
+                if changed != 1i64 { fail sql.Error.NotFound }
+                (a, b)
+            })?
+            assert seq_a == 6
+            assert seq_b == 7
+
+            let draft = match read_take_draft("take-draft")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert draft.draft_step == "drafted"
+            assert draft.draft_first_revision == .Some(6)
+            assert draft.draft_last_revision == .Some(7)
+            let seq_after = match read_sequence("seq_d57428a5990e")? {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert seq_after.revision == 7
+            assert seq_after.state_json == state_two
+            let rows = list_operations("seq_d57428a5990e")?
+            assert rows.len() == 7u64
+            assert rows[5u64].op_id == "draft:take-draft:attempts"
+            assert rows[6u64].op_id == "draft:take-draft:pauses"
+        }
+    }
+}

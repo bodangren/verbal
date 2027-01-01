@@ -1,0 +1,39 @@
+namespace sequence
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        std.f64.NAN
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        std.f64.NAN
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn contains_str(values: Vec<str>, needle: str) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_u64(values: Vec<u64>, needle: u64) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}

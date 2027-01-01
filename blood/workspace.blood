@@ -1,0 +1,6 @@
+Workspace {
+    members: [".", "pkg/sequence", "pkg/cleanup", "pkg/app", "pkg/core", "pkg/transcript"]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

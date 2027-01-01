@@ -41,18 +41,53 @@ fn on(mut s: Window, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-/// Opens a Verbal project database (a `project.db` path as the first argument, or the
-/// bundled sample) and shows its newest transcript in a native window.
-pub fn main() -> u8 fails { sql.Error, std.json.Bad, std.sys.IoError } {
-    provide { std.sys.Host } {
+priv fn first_operand(args: Vec<str>) -> str {
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--headless-render" || a == "--frames" {
+            i = i + 2u64
+            continue
+        }
+        if a.len() == 0u64 || a.byte(0u64) != '-' { return a.clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
+/// Opens the project browser when no project path is given. An explicit project path keeps
+/// the guarded editor open path.
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError } {
+    provide {
+        std.sys.Host,
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+        core.Collator,
+        core.BrowserCollator,
+        std.tasks.PoolTasks,
+    } {
         let args = std.os.args()
-        let path = if args.len() > 0 { args[0] } else { "sample/project.db" }
-        provide { sql.sqlite.Open(path, .{}) } {
-            let words = load_project_words()?
-            let w = Window { project: words }
-            provide { ui.WindowHost } {
-                ui.app.run("Verbal", 720.0, 480.0, move w, draw, on)
+        let path = first_operand(args)
+        if path == "" {
+            return app.run_browser()?
+        }
+        match app.guard_project_path(path)? {
+            .Err(problem) => {
+                std.sys.Stdio.eprintln(problem.message)
+                1u8
             }
+            .Ok(guarded) => provide { sql.sqlite.Open(guarded.db_path, .{}) } {
+                match app.open_guarded_project() {
+                    .Ok(page) => ui.app.run("Verbal", 900.0, 640.0, move page, app.draw, |mut pg, move msg, mut cmds| {
+                        app.handle(mut pg, msg, mut cmds)
+                    }),
+                    .Err(problem) => {
+                        std.sys.Stdio.eprintln(problem.message)
+                        1u8
+                    }
+                }
+            },
         }
     }
 }

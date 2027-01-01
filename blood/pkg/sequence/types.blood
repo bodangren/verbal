@@ -1,0 +1,384 @@
+namespace sequence
+
+pub const MAX_GAP_SECONDS: f64 = 60.0
+
+pub const BOUNDARY_HANDLE_SECONDS: f64 = 0.05
+
+@derive(Eq, Show)
+pub struct SourceWord {
+    pub id: str,
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cover {
+    Auto,
+    KeepPicture,
+}
+
+@derive(Eq, Show)
+pub struct Clip {
+    pub id: str,
+    pub in_seconds: f64,
+    pub out_seconds: f64,
+}
+
+@derive(Eq, Show)
+pub struct Removed {
+    pub id: str,
+    pub in_seconds: f64,
+    pub out_seconds: f64,
+    pub punch_in_id: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct Gap {
+    pub id: str,
+    pub seconds: f64,
+}
+
+@derive(Eq, Show)
+pub struct Generated {
+    pub id: str,
+    pub asset_id: str,
+    pub asset_duration_seconds: f64,
+    pub in_seconds: f64,
+    pub out_seconds: f64,
+    pub punch_in_id: str,
+    pub words: Vec<SourceWord>,
+    pub text: str,
+    pub cover: Cover,
+    pub cover_source_seconds: f64,
+}
+
+@derive(Eq, Show)
+pub enum SequenceItem {
+    Clip(Clip),
+    Removed(Removed),
+    Gap(Gap),
+    Generated(Generated),
+}
+
+pub fn SequenceItem.id(item: SequenceItem) -> view str {
+    match item {
+        .Clip(clip) => clip.id,
+        .Removed(removed) => removed.id,
+        .Gap(gap) => gap.id,
+        .Generated(generated) => generated.id,
+    }
+}
+
+@derive(Eq, Show)
+pub struct SequenceState {
+    pub sequence_id: str,
+    pub source_id: str,
+    pub source_duration_seconds: f64,
+    pub items: Vec<SequenceItem>,
+    pub paragraph_breaks: Vec<f64>,
+}
+
+@derive(Eq, Show)
+pub enum Point {
+    At { item_id: str, at_seconds: f64 },
+    Before { item_id: str },
+    End,
+}
+
+@derive(Eq, Show)
+pub enum Target {
+    Range { item_id: str, in_seconds: f64, out_seconds: f64 },
+    Whole { item_id: str },
+}
+
+@derive(Eq, Show)
+pub struct CardIdentity {
+    pub take_id: str,
+    pub script_revision: str,
+    pub beat_id: str,
+    pub attempt_index: Option<i64>,
+}
+
+@derive(Eq, Show)
+pub struct CutOperation {
+    pub targets: Vec<Target>,
+    pub card: Option<CardIdentity>,
+    pub cleanup: bool,
+}
+
+@derive(Eq, Show)
+pub struct RestoreOperation {
+    pub targets: Vec<Target>,
+}
+
+@derive(Eq, Show)
+pub struct SwapOperation {
+    pub restore: Vec<Target>,
+    pub cut: Vec<Target>,
+    pub card: Option<CardIdentity>,
+}
+
+@derive(Eq, Show)
+pub struct MoveOperation {
+    pub targets: Vec<Target>,
+    pub to: Point,
+}
+
+@derive(Eq, Show)
+pub struct InsertGapOperation {
+    pub at: Point,
+    pub seconds: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SetParagraphBreakOperation {
+    pub at_seconds: f64,
+    pub on: bool,
+}
+
+@derive(Eq, Show)
+pub struct PunchInOperation {
+    pub targets: Vec<Target>,
+    pub asset_id: str,
+    pub heard_id: str,
+    pub transcript_version: i64,
+    pub heard_settings_hash: str,
+    pub text: str,
+    pub cover: Cover,
+    pub card: Option<CardIdentity>,
+    pub asset_duration_seconds: Option<f64>,
+    pub words: Option<Vec<SourceWord>>,
+    pub cover_source_seconds: Option<f64>,
+    pub provider_asset_id: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct StoredPunchInOperation {
+    pub targets: Vec<Target>,
+    pub asset_id: str,
+    pub heard_id: str,
+    pub transcript_version: i64,
+    pub heard_settings_hash: str,
+    pub text: str,
+    pub cover: Cover,
+    pub card: Option<CardIdentity>,
+    pub asset_duration_seconds: f64,
+    pub words: Vec<SourceWord>,
+    pub cover_source_seconds: f64,
+    pub provider_asset_id: str,
+}
+
+@derive(Eq, Show)
+pub enum EditOperation {
+    Cut(CutOperation),
+    Restore(RestoreOperation),
+    Swap(SwapOperation),
+    Move(MoveOperation),
+    InsertGap(InsertGapOperation),
+    SetParagraphBreak(SetParagraphBreakOperation),
+    PunchIn(PunchInOperation),
+}
+
+@derive(Copy, Eq, Show)
+pub struct JumpOperation {
+    pub target_seq: i64,
+}
+
+@derive(Eq, Show)
+pub enum Operation {
+    Edit(EditOperation),
+    Undo,
+    Redo,
+    Jump(JumpOperation),
+}
+
+@derive(Eq, Show)
+pub struct OperationRequest {
+    pub op_id: str,
+    pub sequence_id: str,
+    pub expected_revision: i64,
+    pub op: Operation,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefusalCode {
+    InvalidOperation,
+    NothingToUndo,
+    NothingToRedo,
+    LimitDuration,
+}
+
+pub fn RefusalCode.text(code: RefusalCode) -> str {
+    match code {
+        .InvalidOperation => "invalid-operation",
+        .NothingToUndo => "nothing-to-undo",
+        .NothingToRedo => "nothing-to-redo",
+        .LimitDuration => "limit-duration",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Refusal {
+    pub code: RefusalCode,
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub enum ApplyResult {
+    Applied(SequenceState),
+    Refused(Refusal),
+}
+
+@derive(Eq, Show)
+pub enum LoggedOperation {
+    Edit(EditOperation),
+    Undo,
+    Redo,
+}
+
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub seq: i64,
+    pub op_id: str,
+    pub op: LoggedOperation,
+    pub label: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditKind {
+    Cut,
+    Restore,
+    Swap,
+    Move,
+    InsertGap,
+    SetParagraphBreak,
+    PunchIn,
+}
+
+pub fn EditKind.text(kind: EditKind) -> str {
+    match kind {
+        .Cut => "cut",
+        .Restore => "restore",
+        .Swap => "swap",
+        .Move => "move",
+        .InsertGap => "insertGap",
+        .SetParagraphBreak => "setParagraphBreak",
+        .PunchIn => "punchIn",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditDirection {
+    Earlier,
+    Later,
+}
+
+@derive(Eq, Show)
+pub struct EditFacts {
+    pub kind: EditKind,
+    pub words: Vec<str>,
+    pub word_count: i64,
+    pub at_seconds: Option<f64>,
+    pub seconds: Option<f64>,
+    pub direction: Option<EditDirection>,
+    pub cleanup: bool,
+    pub on: Option<bool>,
+    pub beat: Option<f64>,
+}
+
+@derive(Eq, Show)
+pub struct StoredEditOperation {
+    pub operation: EditOperation,
+    pub facts: Option<EditFacts>,
+}
+
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub seq: i64,
+    pub applied: bool,
+    pub current: bool,
+    pub kind: EditKind,
+    pub words: Vec<str>,
+    pub word_count: i64,
+    pub at_seconds: Option<f64>,
+    pub seconds: Option<f64>,
+    pub direction: Option<EditDirection>,
+    pub cleanup: bool,
+    pub on: Option<bool>,
+    pub beat: Option<f64>,
+}
+
+@derive(Eq, Show)
+pub struct HistoryLabel {
+    pub label: str,
+}
+
+@derive(Eq, Show)
+pub struct HistoryView {
+    pub state: SequenceState,
+    pub undo: Option<HistoryLabel>,
+    pub redo: Option<HistoryLabel>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AssetKind {
+    Image,
+    Video,
+}
+
+@derive(Eq, Show)
+pub enum CompiledCover {
+    SourceVideo { source_seconds: f64 },
+    Slide { template: str, props: std.json.Value },
+    Asset { asset_id: str, asset_kind: AssetKind },
+    TextCard { text: str },
+}
+
+@derive(Eq, Show)
+pub struct CompiledGenerated {
+    pub item_id: str,
+    pub asset_id: str,
+    pub in_seconds: f64,
+    pub duration_seconds: f64,
+    pub visual_offset_seconds: f64,
+    pub cover: CompiledCover,
+}
+
+@derive(Eq, Show)
+pub enum CompiledItem {
+    Video { start_seconds: f64, end_seconds: f64 },
+    Silence { duration_seconds: f64 },
+    Generated(CompiledGenerated),
+}
+
+@derive(Copy, Eq, Show)
+pub enum WordState {
+    Kept,
+    Removed,
+}
+
+@derive(Eq, Show)
+pub struct ProjectedWord {
+    pub key: str,
+    pub word_id: str,
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+    pub state: WordState,
+    pub item_id: Option<str>,
+    pub paragraph_start: bool,
+    pub origin: WordOrigin,
+}
+
+pub fn initial_clip_id(sequence_id: str) -> str {
+    "${sequence_id}:c0"
+}
+
+pub fn fresh_item_id(op_id: str, n: u64) -> str {
+    "${op_id}:${n}"
+}
+
+pub fn generated_word_id(op_id: str, n: u64) -> str {
+    "${op_id}:w${n}"
+}

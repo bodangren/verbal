@@ -1,0 +1,475 @@
+namespace core
+
+fn fresh_schema() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA_SQL)?
+    let _ = sql.exec("PRAGMA user_version = 5", [])?
+}
+
+fn object_names(rows: Vec<SchemaObjectRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].name.clone())
+    }
+    out
+}
+
+fn index_names(rows: Vec<IndexRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].name.clone())
+    }
+    out
+}
+
+fn column_names(rows: Vec<ColumnRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].name.clone())
+    }
+    out
+}
+
+fn golden_entry_label(entry: std.sys.DirEntry) -> str {
+    let kind = match entry.kind {
+        .File => "file",
+        .Dir => "dir",
+        .Symlink => "symlink",
+        .Other => "other",
+    }
+    "${kind}:${entry.name}"
+}
+
+fn dir_snapshot(entries: Vec<std.sys.DirEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        out.push(golden_entry_label(entries[i]))
+    }
+    out.sort()
+    out
+}
+
+fn tracked_golden_entries() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("assets")
+    out.push("exports")
+    out.push("project.db")
+    out.push("storyboard.json")
+    out
+}
+
+fn golden_entries_valid(entries: Vec<std.sys.DirEntry>) -> bool {
+    let tracked = tracked_golden_entries()
+    let cache_dirs = 0u64
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "cache" {
+            if !(entries[i].kind == .Dir) {
+                return false
+            }
+            cache_dirs = cache_dirs + 1u64
+        } else if !has_name(tracked.clone(), name.clone()) {
+            return false
+        }
+    }
+    if cache_dirs > 1u64 {
+        return false
+    }
+    if entries.len() != tracked.len() + cache_dirs {
+        return false
+    }
+    for i in 0..tracked.len() {
+        let count = 0u64
+        for j in 0..entries.len() {
+            if entries[j].name == tracked[i] {
+                count = count + 1u64
+            }
+        }
+        if count != 1u64 {
+            return false
+        }
+    }
+    true
+}
+
+fn golden_dir_valid(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    golden_entries_valid(std.sys.Fs.list(dir)?)
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.bytes.common_prefix_len(a, b) == a.len()
+}
+
+fn err_of<T>(r: Result<T, sql.Error>) -> Option<sql.Error> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+fn expected_table_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("editor_scripts")
+    out.push("freezes")
+    out.push("hear_records")
+    out.push("operations")
+    out.push("preview_sources")
+    out.push("project")
+    out.push("review_decisions")
+    out.push("sequences")
+    out.push("sources")
+    out.push("speech_assets")
+    out.push("speech_live_languages")
+    out.push("speech_live_texts")
+    out.push("speech_pricing")
+    out.push("speech_quote_beats")
+    out.push("speech_quote_parts")
+    out.push("speech_quotes")
+    out.push("speech_requests")
+    out.push("take_markers")
+    out.push("takes")
+    out.push("transcripts")
+    out
+}
+
+fn expected_index_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("speech_requests_status")
+    out
+}
+
+fn expected_project_columns() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("id")
+    out.push("name")
+    out.push("created_at")
+    out.push("active_source_id")
+    out.push("single_row")
+    out.push("language")
+    out.push("voice_id")
+    out.push("voice_consent_at")
+    out
+}
+
+fn expected_operations_columns() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("seq")
+    out.push("sequence_id")
+    out.push("revision")
+    out.push("op_id")
+    out.push("kind")
+    out.push("payload_json")
+    out.push("target_seq")
+    out.push("label")
+    out.push("state_json")
+    out.push("created_at")
+    out
+}
+
+@derive(Eq, Show)
+priv struct TableColumns {
+    table_name: str,
+    columns: Vec<ColumnRow>,
+}
+
+@derive(Eq, Show)
+priv struct SchemaSnapshot {
+    version: i64,
+    tables: Vec<str>,
+    indexes: Vec<str>,
+    objects: Vec<SchemaObjectRow>,
+    columns: Vec<TableColumns>,
+}
+
+fn snapshot() -> SchemaSnapshot needs { sql.Db } fails { sql.Error } {
+    let tables = list_table_names()?
+    let columns: Vec<TableColumns> = []
+    for i in 0..tables.len() {
+        let table_name = tables[i].clone()
+        let rows = list_columns(table_name.clone())?
+        columns.push(TableColumns { table_name: table_name, columns: rows })
+    }
+    SchemaSnapshot {
+        version: read_user_version()?,
+        tables: tables,
+        indexes: index_names(list_indexes()?),
+        objects: list_schema_objects()?,
+        columns: columns,
+    }
+}
+
+fn total_columns(s: SchemaSnapshot) -> u64 {
+    let total = 0u64
+    for i in 0..s.columns.len() {
+        total = total + s.columns[i].columns.len()
+    }
+    total
+}
+
+test "fresh schema creates v5 tables and indexes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_schema()?
+        assert PROJECT_DB_VERSION == 5
+        assert read_user_version()? == 5
+
+        let names = list_table_names()?
+        assert names == expected_table_names()
+        assert names.len() == 20u64
+
+        let idx = index_names(list_indexes()?)
+        assert idx == expected_index_names()
+
+        let objects = list_schema_objects()?
+        assert objects.len() == 21u64
+        assert has_name(object_names(objects), "project")
+
+        assert column_names(list_columns("project")?) == expected_project_columns()
+        assert column_names(list_columns("operations")?) == expected_operations_columns()
+
+        let snap = snapshot()?
+        assert total_columns(snap) == 206u64
+    }
+}
+
+fn has_name(names: Vec<str>, want: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == want { return true }
+    }
+    false
+}
+
+fn schema_golden_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("sample/golden/project.db")? {
+        "sample/golden"
+    } else {
+        "../../sample/golden"
+    }
+}
+
+fn schema_golden_path() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    "${schema_golden_dir()?}/project.db"
+}
+
+test "golden project opens read-only and matches fresh Blood schema" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs } {
+        let golden_dir = schema_golden_dir()?
+        let golden_path = schema_golden_path()?
+        assert std.sys.Fs.exists(golden_path)?
+        let original = std.sys.Fs.read(golden_path)?
+        assert original.len() > 0u64
+        assert golden_dir_valid(golden_dir.clone())?
+        let before_snapshot = dir_snapshot(std.sys.Fs.list(golden_dir.clone())?)
+
+        let golden_image = original.clone()
+        let (golden_snapshot, golden_project) = provide { sql.sqlite.OpenBytes(move golden_image, .{}) } {
+            (snapshot()?, read_project()?)
+        }
+        let fresh_snapshot = provide { sql.sqlite.Memory } {
+            fresh_schema()?
+            snapshot()?
+        }
+
+        assert golden_snapshot.version == PROJECT_DB_VERSION
+        assert golden_snapshot.tables == expected_table_names()
+        assert golden_snapshot.indexes == expected_index_names()
+        assert golden_snapshot.objects.len() == 21u64
+        assert total_columns(golden_snapshot.clone()) == 206u64
+        assert golden_snapshot == fresh_snapshot
+
+        assert golden_project.id == "453667ad-7a92-4b3c-93a7-cb8a82a857dd"
+        assert golden_project.name == "Golden demo"
+        assert golden_project.created_at == "2027-01-01T11:45:04.059Z"
+        assert golden_project.active_source_id == .Some("src_d57428a5990e")
+        assert golden_project.single_row == 1i64
+        assert golden_project.language == .Some("auto")
+        assert golden_project.voice_id is .None
+        assert golden_project.voice_consent_at is .None
+
+        let after = std.sys.Fs.read(golden_path)?
+        assert bytes_equal(after.view_of(), original.view_of())
+        let after_snapshot = dir_snapshot(std.sys.Fs.list(golden_dir.clone())?)
+        assert after_snapshot == before_snapshot
+        assert golden_dir_valid(golden_dir)?
+        assert !(std.sys.Fs.exists("${golden_dir}/project.db-wal")?)
+        assert !(std.sys.Fs.exists("${golden_dir}/project.db-shm")?)
+        assert !(std.sys.Fs.exists("${golden_dir}/project.db-journal")?)
+    }
+}
+
+fn make_golden_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root.clone(), "assets"))?
+    std.sys.Fs.make_dir_all(std.path.join(root.clone(), "exports"))?
+    std.sys.write_text(std.path.join(root.clone(), "project.db"), "golden db")?
+    std.sys.write_text(std.path.join(root.clone(), "storyboard.json"), "{}")?
+}
+
+test "golden fixture accepts tracked entries without a cache directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_golden_no_cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        make_golden_fixture(td.path())?
+        assert golden_dir_valid(td.path())?
+        let before = dir_snapshot(std.sys.Fs.list(td.path())?)
+        let after = dir_snapshot(std.sys.Fs.list(td.path())?)
+        assert after == before
+        assert !has_name(before, "dir:cache")
+    }
+}
+
+test "golden fixture accepts an optional cache directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_golden_cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        make_golden_fixture(td.path())?
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "cache"))?
+        assert golden_dir_valid(td.path())?
+        let snapshot = dir_snapshot(std.sys.Fs.list(td.path())?)
+        assert has_name(snapshot, "dir:cache")
+    }
+}
+
+test "golden fixture rejects an unexpected entry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_golden_unexpected")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        make_golden_fixture(td.path())?
+        std.sys.write_text(std.path.join(td.path(), "notes.txt"), "extra")?
+        assert !golden_dir_valid(td.path())?
+        std.sys.Fs.remove(std.path.join(td.path(), "notes.txt"))?
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "extra"))?
+        assert !golden_dir_valid(td.path())?
+    }
+}
+
+test "golden fixture rejects a regular file named cache" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_golden_cache_file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        make_golden_fixture(td.path())?
+        std.sys.write_text(std.path.join(td.path(), "cache"), "not a directory")?
+        assert !golden_dir_valid(td.path())?
+    }
+}
+
+test "golden directory snapshot detects cache presence changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_golden_cache_change")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        make_golden_fixture(td.path())?
+        let before = dir_snapshot(std.sys.Fs.list(td.path())?)
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "cache"))?
+        let with_cache = dir_snapshot(std.sys.Fs.list(td.path())?)
+        assert with_cache != before
+        std.sys.Fs.remove_tree(std.path.join(td.path(), "cache"))?
+        let restored = dir_snapshot(std.sys.Fs.list(td.path())?)
+        assert restored == before
+    }
+}
+
+test "count_rows quotes table identifiers" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_schema()?
+        assert count_rows("sources")? == 0
+        sql.exec_script("CREATE TABLE \"odd\"\"table\" (id INTEGER)")?
+        let _ = sql.exec("INSERT INTO \"odd\"\"table\" (id) VALUES (1)", [])?
+        assert count_rows("odd\"table")? == 1
+        let injected = try count_rows("sources\"; DROP TABLE sources; --")
+        assert injected is .Err(sql.Error.Usage)
+        assert has_name(list_table_names()?, "sources")
+    }
+}
+
+test "read-only image read leaves a missing file absent" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_schema_missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let missing = td.join("project.db")?
+        assert !(std.sys.Fs.exists(missing.clone())?)
+        let read_result = try std.sys.Fs.read(missing.clone())
+        assert read_result is .Err(_)
+        assert !(std.sys.Fs.exists(missing)?)
+        assert std.sys.Fs.list(td.path())?.len() == 0u64
+    }
+}
+
+test "schema constraints hold on a private copy of the golden project" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let golden_path = schema_golden_path()?
+        let original = std.sys.Fs.read(golden_path)?
+        let td = std.r#test.TempDir.with_prefix("core_schema_write")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let copy_path = td.join("project.db")?
+        std.sys.Fs.write(copy_path.clone(), original.clone())?
+        provide { sql.sqlite.Open(copy_path.clone(), .{}) } {
+            let changed = sql.exec("UPDATE project SET name = ?", [sql.text("Edited copy")])?
+            assert changed == 1i64
+            assert read_project()?.name == "Edited copy"
+
+            let bad_mode = try sql.exec(
+                "INSERT INTO sources (id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds, has_video, has_audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text("s_bad"),
+                    sql.text("h_bad"),
+                    sql.text("p_bad"),
+                    sql.text("link"),
+                    sql.int(10),
+                    sql.int(0),
+                    sql.real(1.0),
+                    sql.int(0),
+                    sql.int(0),
+                    sql.text("2027-01-01T00:00:00Z"),
+                ],
+            )
+            assert err_of(bad_mode) == .Some(sql.Error.Constraint)
+
+            let added = sql.exec(
+                "INSERT INTO sources (id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds, has_video, has_audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text("s_ok"),
+                    sql.text("h_ok"),
+                    sql.text("p_ok"),
+                    sql.text("copy"),
+                    sql.int(10),
+                    sql.int(0),
+                    sql.real(1.0),
+                    sql.int(0),
+                    sql.int(1),
+                    sql.text("2027-01-01T00:00:00Z"),
+                ],
+            )?
+            assert added == 1i64
+
+            let bad_fk = try sql.exec(
+                "INSERT INTO transcripts (id, source_id, version, engine, language, words_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text("t_bad"),
+                    sql.text("missing_source"),
+                    sql.int(1),
+                    sql.text("fake"),
+                    sql.text("en"),
+                    sql.text("{}"),
+                    sql.text("2027-01-01T00:00:00Z"),
+                ],
+            )
+            assert err_of(bad_fk) == .Some(sql.Error.ForeignKeyViolation)
+
+            let bad_single = try sql.exec(
+                "INSERT INTO project (id, name, created_at, single_row) VALUES (?, ?, ?, 2)",
+                [sql.text("p_bad"), sql.text("Bad"), sql.text("2027-01-01T00:00:00Z")],
+            )
+            assert err_of(bad_single) == .Some(sql.Error.Constraint)
+
+            let bad_dup = try sql.exec(
+                "INSERT INTO project (id, name, created_at, single_row) VALUES (?, ?, ?, 1)",
+                [sql.text("p_dup"), sql.text("Dup"), sql.text("2027-01-01T00:00:00Z")],
+            )
+            assert err_of(bad_dup) == .Some(sql.Error.UniqueViolation)
+        }
+
+        let after = std.sys.Fs.read(golden_path)?
+        assert bytes_equal(after.view_of(), original.view_of())
+        let golden_image = original.clone()
+        provide { sql.sqlite.OpenBytes(move golden_image, .{}) } {
+            assert read_project()?.name == "Golden demo"
+        }
+    }
+}

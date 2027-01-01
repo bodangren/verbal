@@ -1,0 +1,36 @@
+namespace core
+
+priv fn atomic_write_temp(temporary: str, data: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(temporary.clone(), std.sys.OpenHow.CreateNew)?
+    errdefer atomic_remove_quiet(temporary.clone())
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(data)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv fn atomic_remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { _ => () }
+}
+
+/// Writes `data` to `path` atomically.
+///
+/// The data lands in a sibling temporary file that is flushed to disk, then
+/// renamed over the target. A reader therefore sees either the previous
+/// contents or the new contents, never a partial write.
+pub fn write_file_atomic(
+    path: str,
+    data: str,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path.clone())
+    let temporary = "${path}.tmp-${pid}-${nonce}"
+    atomic_write_temp(temporary.clone(), data)?
+    let rename_result: Result<(), std.sys.IoError> = try std.sys.Fs.rename(temporary.clone(), path)
+    match rename_result {
+        .Ok(_) => {},
+        .Err(e) => {
+            atomic_remove_quiet(temporary.clone())
+            fail e
+        },
+    }
+}

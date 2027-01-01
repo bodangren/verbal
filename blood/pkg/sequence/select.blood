@@ -1,0 +1,671 @@
+namespace sequence
+
+priv struct ItemRange {
+    item_id: str,
+    from: f64,
+    to: f64,
+}
+
+priv struct Occurrence {
+    item_id: str,
+    view_index: u64,
+    source_index: u64,
+}
+
+priv struct ItemOccurrences {
+    item_id: str,
+    occurrences: Vec<Occurrence>,
+}
+
+priv enum WholeGenerated {
+    Fallthrough,
+    Refused(Refusal),
+    Targets(Vec<Target>),
+}
+
+priv fn select_refuse(message: str) -> Refusal {
+    Refusal { code: RefusalCode.InvalidOperation, message: message.clone() }
+}
+
+priv fn select_handle_us() -> f64 {
+    to_microseconds(BOUNDARY_HANDLE_SECONDS)
+}
+
+priv fn select_cmp_word_times(a: SourceWord, b: SourceWord) -> std.Ordering {
+    let a_start = to_microseconds(a.start)
+    let b_start = to_microseconds(b.start)
+    if a_start < b_start { return std.Ordering.Less }
+    if a_start > b_start { return std.Ordering.Greater }
+    let a_end = to_microseconds(a.end)
+    let b_end = to_microseconds(b.end)
+    if a_end < b_end { return std.Ordering.Less }
+    if a_end > b_end { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn select_sorted_words(words: Vec<SourceWord>) -> Vec<SourceWord> {
+    let sorted = words.clone()
+    sorted.sort_by(select_cmp_word_times)
+    sorted
+}
+
+priv fn select_word_index(sorted: Vec<SourceWord>) -> Map<str, u64> {
+    let index: Map<str, u64> = Map.new<str, u64>()
+    for position in 0..sorted.len() {
+        let word_id = sorted[position].id
+        if !index.contains_str(word_id) {
+            index.insert_str_view(word_id, position)
+        }
+    }
+    index
+}
+
+priv fn select_find_word_index(index: Map<str, u64>, word_id: str) -> Option<u64> {
+    if index.contains_str(word_id) {
+        .Some(index.get_str(word_id) ?? 0u64)
+    } else {
+        .None
+    }
+}
+
+priv fn select_boundary_after_sorted(
+    sorted: Vec<SourceWord>,
+    index: i64,
+    duration_seconds: f64,
+) -> f64 {
+    let last = sorted.len().to_i64() - 1
+    let position: i64 = if index < 0 { 0 } else if index > last { last } else { index }
+    let word = sorted[position.to_u64()].clone()
+    if position + 1 <= last {
+        let next = sorted[(position + 1).to_u64()].clone()
+        let gap_mid = std.f64.floor(
+            (to_microseconds(word.end) + to_microseconds(next.start)) / 2.0,
+        )
+        let candidate = min_f64(
+            gap_mid,
+            min_f64(
+                to_microseconds(word.end) + select_handle_us(),
+                to_microseconds(next.start),
+            ),
+        )
+        let lower = std.f64.floor(
+            (to_microseconds(word.start) + to_microseconds(word.end)) / 2.0,
+        ) + 1.0
+        let upper = std.f64.floor(
+            (to_microseconds(next.start) + to_microseconds(next.end)) / 2.0,
+        )
+        return min_f64(max_f64(candidate, lower), upper) / SEQUENCE_MICROSECONDS
+    }
+    round_seconds(min_f64(
+        duration_seconds,
+        (to_microseconds(word.end) + select_handle_us()) / SEQUENCE_MICROSECONDS,
+    ))
+}
+
+priv fn select_boundary_before_sorted(
+    sorted: Vec<SourceWord>,
+    index: i64,
+    duration_seconds: f64,
+) -> f64 {
+    if index <= 0 {
+        let first = sorted[0u64].clone()
+        return round_seconds(max_f64(
+            0.0,
+            to_microseconds(first.start) / SEQUENCE_MICROSECONDS - BOUNDARY_HANDLE_SECONDS,
+        ))
+    }
+    select_boundary_after_sorted(sorted, index - 1, duration_seconds)
+}
+
+pub fn boundary_after(words: Vec<SourceWord>, index: i64, duration_seconds: f64) -> f64 {
+    let sorted = select_sorted_words(words)
+    if sorted.len() == 0u64 {
+        return 0.0
+    }
+    select_boundary_after_sorted(sorted, index, duration_seconds)
+}
+
+pub fn boundary_before(words: Vec<SourceWord>, index: i64, duration_seconds: f64) -> f64 {
+    let sorted = select_sorted_words(words)
+    if sorted.len() == 0u64 {
+        return 0.0
+    }
+    select_boundary_before_sorted(sorted, index, duration_seconds)
+}
+
+priv fn select_clamp_to_item(
+    item_id: str,
+    item_in: f64,
+    item_out: f64,
+    from: f64,
+    to: f64,
+) -> Option<ItemRange> {
+    let from_seconds = round_seconds(max_f64(item_in, from))
+    let to_seconds = round_seconds(min_f64(item_out, to))
+    if from_seconds < to_seconds {
+        .Some(ItemRange { item_id: item_id.clone(), from: from_seconds, to: to_seconds })
+    } else {
+        .None
+    }
+}
+
+priv fn select_cmp_range_from(a: ItemRange, b: ItemRange) -> std.Ordering {
+    if a.from < b.from { std.Ordering.Less }
+    else if a.from > b.from { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn select_merge_ranges(ranges: Vec<ItemRange>) -> Vec<ItemRange> {
+    let sorted = ranges.clone()
+    sorted.sort_by(select_cmp_range_from)
+    let merged: Vec<ItemRange> = []
+    for range in sorted {
+        if merged.len() > 0u64
+            && to_microseconds(range.from) <= to_microseconds(merged[merged.len() - 1u64].to) {
+            let last = merged[merged.len() - 1u64].clone()
+            merged[merged.len() - 1u64].to = max_f64(last.to, range.to)
+        } else {
+            merged.push(range.clone())
+        }
+    }
+    merged
+}
+
+priv fn select_ranges_for(ranges: Vec<ItemRange>, item_id: str) -> Vec<ItemRange> {
+    let selected: Vec<ItemRange> = []
+    for range in ranges {
+        if range.item_id == item_id {
+            selected.push(range.clone())
+        }
+    }
+    select_merge_ranges(selected)
+}
+
+pub fn resolve_cut(
+    state: SequenceState,
+    projection: Vec<ProjectedWord>,
+    words: Vec<SourceWord>,
+    keys: Vec<str>,
+) -> Result<Vec<Target>, Refusal> {
+    if !is_normalized(words) {
+        return .Err(select_refuse("The transcript words are not normalised."))
+    }
+    if keys.len() == 0u64 {
+        return .Err(select_refuse("Select at least one kept word."))
+    }
+    let sorted = select_sorted_words(words)
+    let index_of_word = select_word_index(sorted)
+    let seen: Vec<str> = []
+    let ranges: Vec<ItemRange> = []
+    for key in keys {
+        if contains_str(seen, key) {
+            continue
+        }
+        seen.push(key.clone())
+        let entry = match select_find_projected(projection, key.clone()) {
+            .Some(entry) => entry,
+            .None => return .Err(select_refuse("That selection is not in the view.")),
+        }
+        if entry.state != WordState.Kept || entry.item_id is .None {
+            return .Err(select_refuse("Restore removed words instead of cutting them."))
+        }
+        let item_id = entry.item_id ?? ""
+        let item_index = match find_item_index(state.items, item_id.clone()) {
+            .Some(index) => index,
+            .None => return .Err(select_refuse("That clip is not in the sequence.")),
+        };
+        let item = state.items[item_index].clone()
+        match item.clone() {
+            .Generated(generated) => {
+                let from = max_f64(generated.in_seconds, entry.start)
+                let to = min_f64(generated.out_seconds, entry.end)
+                match select_clamp_to_item(generated.id.clone(), generated.in_seconds, generated.out_seconds, from, to) {
+                    .Some(range) => {
+                        if range.from < range.to {
+                            ranges.push(range)
+                        }
+                    }
+                    .None => {},
+                }
+                continue
+            }
+            .Clip(_) => {},
+            _ => return .Err(select_refuse("That clip is not in the sequence.")),
+        }
+        let source_index = match select_find_word_index(index_of_word, entry.word_id.clone()) {
+            .Some(index) => index,
+            .None => return .Err(select_refuse("That selection is not in the transcript.")),
+        };
+        let before = select_boundary_before_sorted(
+            sorted,
+            source_index.to_i64(),
+            state.source_duration_seconds,
+        )
+        let after = select_boundary_after_sorted(
+            sorted,
+            source_index.to_i64(),
+            state.source_duration_seconds,
+        )
+        let clip = match item.clone() {
+            .Clip(value) => value,
+            _ => return .Err(select_refuse("That clip is not in the sequence.")),
+        };
+        match select_clamp_to_item(clip.id.clone(), clip.in_seconds, clip.out_seconds, before, after) {
+            .Some(range) => ranges.push(range),
+            .None => {},
+        }
+    }
+    let targets: Vec<Target> = []
+    for item in state.items {
+        let item_id = item.id().to_owned()
+        let is_targetable = match item { .Clip(_) => true, .Generated(_) => true, _ => false }
+        if !is_targetable {
+            continue
+        }
+        for range in select_ranges_for(ranges.clone(), item_id.clone()) {
+            targets.push(Target.Range {
+                item_id: range.item_id.clone(),
+                in_seconds: range.from,
+                out_seconds: range.to,
+            })
+        }
+    }
+    if targets.len() == 0u64 {
+        return .Err(select_refuse("The selection gives an empty range."))
+    }
+    .Ok(targets)
+}
+
+priv fn select_find_projected(projection: Vec<ProjectedWord>, key: str) -> Option<ProjectedWord> {
+    for entry in projection {
+        if entry.key == key {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn select_view_index(projection: Vec<ProjectedWord>, key: str) -> Option<u64> {
+    for index in 0..projection.len() {
+        if projection[index].key == key {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn select_whole_generated(
+    state: SequenceState,
+    projection: Vec<ProjectedWord>,
+    keys: Vec<str>,
+) -> WholeGenerated {
+    let item_id: Option<str> = .None
+    for key in keys {
+        let entry = match select_find_projected(projection, key) {
+            .Some(entry) => entry,
+            .None => return WholeGenerated.Fallthrough,
+        };
+        if entry.state != WordState.Kept || entry.item_id is .None {
+            return WholeGenerated.Fallthrough
+        }
+        let id = entry.item_id ?? ""
+        let item_index = match find_item_index(state.items, id.clone()) {
+            .Some(index) => index,
+            .None => return WholeGenerated.Fallthrough,
+        };
+        if !item_is_generated(state.items[item_index].clone()) {
+            return WholeGenerated.Fallthrough
+        }
+        match item_id {
+            .None => {
+                item_id = .Some(id)
+            }
+            .Some(existing) => {
+                if existing != id {
+                    return WholeGenerated.Refused(select_refuse("Move a generated clip as a whole."))
+                }
+            }
+        }
+    }
+    match item_id {
+        .None => WholeGenerated.Fallthrough,
+        .Some(id) => {
+            let targets: Vec<Target> = [Target.Whole { item_id: id }]
+            WholeGenerated.Targets(targets)
+        }
+    }
+}
+
+priv fn select_item_occurrences(
+    buckets: Vec<ItemOccurrences>,
+    item_id: str,
+) -> Vec<Occurrence> {
+    for bucket in buckets {
+        if bucket.item_id == item_id {
+            return bucket.occurrences.clone()
+        }
+    }
+    Vec.new<Occurrence>()
+}
+
+priv fn select_cmp_occurrence(a: Occurrence, b: Occurrence) -> std.Ordering {
+    if a.view_index < b.view_index { std.Ordering.Less }
+    else if a.view_index > b.view_index { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn select_cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn select_add_occurrence(
+    mut buckets: Vec<ItemOccurrences>,
+    item_id: str,
+    occurrence: Occurrence,
+) {
+    for index in 0..buckets.len() {
+        if buckets[index].item_id == item_id {
+            buckets[index].occurrences.push(occurrence.clone())
+            return
+        }
+    }
+    let occurrences: Vec<Occurrence> = [occurrence.clone()]
+    buckets.push(ItemOccurrences { item_id: item_id.clone(), occurrences: occurrences })
+}
+
+pub fn resolve_move(
+    state: SequenceState,
+    projection: Vec<ProjectedWord>,
+    words: Vec<SourceWord>,
+    keys: Vec<str>,
+) -> Result<Vec<Target>, Refusal> {
+    if !is_normalized(words) {
+        return .Err(select_refuse("The transcript words are not normalised."))
+    }
+    if keys.len() == 0u64 {
+        return .Err(select_refuse("Select at least one kept word."))
+    }
+    match select_whole_generated(state.clone(), projection.clone(), keys.clone()) {
+        .Refused(failure) => return .Err(failure),
+        .Targets(targets) => return .Ok(targets),
+        .Fallthrough => {},
+    }
+    let sorted = select_sorted_words(words)
+    let index_of_word = select_word_index(sorted)
+    let seen: Vec<str> = []
+    let buckets: Vec<ItemOccurrences> = []
+    let in_occurrence: Vec<u64> = []
+    for key in keys {
+        if contains_str(seen, key) {
+            continue
+        }
+        seen.push(key.clone())
+        let entry = match select_find_projected(projection, key.clone()) {
+            .Some(entry) => entry,
+            .None => return .Err(select_refuse("That selection is not in the view.")),
+        };
+        if entry.state != WordState.Kept || entry.item_id is .None {
+            return .Err(select_refuse("Restore removed words instead of moving them."))
+        }
+        let item_id = entry.item_id ?? ""
+        let item_index = match find_item_index(state.items, item_id.clone()) {
+            .Some(index) => index,
+            .None => return .Err(select_refuse("That clip is not in the sequence.")),
+        };
+        if !item_is_clip(state.items[item_index].clone()) {
+            return .Err(select_refuse("That clip is not in the sequence."))
+        }
+        let view_index = match select_view_index(projection, key) {
+            .Some(index) => index,
+            .None => return .Err(select_refuse("That selection is not in the view.")),
+        };
+        let source_index = match select_find_word_index(index_of_word, entry.word_id.clone()) {
+            .Some(index) => index,
+            .None => return .Err(select_refuse("That selection is not in the transcript.")),
+        };
+        if !contains_u64(in_occurrence, view_index) {
+            in_occurrence.push(view_index)
+        }
+        select_add_occurrence(
+            mut buckets,
+            item_id.clone(),
+            Occurrence { item_id: item_id, view_index: view_index, source_index: source_index },
+        )
+    }
+    for bucket in buckets.clone() {
+        let item_index = match find_item_index(state.items, bucket.item_id) {
+            .Some(index) => index,
+            .None => return .Err(select_refuse("That clip is not in the sequence.")),
+        };
+        if !item_is_clip(state.items[item_index].clone()) {
+            return .Err(select_refuse("That clip is not in the sequence."))
+        }
+    }
+    let ordered: Vec<Occurrence> = []
+    for bucket in buckets.clone() {
+        for occurrence in bucket.occurrences {
+            ordered.push(occurrence.clone())
+        }
+    }
+    ordered.sort_by(select_cmp_occurrence)
+    for position in 1..ordered.len() {
+        let previous = ordered[position - 1u64]
+        let current = ordered[position]
+        let index = previous.view_index + 1u64
+        while index < current.view_index {
+            if projection[index].state == WordState.Kept && !contains_u64(in_occurrence, index) {
+                return .Err(select_refuse("Move needs a continuous selection: unselected words sit between the selected words."))
+            }
+            index = index + 1u64
+        }
+    }
+    if ordered.len() == 0u64 {
+        return .Err(select_refuse("Select at least one kept word."))
+    }
+    let first_occurrence = ordered[0u64]
+    let last_occurrence = ordered[ordered.len() - 1u64]
+    let first_index = match find_item_index(state.items.clone(), first_occurrence.item_id.clone()) {
+        .Some(index) => index,
+        .None => return .Err(select_refuse("That clip is not in the sequence.")),
+    };
+    let last_index = match find_item_index(state.items.clone(), last_occurrence.item_id.clone()) {
+        .Some(index) => index,
+        .None => return .Err(select_refuse("That clip is not in the sequence.")),
+    };
+    if last_index < first_index {
+        return .Err(select_refuse("That clip is not in the sequence."))
+    }
+    let targets: Vec<Target> = []
+    for index in first_index..=last_index {
+        let item = state.items[index].clone()
+        if !item_is_clip(item.clone()) {
+            targets.push(Target.Whole { item_id: item.id().to_owned() })
+            continue
+        }
+        let clip = match item {
+            .Clip(value) => value,
+            _ => continue,
+        };
+        let occurrences = select_item_occurrences(buckets.clone(), clip.id.clone())
+        let indices: Vec<u64> = []
+        for occurrence in occurrences {
+            indices.push(occurrence.source_index)
+        }
+        indices.sort_by(select_cmp_u64)
+        let lowest: Option<u64> = if indices.len() > 0u64 { .Some(indices[0u64]) } else { .None }
+        let highest: Option<u64> = if indices.len() > 0u64 { .Some(indices[indices.len() - 1u64]) } else { .None }
+        let in_seconds: f64 = 0.0
+        let out_seconds: f64 = 0.0
+        if index == first_index && index == last_index {
+            let low = match lowest { .Some(value) => value, .None => return .Err(select_refuse("That clip is not in the sequence.")) }
+            let high = match highest { .Some(value) => value, .None => return .Err(select_refuse("That clip is not in the sequence.")) }
+            in_seconds = round_seconds(max_f64(
+                clip.in_seconds,
+                select_boundary_before_sorted(sorted, low.to_i64(), state.source_duration_seconds),
+            ))
+            out_seconds = round_seconds(min_f64(
+                clip.out_seconds,
+                select_boundary_after_sorted(sorted, high.to_i64(), state.source_duration_seconds),
+            ))
+        } else if index == first_index {
+            let low = match lowest { .Some(value) => value, .None => return .Err(select_refuse("That clip is not in the sequence.")) }
+            in_seconds = round_seconds(max_f64(
+                clip.in_seconds,
+                select_boundary_before_sorted(sorted, low.to_i64(), state.source_duration_seconds),
+            ))
+            out_seconds = clip.out_seconds
+        } else if index == last_index {
+            let high = match highest { .Some(value) => value, .None => return .Err(select_refuse("That clip is not in the sequence.")) }
+            in_seconds = clip.in_seconds
+            out_seconds = round_seconds(min_f64(
+                clip.out_seconds,
+                select_boundary_after_sorted(sorted, high.to_i64(), state.source_duration_seconds),
+            ))
+        } else {
+            in_seconds = clip.in_seconds
+            out_seconds = clip.out_seconds
+        }
+        if in_seconds >= out_seconds {
+            return .Err(select_refuse("The selection gives an empty range."))
+        }
+        targets.push(Target.Range {
+            item_id: clip.id.clone(),
+            in_seconds: in_seconds,
+            out_seconds: out_seconds,
+        })
+    }
+    for bucket in buckets {
+        let covered = false
+        for target in targets.clone() {
+            if target_item_id(target) == bucket.item_id {
+                covered = true
+                break
+            }
+        }
+        if !covered {
+            return .Err(select_refuse("That clip is not in the sequence."))
+        }
+    }
+    .Ok(targets)
+}
+
+pub fn resolve_restore_keys(
+    state: SequenceState,
+    projection: Vec<ProjectedWord>,
+    words: Vec<SourceWord>,
+    keys: Vec<str>,
+) -> Result<Vec<Target>, Refusal> {
+    if !is_normalized(words) {
+        return .Err(select_refuse("The transcript words are not normalised."))
+    }
+    if keys.len() == 0u64 {
+        return .Err(select_refuse("Select at least one removed word."))
+    }
+    let sorted = select_sorted_words(words)
+    let index_of_word = select_word_index(sorted)
+    let seen: Vec<str> = []
+    let ranges: Vec<ItemRange> = []
+    for key in keys {
+        if contains_str(seen, key) {
+            continue
+        }
+        seen.push(key.clone())
+        let entry = match select_find_projected(projection, key.clone()) {
+            .Some(entry) => entry,
+            .None => return .Err(select_refuse("The word ${key} is not in the transcript view.")),
+        };
+        if entry.state != WordState.Removed || entry.item_id is .None {
+            return .Err(select_refuse("The word ${key} is kept; restore only removed words."))
+        }
+        let item_id = entry.item_id ?? ""
+        let item_index = match find_item_index(state.items, item_id.clone()) {
+            .Some(index) => index,
+            .None => return .Err(select_refuse("The word ${key} is kept; restore only removed words.")),
+        };
+        let item = state.items[item_index].clone()
+        if !item_is_removed(item.clone()) {
+            return .Err(select_refuse("The word ${key} is kept; restore only removed words."))
+        }
+        let removed = match item {
+            .Removed(value) => value,
+            _ => return .Err(select_refuse("The word ${key} is kept; restore only removed words.")),
+        };
+        let source_index = match select_find_word_index(index_of_word, entry.word_id.clone()) {
+            .Some(index) => index,
+            .None => return .Err(select_refuse("That selection is not in the transcript.")),
+        };
+        let before = select_boundary_before_sorted(
+            sorted,
+            source_index.to_i64(),
+            state.source_duration_seconds,
+        )
+        let after = select_boundary_after_sorted(
+            sorted,
+            source_index.to_i64(),
+            state.source_duration_seconds,
+        )
+        match select_clamp_to_item(removed.id.clone(), removed.in_seconds, removed.out_seconds, before, after) {
+            .Some(range) => ranges.push(range),
+            .None => {},
+        }
+    }
+    let targets: Vec<Target> = []
+    for item in state.items {
+        let item_id = item.id().to_owned()
+        if !item_is_removed(item.clone()) {
+            continue
+        }
+        for range in select_ranges_for(ranges.clone(), item_id.clone()) {
+            targets.push(Target.Range {
+                item_id: range.item_id.clone(),
+                in_seconds: range.from,
+                out_seconds: range.to,
+            })
+        }
+    }
+    if targets.len() == 0u64 {
+        return .Err(select_refuse("The selection gives an empty range."))
+    }
+    .Ok(targets)
+}
+
+pub fn gap_point_after_word(
+    state: SequenceState,
+    projection: Vec<ProjectedWord>,
+    key: str,
+) -> Result<Point, Refusal> {
+    let entry = match select_find_projected(projection, key.clone()) {
+        .Some(entry) => entry,
+        .None => return .Err(select_refuse("The word ${key} is not in the transcript view.")),
+    };
+    if entry.state != WordState.Kept || entry.item_id is .None {
+        return .Err(select_refuse("Silence can follow only a kept word."))
+    }
+    let item_id = entry.item_id ?? ""
+    let index = match find_item_index(state.items.clone(), item_id.clone()) {
+        .Some(index) => index,
+        .None => return .Err(select_refuse("The clip ${item_id} is not in the transcript view.")),
+    };
+    let item = state.items[index].clone()
+    if item_is_generated(item.clone()) {
+        if index + 1u64 < state.items.len() {
+            return .Ok(Point.Before { item_id: state.items[index + 1u64].id().to_owned() })
+        }
+        return .Ok(Point.End)
+    }
+    if !item_is_clip(item.clone()) {
+        return .Err(select_refuse("The clip ${item_id} is not in the sequence."))
+    }
+    let clip = match item {
+        .Clip(value) => value,
+        _ => return .Err(select_refuse("The clip ${item_id} is not in the sequence.")),
+    };
+    let end = round_seconds(entry.end)
+    if end > clip.in_seconds + EPSILON && end < clip.out_seconds - EPSILON {
+        return .Ok(Point.At { item_id: clip.id.clone(), at_seconds: end })
+    }
+    if index + 1u64 < state.items.len() {
+        return .Ok(Point.Before { item_id: state.items[index + 1u64].id().to_owned() })
+    }
+    .Ok(Point.End)
+}

@@ -1,0 +1,460 @@
+namespace sequence
+
+priv fn ef_words() -> Vec<SourceWord> {
+    let texts: Vec<str> = ["alpha", "bravo", "charlie", "delta", "echo"]
+    let words: Vec<SourceWord> = []
+    for index in 0..5u64 {
+        let time: f64 = index.to_f64() * 2.0
+        words.push(SourceWord {
+            id: "w${index}",
+            text: texts[index].clone(),
+            start: time,
+            end: time + 1.0,
+        })
+    }
+    words
+}
+
+priv fn ef_whole() -> SequenceState {
+    let breaks: Vec<f64> = []
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "c0", in_seconds: 0.0, out_seconds: 10.0 }),
+    ]
+    SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn ef_empty_state() -> SequenceState {
+    let breaks: Vec<f64> = []
+    let items: Vec<SequenceItem> = []
+    SequenceState {
+        sequence_id: "",
+        source_id: "",
+        source_duration_seconds: 0.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn ef_after(state: SequenceState, op: EditOperation) -> SequenceState {
+    let result = apply(state, op, "00000000-0000-4000-8000-000000000001")
+    match result {
+        .Applied(next) => next.clone(),
+        .Refused(_) => {
+            assert false
+            ef_empty_state()
+        }
+    }
+}
+
+priv fn ef_cut_bravo() -> EditOperation {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "c0", in_seconds: 1.95, out_seconds: 3.05 },
+    ]
+    EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false })
+}
+
+priv fn ef_removed_id(state: SequenceState) -> str {
+    for item in state.items {
+        match item {
+            .Removed(removed) => return removed.id.clone(),
+            _ => {},
+        }
+    }
+    ""
+}
+
+test "describeEdit names the words of a cut and the time of the first one" {
+    let facts = describe_edit(ef_whole(), ef_words(), ef_cut_bravo())
+    let expected = EditFacts {
+        kind: EditKind.Cut,
+        words: ["bravo"],
+        word_count: 1,
+        at_seconds: .Some(2.0),
+        seconds: .None,
+        direction: .None,
+        cleanup: false,
+        on: .None,
+        beat: .None,
+    }
+    assert facts == expected
+}
+
+test "describeEdit keeps three words and counts them all, and marks a cleanup cut" {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "c0", in_seconds: 0.0, out_seconds: 9.05 },
+    ]
+    let op = EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: true })
+    let facts = describe_edit(ef_whole(), ef_words(), op)
+    assert facts.words == ["alpha", "bravo", "charlie"]
+    assert facts.word_count == 5
+    assert facts.cleanup
+    assert facts.at_seconds == .Some(0.0)
+}
+
+test "describeEdit names the words of a restored range, named whole or in part" {
+    let state = ef_after(ef_whole(), ef_cut_bravo())
+    let removed_id = ef_removed_id(state.clone())
+    let whole: Vec<Target> = [Target.Whole { item_id: removed_id.clone() }]
+    let part: Vec<Target> = [
+        Target.Range { item_id: removed_id.clone(), in_seconds: 1.95, out_seconds: 3.05 },
+    ]
+    let whole_facts = describe_edit(
+        state.clone(),
+        ef_words(),
+        EditOperation.Restore(RestoreOperation { targets: whole }),
+    )
+    assert whole_facts.kind == EditKind.Restore
+    assert whole_facts.words == ["bravo"]
+    assert whole_facts.word_count == 1
+    assert whole_facts.at_seconds == .Some(2.0)
+    let part_facts = describe_edit(
+        state,
+        ef_words(),
+        EditOperation.Restore(RestoreOperation { targets: part }),
+    )
+    assert part_facts.kind == EditKind.Restore
+    assert part_facts.words == ["bravo"]
+    assert part_facts.word_count == 1
+    assert part_facts.at_seconds == .Some(2.0)
+}
+
+test "describeEdit says whether a move went earlier or later" {
+    let target = Target.Range { item_id: "c0", in_seconds: 3.95, out_seconds: 5.05 }
+    let earlier_targets: Vec<Target> = [target.clone()]
+    let earlier = describe_edit(
+        ef_whole(),
+        ef_words(),
+        EditOperation.Move(MoveOperation {
+            targets: earlier_targets,
+            to: Point.At { item_id: "c0", at_seconds: 1.95 },
+        }),
+    )
+    assert earlier.kind == EditKind.Move
+    assert earlier.words == ["charlie"]
+    assert earlier.direction == .Some(EditDirection.Earlier)
+
+    let later_targets: Vec<Target> = [target.clone()]
+    let later = describe_edit(
+        ef_whole(),
+        ef_words(),
+        EditOperation.Move(MoveOperation {
+            targets: later_targets,
+            to: Point.At { item_id: "c0", at_seconds: 7.95 },
+        }),
+    )
+    assert later.direction == .Some(EditDirection.Later)
+
+    let end_targets: Vec<Target> = [target]
+    let at_end = describe_edit(
+        ef_whole(),
+        ef_words(),
+        EditOperation.Move(MoveOperation { targets: end_targets, to: Point.End }),
+    )
+    assert at_end.direction == .Some(EditDirection.Later)
+}
+
+test "describeEdit gives the length and place of inserted silence, and the paragraph edit" {
+    let gap = describe_edit(
+        ef_whole(),
+        ef_words(),
+        EditOperation.InsertGap(InsertGapOperation {
+            at: Point.At { item_id: "c0", at_seconds: 3.05 },
+            seconds: 1.0,
+        }),
+    )
+    let expected_gap = EditFacts {
+        kind: EditKind.InsertGap,
+        words: [],
+        word_count: 0,
+        at_seconds: .Some(3.05),
+        seconds: .Some(1.0),
+        direction: .None,
+        cleanup: false,
+        on: .None,
+        beat: .None,
+    }
+    assert gap == expected_gap
+    let paragraph = describe_edit(
+        ef_whole(),
+        ef_words(),
+        EditOperation.SetParagraphBreak(SetParagraphBreakOperation {
+            at_seconds: 4.0,
+            on: true,
+        }),
+    )
+    let expected_paragraph = EditFacts {
+        kind: EditKind.SetParagraphBreak,
+        words: [],
+        word_count: 0,
+        at_seconds: .Some(4.0),
+        seconds: .None,
+        direction: .None,
+        cleanup: false,
+        on: .Some(true),
+        beat: .None,
+    }
+    assert paragraph == expected_paragraph
+}
+
+test "describeEdit gives the beat of a card cut and the text of a punch-in" {
+    let card = CardIdentity {
+        take_id: "t",
+        script_revision: "r",
+        beat_id: "b2",
+        attempt_index: .None,
+    }
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "c0", in_seconds: 1.95, out_seconds: 3.05 },
+    ]
+    let card_cut = describe_edit(
+        ef_whole(),
+        ef_words(),
+        EditOperation.Cut(CutOperation {
+            targets: targets.clone(),
+            card: .Some(card),
+            cleanup: false,
+        }),
+    )
+    assert card_cut.beat == .Some(3.0)
+
+    let punch = describe_edit(
+        ef_whole(),
+        ef_words(),
+        EditOperation.PunchIn(PunchInOperation {
+            targets: targets,
+            asset_id: "a",
+            heard_id: "h",
+            transcript_version: 1,
+            heard_settings_hash: "s",
+            text: "hello there",
+            cover: Cover.Auto,
+            card: .None,
+            asset_duration_seconds: .None,
+            words: .None,
+            cover_source_seconds: .None,
+            provider_asset_id: .None,
+        }),
+    )
+    assert punch.kind == EditKind.PunchIn
+    assert punch.words == ["hello", "there"]
+    assert punch.word_count == 2
+    assert punch.at_seconds == .Some(1.95)
+}
+
+test "describeEdit names generated words from the generated item, not from the source" {
+    let breaks: Vec<f64> = []
+    let generated_words: Vec<SourceWord> = [
+        SourceWord { id: "p:w1", text: "zulu", start: 0.0, end: 0.5 },
+    ]
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Generated(Generated {
+            id: "g0",
+            asset_id: "a",
+            asset_duration_seconds: 1.0,
+            in_seconds: 0.0,
+            out_seconds: 1.0,
+            punch_in_id: "p",
+            words: generated_words,
+            text: "zulu",
+            cover: Cover.Auto,
+            cover_source_seconds: 2.0,
+        }),
+    ]
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "g0", in_seconds: 0.0, out_seconds: 1.0 },
+    ]
+    let facts = describe_edit(
+        state,
+        ef_words(),
+        EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false }),
+    )
+    assert facts.words == ["zulu"]
+    assert facts.word_count == 1
+    assert facts.at_seconds == .Some(2.0)
+}
+
+priv fn ef_punch_facts(text: str) -> EditFacts {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "c0", in_seconds: 0.0, out_seconds: 1.0 },
+    ]
+    describe_edit(
+        ef_whole(),
+        ef_words(),
+        EditOperation.PunchIn(PunchInOperation {
+            targets: targets,
+            asset_id: "a",
+            heard_id: "h",
+            transcript_version: 1,
+            heard_settings_hash: "s",
+            text: text.clone(),
+            cover: Cover.Auto,
+            card: .None,
+            asset_duration_seconds: .None,
+            words: .None,
+            cover_source_seconds: .None,
+            provider_asset_id: .None,
+        }),
+    )
+}
+
+priv fn ef_beat_facts(beat_id: str) -> EditFacts {
+    let card = CardIdentity {
+        take_id: "t",
+        script_revision: "r",
+        beat_id: beat_id.clone(),
+        attempt_index: .None,
+    }
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "c0", in_seconds: 0.0, out_seconds: 1.0 },
+    ]
+    describe_edit(
+        ef_whole(),
+        ef_words(),
+        EditOperation.Cut(CutOperation {
+            targets: targets,
+            card: .Some(card),
+            cleanup: false,
+        }),
+    )
+}
+
+test "describeEdit splits punch-in text on all ECMAScript whitespace" {
+    let text = "a\u{9}b\u{A}c\u{B}d\u{C}e\u{D}f\u{20}g\u{A0}h\u{1680}i\u{2000}j\u{200A}k\u{2028}l\u{2029}m\u{202F}n\u{205F}o\u{3000}p\u{FEFF}q"
+    let facts = ef_punch_facts(text)
+    assert facts.words == ["a", "b", "c"]
+    assert facts.word_count == 17
+    let short = ef_punch_facts("one\u{A0}two\u{2028}three")
+    assert short.words == ["one", "two", "three"]
+    assert short.word_count == 3
+}
+
+test "describeEdit keeps U+0085 and U+200B inside words" {
+    let facts = ef_punch_facts("alpha\u{85}beta\u{200B}gamma delta")
+    assert facts.words == ["alpha\u{85}beta\u{200B}gamma", "delta"]
+    assert facts.word_count == 2
+    let only = ef_punch_facts("alpha\u{200B}beta")
+    assert only.words == ["alpha\u{200B}beta"]
+    assert only.word_count == 1
+    let ember = ef_punch_facts("alpha\u{180E}beta")
+    assert ember.words == ["alpha\u{180E}beta"]
+    assert ember.word_count == 1
+}
+
+test "describeEdit preserves non-ASCII words and UTF-8 boundaries" {
+    let facts = ef_punch_facts("café\u{A0}日本語\tnaïve\u{2028}😀 end")
+    assert facts.words == ["café", "日本語", "naïve"]
+    assert facts.word_count == 5
+    let ideographic = ef_punch_facts("日本語\u{3000}😀")
+    assert ideographic.words == ["日本語", "😀"]
+    assert ideographic.word_count == 2
+}
+
+test "describeEdit skips leading, trailing and repeated whitespace and BOM" {
+    let facts = ef_punch_facts(" \u{9}\u{A0}\u{2028}\u{FEFF} word\u{3000}\u{FEFF} ")
+    assert facts.words == ["word"]
+    assert facts.word_count == 1
+    let bom = ef_punch_facts("\u{FEFF}word\u{FEFF}")
+    assert bom.words == ["word"]
+    assert bom.word_count == 1
+    let empty = ef_punch_facts("")
+    assert empty.words == []
+    assert empty.word_count == 0
+    let blank = ef_punch_facts(" \u{9}\u{A}\u{A0}\u{2028}\u{FEFF} ")
+    assert blank.words == []
+    assert blank.word_count == 0
+}
+
+priv fn ef_repeat(ch: str, count: u64) -> str {
+    let text = ""
+    for _index in 0..count {
+        text.push(ch)
+    }
+    text
+}
+
+priv fn ef_expect_beat_bits(beat_id: str, bits: u64) {
+    match ef_beat_facts(beat_id).beat {
+        .Some(value) => assert std.f64.to_bits(value) == bits,
+        .None => assert false,
+    }
+}
+
+test "describeEdit rounds large card beat ids like JavaScript Number" {
+    let first = ef_beat_facts("b9007199254740991")
+    assert first.beat == .Some(9007199254740992.0)
+    let second = ef_beat_facts("b9007199254740992")
+    assert second.beat == .Some(9007199254740992.0)
+    let third = ef_beat_facts("b9007199254740993")
+    assert third.beat == .Some(9007199254740992.0)
+    let fourth = ef_beat_facts("b9007199254740994")
+    assert fourth.beat == .Some(9007199254740996.0)
+    let fifth = ef_beat_facts("b9007199254740995")
+    assert fifth.beat == .Some(9007199254740996.0)
+}
+
+test "describeEdit matches JavaScript beat numbers at integer boundaries and long digits" {
+    assert ef_beat_facts("b0").beat == .Some(1.0)
+    assert ef_beat_facts("b2").beat == .Some(3.0)
+    assert ef_beat_facts("b07").beat == .Some(8.0)
+    assert ef_beat_facts("b000").beat == .Some(1.0)
+    ef_expect_beat_bits("b9007199254740991", 0x4340000000000000u64)
+    ef_expect_beat_bits("b9007199254740992", 0x4340000000000000u64)
+    ef_expect_beat_bits("b9007199254740993", 0x4340000000000000u64)
+    ef_expect_beat_bits("b9007199254740994", 0x4340000000000002u64)
+    ef_expect_beat_bits("b9007199254740995", 0x4340000000000002u64)
+    ef_expect_beat_bits("b9223372036854775806", 0x43e0000000000000u64)
+    ef_expect_beat_bits("b9223372036854775807", 0x43e0000000000000u64)
+    ef_expect_beat_bits("b9223372036854775808", 0x43e0000000000000u64)
+    ef_expect_beat_bits("b18446744073709551615", 0x43f0000000000000u64)
+    ef_expect_beat_bits("b18446744073709551616", 0x43f0000000000000u64)
+    ef_expect_beat_bits("b0009007199254740993", 0x4340000000000000u64)
+    ef_expect_beat_bits("b1234567890123456789012345", 0x44f056e0f36a6444u64)
+    let nines100 = ef_repeat("9", 100u64)
+    let nines308 = ef_repeat("9", 308u64)
+    let nines309 = ef_repeat("9", 309u64)
+    let nines400 = ef_repeat("9", 400u64)
+    let zeros400 = ef_repeat("0", 400u64)
+    ef_expect_beat_bits("b${nines100}", 0x54b249ad2594c37du64)
+    ef_expect_beat_bits("b${nines308}", 0x7fe1ccf385ebc8a0u64)
+    ef_expect_beat_bits("b${nines309}", 0x7ff0000000000000u64)
+    ef_expect_beat_bits("b${nines400}", 0x7ff0000000000000u64)
+    ef_expect_beat_bits("b${zeros400}1", 0x4000000000000000u64)
+}
+
+test "describeEdit rejects card beat ids that JavaScript regex rejects" {
+    let invalid: Vec<str> = [
+        "b",
+        "B1",
+        "b1x",
+        " b1",
+        "b1 ",
+        "b-1",
+        "b+1",
+        "b1.0",
+        "b１",
+        "b١",
+        "beat1",
+        "",
+        "b1\n",
+        "b1\r",
+        "b1\u{2028}",
+        "b1\t",
+        "b\u{A0}1",
+    ]
+    for beat_id in invalid {
+        assert ef_beat_facts(beat_id.clone()).beat is .None
+    }
+}

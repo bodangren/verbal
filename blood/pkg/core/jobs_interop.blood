@@ -1,0 +1,136 @@
+namespace core.jobs_interop
+
+fn write_line(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))?
+}
+
+priv fn parse_kind(text: str) -> Option<core.JobKind> {
+    if text == "probe" { return .Some(.Probe) }
+    if text == "import" { return .Some(.Import) }
+    if text == "export" { return .Some(.Export) }
+    if text == "transcribe" { return .Some(.Transcribe) }
+    if text == "capture" { return .Some(.Capture) }
+    if text == "generate-video" { return .Some(.GenerateVideo) }
+    if text == "look" { return .Some(.Look) }
+    if text == "speech" { return .Some(.Speech) }
+    if text == "preview" { return .Some(.Preview) }
+    if text == "animatic" { return .Some(.Animatic) }
+    if text == "playback" { return .Some(.Playback) }
+    .None
+}
+
+priv fn run_list() -> u8 needs { core.JobStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { core.JobError, std.sys.IoError } {
+    let registry = core.JobRegistry.open()?
+    defer core.JobRegistry.close(move registry)
+    let jobs = registry.list()
+    for job in jobs {
+        write_line("JOB\t${std.json.encode(job.clone())}")?
+    }
+    write_line("COUNT\t${jobs.len()}")?
+    0u8
+}
+
+priv fn run_create_all() -> u8 needs { core.JobStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { core.JobError, std.sys.IoError } {
+    let registry = core.JobRegistry.open()?
+    defer core.JobRegistry.close(move registry)
+    let kinds: [core.JobKind; 11] = [
+        .Probe,
+        .Import,
+        .Export,
+        .Transcribe,
+        .Capture,
+        .GenerateVideo,
+        .Look,
+        .Speech,
+        .Preview,
+        .Animatic,
+        .Playback,
+    ]
+    for kind in kinds {
+        let job = registry.create(kind)?
+        write_line("ID\t${job.id}")?
+    }
+    0u8
+}
+
+priv fn run_create_complete(kind: core.JobKind) -> u8 needs { core.JobStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { core.JobError, std.sys.IoError, std.json.Bad } {
+    let registry = core.JobRegistry.open()?
+    defer core.JobRegistry.close(move registry)
+    let job = registry.create(kind)?
+    let _ = registry.start(job.id.clone())?
+    let _ = registry.progress(job.id.clone(), 0.4, .Some("encoding".clone()))?
+    let result = std.json.decode<std.json.Value>("{\"output\":\"/out.mp4\"}")?
+    let done = registry.complete(job.id.clone(), result)?
+    write_line("ID\t${job.id}")?
+    write_line("RECORD\t${std.json.encode(done.clone())}")?
+    0u8
+}
+
+priv fn run_worker_complete(kind: core.JobKind) -> u8 needs { core.JobStore, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { core.JobError, std.sys.IoError } {
+    let registry = core.JobRegistry.open()?
+    defer core.JobRegistry.close(move registry)
+    let job = registry.create(kind)?
+    let id = job.id.clone()
+    let outcome: Result<core.JobRecord, core.JobError> = scope {
+        let task = fork {
+            core.run_worker(registry, id.clone(), { w =>
+                let _ = w.progress(0.25, .Some("quarter".clone()))
+                let _ = w.progress(0.5, .Some("half".clone()))
+                if w.begin_publish() {
+                    .Ok(std.json.Value.Null)
+                } else {
+                    .Err("not running".clone())
+                }
+            })?
+        }
+        task.join()
+    }
+    match outcome {
+        .Ok(record) => {
+            write_line("ID\t${id}")?
+            write_line("RECORD\t${std.json.encode(record.clone())}")?
+            0u8
+        },
+        .Err(error) => {
+            write_line("ERROR\t${error.code.as_str()}\t${error.message}")?
+            1u8
+        },
+    }
+}
+
+pub fn run_jobs_interop() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { core.JobError, std.sys.IoError, std.Malformed, std.json.Bad } {
+        let args = std.os.args()
+        if args.len() < 2u64 {
+            write_line("FAIL usage")?
+            return 2u8
+        }
+        let mode = args[0u64].clone()
+        let path = args[1u64].clone()
+        provide { core.JobStore.File(path.clone()) } {
+            if mode == "list" {
+                return run_list()?
+            }
+            if mode == "create-all" {
+                return run_create_all()?
+            }
+            if mode == "create-complete" || mode == "worker-complete" {
+                if args.len() < 3u64 {
+                    write_line("FAIL usage")?
+                    return 2u8
+                }
+                let kind = match parse_kind(args[2u64].clone()) {
+                    .Some(value) => value,
+                    .None => {
+                        write_line("FAIL unknown kind ${args[2u64].clone()}")?
+                        return 2u8
+                    },
+                }
+                if mode == "create-complete" {
+                    return run_create_complete(kind)?
+                }
+                return run_worker_complete(kind)?
+            }
+            write_line("FAIL unknown mode ${mode}")?
+            2u8
+        }
+}

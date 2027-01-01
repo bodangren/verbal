@@ -1,0 +1,259 @@
+namespace sequence
+
+@derive(Eq, Show)
+pub struct CorruptLog {
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub struct TimelineEntry {
+    pub seq: i64,
+    pub op_id: str,
+    pub op: EditOperation,
+    pub applied: bool,
+    pub current: bool,
+}
+
+@derive(Eq, Show)
+pub struct HistoryTarget {
+    pub target_seq: i64,
+    pub label: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum JumpKind {
+    Undo,
+    Redo,
+}
+
+@derive(Copy, Eq, Show)
+pub struct JumpStep {
+    pub kind: JumpKind,
+    pub target_seq: i64,
+}
+
+@derive(Eq, Show)
+pub struct JumpPlan {
+    pub steps: Vec<JumpStep>,
+}
+
+priv struct EffectiveEdit {
+    seq: i64,
+    op_id: str,
+    op: EditOperation,
+    label: str,
+}
+
+priv struct HistoryStacks {
+    effective: Vec<EffectiveEdit>,
+    redo: Vec<EffectiveEdit>,
+}
+
+priv fn history_edit_kind(op: EditOperation) -> EditKind {
+    match op {
+        .Cut(_) => EditKind.Cut,
+        .Restore(_) => EditKind.Restore,
+        .Swap(_) => EditKind.Swap,
+        .Move(_) => EditKind.Move,
+        .InsertGap(_) => EditKind.InsertGap,
+        .SetParagraphBreak(_) => EditKind.SetParagraphBreak,
+        .PunchIn(_) => EditKind.PunchIn,
+    }
+}
+
+priv fn history_walk(log: Vec<LogEntry>) -> HistoryStacks fails { CorruptLog } {
+    let effective: Vec<EffectiveEdit> = []
+    let redo: Vec<EffectiveEdit> = []
+    for entry in log.clone() {
+        match entry.op.clone() {
+            .Undo => {
+                if effective.len() == 0u64 {
+                    fail CorruptLog {
+                        message: "Corrupt log: an undo with nothing to undo at seq ${entry.seq}.",
+                    }
+                }
+                let last = effective.len() - 1u64
+                let undone = effective[last].clone()
+                effective.truncate(last)
+                redo.push(undone)
+            }
+            .Redo => {
+                if redo.len() == 0u64 {
+                    fail CorruptLog {
+                        message: "Corrupt log: a redo with nothing to redo at seq ${entry.seq}.",
+                    }
+                }
+                let last = redo.len() - 1u64
+                let redone = redo[last].clone()
+                redo.truncate(last)
+                effective.push(redone)
+            }
+            .Edit(op) => {
+                let label = match entry.label.clone() {
+                    .Some(value) => value,
+                    .None => history_edit_kind(op.clone()).text(),
+                }
+                effective.push(EffectiveEdit {
+                    seq: entry.seq,
+                    op_id: entry.op_id.clone(),
+                    op: op.clone(),
+                    label: label,
+                })
+                redo.clear()
+            }
+        }
+    }
+    HistoryStacks { effective: effective, redo: redo }
+}
+
+priv fn history_top_label(stack: Vec<EffectiveEdit>) -> Option<HistoryLabel> {
+    if stack.len() == 0u64 {
+        return .None
+    }
+    let top = stack[stack.len() - 1u64].clone()
+    .Some(HistoryLabel { label: top.label })
+}
+
+priv fn history_timeline(stacks: HistoryStacks) -> Vec<TimelineEntry> {
+    let entries: Vec<TimelineEntry> = []
+    for index in 0..stacks.effective.len() {
+        let entry = stacks.effective[index].clone()
+        entries.push(TimelineEntry {
+            seq: entry.seq,
+            op_id: entry.op_id.clone(),
+            op: entry.op.clone(),
+            applied: true,
+            current: index + 1u64 == stacks.effective.len(),
+        })
+    }
+    for offset in 0..stacks.redo.len() {
+        let index = stacks.redo.len() - 1u64 - offset
+        let entry = stacks.redo[index].clone()
+        entries.push(TimelineEntry {
+            seq: entry.seq,
+            op_id: entry.op_id.clone(),
+            op: entry.op.clone(),
+            applied: false,
+            current: false,
+        })
+    }
+    entries
+}
+
+pub fn history_window(log: Vec<LogEntry>, limit: u64) -> Vec<TimelineEntry> fails { CorruptLog } {
+    let stacks = history_walk(log)?
+    let entries = history_timeline(stacks.clone())
+    let around_current = stacks.effective.len().to_i64() - ((limit + 1u64) / 2u64).to_i64()
+    let max_start = entries.len().to_i64() - limit.to_i64()
+    let bounded = if max_start < around_current { max_start } else { around_current }
+    let start = if bounded < 0 { 0 } else { bounded }
+    let start_index = start.to_u64()
+    let end_index = if start_index + limit > entries.len() {
+        entries.len()
+    } else {
+        start_index + limit
+    }
+    let result: Vec<TimelineEntry> = []
+    if end_index > start_index {
+        for offset in 0..(end_index - start_index) {
+            let index = end_index - 1u64 - offset
+            result.push(entries[index].clone())
+        }
+    }
+    result
+}
+
+pub fn plan_jump(
+    log: Vec<LogEntry>,
+    target_seq: i64,
+) -> Result<JumpPlan, Refusal> fails { CorruptLog } {
+    let stacks = history_walk(log)?
+    let applied: i64 = -1
+    for index in 0..stacks.effective.len() {
+        if stacks.effective[index].seq == target_seq {
+            applied = index.to_i64()
+            break
+        }
+    }
+    let steps: Vec<JumpStep> = []
+    if applied >= 0 && applied < stacks.effective.len().to_i64() - 1 {
+        let start = (applied + 1).to_u64()
+        let count = stacks.effective.len() - start
+        for offset in 0..count {
+            let index = stacks.effective.len() - 1u64 - offset
+            let entry = stacks.effective[index].clone()
+            steps.push(JumpStep { kind: JumpKind.Undo, target_seq: entry.seq })
+        }
+        return .Ok(JumpPlan { steps: steps })
+    }
+    let undone: i64 = -1
+    for index in 0..stacks.redo.len() {
+        if stacks.redo[index].seq == target_seq {
+            undone = index.to_i64()
+            break
+        }
+    }
+    if undone >= 0 {
+        let start = undone.to_u64()
+        let count = stacks.redo.len() - start
+        for offset in 0..count {
+            let index = stacks.redo.len() - 1u64 - offset
+            let entry = stacks.redo[index].clone()
+            steps.push(JumpStep { kind: JumpKind.Redo, target_seq: entry.seq })
+        }
+        return .Ok(JumpPlan { steps: steps })
+    }
+    let message = if applied >= 0 {
+        "That edit is already the current one."
+    } else {
+        "That edit is not in the history."
+    }
+    .Err(Refusal { code: RefusalCode.InvalidOperation, message: message })
+}
+
+pub fn fold(
+    initial: SequenceState,
+    log: Vec<LogEntry>,
+    apply_edit: (SequenceState, EditOperation, str) -> ApplyResult,
+) -> HistoryView fails { CorruptLog } {
+    let stacks = history_walk(log)?
+    let state = initial.clone()
+    for entry in stacks.effective.clone() {
+        let result = apply_edit(state.clone(), entry.op.clone(), entry.op_id.clone())
+        match result {
+            .Applied(next) => state = next,
+            .Refused(refusal) => {
+                fail CorruptLog {
+                    message: "Corrupt log: the edit at seq ${entry.seq} was refused (${refusal.code.text()}).",
+                }
+            }
+        }
+    }
+    let undo = history_top_label(stacks.effective.clone())
+    let redo = history_top_label(stacks.redo.clone())
+    HistoryView { state: state, undo: undo, redo: redo }
+}
+
+pub fn check_undo(log: Vec<LogEntry>) -> Result<HistoryTarget, Refusal> fails { CorruptLog } {
+    let stacks = history_walk(log)?
+    if stacks.effective.len() == 0u64 {
+        return .Err(Refusal {
+            code: RefusalCode.NothingToUndo,
+            message: "There is no edit to undo.",
+        })
+    }
+    let top = stacks.effective[stacks.effective.len() - 1u64].clone()
+    .Ok(HistoryTarget { target_seq: top.seq, label: top.label })
+}
+
+pub fn check_redo(log: Vec<LogEntry>) -> Result<HistoryTarget, Refusal> fails { CorruptLog } {
+    let stacks = history_walk(log)?
+    if stacks.redo.len() == 0u64 {
+        return .Err(Refusal {
+            code: RefusalCode.NothingToRedo,
+            message: "There is no undone edit to redo.",
+        })
+    }
+    let top = stacks.redo[stacks.redo.len() - 1u64].clone()
+    .Ok(HistoryTarget { target_seq: top.seq, label: top.label })
+}

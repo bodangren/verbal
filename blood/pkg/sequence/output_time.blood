@@ -1,0 +1,71 @@
+namespace sequence
+
+@derive(Copy, Eq, Show)
+pub struct OutputSpan {
+    pub start_us: f64,
+    pub end_us: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayedPiece {
+    Video { start_seconds: f64, end_seconds: f64 },
+    Silence { duration_seconds: f64 },
+    Generated { duration_seconds: f64 },
+}
+
+pub fn played_microseconds(piece: PlayedPiece) -> f64 {
+    match piece {
+        .Video { start_seconds, end_seconds } => {
+            to_microseconds(end_seconds) - to_microseconds(start_seconds)
+        }
+        .Silence { duration_seconds } => to_microseconds(duration_seconds),
+        .Generated { duration_seconds } => to_microseconds(duration_seconds),
+    }
+}
+
+pub fn played_spans(pieces: Vec<PlayedPiece>) -> Vec<OutputSpan> {
+    let end_us: f64 = 0.0
+    let spans: Vec<OutputSpan> = []
+    for piece in pieces {
+        let start_us = end_us
+        end_us = end_us + played_microseconds(piece)
+        spans.push(OutputSpan { start_us: start_us, end_us: end_us })
+    }
+    spans
+}
+
+pub fn output_spans(state: SequenceState) -> Map<str, OutputSpan> {
+    let spans: Map<str, OutputSpan> = Map.new<str, OutputSpan>()
+    let end_us: f64 = 0.0
+    for item in state.items {
+        let start_us = end_us
+        let id = item.id().to_owned()
+        match item {
+            .Gap(gap) => {
+                end_us = end_us + to_microseconds(gap.seconds)
+            }
+            .Clip(clip) => {
+                end_us = end_us
+                    + (to_microseconds(clip.out_seconds) - to_microseconds(clip.in_seconds))
+            }
+            .Generated(generated) => {
+                end_us = end_us
+                    + (to_microseconds(generated.out_seconds)
+                        - to_microseconds(generated.in_seconds))
+            }
+            .Removed(_) => {},
+        }
+        spans.insert(id, OutputSpan { start_us: start_us, end_us: end_us })
+    }
+    spans
+}
+
+pub fn index_at_output_time(spans: Vec<OutputSpan>, output_us: f64) -> i64 {
+    for index in 0..spans.len() {
+        let span = spans[index]
+        if output_us >= span.start_us && output_us < span.end_us {
+            return index.to_i64()
+        }
+    }
+    -1i64
+}

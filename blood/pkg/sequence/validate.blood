@@ -1,0 +1,712 @@
+namespace sequence
+
+pub const MAX_PUNCH_IN_SECONDS: f64 = 30.0
+
+@derive(Eq, Show)
+pub struct PassageRange {
+    pub item_id: str,
+    pub item_index: i64,
+    pub item_from: f64,
+    pub item_to: f64,
+    pub from: f64,
+    pub to: f64,
+}
+
+priv struct StateRange {
+    id: str,
+    from: f64,
+    to: f64,
+}
+
+@derive(Copy)
+priv struct SpanPair {
+    from: f64,
+    to: f64,
+}
+
+priv fn validate_refuse(message: str) -> Refusal {
+    Refusal { code: RefusalCode.InvalidOperation, message: message.clone() }
+}
+
+priv fn get_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn field_or_null(value: std.json.Value, key: str) -> std.json.Value {
+    get_field(value, key) ?? std.json.Value.Null
+}
+
+priv fn is_text_value(value: std.json.Value) -> bool {
+    match value.as_str() {
+        .Some(text) => !text.trim().is_empty(),
+        .None => false,
+    }
+}
+
+priv fn finite_number(value: std.json.Value, field: str) -> Result<f64, Refusal> {
+    if value.is_number() {
+        if value.as_f64() is .Some(number) {
+            if std.f64.is_finite(number) {
+                return .Ok(number)
+            }
+        }
+    }
+    .Err(validate_refuse("${field} must be a finite number"))
+}
+
+priv fn time_value(value: std.json.Value, field: str) -> Result<f64, Refusal> {
+    let checked = finite_number(value, field)?;
+    if checked < 0.0 {
+        return .Err(validate_refuse("${field} must not be negative"))
+    }
+    .Ok(checked)
+}
+
+priv fn validate_time_range(record: std.json.Value) -> Result<(f64, f64), Refusal> {
+    let in_seconds = time_value(field_or_null(record, "inSeconds"), "inSeconds")?;
+    let out_seconds = time_value(field_or_null(record, "outSeconds"), "outSeconds")?;
+    if in_seconds >= out_seconds {
+        return .Err(validate_refuse("inSeconds must be less than outSeconds"))
+    }
+    .Ok((in_seconds, out_seconds))
+}
+
+priv fn validate_target(value: std.json.Value) -> Result<Target, Refusal> {
+    if !value.is_object() {
+        return .Err(validate_refuse("target must be an object"))
+    }
+    let item_id = match get_field(value, "itemId") {
+        .Some(found) => match found.as_str() {
+            .Some(text) if !text.trim().is_empty() => text,
+            _ => return .Err(validate_refuse("itemId must be a non-empty string")),
+        },
+        .None => return .Err(validate_refuse("itemId must be a non-empty string")),
+    };
+    let in_value = get_field(value, "inSeconds");
+    let out_value = get_field(value, "outSeconds");
+    if in_value is .None && out_value is .None {
+        return .Ok(Target.Whole { item_id: item_id })
+    }
+    if in_value is .None {
+        return .Err(validate_refuse("inSeconds must be given with outSeconds"))
+    }
+    if out_value is .None {
+        return .Err(validate_refuse("outSeconds must be given with inSeconds"))
+    }
+    let (in_seconds, out_seconds) = validate_time_range(value)?;
+    .Ok(Target.Range { item_id: item_id, in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn validate_target_list(
+    value: std.json.Value,
+    field: str,
+    allow_empty: bool,
+) -> Result<Vec<Target>, Refusal> {
+    if !value.is_array() {
+        return .Err(validate_refuse("${field} must be an array"))
+    }
+    if !allow_empty && value.len() == 0u64 {
+        return .Err(validate_refuse("${field} must not be empty"))
+    }
+    let result: Vec<Target> = []
+    for index in 0..value.len() {
+        if value.at_view(index) is .Some(entry) {
+            result.push(validate_target(entry.to_owned())?)
+        }
+    }
+    .Ok(result)
+}
+
+priv fn validate_card_value(value: std.json.Value) -> Result<CardIdentity, Refusal> {
+    if !value.is_object() {
+        return .Err(validate_refuse("card must be an object"))
+    }
+    let take_id = match get_field(value, "takeId") {
+        .Some(found) if is_text_value(found) => found.as_str() ?? "",
+        _ => return .Err(validate_refuse("card.takeId must be a non-empty string")),
+    };
+    let script_revision = match get_field(value, "scriptRevision") {
+        .Some(found) if is_text_value(found) => found.as_str() ?? "",
+        _ => return .Err(validate_refuse("card.scriptRevision must be a non-empty string")),
+    };
+    let beat_id = match get_field(value, "beatId") {
+        .Some(found) if is_text_value(found) => found.as_str() ?? "",
+        _ => return .Err(validate_refuse("card.beatId must be a non-empty string")),
+    };
+    let attempt_index: Option<i64> = match get_field(value, "attemptIndex") {
+        .None => .None,
+        .Some(found) => {
+            if !found.is_number() {
+                return .Err(validate_refuse("card.attemptIndex must be a positive integer"))
+            }
+            let number = match found.as_f64() {
+                .Some(n) => n,
+                .None => return .Err(validate_refuse("card.attemptIndex must be a positive integer")),
+            };
+            if !std.f64.is_finite(number) || number != std.f64.trunc(number) || number < 1.0 {
+                return .Err(validate_refuse("card.attemptIndex must be a positive integer"))
+            }
+            .Some(number.to_i64())
+        }
+    };
+    .Ok(CardIdentity {
+        take_id: take_id,
+        script_revision: script_revision,
+        beat_id: beat_id,
+        attempt_index: attempt_index,
+    })
+}
+
+priv fn validate_card_field(record: std.json.Value) -> Result<Option<CardIdentity>, Refusal> {
+    match get_field(record, "card") {
+        .None => .Ok(.None),
+        .Some(found) => .Ok(.Some(validate_card_value(found)?)),
+    }
+}
+
+priv fn validate_point_value(value: std.json.Value, field: str) -> Result<Point, Refusal> {
+    if value.is_null() {
+        return .Ok(Point.End)
+    }
+    if !value.is_object() {
+        return .Err(validate_refuse("${field} must be null or a point"))
+    }
+    let item_id = match get_field(value, "itemId") {
+        .Some(found) if is_text_value(found) => found.as_str() ?? "",
+        _ => return .Err(validate_refuse("itemId must be a non-empty string")),
+    };
+    match get_field(value, "atSeconds") {
+        .None => .Ok(Point.Before { item_id: item_id }),
+        .Some(found) => {
+            let at_seconds = time_value(found, "atSeconds")?;
+            .Ok(Point.At { item_id: item_id, at_seconds: at_seconds })
+        }
+    }
+}
+
+priv fn validate_point_field(record: std.json.Value, field: str) -> Result<Point, Refusal> {
+    match get_field(record, field) {
+        .None => .Err(validate_refuse("${field} must be null or a point")),
+        .Some(found) => validate_point_value(found, field),
+    }
+}
+
+priv fn validate_source_word(value: std.json.Value, field: str) -> Result<SourceWord, Refusal> {
+    if !value.is_object() {
+        return .Err(validate_refuse("${field} must be an object"))
+    }
+    let id = match get_field(value, "id") {
+        .Some(found) if is_text_value(found) => found.as_str() ?? "",
+        _ => return .Err(validate_refuse("${field}.id must be a non-empty string")),
+    };
+    let text = match get_field(value, "text") {
+        .Some(found) => match found.as_str() {
+            .Some(text) if !text.is_empty() => text,
+            _ => return .Err(validate_refuse("${field}.text must be a non-empty string")),
+        },
+        .None => return .Err(validate_refuse("${field}.text must be a non-empty string")),
+    };
+    let start = finite_number(field_or_null(value, "start"), "${field}.start")?;
+    let end = finite_number(field_or_null(value, "end"), "${field}.end")?;
+    if end < start {
+        return .Err(validate_refuse("${field}.end must not be before ${field}.start"))
+    }
+    .Ok(SourceWord { id: id, text: text, start: start, end: end })
+}
+
+priv fn validate_punch_in(value: std.json.Value) -> Result<PunchInOperation, Refusal> {
+    let targets = validate_target_list(field_or_null(value, "targets"), "targets", false)?;
+    let asset_id = match get_field(value, "assetId") {
+        .Some(found) if is_text_value(found) => found.as_str() ?? "",
+        _ => return .Err(validate_refuse("assetId must be a non-empty string")),
+    };
+    let heard_id = match get_field(value, "heardId") {
+        .Some(found) if is_text_value(found) => found.as_str() ?? "",
+        _ => return .Err(validate_refuse("heardId must be a non-empty string")),
+    };
+    let transcript_version = match get_field(value, "transcriptVersion") {
+        .Some(found) => {
+            if !found.is_number() {
+                return .Err(validate_refuse("transcriptVersion must be a positive integer"))
+            }
+            let number = match found.as_f64() {
+                .Some(n) => n,
+                .None => return .Err(validate_refuse("transcriptVersion must be a positive integer")),
+            };
+            if !std.f64.is_finite(number) || number != std.f64.trunc(number) || number < 1.0 {
+                return .Err(validate_refuse("transcriptVersion must be a positive integer"))
+            }
+            number.to_i64()
+        }
+        .None => return .Err(validate_refuse("transcriptVersion must be a positive integer")),
+    };
+    let heard_settings_hash = match get_field(value, "heardSettingsHash") {
+        .Some(found) if is_text_value(found) => found.as_str() ?? "",
+        _ => return .Err(validate_refuse("heardSettingsHash must be a non-empty string")),
+    };
+    let text = match get_field(value, "text") {
+        .Some(found) => match found.as_str() {
+            .Some(text) if !text.trim().is_empty() => text,
+            _ => return .Err(validate_refuse("text must be a non-empty string")),
+        },
+        .None => return .Err(validate_refuse("text must be a non-empty string")),
+    };
+    let cover = match get_field(value, "cover") {
+        .Some(found) => match found.as_str() {
+            .Some(text) if text == "auto" => Cover.Auto,
+            .Some(text) if text == "keep-picture" => Cover.KeepPicture,
+            _ => return .Err(validate_refuse("cover must be auto or keep-picture")),
+        },
+        .None => return .Err(validate_refuse("cover must be auto or keep-picture")),
+    };
+    let card = validate_card_field(value)?;
+
+    let asset_duration_seconds: Option<f64> = match get_field(value, "assetDurationSeconds") {
+        .Some(found) => .Some(finite_number(found, "assetDurationSeconds")?),
+        .None => .None,
+    };
+    let words: Option<Vec<SourceWord>> = match get_field(value, "words") {
+        .Some(found) => {
+            if !found.is_array() {
+                return .Err(validate_refuse("words must be an array"))
+            }
+            let result: Vec<SourceWord> = []
+            for index in 0..found.len() {
+                if found.at_view(index) is .Some(entry) {
+                    result.push(validate_source_word(entry.to_owned(), "words[${index}]")?)
+                }
+            }
+            .Some(result)
+        }
+        .None => .None,
+    };
+    let cover_source_seconds: Option<f64> = match get_field(value, "coverSourceSeconds") {
+        .Some(found) => .Some(finite_number(found, "coverSourceSeconds")?),
+        .None => .None,
+    };
+    let provider_asset_id: Option<str> = match get_field(value, "providerAssetId") {
+        .Some(found) => {
+            if !is_text_value(found) {
+                return .Err(validate_refuse("providerAssetId must be a non-empty string"))
+            }
+            .Some(found.as_str() ?? "")
+        }
+        .None => .None,
+    };
+
+    let has_server_fields = asset_duration_seconds is .Some(_)
+        || words is .Some(_)
+        || cover_source_seconds is .Some(_)
+        || provider_asset_id is .Some(_);
+    let has_all_server_fields = asset_duration_seconds is .Some(_)
+        && words is .Some(_)
+        && cover_source_seconds is .Some(_)
+        && provider_asset_id is .Some(_);
+    if has_server_fields && !has_all_server_fields {
+        return .Err(validate_refuse("a stored punchIn needs assetDurationSeconds, words, coverSourceSeconds and providerAssetId"))
+    }
+    .Ok(PunchInOperation {
+        targets: targets,
+        asset_id: asset_id,
+        heard_id: heard_id,
+        transcript_version: transcript_version,
+        heard_settings_hash: heard_settings_hash,
+        text: text,
+        cover: cover,
+        card: card,
+        asset_duration_seconds: asset_duration_seconds,
+        words: words,
+        cover_source_seconds: cover_source_seconds,
+        provider_asset_id: provider_asset_id,
+    })
+}
+
+pub fn validate_operation(value: std.json.Value) -> Result<Operation, Refusal> {
+    if !value.is_object() {
+        return .Err(validate_refuse("op must be an object"))
+    }
+    let kind = match get_field(value, "kind") {
+        .Some(found) => found.as_str() ?? "",
+        .None => "",
+    };
+    if kind == "cut" {
+        let targets = validate_target_list(field_or_null(value, "targets"), "targets", false)?;
+        let card = validate_card_field(value)?;
+        let cleanup = match get_field(value, "cleanup") {
+            .None => false,
+            .Some(found) => match found.as_bool() {
+                .Some(value) if value => true,
+                _ => return .Err(validate_refuse("cleanup must be true when given")),
+            },
+        };
+        return .Ok(Operation.Edit(EditOperation.Cut(CutOperation {
+            targets: targets,
+            card: card,
+            cleanup: cleanup,
+        })))
+    }
+    if kind == "restore" {
+        let targets = validate_target_list(field_or_null(value, "targets"), "targets", false)?;
+        return .Ok(Operation.Edit(EditOperation.Restore(RestoreOperation { targets: targets })))
+    }
+    if kind == "swap" {
+        let restore = validate_target_list(field_or_null(value, "restore"), "restore", true)?;
+        let cut = validate_target_list(field_or_null(value, "cut"), "cut", true)?;
+        let card = validate_card_field(value)?;
+        return .Ok(Operation.Edit(EditOperation.Swap(SwapOperation {
+            restore: restore,
+            cut: cut,
+            card: card,
+        })))
+    }
+    if kind == "move" {
+        let targets = validate_target_list(field_or_null(value, "targets"), "targets", false)?;
+        let to = validate_point_field(value, "to")?;
+        return .Ok(Operation.Edit(EditOperation.Move(MoveOperation { targets: targets, to: to })))
+    }
+    if kind == "insertGap" {
+        let at = validate_point_field(value, "at")?;
+        let seconds = finite_number(field_or_null(value, "seconds"), "seconds")?;
+        if seconds <= 0.0 || seconds > MAX_GAP_SECONDS {
+            return .Err(validate_refuse("seconds must be above 0 and at most 60"))
+        }
+        return .Ok(Operation.Edit(EditOperation.InsertGap(InsertGapOperation { at: at, seconds: seconds })))
+    }
+    if kind == "setParagraphBreak" {
+        let at_seconds = time_value(field_or_null(value, "atSeconds"), "atSeconds")?;
+        let on = match get_field(value, "on") {
+            .Some(found) => match found.as_bool() {
+                .Some(value) => value,
+                .None => return .Err(validate_refuse("on must be a boolean")),
+            },
+            .None => return .Err(validate_refuse("on must be a boolean")),
+        };
+        return .Ok(Operation.Edit(EditOperation.SetParagraphBreak(SetParagraphBreakOperation {
+            at_seconds: at_seconds,
+            on: on,
+        })))
+    }
+    if kind == "punchIn" {
+        let op = validate_punch_in(value)?;
+        return .Ok(Operation.Edit(EditOperation.PunchIn(op)))
+    }
+    if kind == "undo" {
+        return .Ok(Operation.Undo)
+    }
+    if kind == "redo" {
+        return .Ok(Operation.Redo)
+    }
+    if kind == "jump" {
+        let target_seq = match get_field(value, "targetSeq") {
+            .Some(found) => {
+                if !found.is_number() {
+                    return .Err(validate_refuse("targetSeq must be a positive integer"))
+                }
+                let number = match found.as_f64() {
+                    .Some(n) => n,
+                    .None => return .Err(validate_refuse("targetSeq must be a positive integer")),
+                };
+                if !std.f64.is_finite(number) || number != std.f64.trunc(number) || number < 1.0 {
+                    return .Err(validate_refuse("targetSeq must be a positive integer"))
+                }
+                number.to_i64()
+            }
+            .None => return .Err(validate_refuse("targetSeq must be a positive integer")),
+        };
+        return .Ok(Operation.Jump(JumpOperation { target_seq: target_seq }))
+    }
+    .Err(validate_refuse("kind must name a known operation"))
+}
+
+priv fn validate_generated(item: Generated) -> Option<str> {
+    if item.asset_id.trim().is_empty() {
+        return .Some("Generated item ${item.id} needs an asset.")
+    }
+    if !std.f64.is_finite(item.asset_duration_seconds) || item.asset_duration_seconds <= 0.0 {
+        return .Some("Generated item ${item.id} needs a positive asset duration.")
+    }
+    if !std.f64.is_finite(item.in_seconds) || !std.f64.is_finite(item.out_seconds) {
+        return .Some("Generated item ${item.id} has a non-finite range.")
+    }
+    let duration_us = to_microseconds(item.asset_duration_seconds);
+    let from = to_microseconds(item.in_seconds);
+    let to = to_microseconds(item.out_seconds);
+    if from < 0.0 || to > duration_us || from >= to {
+        return .Some("Generated item ${item.id} is outside its asset.")
+    }
+    if !std.f64.is_finite(item.cover_source_seconds) || item.cover_source_seconds < 0.0 {
+        return .Some("Generated item ${item.id} needs a cover source time.")
+    }
+    for word in item.words {
+        if !std.f64.is_finite(word.start) || !std.f64.is_finite(word.end) {
+            return .Some("Generated item ${item.id} has a word with a non-finite time.")
+        }
+        let start = to_microseconds(word.start);
+        let end = to_microseconds(word.end);
+        if start < 0.0 || end > duration_us || end < start {
+            return .Some("Generated item ${item.id} has a word outside its asset.")
+        }
+    }
+    .None
+}
+
+priv fn cmp_state_range(a: StateRange, b: StateRange) -> std.Ordering {
+    if a.from < b.from { std.Ordering.Less }
+    else if a.from > b.from { std.Ordering.Greater }
+    else if a.to < b.to { std.Ordering.Less }
+    else if a.to > b.to { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+pub fn validate_state(state: SequenceState) -> Option<str> {
+    if !std.f64.is_finite(state.source_duration_seconds) || state.source_duration_seconds <= 0.0 {
+        return .Some("The source duration must be a positive number.")
+    }
+    let end_us = to_microseconds(state.source_duration_seconds);
+    let ranges: Vec<StateRange> = []
+    for index in 0..state.items.len() {
+        let item = state.items[index].clone()
+        match item {
+            .Clip(clip) => {
+                if !std.f64.is_finite(clip.in_seconds) || !std.f64.is_finite(clip.out_seconds) {
+                    return .Some("Item ${clip.id} has a non-finite range.")
+                }
+                let from = to_microseconds(clip.in_seconds);
+                let to = to_microseconds(clip.out_seconds);
+                if from < 0.0 || to > end_us || from >= to {
+                    return .Some("Item ${clip.id} is outside the source.")
+                }
+                ranges.push(StateRange { id: clip.id, from: from, to: to })
+            }
+            .Removed(removed) => {
+                if !std.f64.is_finite(removed.in_seconds) || !std.f64.is_finite(removed.out_seconds) {
+                    return .Some("Item ${removed.id} has a non-finite range.")
+                }
+                let from = to_microseconds(removed.in_seconds);
+                let to = to_microseconds(removed.out_seconds);
+                if from < 0.0 || to > end_us || from >= to {
+                    return .Some("Item ${removed.id} is outside the source.")
+                }
+                ranges.push(StateRange { id: removed.id, from: from, to: to })
+            }
+            .Gap(gap) => {
+                if !std.f64.is_finite(gap.seconds) || gap.seconds <= 0.0 || gap.seconds > MAX_GAP_SECONDS {
+                    return .Some("Gap ${gap.id} must hold between 0 and 60 seconds.")
+                }
+            }
+            .Generated(generated) => {
+                let failure = validate_generated(generated)
+                if failure is .Some(message) {
+                    return .Some(message)
+                }
+            }
+        }
+    }
+    ranges.sort_by(cmp_state_range)
+    let cursor: f64 = 0.0
+    for range in ranges {
+        if range.from != cursor {
+            return .Some("Clips and removed ranges must cover the source exactly once.")
+        }
+        cursor = range.to
+    }
+    if cursor != end_us {
+        return .Some("Clips and removed ranges must cover the source exactly once.")
+    }
+    let breaks = state.paragraph_breaks.clone()
+    breaks.sort_by(cmp_f64)
+    for index in 0..breaks.len() {
+        let break_time = breaks[index]
+        if !std.f64.is_finite(break_time) || break_time < 0.0 || break_time > state.source_duration_seconds {
+            return .Some("A paragraph break is outside the source.")
+        }
+        if index > 0u64 && to_microseconds(break_time) == to_microseconds(breaks[index - 1u64]) {
+            return .Some("A paragraph break is repeated.")
+        }
+    }
+    .None
+}
+
+priv fn cmp_span_pair(a: SpanPair, b: SpanPair) -> std.Ordering {
+    if a.from < b.from { std.Ordering.Less }
+    else if a.from > b.from { std.Ordering.Greater }
+    else if a.to < b.to { std.Ordering.Less }
+    else if a.to > b.to { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+pub fn check_passage(state: SequenceState, ordered: Vec<PassageRange>) -> Option<str> {
+    if ordered.len() == 0u64 {
+        return .Some("The target list is empty.")
+    }
+    for index in 1..ordered.len() {
+        let previous = ordered[index - 1u64]
+        let current = ordered[index]
+        if current.item_index == previous.item_index {
+            if current.from < previous.to {
+                return .Some("Targets overlap.")
+            }
+            if current.from > previous.to {
+                return .Some("A punch-in replaces one passage.")
+            }
+            continue
+        }
+        if previous.to != previous.item_to || current.from != current.item_from {
+            return .Some("A punch-in replaces one passage.")
+        }
+        let between = previous.item_index + 1
+        while between < current.item_index {
+            if between < 0 || between >= state.items.len().to_i64() {
+                return .Some("A punch-in replaces one passage.")
+            }
+            match state.items[between.to_u64()] {
+                .Removed(_) => {},
+                _ => return .Some("A punch-in replaces one passage."),
+            }
+            between = between + 1
+        }
+    }
+    let start = ordered[0u64].from
+    let end = ordered[0u64].to
+    for target in ordered {
+        start = min_f64(start, target.from)
+        end = max_f64(end, target.to)
+    }
+    let spans: Vec<SpanPair> = []
+    for item in state.items {
+        match item {
+            .Removed(removed) => spans.push(SpanPair {
+                from: to_microseconds(removed.in_seconds),
+                to: to_microseconds(removed.out_seconds),
+            }),
+            _ => {},
+        }
+    }
+    for target in ordered {
+        spans.push(SpanPair { from: target.from, to: target.to })
+    }
+    spans.sort_by(cmp_span_pair)
+    let cursor = start
+    for span in spans {
+        if span.to <= cursor {
+            continue
+        }
+        if span.from > cursor {
+            return .Some("A punch-in replaces one passage.")
+        }
+        cursor = max_f64(cursor, span.to)
+        if cursor >= end {
+            break
+        }
+    }
+    if cursor >= end { .None } else { .Some("A punch-in replaces one passage.") }
+}
+
+pub fn restore_eligibility(state: SequenceState, targets: Vec<Target>) -> Option<str> {
+    let remaining: Vec<str> = []
+    for item in state.items {
+        match item {
+            .Generated(generated) => {
+                if !contains_str(remaining, generated.punch_in_id) {
+                    remaining.push(generated.punch_in_id.clone())
+                }
+            }
+            _ => {},
+        }
+    }
+    if remaining.len() == 0u64 {
+        return .None
+    }
+    for target in targets {
+        let target_id = match target {
+            .Range { item_id, .. } => item_id,
+            .Whole { item_id } => item_id,
+        };
+        for item in state.items {
+            match item {
+                .Removed(removed) => {
+                    if removed.id == target_id {
+                        if removed.punch_in_id is .Some(punch_in_id) {
+                            if contains_str(remaining, punch_in_id) {
+                                return .Some("This range is replaced by a generated clip. Undo the punch-in to restore it.")
+                            }
+                        }
+                    }
+                }
+                _ => {},
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_hex_digit(byte: u8) -> bool {
+    (byte >= 48u8 && byte <= 57u8) || (byte >= 65u8 && byte <= 70u8) || (byte >= 97u8 && byte <= 102u8)
+}
+
+priv fn is_uuid(text: str) -> bool {
+    if text.len() != 36u64 {
+        return false
+    }
+    for index in 0..36u64 {
+        let byte = text.byte(index)
+        if index == 8u64 || index == 13u64 || index == 18u64 || index == 23u64 {
+            if byte != 45u8 {
+                return false
+            }
+        } else if !is_hex_digit(byte) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_request(value: std.json.Value) -> Result<OperationRequest, Refusal> {
+    if !value.is_object() {
+        return .Err(validate_refuse("request must be an object"))
+    }
+    let op_id = match get_field(value, "opId") {
+        .Some(found) => match found.as_str() {
+            .Some(text) if is_uuid(text) => text,
+            _ => return .Err(validate_refuse("opId must be a UUID")),
+        },
+        .None => return .Err(validate_refuse("opId must be a UUID")),
+    };
+    let sequence_id = match get_field(value, "sequenceId") {
+        .Some(found) if is_text_value(found) => found.as_str() ?? "",
+        _ => return .Err(validate_refuse("sequenceId must be a non-empty string")),
+    };
+    let expected_revision = match get_field(value, "expectedRevision") {
+        .Some(found) => {
+            if !found.is_number() {
+                return .Err(validate_refuse("expectedRevision must be a non-negative integer"))
+            }
+            let number = match found.as_f64() {
+                .Some(n) => n,
+                .None => return .Err(validate_refuse("expectedRevision must be a non-negative integer")),
+            };
+            if !std.f64.is_finite(number) || number != std.f64.trunc(number) || number < 0.0 {
+                return .Err(validate_refuse("expectedRevision must be a non-negative integer"))
+            }
+            number.to_i64()
+        }
+        .None => return .Err(validate_refuse("expectedRevision must be a non-negative integer")),
+    };
+    let op = match validate_operation(field_or_null(value, "op")) {
+        .Ok(op) => op,
+        .Err(failure) => return .Err(failure),
+    };
+    .Ok(OperationRequest {
+        op_id: op_id,
+        sequence_id: sequence_id,
+        expected_revision: expected_revision,
+        op: op,
+    })
+}

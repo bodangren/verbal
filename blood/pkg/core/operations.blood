@@ -1,0 +1,162 @@
+namespace core
+
+@derive(Eq, Show, sql.Row)
+pub struct OperationRow {
+    pub seq: i64,
+    pub sequence_id: str,
+    pub revision: i64,
+    pub op_id: str,
+    pub kind: str,
+    pub payload_json: str,
+    pub target_seq: Option<i64>,
+    pub label: Option<str>,
+    pub state_json: str,
+    pub created_at: str,
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct OperationLogRow {
+    pub seq: i64,
+    pub op_id: str,
+    pub payload_json: str,
+    pub label: Option<str>,
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct SequenceRow {
+    pub id: str,
+    pub source_id: str,
+    pub revision: i64,
+    pub state_json: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show)
+pub struct NewOperation {
+    pub sequence_id: str,
+    pub revision: i64,
+    pub op_id: str,
+    pub kind: str,
+    pub payload_json: str,
+    pub target_seq: Option<i64>,
+    pub label: Option<str>,
+    pub state_json: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct InsertedSeqRow {
+    pub seq: i64,
+}
+
+priv fn op_query(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for i in 0u64..parts.len() {
+        b.lit(parts[i])
+        if i < params.len() {
+            b.push_val(params[i].clone())
+        }
+    }
+    b.finish()
+}
+
+priv fn opt_text(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => sql.text(s),
+        .None => sql.Val.Null,
+    }
+}
+
+priv fn opt_int(v: Option<i64>) -> sql.Val {
+    match v {
+        .Some(n) => sql.int(n),
+        .None => sql.Val.Null,
+    }
+}
+
+/// Reads one sequence row.
+pub fn read_sequence(sequence_id: str) -> Option<SequenceRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<SequenceRow>(
+        "SELECT id, source_id, revision, state_json, updated_at FROM sequences WHERE id = ?",
+        [sql.text(sequence_id)],
+    )?
+}
+
+/// Reads the sequence of one source.
+pub fn read_sequence_for_source(source_id: str) -> Option<SequenceRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<SequenceRow>(
+        "SELECT id, source_id, revision, state_json, updated_at FROM sequences WHERE source_id = ?",
+        [sql.text(source_id)],
+    )?
+}
+
+/// Reads every operation row of one sequence, in log order.
+pub fn list_operations(sequence_id: str) -> Vec<OperationRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<OperationRow>(
+        "SELECT seq, sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at FROM operations WHERE sequence_id = ? ORDER BY seq",
+        [sql.text(sequence_id)],
+    )?
+}
+
+/// Reads the log entries of one sequence in the TypeScript LogEntry shape.
+pub fn list_operation_log(sequence_id: str) -> Vec<OperationLogRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<OperationLogRow>(
+        "SELECT seq, op_id, payload_json, label FROM operations WHERE sequence_id = ? ORDER BY seq",
+        [sql.text(sequence_id)],
+    )?
+}
+
+/// Reads one operation row by its unique operation id.
+pub fn read_operation_by_op_id(op_id: str) -> Option<OperationRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<OperationRow>(
+        "SELECT seq, sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at FROM operations WHERE op_id = ?",
+        [sql.text(op_id)],
+    )?
+}
+
+/// Reads the operation row at one revision of a sequence.
+pub fn read_operation_at_revision(sequence_id: str, revision: i64) -> Option<OperationRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<OperationRow>(
+        "SELECT seq, sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at FROM operations WHERE sequence_id = ? AND revision = ?",
+        [sql.text(sequence_id), sql.int(revision)],
+    )?
+}
+
+/// Appends one operation row and updates the sequence revision and state inside the caller's transaction.
+pub fn append_operation_tx(tx: sql.Tx, input: NewOperation) -> i64 needs { sql.Db } fails { sql.Error } {
+    let inserted = tx.returning_one<InsertedSeqRow>(op_query(
+        "INSERT INTO operations (sequence_id, revision, op_id, kind, payload_json, target_seq, label, state_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq",
+        [
+            sql.text(input.sequence_id),
+            sql.int(input.revision),
+            sql.text(input.op_id),
+            sql.text(input.kind),
+            sql.text(input.payload_json),
+            opt_int(input.target_seq),
+            opt_text(input.label),
+            sql.text(input.state_json),
+            sql.text(input.created_at),
+        ],
+    ))?
+    let changed = tx.exec(op_query(
+        "UPDATE sequences SET revision = ?, state_json = ?, updated_at = ? WHERE id = ?",
+        [
+            sql.int(input.revision),
+            sql.text(input.state_json),
+            sql.text(input.created_at),
+            sql.text(input.sequence_id),
+        ],
+    ))?
+    if changed != 1i64 {
+        fail sql.Error.NotFound
+    }
+    inserted.seq
+}
+
+/// Appends one operation row and updates its sequence in one immediate write transaction.
+pub fn append_operation(input: NewOperation) -> i64 needs { sql.Db } fails { sql.Error } {
+    write_transaction<i64, sql.Error>(|mut tx: sql.Tx| -> i64 {
+        append_operation_tx(tx, input.clone())?
+    })?
+}

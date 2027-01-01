@@ -1,0 +1,213 @@
+namespace verbal.native_verify
+
+priv fn output(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))?
+}
+
+priv fn on_page(
+    mut page: app.Page,
+    move msg: app.Msg,
+    move cmds: ui.Cmds<app.Msg>,
+) -> ui.Cmds<app.Msg> needs { sql.Db, std.sys.Clock } {
+    app.handle(mut page, msg, mut cmds)
+    cmds
+}
+
+priv fn render_once(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<app.Msg>,
+    page: app.Page,
+) needs { ui.WindowHost } {
+    scene.invalidate()
+    let kind = scene.step_host_with(page, mut sh, app.draw)
+    let _ = ui.Window.present_offscreen(mut sh, mut scene, kind, false)
+}
+
+priv fn post_and_pump(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<app.Msg>,
+    mut page: app.Page,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+) -> bool needs { sql.Db, std.sys.Clock, ui.WindowHost } {
+    if !sh.post_event(kind, mods, a, b) {
+        return false
+    }
+    let events = std.buf.filled<ui.engine.HostEvent>(
+        16u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let delivered = false
+    loop {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 16u64)
+        let n = sh.poll_window(0u64, mut into, mut scene, ui.OutlineText {})
+        if n == 0u64 {
+            break
+        }
+        delivered = true
+        for i in 0..n {
+            let ev = into[i]
+            if !sh.route_event_with(ev, mut scene, mut page, app.draw, on_page) {
+                return false
+            }
+        }
+    }
+    if !delivered {
+        return false
+    }
+    render_once(mut sh, mut scene, page)
+    true
+}
+
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1u64 {
+            std.sys.Stdio.eprintln("usage: native_window_verify <project.db>")
+            return 2u8
+        }
+        let path = args[0u64].clone()
+        let guarded = match app.guard_project_path(path.clone())? {
+            .Ok(found) => found,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln(problem.message)
+                return 1u8
+            }
+        }
+        let after_revision: i64 = 0i64
+        let after_removed: Vec<str> = []
+        provide { sql.sqlite.Open(guarded.db_path.clone(), .{}) } {
+            let page = match app.open_guarded_project() {
+                .Ok(found) => found,
+                .Err(problem) => {
+                    std.sys.Stdio.eprintln(problem.message)
+                    return 1u8
+                }
+            }
+            let before_revision = page.editor.revision
+            let before_removed = page.editor.document.removed_word_ids.len()
+            provide { ui.WindowHost } {
+                let sh = ui.Window.open(
+                    900.0,
+                    640.0,
+                    "Verbal verification",
+                    ui.app.WindowSpec.standard(900.0, 640.0).theme,
+                    ui.SurfaceMode.Headless {},
+                )
+                if !sh.is_open() || sh.host_handle() == 0u64 {
+                    std.sys.Stdio.eprintln("native window did not open")
+                    return 2u8
+                }
+                defer sh.close()
+                let scene = ui.Scene.open<app.Msg>(128u64, 900.0, 640.0)
+                render_once(mut sh, mut scene, page)
+                if scene.rect_of(app.transcript_focus_path()) is .None {
+                    std.sys.Stdio.eprintln("transcript control is missing from the window")
+                    return 1u8
+                }
+                let focus_id = app.transcript_focus_path()
+                let lo = (focus_id.bits & 0xFFFFFFFFu64).to_u32().to_i32()
+                let hi = (focus_id.bits >> 32u64).to_u32().to_i32()
+                if !post_and_pump(
+                    mut sh,
+                    mut scene,
+                    mut page,
+                    ui.engine.EV_A11Y_ACTION,
+                    ui.engine.A11Y_ACT_FOCUS,
+                    lo,
+                    hi,
+                ) {
+                    std.sys.Stdio.eprintln("focus event was not delivered")
+                    return 1u8
+                }
+                if scene.focused() != focus_id {
+                    std.sys.Stdio.eprintln("transcript control did not take focus")
+                    return 1u8
+                }
+                if !post_and_pump(mut sh, mut scene, mut page, ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_HOME, 0) {
+                    std.sys.Stdio.eprintln("Home event was not delivered")
+                    return 1u8
+                }
+                if !post_and_pump(mut sh, mut scene, mut page, ui.engine.EV_KEY, 2u32, ui.engine.HOST_KEY_RIGHT, 0) {
+                    std.sys.Stdio.eprintln("Shift+Right event was not delivered")
+                    return 1u8
+                }
+                if !post_and_pump(mut sh, mut scene, mut page, ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_DELETE, 0) {
+                    std.sys.Stdio.eprintln("Delete event was not delivered")
+                    return 1u8
+                }
+                if page.editor.status != "Removed 2 words" {
+                    std.sys.Stdio.eprintln("unexpected cut status: ${page.editor.status}")
+                    return 1u8
+                }
+                if page.editor.revision != before_revision + 1i64 {
+                    std.sys.Stdio.eprintln("unexpected revision after cut: ${page.editor.revision}")
+                    return 1u8
+                }
+                if page.editor.document.removed_word_ids.len() != before_removed + 2u64 {
+                    std.sys.Stdio.eprintln("unexpected removed count after cut")
+                    return 1u8
+                }
+                after_revision = page.editor.revision
+                after_removed = page.editor.document.removed_word_ids.clone()
+                output("cut ok: revision ${after_revision}, removed ${after_removed.len()}")?
+                sh.close()
+                if sh.is_open() {
+                    std.sys.Stdio.eprintln("native window did not close")
+                    return 1u8
+                }
+                output("close ok")?
+            }
+        }
+        let reopened_guard = match app.guard_project_path(path.clone())? {
+            .Ok(found) => found,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln(problem.message)
+                return 1u8
+            }
+        }
+        provide { sql.sqlite.Open(reopened_guard.db_path.clone(), .{}) } {
+            let page = match app.open_guarded_project() {
+                .Ok(found) => found,
+                .Err(problem) => {
+                    std.sys.Stdio.eprintln(problem.message)
+                    return 1u8
+                }
+            }
+            if page.editor.revision != after_revision {
+                std.sys.Stdio.eprintln("reopened revision mismatch: ${page.editor.revision}")
+                return 1u8
+            }
+            if page.editor.document.removed_word_ids != after_removed {
+                std.sys.Stdio.eprintln("reopened removed words mismatch")
+                return 1u8
+            }
+            provide { ui.WindowHost } {
+                let sh = ui.Window.open(
+                    900.0,
+                    640.0,
+                    "Verbal verification",
+                    ui.app.WindowSpec.standard(900.0, 640.0).theme,
+                    ui.SurfaceMode.Headless {},
+                )
+                if !sh.is_open() || sh.host_handle() == 0u64 {
+                    std.sys.Stdio.eprintln("reopened native window did not open")
+                    return 2u8
+                }
+                defer sh.close()
+                let scene = ui.Scene.open<app.Msg>(128u64, 900.0, 640.0)
+                render_once(mut sh, mut scene, page)
+                if scene.rect_of(app.transcript_focus_path()) is .None {
+                    std.sys.Stdio.eprintln("reopened transcript control is missing")
+                    return 1u8
+                }
+                sh.close()
+            }
+            output("reopen ok: revision ${page.editor.revision}, removed ${page.editor.document.removed_word_ids.len()}")?
+        }
+        output("native-window-verify: ok")?
+        0u8
+    }
+}

@@ -1,0 +1,461 @@
+namespace cleanup
+
+const FINGERPRINT_VERSION: f64 = 3.0
+const FREEZE_EPSILON: f64 = 1e-9
+const FREEZE_MICROSECONDS: f64 = 1_000_000.0
+
+@derive(Eq, Show)
+pub struct AnchorEntry {
+    pub id: str,
+    pub start: f64,
+    pub end: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CutRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+@derive(Eq, Show)
+pub struct CutList {
+    pub duration_seconds: f64,
+    pub kept: Vec<CutRange>,
+    pub removed: Vec<CutRange>,
+    pub kept_duration_seconds: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CutListErrorCode {
+    InvalidDuration,
+    InvalidOption,
+}
+
+pub fn CutListErrorCode.text(code: CutListErrorCode) -> str {
+    match code {
+        .InvalidDuration => "invalid-duration",
+        .InvalidOption => "invalid-option",
+    }
+}
+
+@derive(Eq, Show)
+pub struct CutListError {
+    pub code: CutListErrorCode,
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub struct FrozenMaster {
+    pub removed_word_ids: Vec<str>,
+    pub cut_list: CutList,
+    pub anchor_words: Vec<AnchorEntry>,
+    pub master_duration_seconds: f64,
+    pub fingerprint: str,
+    pub legacy_eligible: bool,
+}
+
+@derive(Eq, Show)
+pub struct FreezeSequenceInput {
+    pub state: sequence.SequenceState,
+    pub projection: Vec<sequence.ProjectedWord>,
+}
+
+priv fn freeze_min(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        std.f64.NAN
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn freeze_max(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        std.f64.NAN
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn freeze_round(value: f64) -> f64 {
+    sequence.round_seconds(value)
+}
+
+priv fn freeze_cmp_range(a: CutRange, b: CutRange) -> std.Ordering {
+    if a.start < b.start {
+        std.Ordering.Less
+    } else if a.start > b.start {
+        std.Ordering.Greater
+    } else if a.end < b.end {
+        std.Ordering.Less
+    } else if a.end > b.end {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn freeze_kept_ranges(items: Vec<sequence.CompiledItem>) -> Vec<CutRange> {
+    let ranges: Vec<CutRange> = []
+    for item in items {
+        match item {
+            .Video { start_seconds, end_seconds } => {
+                ranges.push(CutRange { start: start_seconds, end: end_seconds })
+            }
+            _ => {},
+        }
+    }
+    ranges
+}
+
+priv fn freeze_removed_ranges(kept: Vec<CutRange>, duration: f64) -> Vec<CutRange> {
+    let sorted = kept.clone()
+    sorted.sort_by(freeze_cmp_range)
+    let merged: Vec<CutRange> = []
+    for range in sorted {
+        if merged.len() > 0u64 {
+            let last_index = merged.len() - 1u64
+            let last = merged[last_index]
+            if range.start <= last.end + FREEZE_EPSILON {
+                merged[last_index].end = freeze_max(last.end, range.end)
+                continue
+            }
+        }
+        merged.push(range)
+    }
+
+    let removed: Vec<CutRange> = []
+    let cursor = 0.0
+    for range in merged {
+        if range.start > cursor {
+            removed.push(CutRange { start: cursor, end: range.start })
+        }
+        cursor = freeze_max(cursor, range.end)
+    }
+    if cursor < duration {
+        removed.push(CutRange { start: cursor, end: duration })
+    }
+    removed
+}
+
+priv fn freeze_find_item(
+    state: sequence.SequenceState,
+    item_id: str,
+) -> Option<sequence.SequenceItem> {
+    for item in state.items {
+        if item.id() == item_id {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+priv struct FreezeItemRange {
+    in_seconds: f64,
+    out_seconds: f64,
+}
+
+priv fn freeze_item_range(item: sequence.SequenceItem) -> Option<FreezeItemRange> {
+    match item {
+        .Clip(clip) => .Some(FreezeItemRange {
+            in_seconds: clip.in_seconds,
+            out_seconds: clip.out_seconds,
+        }),
+        .Generated(generated) => .Some(FreezeItemRange {
+            in_seconds: generated.in_seconds,
+            out_seconds: generated.out_seconds,
+        }),
+        _ => .None,
+    }
+}
+
+priv fn freeze_map_anchors(
+    projection: Vec<sequence.ProjectedWord>,
+    state: sequence.SequenceState,
+) -> Vec<AnchorEntry> {
+    let anchors: Vec<AnchorEntry> = []
+    let spans = sequence.output_spans(state.clone())
+    for entry in projection {
+        if entry.state != sequence.WordState.Kept {
+            continue
+        }
+        if entry.item_id is .Some(item_id) {
+            let found_item = freeze_find_item(state, item_id.clone())
+            let found_span = spans.lookup(item_id.clone())
+            if found_item is .Some(item) {
+                if found_span is .Some(span) {
+                    if freeze_item_range(item) is .Some(range) {
+                        let offset_seconds = span.start_us / FREEZE_MICROSECONDS
+                        let length = range.out_seconds - range.in_seconds
+                        let from_start = freeze_min(
+                            length,
+                            freeze_max(0.0, entry.start - range.in_seconds),
+                        )
+                        let from_end = freeze_min(
+                            length,
+                            freeze_max(0.0, entry.end - range.in_seconds),
+                        )
+                        anchors.push(AnchorEntry {
+                            id: entry.key.clone(),
+                            start: freeze_round(offset_seconds + from_start),
+                            end: freeze_round(offset_seconds + from_end),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    anchors
+}
+
+priv fn freeze_removed_word_ids(
+    projection: Vec<sequence.ProjectedWord>,
+) -> Vec<str> {
+    let seen: Vec<str> = []
+    let removed: Vec<str> = []
+    for entry in projection {
+        if entry.state != sequence.WordState.Removed {
+            continue
+        }
+        if seen.contains(entry.word_id.clone()) {
+            continue
+        }
+        seen.push(entry.word_id.clone())
+        removed.push(entry.word_id.clone())
+    }
+    removed
+}
+
+priv fn freeze_clips_in_source_order(state: sequence.SequenceState) -> bool {
+    let previous_start = std.f64.NEG_INFINITY
+    for item in state.items {
+        match item {
+            .Clip(clip) => {
+                if clip.in_seconds < previous_start {
+                    return false
+                }
+                previous_start = clip.in_seconds
+            }
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn freeze_legacy_eligible(
+    items: Vec<sequence.CompiledItem>,
+    state: sequence.SequenceState,
+) -> bool {
+    for item in items {
+        match item {
+            .Silence { .. } => return false,
+            .Generated(_) => return false,
+            _ => {},
+        }
+    }
+    freeze_clips_in_source_order(state)
+}
+
+priv fn freeze_anchor_json(anchor: AnchorEntry) -> str {
+    let out = "{\"end\":"
+    out.push(sequence.json_number(anchor.end))
+    out.push(",\"id\":")
+    out.push(sequence.json_string(anchor.id.clone()))
+    out.push(",\"start\":")
+    out.push(sequence.json_number(anchor.start))
+    out.push("}")
+    out
+}
+
+priv fn freeze_range_json(range: CutRange) -> str {
+    let out = "{\"end\":"
+    out.push(sequence.json_number(range.end))
+    out.push(",\"start\":")
+    out.push(sequence.json_number(range.start))
+    out.push("}")
+    out
+}
+
+priv fn freeze_cover_json(cover: sequence.CompiledCover) -> str {
+    match cover {
+        .TextCard { text } => {
+            let out = "{\"kind\":\"text-card\",\"text\":"
+            out.push(sequence.json_string(text))
+            out.push("}")
+            out
+        }
+        .SourceVideo { source_seconds } => {
+            let out = "{\"freezeLastFrame\":true,\"kind\":\"source-video\",\"mute\":true,\"sourceSeconds\":"
+            out.push(sequence.json_number(source_seconds))
+            out.push("}")
+            out
+        }
+        .Asset { asset_id, asset_kind } => {
+            let out = "{\"assetId\":"
+            out.push(sequence.json_string(asset_id))
+            out.push(",\"assetKind\":")
+            match asset_kind {
+                .Image => out.push("\"image\""),
+                .Video => out.push("\"video\""),
+            }
+            out.push(",\"kind\":\"asset\"}")
+            out
+        }
+        .Slide { template, props } => {
+            let out = "{\"kind\":\"slide\",\"props\":"
+            out.push(std.json.Value.encode(props))
+            out.push(",\"template\":")
+            out.push(sequence.json_string(template))
+            out.push("}")
+            out
+        }
+    }
+}
+
+priv fn freeze_item_json(item: sequence.CompiledItem) -> str {
+    match item {
+        .Video { start_seconds, end_seconds } => {
+            let out = "{\"endSeconds\":"
+            out.push(sequence.json_number(end_seconds))
+            out.push(",\"kind\":\"video\",\"startSeconds\":")
+            out.push(sequence.json_number(start_seconds))
+            out.push("}")
+            out
+        }
+        .Silence { duration_seconds } => {
+            let out = "{\"durationSeconds\":"
+            out.push(sequence.json_number(duration_seconds))
+            out.push(",\"kind\":\"silence\"}")
+            out
+        }
+        .Generated(piece) => {
+            let out = "{\"assetId\":"
+            out.push(sequence.json_string(piece.asset_id.clone()))
+            out.push(",\"cover\":")
+            out.push(freeze_cover_json(piece.cover.clone()))
+            out.push(",\"durationSeconds\":")
+            out.push(sequence.json_number(piece.duration_seconds))
+            out.push(",\"inSeconds\":")
+            out.push(sequence.json_number(piece.in_seconds))
+            out.push(",\"itemId\":")
+            out.push(sequence.json_string(piece.item_id.clone()))
+            out.push(",\"kind\":\"generated\",\"visualOffsetSeconds\":")
+            out.push(sequence.json_number(piece.visual_offset_seconds))
+            out.push("}")
+            out
+        }
+    }
+}
+
+priv fn freeze_fingerprint_canonical(
+    items: Vec<sequence.CompiledItem>,
+    anchors: Vec<AnchorEntry>,
+) -> str {
+    let out = "{\"anchors\":["
+    for index in 0..anchors.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        out.push(freeze_anchor_json(anchors[index].clone()))
+    }
+    out.push("],\"items\":[")
+    for index in 0..items.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        out.push(freeze_item_json(items[index].clone()))
+    }
+    out.push("],\"v\":")
+    out.push(sequence.json_number(FINGERPRINT_VERSION))
+    out.push("}")
+    out
+}
+
+priv fn freeze_legacy_canonical(
+    removed_word_ids: Vec<str>,
+    kept: Vec<CutRange>,
+) -> str {
+    let out = "{\"kept\":["
+    for index in 0..kept.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        out.push(freeze_range_json(kept[index]))
+    }
+    out.push("],\"removedWordIds\":[")
+    for index in 0..removed_word_ids.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        out.push(sequence.json_string(removed_word_ids[index].clone()))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn freeze_sha256_hex(text: str) -> str {
+    let bytes = std.bytes.of_str(text.clone())
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+pub fn freeze_sequence(input: FreezeSequenceInput) -> FrozenMaster fails { CutListError } {
+    let state = input.state
+    let projection = input.projection
+    if !std.f64.is_finite(state.source_duration_seconds)
+        || state.source_duration_seconds <= 0.0
+    {
+        fail CutListError {
+            code: CutListErrorCode.InvalidDuration,
+            message: "duration must be a positive number",
+        }
+    }
+
+    let items = sequence.compile_sequence(state.clone())
+    let kept = freeze_kept_ranges(items.clone())
+    let kept_total = 0.0
+    for range in kept.clone() {
+        kept_total = kept_total + (range.end - range.start)
+    }
+    let kept_duration_seconds = freeze_round(kept_total)
+    let source_duration_seconds = freeze_round(state.source_duration_seconds)
+    let cut_list = CutList {
+        duration_seconds: source_duration_seconds,
+        kept: kept.clone(),
+        removed: freeze_removed_ranges(kept.clone(), source_duration_seconds),
+        kept_duration_seconds: kept_duration_seconds,
+    }
+    let anchor_words = freeze_map_anchors(projection.clone(), state.clone())
+    let removed_word_ids = freeze_removed_word_ids(projection)
+    let legacy_eligible = freeze_legacy_eligible(items.clone(), state.clone())
+    let fingerprint = freeze_sha256_hex(
+        freeze_fingerprint_canonical(items.clone(), anchor_words.clone()),
+    )
+    FrozenMaster {
+        removed_word_ids: removed_word_ids,
+        cut_list: cut_list,
+        anchor_words: anchor_words,
+        master_duration_seconds: sequence.compiled_duration(items),
+        fingerprint: fingerprint,
+        legacy_eligible: legacy_eligible,
+    }
+}
+
+pub fn legacy_fingerprint(frozen: FrozenMaster) -> str {
+    freeze_sha256_hex(
+        freeze_legacy_canonical(frozen.removed_word_ids.clone(), frozen.cut_list.kept.clone()),
+    )
+}
+
+pub fn requires_reanchor(frozen: FrozenMaster, fingerprint: str) -> bool {
+    if fingerprint == frozen.fingerprint {
+        return false
+    }
+    if frozen.legacy_eligible && fingerprint == legacy_fingerprint(frozen.clone()) {
+        return false
+    }
+    true
+}

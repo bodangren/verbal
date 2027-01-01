@@ -1,0 +1,753 @@
+namespace sequence
+
+@derive(Eq, Show)
+pub struct DecodeError {
+    pub message: str,
+}
+
+priv fn decode_error(message: str) -> DecodeError {
+    DecodeError { message: message.clone() }
+}
+
+priv fn json_find_byte(text: str, want: u8) -> Option<u64> {
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == want {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn json_hex_lower(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let index = value % 16u64
+    digits[index..index + 1u64].clone()
+}
+
+pub fn json_string(text: str) -> str {
+    let out = "\""
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let byte = text.byte(i)
+        let escape = byte == 34u8 || byte == 92u8 || byte < 32u8
+        if escape {
+            if i > start {
+                out.push(text[start..i].clone())
+            }
+            if byte == 34u8 {
+                out.push("\\\"")
+            } else if byte == 92u8 {
+                out.push("\\\\")
+            } else if byte == 8u8 {
+                out.push("\\b")
+            } else if byte == 12u8 {
+                out.push("\\f")
+            } else if byte == 10u8 {
+                out.push("\\n")
+            } else if byte == 13u8 {
+                out.push("\\r")
+            } else if byte == 9u8 {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                out.push(json_hex_lower(byte.to_u64() / 16u64))
+                out.push(json_hex_lower(byte.to_u64() % 16u64))
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if text.len() > start {
+        out.push(text[start..text.len()].clone())
+    }
+    out.push("\"")
+    out
+}
+
+priv fn json_abs_number(value: f64) -> str {
+    let shown = std.text.show(value)
+    let e_pos = json_find_byte(shown, 101u8)
+    let mant_end = match e_pos {
+        .Some(index) => index,
+        .None => shown.len(),
+    }
+    let exp_value: i64 = 0i64
+    if e_pos is .Some(index) {
+        let position = index + 1u64
+        let negative = false
+        if position < shown.len() {
+            let sign = shown.byte(position)
+            if sign == 45u8 {
+                negative = true
+                position = position + 1u64
+            } else if sign == 43u8 {
+                position = position + 1u64
+            }
+        }
+        while position < shown.len() {
+            let digit = shown.byte(position).to_i64() - 48i64
+            exp_value = exp_value * 10i64 + digit
+            position = position + 1u64
+        }
+        if negative {
+            exp_value = -exp_value
+        }
+    }
+    let digits = ""
+    let dec_pos: i64 = 0i64
+    let saw_dot = false
+    for index in 0..mant_end {
+        let byte = shown.byte(index)
+        if byte == 46u8 {
+            saw_dot = true
+        } else {
+            digits.push(shown[index..index + 1u64].clone())
+            if !saw_dot {
+                dec_pos = dec_pos + 1i64
+            }
+        }
+    }
+    let lead = 0u64
+    while lead < digits.len() && digits.byte(lead) == 48u8 {
+        lead = lead + 1u64
+    }
+    if lead == digits.len() {
+        return "0"
+    }
+    digits = digits[lead..digits.len()].clone()
+    dec_pos = dec_pos - lead.to_i64()
+    let end = digits.len()
+    while end > 1u64 && digits.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
+    }
+    digits = digits[0..end].clone()
+
+    let k = digits.len().to_i64()
+    let n = dec_pos + exp_value
+    let out = ""
+    if k <= n && n <= 21i64 {
+        out.push(digits.clone())
+        let count = k
+        while count < n {
+            out.push("0")
+            count = count + 1i64
+        }
+        return out
+    }
+    if 0i64 < n && n <= 21i64 {
+        let cut = n.to_u64()
+        out.push(digits[0..cut].clone())
+        out.push(".")
+        out.push(digits[cut..digits.len()].clone())
+        return out
+    }
+    if -6i64 < n && n <= 0i64 {
+        out.push("0.")
+        let count = 0i64
+        while count < -n {
+            out.push("0")
+            count = count + 1i64
+        }
+        out.push(digits.clone())
+        return out
+    }
+    if k == 1i64 {
+        out.push(digits.clone())
+    } else {
+        out.push(digits[0..1u64].clone())
+        out.push(".")
+        out.push(digits[1u64..digits.len()].clone())
+    }
+    out.push("e")
+    let exponent = n - 1i64
+    if exponent >= 0i64 {
+        out.push("+")
+        std.text.push_i64(mut out, exponent)
+    } else {
+        std.text.push_i64(mut out, exponent)
+    }
+    out
+}
+
+pub fn json_number(value: f64) -> str {
+    if std.f64.is_nan(value) || std.f64.is_infinite(value) {
+        return "null"
+    }
+    if value == 0.0 {
+        return "0"
+    }
+    if value < 0.0 {
+        return "-${json_abs_number(-value)}"
+    }
+    json_abs_number(value)
+}
+
+priv fn push_word(mut out: str, word: SourceWord) {
+    out.push("{\"id\":")
+    out.push(json_string(word.id.clone()))
+    out.push(",\"text\":")
+    out.push(json_string(word.text.clone()))
+    out.push(",\"start\":")
+    out.push(json_number(word.start))
+    out.push(",\"end\":")
+    out.push(json_number(word.end))
+    out.push("}")
+}
+
+priv fn push_words(mut out: str, words: Vec<SourceWord>) {
+    out.push("[")
+    for index in 0..words.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        push_word(mut out, words[index].clone())
+    }
+    out.push("]")
+}
+
+pub fn encode_sequence_state(state: SequenceState) -> str {
+    let out = "{\"sequenceId\":"
+    out.push(json_string(state.sequence_id.clone()))
+    out.push(",\"sourceId\":")
+    out.push(json_string(state.source_id.clone()))
+    out.push(",\"sourceDurationSeconds\":")
+    out.push(json_number(state.source_duration_seconds))
+    out.push(",\"items\":[")
+    for index in 0..state.items.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        match state.items[index].clone() {
+            .Clip(clip) => {
+                out.push("{\"kind\":\"clip\",\"id\":")
+                out.push(json_string(clip.id.clone()))
+                out.push(",\"inSeconds\":")
+                out.push(json_number(clip.in_seconds))
+                out.push(",\"outSeconds\":")
+                out.push(json_number(clip.out_seconds))
+                out.push("}")
+            }
+            .Removed(removed) => {
+                out.push("{\"kind\":\"removed\",\"id\":")
+                out.push(json_string(removed.id.clone()))
+                out.push(",\"inSeconds\":")
+                out.push(json_number(removed.in_seconds))
+                out.push(",\"outSeconds\":")
+                out.push(json_number(removed.out_seconds))
+                if removed.punch_in_id is .Some(punch_in_id) {
+                    out.push(",\"punchInId\":")
+                    out.push(json_string(punch_in_id.clone()))
+                }
+                out.push("}")
+            }
+            .Gap(gap) => {
+                out.push("{\"kind\":\"gap\",\"id\":")
+                out.push(json_string(gap.id.clone()))
+                out.push(",\"seconds\":")
+                out.push(json_number(gap.seconds))
+                out.push("}")
+            }
+            .Generated(generated) => {
+                out.push("{\"kind\":\"generated\",\"id\":")
+                out.push(json_string(generated.id.clone()))
+                out.push(",\"assetId\":")
+                out.push(json_string(generated.asset_id.clone()))
+                out.push(",\"assetDurationSeconds\":")
+                out.push(json_number(generated.asset_duration_seconds))
+                out.push(",\"inSeconds\":")
+                out.push(json_number(generated.in_seconds))
+                out.push(",\"outSeconds\":")
+                out.push(json_number(generated.out_seconds))
+                out.push(",\"punchInId\":")
+                out.push(json_string(generated.punch_in_id.clone()))
+                out.push(",\"words\":")
+                push_words(mut out, generated.words.clone())
+                out.push(",\"text\":")
+                out.push(json_string(generated.text.clone()))
+                out.push(",\"cover\":")
+                match generated.cover {
+                    .Auto => out.push("\"auto\""),
+                    .KeepPicture => out.push("\"keep-picture\""),
+                }
+                out.push(",\"coverSourceSeconds\":")
+                out.push(json_number(generated.cover_source_seconds))
+                out.push("}")
+            }
+        }
+    }
+    out.push("],\"paragraphBreaks\":[")
+    for index in 0..state.paragraph_breaks.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        out.push(json_number(state.paragraph_breaks[index]))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn push_target(mut out: str, target: Target) {
+    out.push("{\"itemId\":")
+    match target {
+        .Range { item_id, in_seconds, out_seconds } => {
+            out.push(json_string(item_id.clone()))
+            out.push(",\"inSeconds\":")
+            out.push(json_number(in_seconds))
+            out.push(",\"outSeconds\":")
+            out.push(json_number(out_seconds))
+        }
+        .Whole { item_id } => {
+            out.push(json_string(item_id.clone()))
+        }
+    }
+    out.push("}")
+}
+
+priv fn push_targets(mut out: str, targets: Vec<Target>) {
+    out.push("[")
+    for index in 0..targets.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        push_target(mut out, targets[index].clone())
+    }
+    out.push("]")
+}
+
+priv fn push_point(mut out: str, point: Point) {
+    match point {
+        .End => out.push("null"),
+        .Before { item_id } => {
+            out.push("{\"itemId\":")
+            out.push(json_string(item_id.clone()))
+            out.push("}")
+        }
+        .At { item_id, at_seconds } => {
+            out.push("{\"itemId\":")
+            out.push(json_string(item_id.clone()))
+            out.push(",\"atSeconds\":")
+            out.push(json_number(at_seconds))
+            out.push("}")
+        }
+    }
+}
+
+priv fn push_card(mut out: str, card: CardIdentity) {
+    out.push("{\"takeId\":")
+    out.push(json_string(card.take_id.clone()))
+    out.push(",\"scriptRevision\":")
+    out.push(json_string(card.script_revision.clone()))
+    out.push(",\"beatId\":")
+    out.push(json_string(card.beat_id.clone()))
+    if card.attempt_index is .Some(attempt_index) {
+        out.push(",\"attemptIndex\":")
+        std.text.push_i64(mut out, attempt_index)
+    }
+    out.push("}")
+}
+
+pub fn encode_edit_operation(op: EditOperation) -> str {
+    let out = "{"
+    match op {
+        .Cut(cut) => {
+            out.push("\"kind\":\"cut\",\"targets\":")
+            push_targets(mut out, cut.targets.clone())
+            if cut.card is .Some(card) {
+                out.push(",\"card\":")
+                push_card(mut out, card.clone())
+            }
+            if cut.cleanup {
+                out.push(",\"cleanup\":true")
+            }
+        }
+        .Restore(restore) => {
+            out.push("\"kind\":\"restore\",\"targets\":")
+            push_targets(mut out, restore.targets.clone())
+        }
+        .Swap(swap) => {
+            out.push("\"kind\":\"swap\",\"restore\":")
+            push_targets(mut out, swap.restore.clone())
+            out.push(",\"cut\":")
+            push_targets(mut out, swap.cut.clone())
+            if swap.card is .Some(card) {
+                out.push(",\"card\":")
+                push_card(mut out, card.clone())
+            }
+        }
+        .Move(moved) => {
+            out.push("\"kind\":\"move\",\"targets\":")
+            push_targets(mut out, moved.targets.clone())
+            out.push(",\"to\":")
+            push_point(mut out, moved.to.clone())
+        }
+        .InsertGap(gap) => {
+            out.push("\"kind\":\"insertGap\",\"at\":")
+            push_point(mut out, gap.at.clone())
+            out.push(",\"seconds\":")
+            out.push(json_number(gap.seconds))
+        }
+        .SetParagraphBreak(paragraph) => {
+            out.push("\"kind\":\"setParagraphBreak\",\"atSeconds\":")
+            out.push(json_number(paragraph.at_seconds))
+            out.push(",\"on\":")
+            if paragraph.on {
+                out.push("true")
+            } else {
+                out.push("false")
+            }
+        }
+        .PunchIn(punch) => {
+            out.push("\"kind\":\"punchIn\",\"targets\":")
+            push_targets(mut out, punch.targets.clone())
+            out.push(",\"assetId\":")
+            out.push(json_string(punch.asset_id.clone()))
+            out.push(",\"heardId\":")
+            out.push(json_string(punch.heard_id.clone()))
+            out.push(",\"transcriptVersion\":")
+            std.text.push_i64(mut out, punch.transcript_version)
+            out.push(",\"heardSettingsHash\":")
+            out.push(json_string(punch.heard_settings_hash.clone()))
+            out.push(",\"text\":")
+            out.push(json_string(punch.text.clone()))
+            out.push(",\"cover\":")
+            match punch.cover {
+                .Auto => out.push("\"auto\""),
+                .KeepPicture => out.push("\"keep-picture\""),
+            }
+            if punch.card is .Some(card) {
+                out.push(",\"card\":")
+                push_card(mut out, card.clone())
+            }
+            if punch.asset_duration_seconds is .Some(duration) {
+                out.push(",\"assetDurationSeconds\":")
+                out.push(json_number(duration))
+            }
+            if punch.words is .Some(words) {
+                out.push(",\"words\":")
+                push_words(mut out, words.clone())
+            }
+            if punch.cover_source_seconds is .Some(seconds) {
+                out.push(",\"coverSourceSeconds\":")
+                out.push(json_number(seconds))
+            }
+            if punch.provider_asset_id is .Some(asset_id) {
+                out.push(",\"providerAssetId\":")
+                out.push(json_string(asset_id.clone()))
+            }
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn encode_edit_facts(facts: EditFacts) -> str {
+    let out = "{\"kind\":"
+    out.push(json_string(facts.kind.text()))
+    out.push(",\"words\":[")
+    for index in 0..facts.words.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        out.push(json_string(facts.words[index].clone()))
+    }
+    out.push("],\"wordCount\":")
+    std.text.push_i64(mut out, facts.word_count)
+    out.push(",\"atSeconds\":")
+    match facts.at_seconds {
+        .Some(seconds) => out.push(json_number(seconds)),
+        .None => out.push("null"),
+    }
+    if facts.kind == EditKind.Cut || facts.kind == EditKind.Swap {
+        if facts.beat is .Some(beat) {
+            out.push(",\"beat\":")
+            out.push(json_number(beat))
+        }
+        if facts.cleanup {
+            out.push(",\"cleanup\":true")
+        }
+    } else if facts.kind == EditKind.Move {
+        if facts.direction is .Some(direction) {
+            out.push(",\"direction\":")
+            match direction {
+                .Earlier => out.push("\"earlier\""),
+                .Later => out.push("\"later\""),
+            }
+        }
+    } else if facts.kind == EditKind.InsertGap {
+        if facts.seconds is .Some(seconds) {
+            out.push(",\"seconds\":")
+            out.push(json_number(seconds))
+        }
+    } else if facts.kind == EditKind.SetParagraphBreak {
+        if facts.on is .Some(on) {
+            out.push(",\"on\":")
+            if on {
+                out.push("true")
+            } else {
+                out.push("false")
+            }
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn encode_stored_edit_operation(op: EditOperation, facts: EditFacts) -> str {
+    let body = encode_edit_operation(op)
+    let out = body[0..body.len() - 1u64].clone()
+    out.push(",\"facts\":")
+    out.push(encode_edit_facts(facts))
+    out.push("}")
+    out
+}
+
+pub fn encode_transcript_document(document: TranscriptDocument) -> str {
+    let out = "{\"schemaVersion\":"
+    std.text.push_i64(mut out, document.schema_version)
+    out.push(",\"words\":[")
+    for index in 0..document.words.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        let word = document.words[index].clone()
+        out.push("{\"id\":")
+        out.push(json_string(word.id.clone()))
+        out.push(",\"text\":")
+        out.push(json_string(word.text.clone()))
+        out.push(",\"start\":")
+        out.push(json_number(word.start))
+        out.push(",\"end\":")
+        out.push(json_number(word.end))
+        if word.origin is .Some(origin) {
+            out.push(",\"origin\":")
+            match origin {
+                .Source => out.push("\"source\""),
+                .Generated => out.push("\"generated\""),
+            }
+        }
+        out.push("}")
+    }
+    out.push("],\"segments\":[")
+    for index in 0..document.segments.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        let segment = document.segments[index].clone()
+        out.push("{\"id\":")
+        out.push(json_string(segment.id.clone()))
+        out.push(",\"wordIds\":[")
+        for word_index in 0..segment.word_ids.len() {
+            if word_index > 0u64 {
+                out.push(",")
+            }
+            out.push(json_string(segment.word_ids[word_index].clone()))
+        }
+        out.push("]}")
+    }
+    out.push("],\"removedWordIds\":[")
+    for index in 0..document.removed_word_ids.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        out.push(json_string(document.removed_word_ids[index].clone()))
+    }
+    out.push("],\"silences\":[")
+    for index in 0..document.silences.len() {
+        if index > 0u64 {
+            out.push(",")
+        }
+        let silence = document.silences[index].clone()
+        out.push("{\"afterWordId\":")
+        out.push(json_string(silence.after_word_id.clone()))
+        out.push(",\"seconds\":")
+        out.push(json_number(silence.seconds))
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn decode_text_field(value: std.json.Value, key: str) -> str fails { DecodeError } {
+    match json_field(value, key) {
+        .Some(found) => match found.as_str() {
+            .Some(text) => text,
+            .None => fail decode_error("${key} must be a string"),
+        },
+        .None => fail decode_error("${key} is missing"),
+    }
+}
+
+priv fn decode_number_field(value: std.json.Value, key: str) -> f64 fails { DecodeError } {
+    match json_field(value, key) {
+        .Some(found) => match found.as_f64() {
+            .Some(number) => number,
+            .None => fail decode_error("${key} must be a number"),
+        },
+        .None => fail decode_error("${key} is missing"),
+    }
+}
+
+priv fn decode_optional_text(value: std.json.Value, key: str) -> Option<str> fails { DecodeError } {
+    match json_field(value, key) {
+        .Some(found) => match found.as_str() {
+            .Some(text) => .Some(text),
+            .None => fail decode_error("${key} must be a string"),
+        },
+        .None => .None,
+    }
+}
+
+priv fn decode_object(value: std.json.Value) -> std.json.Value fails { DecodeError } {
+    if !value.is_object() {
+        fail decode_error("value must be an object")
+    }
+    value.clone()
+}
+
+priv fn decode_array(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { DecodeError } {
+    let field = match json_field(value, key) {
+        .Some(found) => found,
+        .None => fail decode_error("${key} is missing"),
+    }
+    if !field.is_array() {
+        fail decode_error("${key} must be an array")
+    }
+    let items: Vec<std.json.Value> = []
+    for index in 0..field.len() {
+        if field.at_view(index) is .Some(entry) {
+            items.push(entry.to_owned())
+        }
+    }
+    items
+}
+
+priv fn decode_word_value(value: std.json.Value) -> SourceWord fails { DecodeError } {
+    let record = decode_object(value)?
+    SourceWord {
+        id: decode_text_field(record.clone(), "id")?,
+        text: decode_text_field(record.clone(), "text")?,
+        start: decode_number_field(record.clone(), "start")?,
+        end: decode_number_field(record, "end")?,
+    }
+}
+
+priv fn decode_words_json(text: str) -> Vec<SourceWord> fails { DecodeError } {
+    let value = match try std.json.Value.parse(text) {
+        .Ok(found) => found,
+        .Err(_) => fail decode_error("words JSON is invalid"),
+    }
+    if !value.is_array() {
+        fail decode_error("words must be an array")
+    }
+    let words: Vec<SourceWord> = []
+    for index in 0..value.len() {
+        if value.at_view(index) is .Some(entry) {
+            words.push(decode_word_value(entry.to_owned())?)
+        }
+    }
+    words
+}
+
+pub fn decode_source_words(text: str) -> Vec<SourceWord> fails { DecodeError } {
+    decode_words_json(text)?
+}
+
+pub fn decode_sequence_state(text: str) -> SequenceState fails { DecodeError } {
+    let value = match try std.json.Value.parse(text) {
+        .Ok(found) => found,
+        .Err(_) => fail decode_error("state JSON is invalid"),
+    }
+    let record = decode_object(value)?
+    let items: Vec<SequenceItem> = []
+    for entry in decode_array(record.clone(), "items")? {
+        let item = decode_object(entry)?
+        let kind = decode_text_field(item.clone(), "kind")?
+        if kind == "clip" {
+            items.push(SequenceItem.Clip(Clip {
+                id: decode_text_field(item.clone(), "id")?,
+                in_seconds: decode_number_field(item.clone(), "inSeconds")?,
+                out_seconds: decode_number_field(item, "outSeconds")?,
+            }))
+        } else if kind == "removed" {
+            items.push(SequenceItem.Removed(Removed {
+                id: decode_text_field(item.clone(), "id")?,
+                in_seconds: decode_number_field(item.clone(), "inSeconds")?,
+                out_seconds: decode_number_field(item.clone(), "outSeconds")?,
+                punch_in_id: decode_optional_text(item, "punchInId")?,
+            }))
+        } else if kind == "gap" {
+            items.push(SequenceItem.Gap(Gap {
+                id: decode_text_field(item.clone(), "id")?,
+                seconds: decode_number_field(item, "seconds")?,
+            }))
+        } else if kind == "generated" {
+            let words: Vec<SourceWord> = []
+            for word_entry in decode_array(item.clone(), "words")? {
+                words.push(decode_word_value(word_entry)?)
+            }
+            let cover_text = decode_text_field(item.clone(), "cover")?
+            let cover = if cover_text == "auto" {
+                Cover.Auto
+            } else if cover_text == "keep-picture" {
+                Cover.KeepPicture
+            } else {
+                fail decode_error("cover must be auto or keep-picture")
+            }
+            items.push(SequenceItem.Generated(Generated {
+                id: decode_text_field(item.clone(), "id")?,
+                asset_id: decode_text_field(item.clone(), "assetId")?,
+                asset_duration_seconds: decode_number_field(item.clone(), "assetDurationSeconds")?,
+                in_seconds: decode_number_field(item.clone(), "inSeconds")?,
+                out_seconds: decode_number_field(item.clone(), "outSeconds")?,
+                punch_in_id: decode_text_field(item.clone(), "punchInId")?,
+                words: words,
+                text: decode_text_field(item.clone(), "text")?,
+                cover: cover,
+                cover_source_seconds: decode_number_field(item, "coverSourceSeconds")?,
+            }))
+        } else {
+            fail decode_error("unknown sequence item kind: ${kind}")
+        }
+    }
+    let breaks: Vec<f64> = []
+    for entry in decode_array(record.clone(), "paragraphBreaks")? {
+        match entry.as_f64() {
+            .Some(number) => breaks.push(number),
+            .None => fail decode_error("paragraphBreaks must hold numbers"),
+        }
+    }
+    SequenceState {
+        sequence_id: decode_text_field(record.clone(), "sequenceId")?,
+        source_id: decode_text_field(record.clone(), "sourceId")?,
+        source_duration_seconds: decode_number_field(record.clone(), "sourceDurationSeconds")?,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+pub fn decode_logged_operation(payload_json: str) -> LoggedOperation fails { DecodeError } {
+    let value = match try std.json.Value.parse(payload_json) {
+        .Ok(found) => found,
+        .Err(_) => fail decode_error("payload JSON is invalid"),
+    }
+    let operation = match validate_operation(value) {
+        .Ok(found) => found,
+        .Err(refusal) => fail decode_error(refusal.message.clone()),
+    }
+    match operation {
+        .Edit(edit) => LoggedOperation.Edit(edit),
+        .Undo => LoggedOperation.Undo,
+        .Redo => LoggedOperation.Redo,
+        .Jump(_) => fail decode_error("the log cannot hold a jump"),
+    }
+}

@@ -1,0 +1,928 @@
+namespace app
+
+pub const BROWSER_WINDOW_TITLE: str = "Verbal"
+pub const BROWSER_POLL_MS: u64 = 16u64
+
+@derive(Eq, Show)
+pub struct BrowserPage {
+    pub folder: str,
+    pub listing: Option<core.BrowserListing>,
+    pub loading: bool,
+    pub error: str,
+    pub status: str,
+    pub blocked_path: Option<str>,
+    pub blocked_message: str,
+    pub new_name: str,
+    pub jobs: Vec<core.JobRecord>,
+    pub now_ns: i64,
+    pub scan_id: u64,
+}
+
+@derive(Eq, Show)
+pub enum BrowserMsg {
+    Quit,
+    FolderChanged { text: str },
+    NewNameChanged { text: str },
+    OpenFolder,
+    ChooseFolder,
+    GoUp,
+    GoHome,
+    OpenEntry { path: str },
+    EnterFolder { path: str },
+    CreateProject,
+    Poll,
+}
+
+pub fn browser_page(folder: str) -> BrowserPage needs { std.sys.Clock } {
+    browser_page_at(folder, std.time.wall_ns())
+}
+
+pub fn browser_page_at(folder: str, now_ns: i64) -> BrowserPage {
+    BrowserPage {
+        folder: folder.clone(),
+        listing: .None,
+        loading: false,
+        error: "",
+        status: "",
+        blocked_path: .None,
+        blocked_message: "",
+        new_name: "",
+        jobs: [],
+        now_ns: now_ns,
+        scan_id: 0u64,
+    }
+}
+
+pub fn browser_initial_folder() -> str needs { std.sys.Fs, std.sys.Env } {
+    let saved = core.read_saved_last_folder()
+    let home = std.sys.home_dir() ?? "/"
+    core.initial_browser_folder(saved, home)
+}
+
+pub fn browser_jobs_path_from_env() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+    let base = if xdg != "" && xdg.starts_with("/") {
+        xdg.clone()
+    } else {
+        let home = (std.sys.home_dir() ?? "").trim().clone()
+        if home != "" {
+            std.path.join(std.path.join(home, ".local"), "share")
+        } else {
+            ""
+        }
+    }
+    if base == "" {
+        "jobs.json"
+    } else {
+        std.path.join(std.path.join(base, "verbal"), "jobs.json")
+    }
+}
+
+pub fn browser_format_duration(seconds: f64) -> str {
+    if !std.f64.is_finite(seconds) || seconds <= 0.0 {
+        return ""
+    }
+    let total = std.f64.round(seconds).to_u64()
+    let minutes = total / 60u64
+    let rest = total % 60u64
+    if minutes > 0u64 {
+        if rest < 10u64 { "${minutes}:0${rest}" } else { "${minutes}:${rest}" }
+    } else {
+        "${rest}s"
+    }
+}
+
+pub fn browser_relative_day(created_at: str, now_ns: i64) -> str {
+    let ts = try { std.time.parse_rfc3339(created_at)? } catch { std.Malformed { .. } => return "" }
+    let day_ns: i64 = 86_400_000_000_000i64
+    let diff = now_ns - ts.ns
+    let days = if diff >= 0i64 {
+        (diff + day_ns / 2i64) / day_ns
+    } else {
+        -((-diff + day_ns / 2i64) / day_ns)
+    }
+    if days <= 0i64 { return "Today" }
+    if days == 1i64 { return "Yesterday" }
+    if days < 30i64 { return "${days} days ago" }
+    let dt = std.time.utc(ts)
+    let date = dt.date
+    "${date.day.to_u64()} ${std.time.month_short(date.month)} ${date.year}"
+}
+
+pub fn browser_entry_title(entry: core.BrowserEntry) -> str {
+    match entry.summary.clone() {
+        .Some(summary) => summary.name.clone(),
+        .None => entry.name.clone(),
+    }
+}
+
+pub fn browser_entry_meta(entry: core.BrowserEntry, now_ns: i64) -> str {
+    let summary = match entry.summary.clone() {
+        .Some(value) => value,
+        .None => return "",
+    }
+    if summary.damaged {
+        return "Damaged project"
+    }
+    if summary.old_version {
+        let day = browser_relative_day(summary.created_at.clone(), now_ns)
+        if day == "" {
+            return "Made with an older version"
+        }
+        return "Made with an older version · ${day}"
+    }
+    let words = if summary.transcript_words == 0u64 {
+        "No transcript"
+    } else if summary.transcript_words == 1u64 {
+        "1 word"
+    } else {
+        "${summary.transcript_words} words"
+    }
+    let duration = browser_format_duration(summary.duration_seconds)
+    let media = if summary.has_media { "Media" } else { "No media" }
+    let day = browser_relative_day(summary.created_at.clone(), now_ns)
+    let out = words
+    if duration != "" {
+        out.push(" · ")
+        out.push(duration)
+    }
+    out.push(" · ")
+    out.push(media)
+    if day != "" {
+        out.push(" · ")
+        out.push(day)
+    }
+    out
+}
+
+pub fn browser_jobs_line(jobs: Vec<core.JobRecord>) -> str {
+    if jobs.len() == 0u64 {
+        return ""
+    }
+    if jobs.len() == 1u64 {
+        return "1 job · ${core.JobStatus.as_str(jobs[0u64].status)}"
+    }
+    let running = 0u64
+    let failed = 0u64
+    let done = 0u64
+    let cancelled = 0u64
+    for job in jobs {
+        match job.status {
+            .Queued | .Running => running = running + 1u64,
+            .Failed => failed = failed + 1u64,
+            .Done => done = done + 1u64,
+            .Cancelled => cancelled = cancelled + 1u64,
+        }
+    }
+    let out = "${jobs.len()} jobs"
+    if running > 0u64 { out.push(" · ${running} running") }
+    if failed > 0u64 { out.push(" · ${failed} failed") }
+    if done > 0u64 { out.push(" · ${done} done") }
+    if cancelled > 0u64 { out.push(" · ${cancelled} cancelled") }
+    out
+}
+
+@derive(Eq, Show)
+pub struct BrowserScanRequest {
+    pub id: u64,
+    pub folder: str,
+}
+
+pub struct BrowserScanStart {
+    pub run: Option<core.BrowserScanRun>,
+    pub message: str,
+}
+
+pub fn browser_worker(
+    move requests: std.sync.Receiver<BrowserScanRequest>,
+    scanner: core.BrowserScanner,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, core.BrowserCollator } {
+    let stop = false
+    while !stop {
+        match requests.recv_timeout(50_000_000u64) {
+            .Ok(req) => {
+                let _ = core.run_browser_scan(scanner, req.id, req.folder)
+            },
+            .Err(error) => match error {
+                .Timeout => {},
+                .Closed => { stop = true },
+            },
+        }
+    }
+    std.sync.Receiver.release(move requests)
+}
+
+priv struct BrowserRuntimeState {
+    pub sink: Option<std.sync.Sink<BrowserScanRequest>>,
+    pub scanner: Option<core.BrowserScanner>,
+    pub scan_sub: Option<core.BrowserScanSubscription>,
+    pub job_sub: Option<core.JobSubscription>,
+    pub open_path: Option<str>,
+}
+
+priv fn browser_runtime_make_state(
+    move sink: std.sync.Sink<BrowserScanRequest>,
+    move scanner: core.BrowserScanner,
+    move scan_sub: core.BrowserScanSubscription,
+    move job_sub: Option<core.JobSubscription>,
+) -> std.sync.Shared<std.sync.Mutex<BrowserRuntimeState>> {
+    std.sync.Shared.new_mutex(BrowserRuntimeState {
+        sink: .Some(move sink),
+        scanner: .Some(move scanner),
+        scan_sub: .Some(move scan_sub),
+        job_sub: move job_sub,
+        open_path: .None,
+    })
+}
+
+priv fn browser_take_sink(mut st: BrowserRuntimeState) -> Option<std.sync.Sink<BrowserScanRequest>> {
+    std.mem.replace<Option<std.sync.Sink<BrowserScanRequest>>>(mut st.sink, .None)
+}
+
+priv fn browser_take_scanner(mut st: BrowserRuntimeState) -> Option<core.BrowserScanner> {
+    std.mem.replace<Option<core.BrowserScanner>>(mut st.scanner, .None)
+}
+
+priv fn browser_take_scan_sub(mut st: BrowserRuntimeState) -> Option<core.BrowserScanSubscription> {
+    std.mem.replace<Option<core.BrowserScanSubscription>>(mut st.scan_sub, .None)
+}
+
+priv fn browser_take_job_sub(mut st: BrowserRuntimeState) -> Option<core.JobSubscription> {
+    std.mem.replace<Option<core.JobSubscription>>(mut st.job_sub, .None)
+}
+
+priv fn browser_runtime_release(move state: std.sync.Shared<std.sync.Mutex<BrowserRuntimeState>>) {
+    std.sync.Shared.release_mutex_with<BrowserRuntimeState>(move state, browser_runtime_drop_state)
+}
+
+priv fn browser_runtime_drop_state(move st: BrowserRuntimeState) {
+    let BrowserRuntimeState { sink, scanner, scan_sub, job_sub, open_path } = move st
+    let _ = open_path
+    match move sink { .Some(value) => std.sync.Sink.release(move value), .None => {} }
+    match move scanner { .Some(value) => core.BrowserScanner.close(move value), .None => {} }
+    match move scan_sub { .Some(value) => core.BrowserScanSubscription.close(move value), .None => {} }
+    match move job_sub { .Some(value) => core.JobSubscription.close(move value), .None => {} }
+}
+
+priv fn browser_runtime_shutdown_state(state: std.sync.Shared<std.sync.Mutex<BrowserRuntimeState>>) {
+    state.with_mutex { mut st =>
+        let sink = browser_take_sink(mut st)
+        match move sink { .Some(value) => std.sync.Sink.release(move value), .None => {} }
+        let scanner = browser_take_scanner(mut st)
+        match move scanner { .Some(value) => core.BrowserScanner.close(move value), .None => {} }
+        let scan_sub = browser_take_scan_sub(mut st)
+        match move scan_sub { .Some(value) => core.BrowserScanSubscription.close(move value), .None => {} }
+        let job_sub = browser_take_job_sub(mut st)
+        match move job_sub { .Some(value) => core.JobSubscription.close(move value), .None => {} }
+    }
+}
+
+priv fn browser_runtime_start_scan(state: std.sync.Shared<std.sync.Mutex<BrowserRuntimeState>>, folder: str) -> BrowserScanStart {
+    state.with_mutex { mut st =>
+        let found = false
+        let run = core.BrowserScanRun { id: 0u64, folder: folder.clone() }
+        match st.scanner {
+            .Some(scanner) => {
+                run = scanner.start(folder.clone())
+                found = true
+            },
+            .None => {},
+        }
+        if !found {
+            return BrowserScanStart { run: .None, message: "The folder scan is not available. Try again." }
+        }
+        let sent = false
+        match st.sink {
+            .Some(sink) => {
+                let copy = std.sync.Sink.share(sink)
+                let res = copy.try_send(BrowserScanRequest { id: run.id, folder: run.folder.clone() })
+                std.sync.Sink.release(move copy)
+                match move res {
+                    .Ok(_) => { sent = true },
+                    .Err(error) => match move error {
+                        .Full { item } => { let _ = item },
+                        .Closed { item } => { let _ = item },
+                    },
+                }
+            },
+            .None => {},
+        }
+        if !sent {
+            match st.scanner {
+                .Some(scanner) => { let _ = scanner.cancel() },
+                .None => {},
+            }
+            return BrowserScanStart { run: .None, message: "The folder scan worker is not running. Close and open the window again." }
+        }
+        BrowserScanStart { run: .Some(run), message: "" }
+    }
+}
+
+priv fn browser_runtime_poll_scan_events(state: std.sync.Shared<std.sync.Mutex<BrowserRuntimeState>>) -> Vec<core.BrowserScanEvent> {
+    state.with_mutex { mut st =>
+        let out: Vec<core.BrowserScanEvent> = []
+        match st.scan_sub {
+            .Some(sub) => {
+                let done = false
+                let guard = 0u64
+                while !done && guard < 128u64 {
+                    match sub.try_next() {
+                        .Ok(event) => out.push(event),
+                        .Err(_) => done = true,
+                    }
+                    guard = guard + 1u64
+                }
+            },
+            .None => {},
+        }
+        out
+    }
+}
+
+priv fn browser_runtime_poll_jobs(state: std.sync.Shared<std.sync.Mutex<BrowserRuntimeState>>) -> Option<Vec<core.JobRecord>> {
+    state.with_mutex { mut st =>
+        let latest: Option<Vec<core.JobRecord>> = .None
+        match st.job_sub {
+            .Some(sub) => {
+                let done = false
+                let guard = 0u64
+                while !done && guard < 128u64 {
+                    match sub.next(0u64) {
+                        .Ok(snapshot) => latest = .Some(snapshot),
+                        .Err(_) => done = true,
+                    }
+                    guard = guard + 1u64
+                }
+            },
+            .None => {},
+        }
+        latest
+    }
+}
+
+pub service BrowserRuntime {
+    fn start_scan(folder: str) -> BrowserScanStart
+    fn cancel_scan() -> bool
+    fn poll_scan_events() -> Vec<core.BrowserScanEvent>
+    fn poll_jobs() -> Option<Vec<core.JobRecord>>
+    fn request_open(path: str)
+    fn take_open_path() -> Option<str>
+    fn shutdown()
+}
+
+pub layer BrowserRuntime.Channel(
+    move sink: std.sync.Sink<BrowserScanRequest>,
+    move scanner: core.BrowserScanner,
+    move scan_sub: core.BrowserScanSubscription,
+    move job_sub: Option<core.JobSubscription>,
+): BrowserRuntime {
+    let state: std.sync.Shared<std.sync.Mutex<BrowserRuntimeState>> = browser_runtime_make_state(
+        move sink,
+        move scanner,
+        move scan_sub,
+        move job_sub,
+    )
+    defer browser_runtime_release(move state)
+
+    fn start_scan(folder: str) -> BrowserScanStart {
+        browser_runtime_start_scan(state, folder)
+    }
+    fn cancel_scan() -> bool {
+        state.with_mutex { mut st =>
+            match st.scanner {
+                .Some(scanner) => scanner.cancel(),
+                .None => false,
+            }
+        }
+    }
+    fn poll_scan_events() -> Vec<core.BrowserScanEvent> {
+        browser_runtime_poll_scan_events(state)
+    }
+    fn poll_jobs() -> Option<Vec<core.JobRecord>> {
+        browser_runtime_poll_jobs(state)
+    }
+    fn request_open(path: str) {
+        state.with_mutex { mut st => st.open_path = .Some(path.clone()) }
+    }
+    fn take_open_path() -> Option<str> {
+        state.with_mutex { mut st => std.mem.replace<Option<str>>(mut st.open_path, .None) }
+    }
+    fn shutdown() {
+        browser_runtime_shutdown_state(state)
+    }
+}
+
+priv fn browser_remember_folder(folder: str) needs { std.sys.Fs, std.sys.Env } {
+    let outcome: Result<(), core.ProjectError> = core.remember_saved_last_folder(folder) catch { std.sys.IoError { .. } => .Ok(()) }
+    let _ = outcome
+}
+
+priv fn browser_start_page_scan(mut page: BrowserPage, folder: str) needs { BrowserRuntime } {
+    let trimmed = folder.trim().clone()
+    if trimmed == "" {
+        page.loading = false
+        page.error = "Folder path is required. Choose a folder or type a path."
+        return
+    }
+    let start = BrowserRuntime.start_scan(trimmed.clone())
+    match start.run {
+        .Some(run) => {
+            let same = match page.listing.clone() {
+                .Some(listing) => listing.path == run.folder,
+                .None => false,
+            }
+            if !same {
+                page.listing = .None
+            }
+            page.folder = run.folder.clone()
+            page.scan_id = run.id
+            page.loading = true
+            page.error = ""
+            page.status = ""
+            page.blocked_path = .None
+            page.blocked_message = ""
+        },
+        .None => {
+            page.loading = false
+            page.error = if start.message != "" {
+                start.message.clone()
+            } else {
+                "The folder scan is not available. Try again."
+            }
+        },
+    }
+}
+
+pub fn browser_begin(mut page: BrowserPage, mut cmds: ui.Cmds<BrowserMsg>) needs { BrowserRuntime } {
+    let _ = cmds
+    browser_start_page_scan(mut page, page.folder.clone())
+}
+
+priv fn browser_poll_page(mut page: BrowserPage) needs { BrowserRuntime, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    page.now_ns = std.time.wall_ns()
+    let events = BrowserRuntime.poll_scan_events()
+    for borrowed in events {
+        let event = borrowed.clone()
+        match move event {
+            .Started { id, folder: _ } => {
+                if id == page.scan_id {
+                    page.status = "Reading folder…"
+                }
+            },
+            .Progress { id, folder: _, scanned, total } => {
+                if id == page.scan_id {
+                    page.status = "Reading folder ${scanned} of ${total}"
+                }
+            },
+            .Finished { id, folder: _, listing } => {
+                if id == page.scan_id {
+                    let path = listing.path.clone()
+                    page.listing = .Some(listing)
+                    page.folder = path.clone()
+                    page.loading = false
+                    page.error = ""
+                    page.status = ""
+                    page.blocked_path = .None
+                    page.blocked_message = ""
+                    browser_remember_folder(path)
+                }
+            },
+            .Failed { id, folder: _, code: _, message } => {
+                if id == page.scan_id {
+                    page.loading = false
+                    page.listing = .None
+                    page.scan_id = 0u64
+                    page.error = "${message} Choose another folder or check the path."
+                }
+            },
+            .Cancelled { id, folder: _ } => {
+                if id == page.scan_id {
+                    page.loading = false
+                    page.scan_id = 0u64
+                    page.status = "Folder scan cancelled"
+                }
+            },
+        }
+    }
+    match BrowserRuntime.poll_jobs() {
+        .Some(snapshot) => page.jobs = snapshot,
+        .None => {},
+    }
+}
+
+priv fn browser_find_entry(page: BrowserPage, path: str) -> Option<core.BrowserEntry> {
+    match page.listing.clone() {
+        .Some(listing) => {
+            for entry in listing.entries {
+                if entry.path == path {
+                    return .Some(entry.clone())
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn browser_choose_folder(mut page: BrowserPage) needs { ui.desktop.Host, BrowserRuntime } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Choose folder"),
+        prompt: .Some("Choose"),
+        directory: if page.folder.trim() != "" { .Some(page.folder.trim().clone()) } else { .None },
+        can_choose_files: false,
+        can_choose_directories: true,
+        allows_multiple: false,
+        allowed_extensions: [],
+    }
+    let picked: Option<Vec<str>> = try { ui.desktop.open_files(opts)? } catch { error => {
+        match error {
+            .Unsupported => page.error = "Folder dialog is not available here. Type a folder path and choose Open folder.",
+            .InvalidInput { message } => page.error = "${message} Type a folder path and choose Open folder.",
+            .Failed { message } => page.error = "${message} Type a folder path and choose Open folder.",
+            .InvalidUrl { message } => page.error = "${message} Type a folder path and choose Open folder.",
+        }
+        .None
+    } }
+    match picked {
+        .Some(paths) => {
+            if paths.len() > 0u64 {
+                browser_start_page_scan(mut page, paths[0u64].clone())
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn browser_update(
+    mut page: BrowserPage,
+    move msg: BrowserMsg,
+    mut cmds: ui.Cmds<BrowserMsg>,
+) needs {
+    BrowserRuntime,
+    ui.desktop.Host,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    page.now_ns = std.time.wall_ns()
+    match move msg {
+        .Quit => cmds.quit(),
+        .FolderChanged { text } => page.folder = text,
+        .NewNameChanged { text } => page.new_name = text,
+        .OpenFolder => browser_start_page_scan(mut page, page.folder.clone()),
+        .ChooseFolder => browser_choose_folder(mut page),
+        .GoUp => match page.listing.clone() {
+            .Some(listing) => match listing.parent {
+                .Some(parent) => browser_start_page_scan(mut page, parent),
+                .None => {},
+            },
+            .None => {},
+        },
+        .GoHome => {
+            let home = std.sys.home_dir() ?? "/"
+            browser_start_page_scan(mut page, home)
+        },
+        .EnterFolder { path } => browser_start_page_scan(mut page, path),
+        .OpenEntry { path } => {
+            match browser_find_entry(page, path.clone()) {
+                .None => {
+                    page.error = "That row is no longer in this folder. Open the folder again."
+                },
+                .Some(entry) => {
+                    if !entry.is_project {
+                        browser_start_page_scan(mut page, entry.path.clone())
+                    } else {
+                        match core.browser_entry_blocked_reason(entry.clone()) {
+                            .Some(message) => {
+                                page.blocked_path = .Some(entry.path.clone())
+                                page.blocked_message = message.clone()
+                                page.status = message
+                                page.error = ""
+                            },
+                            .None => {
+                                page.blocked_path = .None
+                                page.blocked_message = ""
+                                let opened: Option<Result<str, core.ProjectError>> = try {
+                                    .Some(core.open_browser_project(entry.clone())?)
+                                } catch {
+                                    std.sys.IoError { kind, .. } => {
+                                        page.error = "Could not open this project: ${std.sys.IoKind.message(kind)}. Check the folder and try again."
+                                        .None
+                                    },
+                                }
+                                match opened {
+                                    .Some(.Ok(root)) => {
+                                        BrowserRuntime.request_open(root)
+                                        page.status = "Opening ${browser_entry_title(entry.clone())}"
+                                        cmds.quit()
+                                    },
+                                    .Some(.Err(problem)) => {
+                                        page.blocked_path = .Some(entry.path.clone())
+                                        page.blocked_message = problem.message.clone()
+                                        page.status = problem.message.clone()
+                                        page.error = problem.message
+                                    },
+                                    .None => {},
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+        .CreateProject => {
+            let name = page.new_name.trim().clone()
+            if name == "" {
+                page.error = "Project name is required."
+                return
+            }
+            if page.loading {
+                page.error = "Wait for the folder to finish loading."
+                return
+            }
+            let folder = match page.listing.clone() {
+                .Some(listing) => listing.path.clone(),
+                .None => page.folder.trim().clone(),
+            }
+            if !folder.starts_with("/") {
+                page.error = "Choose a folder before creating a project."
+                return
+            }
+            let created_result: Option<Result<core.CreatedProject, core.ProjectError>> = try {
+                .Some(core.create_browser_project(folder.clone(), name.clone())?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    page.error = "The project could not be created: ${std.sys.IoKind.message(kind)}."
+                    .None
+                },
+                error => {
+                    page.error = "The project database could not be created: ${std.text.show(error)}."
+                    .None
+                },
+            }
+            match created_result {
+                .Some(.Ok(created)) => {
+                    page.new_name = ""
+                    page.error = ""
+                    page.status = "Created ${created.document.name}"
+                    browser_start_page_scan(mut page, folder)
+                },
+                .Some(.Err(problem)) => {
+                    page.error = "${problem.message} Choose another name or folder."
+                    page.status = ""
+                },
+                .None => {
+                    page.status = ""
+                },
+            }
+        },
+        .Poll => browser_poll_page(mut page),
+    }
+}
+
+priv fn browser_color_bg() -> ui.Color { ui.Color.from_rgb(0x1E1E1Eu32, 1.0) }
+priv fn browser_color_surface() -> ui.Color { ui.Color.from_rgb(0x2A2A2Au32, 1.0) }
+priv fn browser_color_card() -> ui.Color { ui.Color.from_rgb(0x252525u32, 1.0) }
+priv fn browser_color_border() -> ui.Color { ui.Color.from_rgb(0x3D3D3Du32, 1.0) }
+priv fn browser_color_text() -> ui.Color { ui.Color.from_rgb(0xF5F5F5u32, 1.0) }
+priv fn browser_color_muted() -> ui.Color { ui.Color.from_rgb(0xA0A0A0u32, 1.0) }
+priv fn browser_color_tertiary() -> ui.Color { ui.Color.from_rgb(0x909090u32, 1.0) }
+priv fn browser_color_error() -> ui.Color { ui.Color.from_rgb(0xF87171u32, 1.0) }
+
+pub fn browser_draw(s: BrowserPage, mut v: ui.View<BrowserMsg>) {
+    let root = v.style(ui.Style { bg: .Some(browser_color_bg()), pad: ui.Insets.all(16.0) })
+    let title_style = v.style(ui.Style { color: .Some(browser_color_text()), font: ui.Font { scale: 1.4 } })
+    let muted_style = v.style(ui.Style { color: .Some(browser_color_muted()) })
+    let tertiary_style = v.style(ui.Style { color: .Some(browser_color_tertiary()), font: ui.Font { scale: 0.9 } })
+    let error_style = v.style(ui.Style { color: .Some(browser_color_error()) })
+    let field_style = v.style(ui.Style {
+        bg: .Some(browser_color_surface()),
+        border_w: 1.0,
+        border: .Some(browser_color_border()),
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(browser_color_text()),
+    })
+    let row_style = v.style(ui.Style {
+        bg: .Some(browser_color_card()),
+        border_w: 1.0,
+        border: .Some(browser_color_border()),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let scroll_style = v.style(ui.Style { clip_children: true })
+    v.key(ui.KeyIn.Escape, ui.Mods {}, BrowserMsg.Quit)
+    v.col("root", ui.Box { h: .Fill, w: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.text("title", BROWSER_WINDOW_TITLE, title_style)
+        v.describe_heading()
+        v.text("status", s.status, muted_style)
+        v.describe_live_polite()
+        v.text("error", s.error, error_style)
+        let jobs_line = browser_jobs_line(s.jobs.clone())
+        if jobs_line != "" {
+            v.text("jobs", jobs_line, muted_style)
+        }
+        v.row("folder-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.field("folder", "Folder", s.folder, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_style }, |move text| BrowserMsg.FolderChanged { text })
+            ui.kit.button(mut v, "open-folder", "Open folder", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, BrowserMsg.OpenFolder)
+            ui.kit.button(mut v, "choose-folder", "Choose folder", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, BrowserMsg.ChooseFolder)
+            let has_parent = match s.listing.clone() {
+                .Some(listing) => listing.parent is .Some(_),
+                .None => false,
+            }
+            if has_parent {
+                ui.kit.button(mut v, "go-up", "Up one folder", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, BrowserMsg.GoUp)
+            }
+            ui.kit.button(mut v, "home", "Home", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, BrowserMsg.GoHome)
+        }
+        v.scroll("entries", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: scroll_style }) { mut v =>
+            match s.listing.clone() {
+                .None => {
+                    if s.loading {
+                        v.text("loading", "Reading folder…", muted_style)
+                    } else if s.error == "" {
+                        v.text("empty", "No folders here", muted_style)
+                    }
+                },
+                .Some(listing) => {
+                    if listing.entries.len() == 0u64 {
+                        v.text("empty", "No folders here", muted_style)
+                        v.text("empty-hint", "Open another folder or create a project.", tertiary_style)
+                    } else {
+                        for ix in 0..listing.entries.len() {
+                            let entry = listing.entries[ix].clone()
+                            let title = browser_entry_title(entry.clone())
+                            let meta = browser_entry_meta(entry.clone(), s.now_ns)
+                            let is_blocked = core.browser_entry_blocked_reason(entry.clone()) is .Some(_)
+                            v.col("entry-${ix}", ui.Box { w: .Fill, gap: 4.0, style: row_style }) { mut v =>
+                                v.text("name", title.clone(), v.style(ui.Style { color: .Some(browser_color_text()) }))
+                                if meta != "" {
+                                    v.text("meta", meta, muted_style)
+                                }
+                                if entry.is_project && is_blocked && s.blocked_path.clone() == .Some(entry.path.clone()) && s.blocked_message != "" {
+                                    v.text("blocked", s.blocked_message, error_style)
+                                }
+                                if entry.is_project {
+                                    ui.kit.button(mut v, "action", "Open", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, BrowserMsg.OpenEntry { path: entry.path.clone() })
+                                    v.describe_label("Open ${title}")
+                                } else {
+                                    ui.kit.button(mut v, "action", "Enter", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, BrowserMsg.EnterFolder { path: entry.path.clone() })
+                                    v.describe_label("Enter ${entry.name}")
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        v.row("create-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.field("new-name", "New project name", s.new_name, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_style }, |move text| BrowserMsg.NewNameChanged { text })
+            let disabled = s.loading || s.new_name.trim() == ""
+            ui.kit.button(mut v, "create-project", "Create project", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: disabled }, .Dark, BrowserMsg.CreateProject)
+        }
+    }
+}
+
+priv fn browser_runner_draw(_main: ui.app.Main, s: BrowserPage, mut v: ui.View<BrowserMsg>) {
+    browser_draw(s, mut v)
+}
+
+fn browser_has_active_jobs(jobs: Vec<core.JobRecord>) -> bool {
+    for job in jobs {
+        match job.status {
+            .Queued | .Running => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+pub fn browser_shell(s: BrowserPage, mut sh: ui.app.Shell<ui.app.Main, BrowserMsg>) {
+    sh.window(ui.app.MAIN, BROWSER_WINDOW_TITLE, 900.0, 640.0)
+    sh.on_close(BrowserMsg.Quit)
+    if s.loading || browser_has_active_jobs(s.jobs.clone()) {
+        sh.every("browser-events", std.time.millis(BROWSER_POLL_MS.to_i64()), BrowserMsg.Poll)
+    }
+}
+
+priv fn browser_headless_render_requested() -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    for arg in args {
+        if arg == "--headless-render" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn browser_window_run(
+    folder: str,
+    initial_jobs: Vec<core.JobRecord>,
+    move job_sub_opt: Option<core.JobSubscription>,
+) -> Option<str> needs {
+    ui.WindowHost,
+    ui.desktop.Host,
+    core.Collator,
+    core.BrowserCollator,
+    std.tasks.Tasks,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    let scanner = core.BrowserScanner.new()
+    let worker_scanner = scanner.share()
+    let scan_sub = scanner.subscribe()
+    let requests = std.sync.Channel.unbounded<BrowserScanRequest>()
+    let request_rx = requests.with_receiver { r => std.sync.Receiver.share(r) }
+    let request_sink = requests.sink()
+    scope {
+        let task = fork { let rx = std.sync.Receiver.share(request_rx); browser_worker(move rx, worker_scanner) }
+        let selected = provide { BrowserRuntime.Channel(move request_sink, move scanner, move scan_sub, move job_sub_opt) } {
+            let page = browser_page(folder.clone())
+            page.jobs = initial_jobs.clone()
+            let begin_cmds = ui.Cmds.new<BrowserMsg>()
+            browser_begin(mut page, mut begin_cmds)
+            if browser_headless_render_requested() {
+                let tries = 0u64
+                while page.loading && tries < 2000u64 {
+                    let poll_cmds = ui.Cmds.new<BrowserMsg>()
+                    browser_update(mut page, BrowserMsg.Poll, mut poll_cmds)
+                    if page.loading {
+                        let slept: bool = try { std.tasks.sleep(std.time.millis(2))?; true } catch { std.tasks.Cancelled {} => false }
+                        if !slept { break }
+                    }
+                    tries = tries + 1u64
+                }
+            }
+            let runner = ui.app.Runner.open<ui.app.Main, BrowserMsg>()
+            defer runner.close()
+            while runner.next(mut page, browser_shell, browser_runner_draw, browser_update) {}
+            BrowserRuntime.shutdown()
+            BrowserRuntime.take_open_path()
+        }
+        let _ = task.join_ok()
+        std.sync.Receiver.release(move request_rx)
+        core.BrowserScanner.close(move worker_scanner)
+        std.sync.Channel.release<BrowserScanRequest>(move requests)
+        selected
+    }
+}
+
+pub fn run_browser() -> u8 needs {
+    ui.WindowHost,
+    ui.desktop.Host,
+    core.Collator,
+    core.BrowserCollator,
+    std.tasks.Tasks,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+} fails { sql.Error, std.sys.IoError } {
+    let folder = browser_initial_folder()
+    let jobs_path = browser_jobs_path_from_env()
+    let selection = provide { core.JobStore.File(jobs_path.clone()) } {
+        let registry_opt: Option<core.JobRegistry> = try {
+            let registry = core.JobRegistry.open()?
+            let found: Option<core.JobRegistry> = .Some(registry)
+            found
+        } catch { core.JobError { message, .. } => {
+            std.sys.Stdio.eprintln("Jobs unavailable: ${message}")
+            .None
+        } }
+        match registry_opt {
+            .Some(registry) => {
+                defer core.JobRegistry.close(move registry)
+                let jobs = core.JobRegistry.list(registry)
+                let sub = core.JobRegistry.subscribe(registry)
+                browser_window_run(folder.clone(), jobs, .Some(move sub))
+            },
+            .None => browser_window_run(folder.clone(), [], .None),
+        }
+    }
+    match selection {
+        .None => 0u8,
+        .Some(root) => {
+            match guard_project_path(root)? {
+                .Err(problem) => {
+                    std.sys.Stdio.eprintln(problem.message)
+                    1u8
+                },
+                .Ok(guarded) => provide { sql.sqlite.Open(guarded.db_path, .{}) } {
+                    match open_guarded_project() {
+                        .Ok(page) => ui.app.run("Verbal", 900.0, 640.0, move page, draw, |mut pg, move msg, mut cmds| {
+                            handle(mut pg, msg, mut cmds)
+                        }),
+                        .Err(problem) => {
+                            std.sys.Stdio.eprintln(problem.message)
+                            1u8
+                        },
+                    }
+                },
+            }
+        },
+    }
+}

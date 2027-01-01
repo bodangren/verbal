@@ -1,0 +1,1491 @@
+namespace sequence
+
+@derive(Copy)
+priv struct Span {
+    from: f64,
+    to: f64,
+}
+
+priv struct Node {
+    item: SequenceItem,
+    fresh: bool,
+}
+
+priv struct MoveNode {
+    item: SequenceItem,
+    fresh: bool,
+    origin: u64,
+    selected: bool,
+}
+
+priv struct ItemGroup {
+    item_id: str,
+    spans: Vec<Span>,
+}
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Clip,
+    Removed,
+    Gap,
+    Generated,
+}
+
+@derive(Copy)
+priv struct KindSet {
+    clip: bool,
+    removed: bool,
+    gap: bool,
+    generated: bool,
+}
+
+priv struct CutTimes {
+    item_id: str,
+    times: Vec<f64>,
+}
+
+priv struct OrderedTarget {
+    item: Clip,
+    item_index: u64,
+    from: f64,
+    to: f64,
+}
+
+priv struct ItemTargetSpans {
+    item_id: str,
+    spans: Vec<Span>,
+}
+
+priv fn refuse(message: str) -> Refusal {
+    Refusal { code: RefusalCode.InvalidOperation, message: message.clone() }
+}
+
+priv fn refused(message: str) -> ApplyResult {
+    ApplyResult.Refused(refuse(message))
+}
+
+priv fn kind_of(item: SequenceItem) -> Kind {
+    match item {
+        .Clip(_) => Kind.Clip,
+        .Removed(_) => Kind.Removed,
+        .Gap(_) => Kind.Gap,
+        .Generated(_) => Kind.Generated,
+    }
+}
+
+priv fn allowed(set: KindSet, kind: Kind) -> bool {
+    match kind {
+        .Clip => set.clip,
+        .Removed => set.removed,
+        .Gap => set.gap,
+        .Generated => set.generated,
+    }
+}
+
+priv fn cut_ranges() -> KindSet {
+    KindSet { clip: true, removed: false, gap: false, generated: true }
+}
+
+priv fn cut_whole() -> KindSet {
+    KindSet { clip: false, removed: false, gap: true, generated: true }
+}
+
+priv fn restore_kinds() -> KindSet {
+    KindSet { clip: false, removed: true, gap: false, generated: false }
+}
+
+priv fn move_ranges() -> KindSet {
+    KindSet { clip: true, removed: true, gap: false, generated: false }
+}
+
+priv fn move_whole() -> KindSet {
+    KindSet { clip: false, removed: true, gap: true, generated: true }
+}
+
+priv fn item_is_ranged(item: SequenceItem) -> bool {
+    match item {
+        .Clip(_) => true,
+        .Removed(_) => true,
+        _ => false,
+    }
+}
+
+priv fn item_is_clip(item: SequenceItem) -> bool {
+    match item { .Clip(_) => true, _ => false }
+}
+
+priv fn item_is_removed(item: SequenceItem) -> bool {
+    match item { .Removed(_) => true, _ => false }
+}
+
+priv fn item_is_generated(item: SequenceItem) -> bool {
+    match item { .Generated(_) => true, _ => false }
+}
+
+priv fn item_is_gap(item: SequenceItem) -> bool {
+    match item { .Gap(_) => true, _ => false }
+}
+
+priv fn item_id(item: SequenceItem) -> str {
+    item.id().to_owned()
+}
+
+priv fn range_span(item: SequenceItem) -> Option<Span> {
+    match item {
+        .Clip(clip) => .Some(Span { from: to_microseconds(clip.in_seconds), to: to_microseconds(clip.out_seconds) }),
+        .Removed(removed) => .Some(Span { from: to_microseconds(removed.in_seconds), to: to_microseconds(removed.out_seconds) }),
+        .Generated(generated) => .Some(Span {
+            from: to_microseconds(generated.in_seconds),
+            to: to_microseconds(generated.out_seconds),
+        }),
+        .Gap(_) => .None,
+    }
+}
+
+priv fn inside(item: SequenceItem, at: f64) -> bool {
+    match range_span(item) {
+        .Some(span) => span.from < at && at < span.to,
+        .None => false,
+    }
+}
+
+priv fn with_id(item: SequenceItem, id: str) -> SequenceItem {
+    match item {
+        .Clip(clip) => SequenceItem.Clip(Clip {
+            id: id.clone(),
+            in_seconds: clip.in_seconds,
+            out_seconds: clip.out_seconds,
+        }),
+        .Removed(removed) => SequenceItem.Removed(Removed {
+            id: id.clone(),
+            in_seconds: removed.in_seconds,
+            out_seconds: removed.out_seconds,
+            punch_in_id: removed.punch_in_id.clone(),
+        }),
+        .Gap(gap) => SequenceItem.Gap(Gap { id: id.clone(), seconds: gap.seconds }),
+        .Generated(generated) => SequenceItem.Generated(Generated {
+            id: id.clone(),
+            asset_id: generated.asset_id.clone(),
+            asset_duration_seconds: generated.asset_duration_seconds,
+            in_seconds: generated.in_seconds,
+            out_seconds: generated.out_seconds,
+            punch_in_id: generated.punch_in_id.clone(),
+            words: generated.words.clone(),
+            text: generated.text.clone(),
+            cover: generated.cover,
+            cover_source_seconds: generated.cover_source_seconds,
+        }),
+    }
+}
+
+priv fn make_clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn make_removed(
+    id: str,
+    in_seconds: f64,
+    out_seconds: f64,
+    punch_in_id: Option<str>,
+) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: punch_in_id.clone(),
+    })
+}
+
+priv fn find_item_index(items: Vec<SequenceItem>, id: str) -> Option<u64> {
+    for index in 0..items.len() {
+        if items[index].id() == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn target_item_id(target: Target) -> str {
+    match target {
+        .Range { item_id, .. } => item_id.clone(),
+        .Whole { item_id } => item_id.clone(),
+    }
+}
+
+priv fn to_nodes(items: Vec<SequenceItem>) -> Vec<Node> {
+    let nodes: Vec<Node> = []
+    for item in items {
+        nodes.push(Node { item: item.clone(), fresh: false })
+    }
+    nodes
+}
+
+priv fn assign_ids(nodes: Vec<Node>, op_id: str) -> Vec<SequenceItem> {
+    let next = 0u64
+    let result: Vec<SequenceItem> = []
+    for node in nodes {
+        if node.fresh {
+            next = next + 1u64
+            result.push(with_id(node.item.clone(), fresh_item_id(op_id, next)))
+        } else {
+            result.push(node.item.clone())
+        }
+    }
+    result
+}
+
+priv fn mergeable_clips(a: SequenceItem, b: SequenceItem) -> bool {
+    match (a, b) {
+        (.Clip(left), .Clip(right)) => {
+            to_microseconds(left.out_seconds) == to_microseconds(right.in_seconds)
+        }
+        _ => false,
+    }
+}
+
+priv fn merge_clip_pair(a: SequenceItem, b: SequenceItem) -> SequenceItem {
+    match (a, b) {
+        (.Clip(left), .Clip(right)) => SequenceItem.Clip(Clip {
+            id: left.id.clone(),
+            in_seconds: left.in_seconds,
+            out_seconds: right.out_seconds,
+        }),
+        _ => a.clone(),
+    }
+}
+
+priv fn normalize(nodes: Vec<Node>, op_id: str) -> Vec<SequenceItem> {
+    let merged: Vec<Node> = []
+    for node in nodes {
+        if merged.len() > 0u64 {
+            let last = merged[merged.len() - 1u64].item.clone()
+            if mergeable_clips(last.clone(), node.item.clone()) {
+                merged[merged.len() - 1u64].item = merge_clip_pair(last, node.item.clone())
+            } else {
+                merged.push(Node { item: node.item.clone(), fresh: node.fresh })
+            }
+        } else {
+            merged.push(Node { item: node.item.clone(), fresh: node.fresh })
+        }
+    }
+    assign_ids(merged, op_id)
+}
+
+priv fn result(state: SequenceState, items: Vec<SequenceItem>) -> ApplyResult {
+    .Applied(SequenceState {
+        sequence_id: state.sequence_id.clone(),
+        source_id: state.source_id.clone(),
+        source_duration_seconds: state.source_duration_seconds,
+        items: items.clone(),
+        paragraph_breaks: state.paragraph_breaks.clone(),
+    })
+}
+
+pub fn create_sequence(
+    sequence_id: str,
+    source_id: str,
+    source_duration_seconds: f64,
+) -> SequenceState {
+    let duration = round_seconds(source_duration_seconds)
+    let items: Vec<SequenceItem> = [SequenceItem.Clip(Clip {
+        id: initial_clip_id(sequence_id),
+        in_seconds: 0.0,
+        out_seconds: duration,
+    })]
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: sequence_id.clone(),
+        source_id: source_id.clone(),
+        source_duration_seconds: duration,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+pub fn sequence_duration(state: SequenceState) -> f64 {
+    let sum: f64 = 0.0
+    for item in state.items {
+        match item {
+            .Clip(clip) => sum = sum + (clip.out_seconds - clip.in_seconds),
+            .Gap(gap) => sum = sum + gap.seconds,
+            .Generated(generated) => sum = sum + (generated.out_seconds - generated.in_seconds),
+            .Removed(_) => {},
+        }
+    }
+    round_seconds(sum)
+}
+
+priv fn cmp_span_from(a: Span, b: Span) -> std.Ordering {
+    if a.from < b.from { std.Ordering.Less }
+    else if a.from > b.from { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn sort_spans_from(spans: Vec<Span>) -> Vec<Span> {
+    let sorted = spans.clone()
+    sorted.sort_by(cmp_span_from)
+    sorted
+}
+
+priv fn merge_spans(spans: Vec<Span>) -> Vec<Span> {
+    let sorted = sort_spans_from(spans)
+    let merged: Vec<Span> = []
+    for span in sorted {
+        if merged.len() > 0u64 && span.from <= merged[merged.len() - 1u64].to {
+            let last = merged[merged.len() - 1u64]
+            merged[merged.len() - 1u64].to = max_f64(last.to, span.to)
+        } else {
+            merged.push(span)
+        }
+    }
+    merged
+}
+
+priv fn finite_spans(spans: Vec<Span>, item: SequenceItem) -> Vec<Span> {
+    let bounds = match range_span(item) {
+        .Some(span) => span,
+        .None => Span { from: 0.0, to: 0.0 },
+    };
+    let mapped: Vec<Span> = []
+    for span in spans {
+        let from = if span.from == std.f64.NEG_INFINITY { bounds.from } else { span.from }
+        let to = if span.to == std.f64.INFINITY { bounds.to } else { span.to }
+        mapped.push(Span { from: from, to: to })
+    }
+    merge_spans(mapped)
+}
+
+priv fn find_group_index(groups: Vec<ItemGroup>, item_id: str) -> Option<u64> {
+    for index in 0..groups.len() {
+        if groups[index].item_id == item_id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn find_group_spans(groups: Vec<ItemGroup>, item_id: str) -> Option<Vec<Span>> {
+    match find_group_index(groups, item_id) {
+        .Some(index) => .Some(groups[index].spans.clone()),
+        .None => .None,
+    }
+}
+
+priv fn find_group_span(groups: Vec<ItemGroup>, item_id: str) -> Option<Span> {
+    match find_group_spans(groups, item_id) {
+        .Some(spans) => if spans.len() > 0u64 { .Some(spans[0u64]) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn append_group_span(mut groups: Vec<ItemGroup>, item_id: str, span: Span) {
+    match find_group_index(groups, item_id) {
+        .Some(index) => groups[index].spans.push(span),
+        .None => {
+            let spans: Vec<Span> = [span]
+            groups.push(ItemGroup { item_id: item_id.clone(), spans: spans })
+        }
+    }
+}
+
+priv fn spans_overlap(a: Span, b: Span) -> bool {
+    a.from < b.to && b.from < a.to
+}
+
+priv fn target_group_spans(target: Target) -> Vec<Span> {
+    match target {
+        .Range { .. } => Vec.new<Span>(),
+        .Whole { .. } => Vec.new<Span>(),
+    }
+}
+
+priv fn group_targets(
+    items: Vec<SequenceItem>,
+    targets: Vec<Target>,
+    range_kinds: KindSet,
+    whole_kinds: KindSet,
+) -> Result<Vec<ItemGroup>, str> {
+    if targets.len() == 0u64 {
+        return .Err("The target list is empty.")
+    }
+    let groups: Vec<ItemGroup> = []
+    for target in targets {
+        let item_id = target_item_id(target.clone())
+        let item = match find_item_index(items, item_id.clone()) {
+            .Some(index) => items[index].clone(),
+            .None => return .Err("Item ${item_id} does not exist."),
+        }
+        let is_range = match target { .Range { .. } => true, .Whole { .. } => false }
+        let span = if is_range {
+            if !allowed(range_kinds, kind_of(item.clone())) {
+                return .Err("Item ${item.id()} cannot take a source range.")
+            }
+            let (in_seconds, out_seconds): (f64, f64) = match target {
+                .Range { in_seconds, out_seconds, .. } => (in_seconds, out_seconds),
+                .Whole { .. } => (0.0, 0.0),
+            };
+            if !std.f64.is_finite(in_seconds) || !std.f64.is_finite(out_seconds) {
+                return .Err("The range of item ${item.id()} is not a number.")
+            }
+            let bounds = match range_span(item.clone()) {
+                .Some(span) => span,
+                .None => return .Err("Item ${item.id()} cannot take a source range."),
+            };
+            let from = to_microseconds(in_seconds)
+            let to = to_microseconds(out_seconds)
+            if from >= to || from < bounds.from || to > bounds.to {
+                return .Err("The range is empty or outside item ${item.id()}.")
+            }
+            Span { from: from, to: to }
+        } else {
+            if !allowed(whole_kinds, kind_of(item.clone())) {
+                return .Err("Item ${item.id()} cannot be a whole target.")
+            }
+            Span { from: std.f64.NEG_INFINITY, to: std.f64.INFINITY }
+        };
+        match find_group_index(groups, item_id.clone()) {
+            .Some(index) => {
+                for other in groups[index].spans {
+                    if spans_overlap(span, other) {
+                        return .Err("Targets overlap on ${item.id()}.")
+                    }
+                }
+            }
+            .None => {},
+        }
+        append_group_span(mut groups, item_id, span)
+    }
+    .Ok(groups)
+}
+
+priv fn cut_generated(
+    mut nodes: Vec<Node>,
+    item: Generated,
+    spans: Vec<Span>,
+) {
+    let bounds = Span { from: to_microseconds(item.in_seconds), to: to_microseconds(item.out_seconds) }
+    let raw: Vec<Span> = []
+    for span in spans {
+        let from = if span.from == std.f64.NEG_INFINITY { bounds.from } else { span.from }
+        let to = if span.to == std.f64.INFINITY { bounds.to } else { span.to }
+        raw.push(Span { from: from, to: to })
+    }
+    let finite = merge_spans(raw)
+    let cursor = bounds.from
+    let first = true
+    for span in finite {
+        if span.from > cursor {
+            nodes.push(Node {
+                item: SequenceItem.Generated(Generated {
+                    id: item.id.clone(),
+                    asset_id: item.asset_id.clone(),
+                    asset_duration_seconds: item.asset_duration_seconds,
+                    in_seconds: from_microseconds(cursor),
+                    out_seconds: from_microseconds(span.from),
+                    punch_in_id: item.punch_in_id.clone(),
+                    words: item.words.clone(),
+                    text: item.text.clone(),
+                    cover: item.cover,
+                    cover_source_seconds: item.cover_source_seconds,
+                }),
+                fresh: !first,
+            })
+            first = false
+        }
+        cursor = max_f64(cursor, span.to)
+        first = false
+    }
+    if cursor < bounds.to {
+        nodes.push(Node {
+            item: SequenceItem.Generated(Generated {
+                id: item.id.clone(),
+                asset_id: item.asset_id.clone(),
+                asset_duration_seconds: item.asset_duration_seconds,
+                in_seconds: from_microseconds(cursor),
+                out_seconds: from_microseconds(bounds.to),
+                punch_in_id: item.punch_in_id.clone(),
+                words: item.words.clone(),
+                text: item.text.clone(),
+                cover: item.cover,
+                cover_source_seconds: item.cover_source_seconds,
+            }),
+            fresh: true,
+        })
+    }
+}
+
+priv fn cut_op(state: SequenceState, targets: Vec<Target>, op_id: str) -> ApplyResult {
+    let groups = match group_targets(state.items.clone(), targets.clone(), cut_ranges(), cut_whole()) {
+        .Ok(groups) => groups,
+        .Err(message) => return refused(message),
+    };
+    let nodes: Vec<Node> = []
+    for index in 0..state.items.len() {
+        let item = state.items[index].clone()
+        let id = item_id(item.clone())
+        let spans = find_group_spans(groups, id)
+        if spans is .None {
+            nodes.push(Node { item: item, fresh: false })
+            continue
+        }
+        if item_is_gap(item.clone()) {
+            continue
+        }
+        if item_is_generated(item.clone()) {
+            let generated = match item {
+                .Generated(value) => value,
+                _ => Generated {
+                    id: "",
+                    asset_id: "",
+                    asset_duration_seconds: 0.0,
+                    in_seconds: 0.0,
+                    out_seconds: 0.0,
+                    punch_in_id: "",
+                    words: Vec.new<SourceWord>(),
+                    text: "",
+                    cover: Cover.Auto,
+                    cover_source_seconds: 0.0,
+                },
+            };
+            let target_spans = spans ?? Vec.new<Span>()
+            cut_generated(mut nodes, generated, target_spans)
+            continue
+        }
+        if !item_is_clip(item.clone()) {
+            return refused("A cut cannot target removed range ${item.id()}.")
+        }
+        let clip = match item {
+            .Clip(value) => value,
+            _ => return refused("A cut cannot target removed range ${item.id()}."),
+        };
+        let bounds = match range_span(SequenceItem.Clip(clip.clone())) {
+            .Some(span) => span,
+            .None => Span { from: 0.0, to: 0.0 },
+        };
+        let target_spans = sort_spans_from(spans ?? Vec.new<Span>())
+        let cursor = bounds.from
+        let first = true
+        for span in target_spans {
+            if span.from > cursor {
+                nodes.push(Node {
+                    item: make_clip(clip.id, from_microseconds(cursor), from_microseconds(span.from)),
+                    fresh: !first,
+                })
+                first = false
+            }
+            nodes.push(Node {
+                item: make_removed(
+                    clip.id,
+                    from_microseconds(span.from),
+                    from_microseconds(span.to),
+                    .None,
+                ),
+                fresh: !first,
+            })
+            first = false
+            cursor = span.to
+        }
+        if cursor < bounds.to {
+            nodes.push(Node {
+                item: make_clip(clip.id.clone(), from_microseconds(cursor), from_microseconds(bounds.to)),
+                fresh: !first,
+            })
+        }
+    }
+    result(state, normalize(nodes, op_id))
+}
+
+priv fn restore_op(state: SequenceState, targets: Vec<Target>, op_id: str) -> ApplyResult {
+    for target in targets.clone() {
+        let id = target_item_id(target)
+        match find_item_index(state.items, id.clone()) {
+            .Some(index) => {
+                if item_is_generated(state.items[index].clone()) {
+                    return refused("A restore cannot target a generated clip.")
+                }
+            }
+            .None => {},
+        }
+    }
+    match restore_eligibility(state.clone(), targets.clone()) {
+        .Some(message) => return refused(message),
+        .None => {},
+    }
+    let groups = match group_targets(state.items.clone(), targets, restore_kinds(), restore_kinds()) {
+        .Ok(groups) => groups,
+        .Err(message) => return refused(message),
+    };
+    let nodes: Vec<Node> = []
+    for index in 0..state.items.len() {
+        let item = state.items[index].clone()
+        let id = item_id(item.clone())
+        let spans = find_group_spans(groups, id)
+        if spans is .None {
+            nodes.push(Node { item: item, fresh: false })
+            continue
+        }
+        if !item_is_removed(item.clone()) {
+            return refused("A restore can only target a removed range, not item ${item.id()}.")
+        }
+        let removed = match item {
+            .Removed(value) => value,
+            _ => return refused("A restore can only target a removed range, not item ${item.id()}."),
+        };
+        let bounds = Span { from: to_microseconds(removed.in_seconds), to: to_microseconds(removed.out_seconds) }
+        let target_spans = spans ?? Vec.new<Span>()
+        if target_spans.len() == 1u64 && target_spans[0u64].from == std.f64.NEG_INFINITY {
+            nodes.push(Node {
+                item: make_clip(removed.id.clone(), removed.in_seconds, removed.out_seconds),
+                fresh: false,
+            })
+            continue
+        }
+        let sorted = sort_spans_from(target_spans)
+        let cursor = bounds.from
+        let first = true
+        for span in sorted {
+            if span.from > cursor {
+                nodes.push(Node {
+                    item: make_removed(
+                        removed.id,
+                        from_microseconds(cursor),
+                        from_microseconds(span.from),
+                        removed.punch_in_id,
+                    ),
+                    fresh: !first,
+                })
+                first = false
+            }
+            nodes.push(Node {
+                item: make_clip(removed.id, from_microseconds(span.from), from_microseconds(span.to)),
+                fresh: !first,
+            })
+            first = false
+            cursor = span.to
+        }
+        if cursor < bounds.to {
+            nodes.push(Node {
+                item: make_removed(
+                    removed.id.clone(),
+                    from_microseconds(cursor),
+                    from_microseconds(bounds.to),
+                    removed.punch_in_id.clone(),
+                ),
+                fresh: !first,
+            })
+        }
+    }
+    result(state, normalize(nodes, op_id))
+}
+
+priv fn source_spans(groups: Vec<ItemGroup>, items: Vec<SequenceItem>) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    for group in groups {
+        if find_item_index(items, group.item_id.clone()) is .Some(index) {
+            let item = items[index].clone()
+            if item_is_ranged(item.clone()) {
+                let finite = finite_spans(group.spans.clone(), item)
+                for span in finite {
+                    spans.push(span)
+                }
+            }
+        }
+    }
+    merge_spans(spans)
+}
+
+priv fn overlaps(left: Vec<Span>, right: Vec<Span>) -> bool {
+    let i = 0u64
+    let j = 0u64
+    while i < left.len() && j < right.len() {
+        if left[i].from < right[j].to && right[j].from < left[i].to {
+            return true
+        }
+        if left[i].to <= right[j].to {
+            i = i + 1u64
+        } else {
+            j = j + 1u64
+        }
+    }
+    false
+}
+
+priv fn push_split(
+    mut nodes: Vec<Node>,
+    item: SequenceItem,
+    spans: Vec<Span>,
+    selected_is_clip: bool,
+) {
+    let bounds = match range_span(item.clone()) {
+        .Some(span) => span,
+        .None => Span { from: 0.0, to: 0.0 },
+    };
+    let id = item.id().to_owned()
+    let removed_punch: Option<str> = match item {
+        .Removed(removed) => removed.punch_in_id.clone(),
+        _ => .None,
+    };
+    let cursor = bounds.from
+    let first = true
+    for span in spans {
+        if span.from > cursor {
+            let other_is_clip = !selected_is_clip
+            if other_is_clip {
+                nodes.push(Node { item: make_clip(id, from_microseconds(cursor), from_microseconds(span.from)), fresh: !first })
+            } else {
+                nodes.push(Node { item: make_removed(id, from_microseconds(cursor), from_microseconds(span.from), removed_punch), fresh: !first })
+            }
+            first = false
+        }
+        if selected_is_clip {
+            nodes.push(Node { item: make_clip(id, from_microseconds(span.from), from_microseconds(span.to)), fresh: !first })
+        } else {
+            nodes.push(Node { item: make_removed(id, from_microseconds(span.from), from_microseconds(span.to), removed_punch), fresh: !first })
+        }
+        first = false
+        cursor = span.to
+    }
+    if cursor < bounds.to {
+        let other_is_clip = !selected_is_clip
+        if other_is_clip {
+            nodes.push(Node { item: make_clip(id.clone(), from_microseconds(cursor), from_microseconds(bounds.to)), fresh: !first })
+        } else {
+            nodes.push(Node { item: make_removed(id.clone(), from_microseconds(cursor), from_microseconds(bounds.to), removed_punch.clone()), fresh: !first })
+        }
+    }
+}
+
+priv fn swap_op(state: SequenceState, op: SwapOperation, op_id: str) -> ApplyResult {
+    if op.restore.len() == 0u64 && op.cut.len() == 0u64 {
+        return refused("A swap needs at least one restore or cut target.")
+    }
+    let all_targets: Vec<Target> = []
+    for target in op.restore {
+        all_targets.push(target.clone())
+    }
+    for target in op.cut {
+        all_targets.push(target.clone())
+    }
+    for target in all_targets {
+        let id = target_item_id(target)
+        if find_item_index(state.items, id.clone()) is .Some(index) {
+            if item_is_generated(state.items[index].clone()) {
+                return refused("A Swap changes recorded attempts only.")
+            }
+        }
+    }
+    match restore_eligibility(state.clone(), op.restore.clone()) {
+        .Some(message) => return refused(message),
+        .None => {},
+    }
+    let restore_groups: Vec<ItemGroup> = if op.restore.len() == 0u64 {
+        Vec.new<ItemGroup>()
+    } else {
+        match group_targets(state.items.clone(), op.restore.clone(), restore_kinds(), restore_kinds()) {
+            .Ok(groups) => groups,
+            .Err(message) => return refused(message),
+        }
+    };
+    let cut_groups: Vec<ItemGroup> = if op.cut.len() == 0u64 {
+        Vec.new<ItemGroup>()
+    } else {
+        match group_targets(state.items.clone(), op.cut.clone(), cut_ranges(), cut_whole()) {
+            .Ok(groups) => groups,
+            .Err(message) => return refused(message),
+        }
+    };
+    if overlaps(
+        source_spans(restore_groups.clone(), state.items.clone()),
+        source_spans(cut_groups.clone(), state.items.clone()),
+    ) {
+        return refused("The restore and cut targets overlap.")
+    }
+    let nodes: Vec<Node> = []
+    for index in 0..state.items.len() {
+        let item = state.items[index].clone()
+        let id = item_id(item.clone())
+        let restore = find_group_spans(restore_groups, id.clone())
+        let cut = find_group_spans(cut_groups, id.clone())
+        if restore is .None && cut is .None {
+            nodes.push(Node { item: item, fresh: false })
+            continue
+        }
+        if restore is .Some(restore_spans) {
+            if !item_is_removed(item.clone()) {
+                return refused("A restore can only target a removed range, not item ${item.id()}.")
+            }
+            let finite = finite_spans(restore_spans, item.clone())
+            push_split(mut nodes, item, finite, true)
+            continue
+        }
+        if item_is_gap(item.clone()) {
+            continue
+        }
+        if !item_is_clip(item.clone()) {
+            return refused("A cut cannot target removed range ${item.id()}.")
+        }
+        let cut_spans = cut ?? Vec.new<Span>()
+        let finite = finite_spans(cut_spans, item.clone())
+        push_split(mut nodes, item, finite, false)
+    }
+    result(state, normalize(nodes, op_id))
+}
+
+priv fn resolve_point(mut nodes: Vec<Node>, point: Point) -> Result<u64, str> {
+    let point_id = match point {
+        .At { item_id, .. } => item_id.clone(),
+        .Before { item_id } => item_id.clone(),
+        .End => return .Err("The point names an item that does not exist."),
+    };
+    let index = match find_node_index(nodes, point_id) {
+        .Some(index) => index,
+        .None => return .Err("The point names an item that does not exist."),
+    };
+    if point is .Before { item_id, .. } {
+        let _ = item_id
+        return .Ok(index)
+    }
+    let at_seconds = match point {
+        .At { at_seconds, .. } => at_seconds,
+        _ => return .Ok(index),
+    };
+    let node = nodes[index].clone()
+    if !std.f64.is_finite(at_seconds) {
+        return .Err("The point time is not inside a clip.")
+    }
+    let at = to_microseconds(at_seconds)
+    if !item_is_clip(node.item.clone()) || !inside(node.item.clone(), at) {
+        return .Err("The point time is not inside a clip.")
+    }
+    let clip = match node.item.clone() {
+        .Clip(value) => value,
+        _ => return .Err("The point time is not inside a clip."),
+    };
+    let left = Node {
+        item: make_clip(clip.id.clone(), clip.in_seconds, from_microseconds(at)),
+        fresh: node.fresh,
+    };
+    let right = Node {
+        item: make_clip(clip.id.clone(), from_microseconds(at), clip.out_seconds),
+        fresh: true,
+    };
+    nodes[index] = left
+    let _ = nodes.insert(index + 1u64, right) ?? ()
+    .Ok(index + 1u64)
+}
+
+priv fn find_node_index(nodes: Vec<Node>, id: str) -> Option<u64> {
+    for index in 0..nodes.len() {
+        if nodes[index].item.id() == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn insert_gap_op(state: SequenceState, op: InsertGapOperation, op_id: str) -> ApplyResult {
+    let micro = to_microseconds(op.seconds)
+    if !(micro > 0.0 && micro <= to_microseconds(MAX_GAP_SECONDS)) {
+        return refused("Gap seconds must be greater than zero and at most 60.")
+    }
+    let nodes = to_nodes(state.items.clone())
+    let index: Result<u64, str> = match op.at {
+        .End => .Ok(nodes.len()),
+        .Before { .. } => resolve_point(mut nodes, op.at.clone()),
+        .At { .. } => resolve_point(mut nodes, op.at.clone()),
+    };
+    let insert_at = match index {
+        .Ok(value) => value,
+        .Err(message) => return refused(message),
+    };
+    let _ = nodes.insert(insert_at, Node {
+        item: SequenceItem.Gap(Gap { id: "", seconds: from_microseconds(micro) }),
+        fresh: true,
+    }) ?? ()
+    result(state, normalize(nodes, op_id))
+}
+
+priv fn find_cut_times(cuts: Vec<CutTimes>, item_id: str) -> Option<Vec<f64>> {
+    for entry in cuts {
+        if entry.item_id == item_id {
+            return .Some(entry.times.clone())
+        }
+    }
+    .None
+}
+
+priv fn append_cut_time(mut cuts: Vec<CutTimes>, item_id: str, time: f64) {
+    for index in 0..cuts.len() {
+        if cuts[index].item_id == item_id {
+            cuts[index].times.push(time)
+            return
+        }
+    }
+    let times: Vec<f64> = [time]
+    cuts.push(CutTimes { item_id: item_id.clone(), times: times })
+}
+
+priv fn unique_sorted_times(values: Vec<f64>) -> Vec<f64> {
+    let sorted = values.clone()
+    sorted.sort_by(cmp_f64)
+    let out: Vec<f64> = []
+    for value in sorted {
+        if out.len() == 0u64 || out[out.len() - 1u64] != value {
+            out.push(value)
+        }
+    }
+    out
+}
+
+priv fn move_op(state: SequenceState, op: MoveOperation, op_id: str) -> ApplyResult {
+    for target in op.targets {
+        let id = target_item_id(target.clone())
+        if find_item_index(state.items, id.clone()) is .Some(index) {
+            if item_is_generated(state.items[index].clone()) {
+                let is_range = match target { .Range { .. } => true, .Whole { .. } => false }
+                if is_range {
+                    return refused("Move a generated clip as a whole.")
+                }
+            }
+        }
+    }
+    let groups = match group_targets(state.items.clone(), op.targets.clone(), move_ranges(), move_whole()) {
+        .Ok(groups) => groups,
+        .Err(message) => return refused(message),
+    };
+    for index in 0..groups.len() {
+        let group_id = groups[index].item_id.clone();
+        let item = match find_item_index(state.items, group_id) {
+            .Some(item_index) => state.items[item_index].clone(),
+            .None => return refused("Move targets must be contiguous."),
+        };
+        let spans = if item_is_ranged(item.clone()) {
+            finite_spans(groups[index].spans.clone(), item.clone())
+        } else {
+            merge_spans(groups[index].spans.clone())
+        };
+        if spans.len() > 1u64 {
+            return refused("Move targets must be contiguous.")
+        }
+        let single: Vec<Span> = [spans[0u64]]
+        groups[index].spans = single
+    }
+    let selected: Vec<u64> = []
+    for index in 0..state.items.len() {
+        if find_group_index(groups.clone(), item_id(state.items[index].clone())) is .Some(_) {
+            selected.push(index)
+        }
+    }
+    if selected.len() == 0u64 {
+        return refused("The target list is empty.")
+    }
+    for k in 1..selected.len() {
+        if selected[k] != selected[k - 1u64] + 1u64 {
+            return refused("Move targets must be contiguous.")
+        }
+    }
+    let last = selected.len() - 1u64
+    for k in 0..selected.len() {
+        let index = selected[k]
+        let item = state.items[index].clone()
+        if !item_is_ranged(item.clone()) {
+            continue
+        }
+        let span = match find_group_spans(groups.clone(), item_id(item.clone())) {
+            .Some(spans) => spans[0u64],
+            .None => return refused("Move targets must be contiguous."),
+        };
+        let bounds = match range_span(item.clone()) {
+            .Some(bounds) => bounds,
+            .None => return refused("Move targets must be contiguous."),
+        };
+        if (span.from > bounds.from && k > 0u64) || (span.to < bounds.to && k < last) {
+            return refused("Move targets must be contiguous.")
+        }
+    }
+    let to_item_id: Option<str> = match op.to {
+        .End => .None,
+        .Before { item_id, .. } => .Some(item_id.clone()),
+        .At { item_id, .. } => .Some(item_id.clone()),
+    };
+    let to_at: Option<f64> = match op.to {
+        .At { at_seconds, .. } => .Some(at_seconds),
+        _ => .None,
+    };
+    let mut_point_item: Option<SequenceItem> = .None
+    let mut_to_index: Option<u64> = .None
+    if to_item_id is .Some(point_id) {
+        let point_index = match find_item_index(state.items.clone(), point_id.clone()) {
+            .Some(index) => index,
+            .None => return refused("The move point does not exist."),
+        };
+        let point_item = state.items[point_index].clone()
+        if to_at is .Some(_) && item_is_generated(point_item.clone()) {
+            return refused("A move point cannot sit inside a generated clip.")
+        }
+        let span_opt = find_group_span(groups.clone(), item_id(point_item.clone()))
+        match to_at {
+            .None => {
+                if span_opt is .Some(span) {
+                    let starts_at_item = if item_is_ranged(point_item.clone()) {
+                        match range_span(point_item.clone()) {
+                            .Some(bounds) => span.from == bounds.from,
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !item_is_ranged(point_item.clone()) || starts_at_item {
+                        return refused("The move point is inside the targets.")
+                    }
+                }
+            }
+            .Some(at_seconds) => {
+                if !std.f64.is_finite(at_seconds) {
+                    return refused("The move point is not inside a clip.")
+                }
+                let at = to_microseconds(at_seconds)
+                if !item_is_clip(point_item.clone()) || !inside(point_item.clone(), at) {
+                    return refused("The move point is not inside a clip.")
+                }
+                if span_opt is .Some(span) {
+                    if at >= span.from && at <= span.to {
+                        return refused("The move point is inside the targets.")
+                    }
+                }
+            }
+        }
+        mut_point_item = .Some(point_item)
+        mut_to_index = .Some(point_index)
+    } else if to_at is .Some(_) {
+        return refused("The move point does not exist.")
+    }
+    let _ = mut_point_item
+
+    let cuts: Vec<CutTimes> = []
+    for index in 0..state.items.len() {
+        let item = state.items[index].clone()
+        let spans = find_group_spans(groups.clone(), item_id(item.clone()))
+        if spans is .None || !item_is_ranged(item.clone()) {
+            continue
+        }
+        let bounds = match range_span(item.clone()) {
+            .Some(bounds) => bounds,
+            .None => continue,
+        };
+        let span = match spans { .Some(value) => value[0u64], .None => Span { from: 0.0, to: 0.0 } }
+        let times: Vec<f64> = []
+        if span.from > bounds.from {
+            times.push(span.from)
+        }
+        if span.to < bounds.to {
+            times.push(span.to)
+        }
+        cuts.push(CutTimes { item_id: item_id(item.clone()), times: times })
+    }
+    if to_item_id is .Some(point_id) && to_at is .Some(at_seconds) {
+        append_cut_time(mut cuts, point_id, to_microseconds(at_seconds))
+    }
+
+    let pieces: Vec<MoveNode> = []
+    for origin in 0..state.items.len() {
+        let item = state.items[origin].clone()
+        let spans = find_group_spans(groups.clone(), item_id(item.clone()))
+        if !item_is_ranged(item.clone()) {
+            pieces.push(MoveNode {
+                item: item.clone(),
+                fresh: false,
+                origin: origin,
+                selected: spans is .Some(_),
+            })
+            continue
+        }
+        let bounds = match range_span(item.clone()) {
+            .Some(bounds) => bounds,
+            .None => continue,
+        };
+        let raw_bounds: Vec<f64> = [bounds.from]
+        if find_cut_times(cuts.clone(), item_id(item.clone())) is .Some(times) {
+            for time in times {
+                raw_bounds.push(time)
+            }
+        }
+        raw_bounds.push(bounds.to)
+        let split_points = unique_sorted_times(raw_bounds)
+        let span_opt = find_group_span(groups.clone(), item_id(item.clone()))
+        for index in 0..split_points.len() - 1u64 {
+            let from = split_points[index]
+            let end = split_points[index + 1u64]
+            let selected_piece = match span_opt {
+                .Some(span) => from >= span.from && end <= span.to,
+                .None => false,
+            };
+            let piece = if item_is_clip(item) {
+                make_clip(item_id(item), from_microseconds(from), from_microseconds(end))
+            } else {
+                make_removed(item_id(item), from_microseconds(from), from_microseconds(end), .None)
+            };
+            pieces.push(MoveNode {
+                item: piece,
+                fresh: index > 0u64,
+                origin: origin,
+                selected: selected_piece,
+            })
+        }
+    }
+
+    let rest: Vec<MoveNode> = []
+    let moved: Vec<MoveNode> = []
+    for piece in move pieces {
+        if piece.selected {
+            moved.push(piece)
+        } else {
+            rest.push(piece)
+        }
+    }
+    let insert_at: u64 = if to_item_id is .None {
+        rest.len()
+    } else {
+        let to_time: Option<f64> = match to_at {
+            .Some(value) => .Some(to_microseconds(value)),
+            .None => .None,
+        };
+        let found: Option<u64> = find_move_insert(rest.clone(), mut_to_index, to_time)
+        match found {
+            .Some(index) => index,
+            .None => if rest.len() > 0u64 { rest.len() - 1u64 } else { 0u64 },
+        }
+    };
+
+    let ordered_nodes: Vec<Node> = []
+    for index in 0..insert_at {
+        ordered_nodes.push(Node { item: rest[index].item.clone(), fresh: rest[index].fresh })
+    }
+    for piece in move moved {
+        ordered_nodes.push(Node { item: piece.item, fresh: piece.fresh })
+    }
+    for index in insert_at..rest.len() {
+        ordered_nodes.push(Node { item: rest[index].item.clone(), fresh: rest[index].fresh })
+    }
+    result(state, normalize(ordered_nodes, op_id))
+}
+
+priv fn find_move_insert(rest: Vec<MoveNode>, to_origin: Option<u64>, to_time: Option<f64>) -> Option<u64> {
+    let origin = match to_origin {
+        .Some(value) => value,
+        .None => return .None,
+    };
+    for index in 0..rest.len() {
+        let piece = rest[index].clone()
+        if piece.origin != origin {
+            continue
+        }
+        match to_time {
+            .None => return .Some(index),
+            .Some(time) => {
+                if item_is_ranged(piece.item.clone()) {
+                    match range_span(piece.item.clone()) {
+                        .Some(bounds) => {
+                            if bounds.from == time {
+                                return .Some(index)
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cmp_f64_asc(a: f64, b: f64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn paragraph_op(
+    state: SequenceState,
+    op: SetParagraphBreakOperation,
+    op_id: str,
+) -> ApplyResult {
+    if !std.f64.is_finite(op.at_seconds) {
+        return refused("The paragraph time is outside the source.")
+    }
+    let at = to_microseconds(op.at_seconds)
+    if at < 0.0 || at > to_microseconds(state.source_duration_seconds) {
+        return refused("The paragraph time is outside the source.")
+    }
+    for index in 0..state.items.len() {
+        let item = state.items[index].clone()
+        if item_is_removed(item.clone()) {
+            match item {
+                .Removed(removed) => {
+                    if removed.punch_in_id is .Some(_) && inside(SequenceItem.Removed(removed), at) {
+                        return refused("A paragraph break cannot split a generated replacement.")
+                    }
+                }
+                _ => {},
+            }
+        }
+    }
+    let existing_index: Option<u64> = find_paragraph_index(state.paragraph_breaks.clone(), at)
+    let already_on = existing_index is .Some(_)
+    if op.on == already_on {
+        return refused("The paragraph break already has that state.")
+    }
+    let breaks: Vec<f64> = if op.on {
+        let values = state.paragraph_breaks.clone()
+        values.push(from_microseconds(at))
+        values.sort_by(cmp_f64_asc)
+        values
+    } else {
+        let values: Vec<f64> = []
+        for index in 0..state.paragraph_breaks.len() {
+            if existing_index != .Some(index) {
+                values.push(state.paragraph_breaks[index])
+            }
+        }
+        values
+    };
+    let items = normalize(to_nodes(state.items.clone()), op_id)
+    .Applied(SequenceState {
+        sequence_id: state.sequence_id.clone(),
+        source_id: state.source_id.clone(),
+        source_duration_seconds: state.source_duration_seconds,
+        items: items,
+        paragraph_breaks: breaks,
+    })
+}
+
+priv fn find_paragraph_index(breaks: Vec<f64>, at: f64) -> Option<u64> {
+    for index in 0..breaks.len() {
+        if to_microseconds(breaks[index]) == at {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn punch_in_op(
+    state: SequenceState,
+    op: PunchInOperation,
+    op_id: str,
+) -> ApplyResult {
+    if op.asset_duration_seconds is .None
+        || op.words is .None
+        || op.cover_source_seconds is .None
+        || op.provider_asset_id is .None {
+        return refused("The punch-in needs its heard clip before it can be inserted.")
+    }
+    if op.targets.len() == 0u64 {
+        return refused("The target list is empty.")
+    }
+    for target in op.targets {
+        if match target { .Range { .. } => false, .Whole { .. } => true } {
+            return refused("A punch-in needs source ranges.")
+        }
+    }
+    let ordered: Vec<OrderedTarget> = []
+    for target in op.targets {
+        let item_id_value = target_item_id(target.clone())
+        let item_index = match find_item_index(state.items, item_id_value.clone()) {
+            .Some(index) => index,
+            .None => return refused("Item ${item_id_value} does not exist."),
+        };
+        let item = state.items[item_index].clone()
+        if !item_is_clip(item.clone()) {
+            if item_is_generated(item.clone()) {
+                return refused("Punch in recorded speech only. Undo the earlier punch-in instead.")
+            }
+            return refused("Item ${item.id()} cannot be punched in.")
+        }
+        let clip = match item.clone() {
+            .Clip(value) => value,
+            _ => return refused("Item ${item.id()} cannot be punched in."),
+        };
+        let is_range = match target { .Range { .. } => true, .Whole { .. } => false }
+        if !is_range {
+            return refused("A punch-in needs source ranges.")
+        }
+        let (in_seconds, out_seconds): (f64, f64) = match target {
+            .Range { in_seconds, out_seconds, .. } => (in_seconds, out_seconds),
+            .Whole { .. } => (0.0, 0.0),
+        };
+        if !std.f64.is_finite(in_seconds) || !std.f64.is_finite(out_seconds) {
+            return refused("The range of item ${item.id()} is not a number.")
+        }
+        let bounds = match range_span(item) {
+            .Some(bounds) => bounds,
+            .None => return refused("Item ${clip.id} cannot be punched in."),
+        };
+        let from = to_microseconds(in_seconds)
+        let to = to_microseconds(out_seconds)
+        if from >= to || from < bounds.from || to > bounds.to {
+            return refused("The range is empty or outside item ${clip.id}.")
+        }
+        ordered.push(OrderedTarget { item: clip, item_index: item_index, from: from, to: to })
+    }
+    ordered.sort_by(cmp_ordered_target)
+    let passage: Vec<PassageRange> = []
+    for target in ordered {
+        let bounds = match range_span(SequenceItem.Clip(target.item.clone())) {
+            .Some(bounds) => bounds,
+            .None => Span { from: 0.0, to: 0.0 },
+        };
+        passage.push(PassageRange {
+            item_id: target.item.id.clone(),
+            item_index: target.item_index.to_i64(),
+            item_from: bounds.from,
+            item_to: bounds.to,
+            from: target.from,
+            to: target.to,
+        })
+    }
+    match check_passage(state.clone(), passage) {
+        .Some(message) => return refused(message),
+        .None => {},
+    }
+    let total_us = 0.0
+    for target in ordered {
+        total_us = total_us + (target.to - target.from)
+    }
+    if total_us > to_microseconds(MAX_PUNCH_IN_SECONDS) {
+        return ApplyResult.Refused(Refusal {
+            code: RefusalCode.LimitDuration,
+            message: "A punch-in replaces at most 30 s.",
+        })
+    }
+    let targets_by_item: Vec<ItemTargetSpans> = []
+    for target in ordered {
+        let found = false
+        for index in 0..targets_by_item.len() {
+            if targets_by_item[index].item_id == target.item.id {
+                targets_by_item[index].spans.push(Span { from: target.from, to: target.to })
+                found = true
+                break
+            }
+        }
+        if !found {
+            let spans: Vec<Span> = [Span { from: target.from, to: target.to }]
+            targets_by_item.push(ItemTargetSpans { item_id: target.item.id.clone(), spans: spans })
+        }
+    }
+    let nodes: Vec<Node> = []
+    for index in 0..state.items.len() {
+        let item = state.items[index].clone()
+        let spans = find_item_target_spans(targets_by_item.clone(), item_id(item.clone()))
+        if spans is .None || !item_is_clip(item.clone()) {
+            nodes.push(Node { item: item, fresh: false })
+            continue
+        }
+        let clip = match item.clone() {
+            .Clip(value) => value,
+            _ => {
+                nodes.push(Node { item: item, fresh: false })
+                continue
+            }
+        };
+        let bounds = Span { from: to_microseconds(clip.in_seconds), to: to_microseconds(clip.out_seconds) }
+        let sorted = sort_spans_from(spans ?? Vec.new<Span>())
+        let cursor = bounds.from
+        let step_first = true
+        for span in sorted {
+            if span.from > cursor {
+                nodes.push(Node {
+                    item: make_clip(clip.id, from_microseconds(cursor), from_microseconds(span.from)),
+                    fresh: !step_first,
+                })
+                step_first = false
+            }
+            nodes.push(Node {
+                item: make_removed(
+                    clip.id,
+                    from_microseconds(span.from),
+                    from_microseconds(span.to),
+                    .Some(op_id.clone()),
+                ),
+                fresh: !step_first,
+            })
+            step_first = false
+            cursor = span.to
+        }
+        if cursor < bounds.to {
+            nodes.push(Node {
+                item: make_clip(clip.id.clone(), from_microseconds(cursor), from_microseconds(bounds.to)),
+                fresh: !step_first,
+            })
+        }
+    }
+    let insert_at: Option<u64> = find_punch_insert(nodes.clone(), op_id)
+    let insert_index = match insert_at { .Some(index) => index, .None => nodes.len() }
+    let stored_words = op.words ?? Vec.new<SourceWord>()
+    let words: Vec<SourceWord> = []
+    for index in 0..stored_words.len() {
+        let word = stored_words[index].clone()
+        words.push(SourceWord {
+            id: generated_word_id(op_id, index + 1u64),
+            text: word.text.clone(),
+            start: word.start,
+            end: word.end,
+        })
+    }
+    let asset_duration = op.asset_duration_seconds ?? 0.0
+    let cover_source = op.cover_source_seconds ?? 0.0
+    let generated = SequenceItem.Generated(Generated {
+        id: "",
+        asset_id: op.asset_id.clone(),
+        asset_duration_seconds: asset_duration,
+        in_seconds: 0.0,
+        out_seconds: asset_duration,
+        punch_in_id: op_id.clone(),
+        words: words,
+        text: op.text.clone(),
+        cover: op.cover,
+        cover_source_seconds: cover_source,
+    });
+    let _ = nodes.insert(insert_index, Node { item: generated, fresh: true }) ?? ()
+    result(state, normalize(nodes, op_id))
+}
+
+priv fn cmp_ordered_target(a: OrderedTarget, b: OrderedTarget) -> std.Ordering {
+    if a.item_index < b.item_index { std.Ordering.Less }
+    else if a.item_index > b.item_index { std.Ordering.Greater }
+    else if a.from < b.from { std.Ordering.Less }
+    else if a.from > b.from { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn find_item_target_spans(groups: Vec<ItemTargetSpans>, id: str) -> Option<Vec<Span>> {
+    for group in groups {
+        if group.item_id == id {
+            return .Some(group.spans.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_punch_insert(nodes: Vec<Node>, op_id: str) -> Option<u64> {
+    for index in 0..nodes.len() {
+        match nodes[index].item {
+            .Removed(removed) => {
+                if removed.punch_in_id is .Some(value) && value == op_id {
+                    return .Some(index)
+                }
+            }
+            _ => {},
+        }
+    }
+    .None
+}
+
+pub fn apply(state: SequenceState, op: EditOperation, op_id: str) -> ApplyResult {
+    match op {
+        .Cut(cut) => cut_op(state, cut.targets.clone(), op_id),
+        .Restore(restore) => restore_op(state, restore.targets.clone(), op_id),
+        .Swap(swap) => swap_op(state, swap.clone(), op_id),
+        .Move(moved) => move_op(state, moved.clone(), op_id),
+        .InsertGap(gap_op) => insert_gap_op(state, gap_op.clone(), op_id),
+        .SetParagraphBreak(paragraph) => paragraph_op(state, paragraph, op_id),
+        .PunchIn(punch) => punch_in_op(state, punch.clone(), op_id),
+    }
+}

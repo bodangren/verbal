@@ -1,0 +1,287 @@
+namespace sequence
+
+priv struct AnchorWords {
+    anchor: i64,
+    words: Vec<ProjectedWord>,
+}
+
+priv fn project_cmp_start(a: SourceWord, b: SourceWord) -> std.Ordering {
+    if a.start < b.start { std.Ordering.Less }
+    else if a.start > b.start { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn project_sort_by_start(move words: Vec<SourceWord>) -> Vec<SourceWord> {
+    words.sort_by(project_cmp_start)
+    words
+}
+
+priv fn project_cmp_word_start_end(a: SourceWord, b: SourceWord) -> std.Ordering {
+    if a.start < b.start { std.Ordering.Less }
+    else if a.start > b.start { std.Ordering.Greater }
+    else if a.end < b.end { std.Ordering.Less }
+    else if a.end > b.end { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn project_removed_entry(word: SourceWord) -> ProjectedWord {
+    ProjectedWord {
+        key: "${word.id}@removed",
+        word_id: word.id.clone(),
+        text: word.text.clone(),
+        start: round_seconds(word.start),
+        end: round_seconds(word.end),
+        state: WordState.Removed,
+        item_id: .None,
+        paragraph_start: false,
+        origin: WordOrigin.Source,
+    }
+}
+
+priv fn project_append_generated(
+    mut view: Vec<ProjectedWord>,
+    item_id: str,
+    in_seconds: f64,
+    out_seconds: f64,
+    words: Vec<SourceWord>,
+) {
+    let in_doubled = 2.0 * to_microseconds(in_seconds)
+    let out_doubled = 2.0 * to_microseconds(out_seconds)
+    let ordered = words.clone()
+    ordered.sort_by(project_cmp_word_start_end)
+    for word in ordered {
+        let midpoint = to_microseconds(word.start) + to_microseconds(word.end)
+        if midpoint < in_doubled || midpoint >= out_doubled {
+            continue
+        }
+        view.push(ProjectedWord {
+            key: "${word.id}@${item_id}",
+            word_id: word.id.clone(),
+            text: word.text.clone(),
+            start: round_seconds(word.start),
+            end: round_seconds(word.end),
+            state: WordState.Kept,
+            item_id: .Some(item_id.clone()),
+            paragraph_start: false,
+            origin: WordOrigin.Generated,
+        })
+    }
+}
+
+priv fn project_append_range(
+    mut view: Vec<ProjectedWord>,
+    mut kept_ids: Map<str, bool>,
+    mut last_occurrence: Map<str, u64>,
+    item_id: str,
+    in_seconds: f64,
+    out_seconds: f64,
+    is_clip: bool,
+    sorted: Vec<SourceWord>,
+) {
+    let in_doubled = 2.0 * to_microseconds(in_seconds)
+    let out_doubled = 2.0 * to_microseconds(out_seconds)
+    for word in sorted {
+        let midpoint = to_microseconds(word.start) + to_microseconds(word.end)
+        if midpoint < in_doubled || midpoint >= out_doubled {
+            continue
+        }
+        view.push(ProjectedWord {
+            key: "${word.id}@${item_id}",
+            word_id: word.id.clone(),
+            text: word.text.clone(),
+            start: round_seconds(word.start),
+            end: round_seconds(word.end),
+            state: if is_clip { WordState.Kept } else { WordState.Removed },
+            item_id: .Some(item_id.clone()),
+            paragraph_start: false,
+            origin: WordOrigin.Source,
+        })
+        if is_clip {
+            if !kept_ids.contains_str(word.id) {
+                kept_ids.insert_str_view(word.id, true)
+            }
+            last_occurrence.insert_str_view(word.id, view.len() - 1u64)
+        }
+    }
+}
+
+priv fn project_collect_kept_source(
+    sorted: Vec<SourceWord>,
+    kept_ids: Map<str, bool>,
+) -> Vec<SourceWord> {
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let kept: Vec<SourceWord> = []
+    for word in sorted {
+        if !kept_ids.contains_str(word.id) || seen.contains_str(word.id) {
+            continue
+        }
+        seen.insert_str_view(word.id, true)
+        kept.push(word.clone())
+    }
+    kept
+}
+
+priv fn project_latest_before(kept: Vec<SourceWord>, start_time: f64) -> Option<u64> {
+    let low: i64 = 0
+    let high: i64 = kept.len().to_i64() - 1
+    let found: Option<u64> = .None
+    while low <= high {
+        let middle = (low + high) / 2
+        let candidate = kept[middle.to_u64()]
+        if candidate.start < start_time {
+            found = .Some(middle.to_u64())
+            low = middle + 1
+        } else {
+            high = middle - 1
+        }
+    }
+    found
+}
+
+priv fn project_mark_paragraphs(
+    mut view: Vec<ProjectedWord>,
+    paragraph_breaks: Vec<f64>,
+    kept_in_source: Vec<SourceWord>,
+) {
+    for index in 0..view.len() {
+        if view[index].origin == WordOrigin.Source {
+            view[index].paragraph_start = true
+            break
+        }
+    }
+    if paragraph_breaks.len() == 0u64 || kept_in_source.len() == 0u64 {
+        return
+    }
+    let kept_view_index: Map<str, u64> = Map.new<str, u64>()
+    for index in 0..view.len() {
+        if view[index].state == WordState.Kept {
+            let id = view[index].word_id
+            if !kept_view_index.contains_str(id) {
+                kept_view_index.insert_str_view(id, index)
+            }
+        }
+    }
+    for break_time in paragraph_breaks {
+        let low: u64 = 0u64
+        let high: u64 = kept_in_source.len()
+        while low < high {
+            let middle = low + (high - low) / 2u64
+            if kept_in_source[middle].start >= break_time {
+                high = middle
+            } else {
+                low = middle + 1u64
+            }
+        }
+        if low < kept_in_source.len() {
+            let id = kept_in_source[low].id
+            if kept_view_index.contains_str(id) {
+                let view_index = kept_view_index.get_str(id) ?? 0u64
+                if view_index < view.len() {
+                    view[view_index].paragraph_start = true
+                }
+            }
+        }
+    }
+}
+
+pub fn project(state: SequenceState, words: Vec<SourceWord>) -> Vec<ProjectedWord> {
+    let sorted = project_sort_by_start(words.clone())
+    let kept_ids: Map<str, bool> = Map.new<str, bool>()
+    let last_occurrence: Map<str, u64> = Map.new<str, u64>()
+    let view: Vec<ProjectedWord> = []
+    for index in 0..state.items.len() {
+        let item = state.items[index].clone()
+        match item {
+            .Generated(generated) => {
+                project_append_generated(
+                    mut view,
+                    generated.id.clone(),
+                    generated.in_seconds,
+                    generated.out_seconds,
+                    generated.words.clone(),
+                )
+            }
+            .Clip(clip) => {
+                project_append_range(
+                    mut view,
+                    mut kept_ids,
+                    mut last_occurrence,
+                    clip.id.clone(),
+                    clip.in_seconds,
+                    clip.out_seconds,
+                    true,
+                    sorted,
+                )
+            }
+            .Removed(removed) => {
+                project_append_range(
+                    mut view,
+                    mut kept_ids,
+                    mut last_occurrence,
+                    removed.id.clone(),
+                    removed.in_seconds,
+                    removed.out_seconds,
+                    false,
+                    sorted,
+                )
+            }
+            .Gap(_) => {},
+        }
+    }
+    let kept_in_source = project_collect_kept_source(sorted, kept_ids)
+    let viewed_ids: Map<str, bool> = Map.new<str, bool>()
+    for index in 0..view.len() {
+        let id = view[index].word_id
+        if !viewed_ids.contains_str(id) {
+            viewed_ids.insert_str_view(id, true)
+        }
+    }
+    let bucket_map: Map<i64, u64> = Map.new<i64, u64>()
+    let buckets: Vec<AnchorWords> = []
+    for word in sorted {
+        let id = word.id
+        if kept_ids.contains_str(id) || viewed_ids.contains_str(id) {
+            continue
+        }
+        let predecessor = project_latest_before(kept_in_source, word.start)
+        let anchor: i64 = match predecessor {
+            .Some(index) => {
+                let previous_id = kept_in_source[index].id
+                if last_occurrence.contains_str(previous_id) {
+                    (last_occurrence.get_str(previous_id) ?? 0u64).to_i64()
+                } else {
+                    -1i64
+                }
+            }
+            .None => -1i64,
+        }
+        let entry = project_removed_entry(word)
+        if bucket_map.contains(anchor) {
+            let bucket_index = bucket_map.get(anchor) ?? 0u64
+            buckets[bucket_index].words.push(entry)
+        } else {
+            let bucket_index = buckets.len()
+            bucket_map.insert(anchor, bucket_index)
+            buckets.push(AnchorWords { anchor: anchor, words: [entry] })
+        }
+    }
+    let result: Vec<ProjectedWord> = []
+    if bucket_map.contains(-1i64) {
+        let bucket_index = bucket_map.get(-1i64) ?? 0u64
+        for at in 0..buckets[bucket_index].words.len() {
+            result.push(buckets[bucket_index].words[at].clone())
+        }
+    }
+    for index in 0..view.len() {
+        result.push(view[index].clone())
+        let anchor = index.to_i64()
+        if bucket_map.contains(anchor) {
+            let bucket_index = bucket_map.get(anchor) ?? 0u64
+            for at in 0..buckets[bucket_index].words.len() {
+                result.push(buckets[bucket_index].words[at].clone())
+            }
+        }
+    }
+    project_mark_paragraphs(mut result, state.paragraph_breaks.clone(), kept_in_source)
+    result
+}

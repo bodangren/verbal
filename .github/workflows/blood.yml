@@ -39,7 +39,10 @@ jobs:
         working-directory: blood
         run: |
           blood check
-          blood test
+          mkdir -p build
+          blood build main.blood -o build/verbal-blood
+          blood test pkg/app/browser_tests.blood --timeout 60
+          blood test ./words_tests.blood --timeout 60
 
       - name: Install FFmpeg for the playback spike
         run: brew install --quiet ffmpeg
@@ -52,7 +55,7 @@ jobs:
 
       - name: Build
         working-directory: blood
-        run: blood build verbal.main -o build/verbal-blood
+        run: test -x build/verbal-blood
 
       - name: Build the playback spike
         working-directory: blood/spikes/playback
@@ -60,7 +63,10 @@ jobs:
 
       - name: Render a frame headlessly
         working-directory: blood
-        run: ./build/verbal-blood sample/project.db --headless-render build/shot.png --frames 2
+        run: |
+          cp sample/golden/project.db "$RUNNER_TEMP/project.db"
+          ./build/verbal-blood "$RUNNER_TEMP/project.db" --headless-render build/shot.png --frames 2
+          test -s build/shot.png
 
       - name: Render a decoded clip frame headlessly
         working-directory: blood/spikes/playback

@@ -1,0 +1,133 @@
+namespace cleanup
+
+priv fn accept_proposal(
+    id: str,
+    category: ProposalCategory,
+    confidence: f64,
+) -> CleanupProposal {
+    CleanupProposal {
+        id: id.clone(),
+        category: category,
+        from_index: 0u64,
+        to_index: 0u64,
+        word_ids: .None,
+        confidence: confidence,
+        reason: id.clone(),
+        cover: VisualCover.PunchIn,
+    }
+}
+
+priv fn accept_proposals() -> Vec<CleanupProposal> {
+    let proposals: Vec<CleanupProposal> = [
+        accept_proposal("a", ProposalCategory.Filler, 0.9),
+        accept_proposal("b", ProposalCategory.Filler, 0.6),
+        accept_proposal("c", ProposalCategory.DeadAir, 0.95),
+    ]
+    proposals
+}
+
+priv fn accept_ids(proposals: Vec<CleanupProposal>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in proposals {
+        ids.push(entry.id.clone())
+    }
+    ids
+}
+
+test "resolveAccepted accepts nothing by default" {
+    let result = resolve_accepted(accept_proposals(), default_acceptance())
+    assert result.len() == 0u64
+}
+
+test "resolveAccepted accepts a whole category" {
+    let categories: Vec<ProposalCategory> = [ProposalCategory.Filler]
+    let ids: Vec<str> = []
+    let acceptance = Acceptance {
+        categories: categories,
+        ids: ids,
+        aggressiveness: 0.5,
+    }
+    assert accept_ids(resolve_accepted(accept_proposals(), acceptance)) == ["a", "b"]
+}
+
+test "resolveAccepted accepts an individual proposal" {
+    let categories: Vec<ProposalCategory> = []
+    let ids: Vec<str> = ["c"]
+    let acceptance = Acceptance {
+        categories: categories,
+        ids: ids,
+        aggressiveness: 0.5,
+    }
+    assert accept_ids(resolve_accepted(accept_proposals(), acceptance)) == ["c"]
+}
+
+test "resolveAccepted applies aggressiveness as a confidence threshold" {
+    let categories: Vec<ProposalCategory> = [ProposalCategory.Filler]
+    let ids: Vec<str> = []
+    let low = Acceptance {
+        categories: categories.clone(),
+        ids: ids.clone(),
+        aggressiveness: 0.2,
+    }
+    assert accept_ids(resolve_accepted(accept_proposals(), low)) == ["a"]
+    let high = Acceptance {
+        categories: categories,
+        ids: ids,
+        aggressiveness: 0.6,
+    }
+    assert accept_ids(resolve_accepted(accept_proposals(), high)) == ["a", "b"]
+}
+
+test "resolveAccepted clamps aggressiveness to 0..1" {
+    assert with_aggressiveness(default_acceptance(), -1.0).aggressiveness == 0.0
+    assert with_aggressiveness(default_acceptance(), 4.0).aggressiveness == 1.0
+}
+
+test "toggles adds and removes a category" {
+    let added = toggle_category(default_acceptance(), ProposalCategory.Filler)
+    assert added.categories == [ProposalCategory.Filler]
+    let removed = toggle_category(added, ProposalCategory.Filler)
+    let expected: Vec<ProposalCategory> = []
+    assert removed.categories == expected
+}
+
+test "toggles adds and removes a proposal id" {
+    let added = toggle_proposal(default_acceptance(), "a")
+    assert added.ids == ["a"]
+    let removed = toggle_proposal(added, "a")
+    let expected: Vec<str> = []
+    assert removed.ids == expected
+}
+
+test "toggles does not mutate the input" {
+    let original = default_acceptance()
+    let _a = toggle_category(original.clone(), ProposalCategory.Filler)
+    let _b = toggle_proposal(original.clone(), "a")
+    let _c = with_aggressiveness(original.clone(), 0.9)
+    assert original == default_acceptance()
+}
+
+test "thresholdFor maps aggressiveness to a confidence threshold" {
+    assert threshold_for(0.0) == 1.0
+    assert threshold_for(0.2) == 0.8
+    assert threshold_for(1.0) == 0.0
+    assert threshold_for(-2.0) == 1.0
+    assert threshold_for(3.0) == 0.0
+}
+
+test "isEnabled checks accepted categories and proposal ids" {
+    let proposal = accept_proposal("a", ProposalCategory.Filler, 0.9)
+    let by_category = Acceptance {
+        categories: [ProposalCategory.Filler],
+        ids: [],
+        aggressiveness: 0.5,
+    }
+    let by_id = Acceptance {
+        categories: [],
+        ids: ["a"],
+        aggressiveness: 0.5,
+    }
+    assert is_enabled(proposal.clone(), by_category)
+    assert is_enabled(proposal.clone(), by_id)
+    assert !is_enabled(proposal, default_acceptance())
+}

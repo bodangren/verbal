@@ -1,0 +1,107 @@
+namespace sequence
+
+priv fn co_clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn co_removed(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: .None,
+    })
+}
+
+priv fn co_gap(id: str, seconds: f64) -> SequenceItem {
+    SequenceItem.Gap(Gap { id: id.clone(), seconds: seconds })
+}
+
+priv fn co_generated(id: str, text: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    let words: Vec<SourceWord> = []
+    SequenceItem.Generated(Generated {
+        id: id.clone(),
+        asset_id: "asset",
+        asset_duration_seconds: out_seconds,
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: "p",
+        words: words,
+        text: text.clone(),
+        cover: Cover.Auto,
+        cover_source_seconds: in_seconds,
+    })
+}
+
+test "compileOccurrences names the sequence items behind each compiled item" {
+    let items: Vec<SequenceItem> = [
+        co_clip("a", 0.0, 1.0),
+        co_removed("r", 3.0, 4.0),
+        co_clip("b", 1.0, 2.0),
+        co_gap("g1", 1.0),
+        co_gap("g2", 2.0),
+        co_clip("c", 2.0, 3.0),
+    ]
+    let state = create_sequence("seq", "src", 4.0)
+    let with_items = SequenceState {
+        sequence_id: state.sequence_id.clone(),
+        source_id: state.source_id.clone(),
+        source_duration_seconds: state.source_duration_seconds,
+        items: items,
+        paragraph_breaks: state.paragraph_breaks.clone(),
+    }
+    let occurrences = compile_occurrences(with_items)
+    assert occurrences.len() == 3u64
+    let first: Vec<str> = ["a", "b"]
+    let second: Vec<str> = ["g1", "g2"]
+    let third: Vec<str> = ["c"]
+    assert occurrences[0u64].item_ids == first
+    assert occurrences[1u64].item_ids == second
+    assert occurrences[2u64].item_ids == third
+}
+
+test "compileOccurrences adds only the ids to the export timeline" {
+    let items: Vec<SequenceItem> = [
+        co_clip("a", 0.0, 1.0),
+        co_removed("r", 3.0, 4.0),
+        co_clip("b", 1.0, 2.0),
+        co_gap("g1", 1.0),
+        co_gap("g2", 2.0),
+        co_clip("c", 2.0, 3.0),
+    ]
+    let state = create_sequence("seq", "src", 4.0)
+    let with_items = SequenceState {
+        sequence_id: state.sequence_id.clone(),
+        source_id: state.source_id.clone(),
+        source_duration_seconds: state.source_duration_seconds,
+        items: items,
+        paragraph_breaks: state.paragraph_breaks.clone(),
+    }
+    let compiled = compile_sequence(with_items.clone())
+    let occurrences = compile_occurrences(with_items)
+    assert occurrences.len() == compiled.len()
+    for index in 0..compiled.len() {
+        assert occurrences[index].item == compiled[index]
+    }
+}
+
+test "compileOccurrences names the generated item behind a generated piece" {
+    let state = create_sequence("seq", "src", 4.0)
+    let items: Vec<SequenceItem> = [
+        co_clip("a", 0.0, 1.0),
+        co_generated("g", "one", 0.0, 1.0),
+    ]
+    let with_items = SequenceState {
+        sequence_id: state.sequence_id.clone(),
+        source_id: state.source_id.clone(),
+        source_duration_seconds: state.source_duration_seconds,
+        items: items,
+        paragraph_breaks: state.paragraph_breaks.clone(),
+    }
+    let occurrences = compile_occurrences(with_items)
+    assert occurrences.len() == 2u64
+    let first: Vec<str> = ["a"]
+    let second: Vec<str> = ["g"]
+    assert occurrences[0u64].item_ids == first
+    assert occurrences[1u64].item_ids == second
+}

@@ -1,0 +1,743 @@
+namespace app
+
+priv fn bt_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bt_make_project(
+    root: str,
+    name: str,
+    created_at: str,
+    with_words: bool,
+    with_media: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+    std.sys.Fs.make_dir_all(root.clone())?
+    let db_path = std.path.join(root, core.PROJECT_DB_FILE)
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        sql.exec_script(core.SCHEMA_SQL)?
+        let _ = sql.exec("PRAGMA user_version = 5", [])?
+        let _ = sql.exec(
+            "INSERT INTO project (id, name, created_at, active_source_id, single_row, language) VALUES (?, ?, ?, NULL, 1, 'auto')",
+            [sql.text("p-${name}"), sql.text(name.clone()), sql.text(created_at.clone())],
+        )?
+        if with_media || with_words {
+            let hash = std.text.repeat("a", 64u64)
+            let _ = sql.exec(
+                "INSERT INTO sources (id, content_hash, path, mode, size_bytes, mtime_ms, duration_seconds, has_video, has_audio, origin, media_hash, created_at) VALUES (?, ?, ?, 'copy', 1024, 1700000000000, 10, 1, 1, 'recording', NULL, ?)",
+                [
+                    sql.text("src1"),
+                    sql.text(hash.clone()),
+                    sql.text("assets/sources/${hash}.mp4"),
+                    sql.text(created_at.clone()),
+                ],
+            )?
+            let _ = sql.exec("UPDATE project SET active_source_id = ?", [sql.text("src1")])?
+            let state_json = "{\"sequenceId\":\"seq1\",\"sourceId\":\"src1\",\"sourceDurationSeconds\":10,\"items\":[{\"kind\":\"clip\",\"id\":\"seq1:c0\",\"inSeconds\":0,\"outSeconds\":10}],\"paragraphBreaks\":[]}"
+            let _ = sql.exec(
+                "INSERT INTO sequences (id, source_id, revision, state_json, updated_at) VALUES (?, ?, 0, ?, ?)",
+                [
+                    sql.text("seq1"),
+                    sql.text("src1"),
+                    sql.text(state_json),
+                    sql.text(created_at.clone()),
+                ],
+            )?
+        }
+        if with_words {
+            let words_json = "[{\"id\":\"w0\",\"text\":\"one\",\"start\":0,\"end\":0.3},{\"id\":\"w1\",\"text\":\"two\",\"start\":0.4,\"end\":0.7},{\"id\":\"w2\",\"text\":\"three\",\"start\":0.8,\"end\":1.1}]"
+            let _ = sql.exec(
+                "INSERT INTO transcripts (id, source_id, version, engine, language, words_json, created_at) VALUES (?, ?, 1, 'test', 'en', ?, ?)",
+                [
+                    sql.text("src1:t1"),
+                    sql.text("src1"),
+                    sql.text(words_json),
+                    sql.text(created_at),
+                ],
+            )?
+        }
+    }
+}
+
+priv fn bt_make_old(root: str, name: str, created_at: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root.clone())?
+    std.sys.write_text(
+        std.path.join(root, core.PROJECT_JSON_FILE),
+        "{\"schemaVersion\":1,\"id\":\"old-1\",\"name\":\"${name}\",\"createdAt\":\"${created_at}\"}",
+    )?
+}
+
+priv fn bt_make_damaged(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root.clone())?
+    std.sys.write_text(std.path.join(root, core.PROJECT_DB_FILE), "not a database")?
+}
+
+priv fn bt_find_entry(entries: Vec<core.BrowserEntry>, name: str) -> core.BrowserEntry {
+    for entry in entries {
+        if entry.name == name {
+            return entry.clone()
+        }
+    }
+    assert false
+    core.BrowserEntry { name: "", path: "", is_project: false, summary: .None }
+}
+
+priv fn bt_entry_index(entries: Vec<core.BrowserEntry>, name: str) -> u64 {
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].name == name { return i }
+        i += 1u64
+    }
+    assert false
+    0u64
+}
+
+priv fn bt_row_id(index: u64) -> ui.Id {
+    ui.key("root").child("entries").child("entry-${index}")
+}
+
+priv fn bt_row_name_id(index: u64) -> ui.Id { bt_row_id(index).child("name") }
+priv fn bt_row_meta_id(index: u64) -> ui.Id { bt_row_id(index).child("meta") }
+priv fn bt_row_action_id(index: u64) -> ui.Id { bt_row_id(index).child("action") }
+priv fn bt_row_blocked_id(index: u64) -> ui.Id { bt_row_id(index).child("blocked") }
+
+priv fn bt_folder_field_id() -> ui.Id { ui.key("root").child("folder-bar").child("folder") }
+priv fn bt_name_field_id() -> ui.Id { ui.key("root").child("create-bar").child("new-name") }
+priv fn bt_create_id() -> ui.Id { ui.key("root").child("create-bar").child("create-project") }
+priv fn bt_choose_id() -> ui.Id { ui.key("root").child("folder-bar").child("choose-folder") }
+
+priv fn bt_render(mut w: ui.Scene<BrowserMsg>, page: BrowserPage) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, browser_draw)
+}
+
+priv fn bt_click(mut w: ui.Scene<BrowserMsg>, mut page: BrowserPage, id: ui.Id) needs {
+    BrowserRuntime,
+    ui.desktop.Host,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let .Some(rect) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    w.input_with(mut page, ui.Input.Down { x: x, y: y }, browser_draw, bt_on)
+    w.input_with(mut page, ui.Input.Up { x: x, y: y }, browser_draw, bt_on)
+}
+
+priv fn bt_on(mut s: BrowserPage, move msg: BrowserMsg, move cmds: ui.Cmds<BrowserMsg>) -> ui.Cmds<BrowserMsg> needs {
+    BrowserRuntime,
+    ui.desktop.Host,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let sink = cmds
+    browser_update(mut s, move msg, mut sink)
+    sink
+}
+
+priv fn bt_poll_until_settled(mut page: BrowserPage) needs {
+    BrowserRuntime,
+    ui.desktop.Host,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let tries = 0u64
+    while tries < 1000u64 {
+        let sink = ui.Cmds.new<BrowserMsg>()
+        browser_update(mut page, BrowserMsg.Poll, mut sink)
+        if !page.loading && page.listing is .Some(_) {
+            return
+        }
+        std.time.sleep(std.time.millis(5))
+        tries += 1u64
+    }
+    assert false
+}
+
+priv fn bt_type(mut w: ui.Scene<BrowserMsg>, mut page: BrowserPage, id: ui.Id, text: str) needs {
+    BrowserRuntime,
+    ui.desktop.Host,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    w.input_with(mut page, ui.Input.Focus { id: id }, browser_draw, bt_on)
+    bt_render(mut w, page)
+    let i = 0u64
+    while i < text.len() {
+        let ch = text.byte(i).to_u32()
+        w.input_with(mut page, ui.Input.Key { key: ui.KeyIn.Char { ch: ch }, mods: ui.Mods {} }, browser_draw, bt_on)
+        i = i + 1u64
+    }
+    bt_render(mut w, page)
+}
+
+priv fn bt_fixed_env(home: str, config: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("HOME", home.clone()),
+        ("XDG_CONFIG_HOME", config.clone()),
+        ("XDG_DATA_HOME", std.path.join(config.clone(), "data")),
+    ])?
+}
+
+priv layer BtSlowListFs(delay_ms: i64): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        std.time.sleep(std.time.millis(delay_ms))
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+priv fn bt_wait_status(mut page: BrowserPage) -> bool needs {
+    BrowserRuntime,
+    ui.desktop.Host,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let tries = 0u64
+    while tries < 1000u64 {
+        let sink = ui.Cmds.new<BrowserMsg>()
+        browser_update(mut page, BrowserMsg.Poll, mut sink)
+        if page.status != "" {
+            return true
+        }
+        if tries < 999u64 {
+            std.time.sleep(std.time.millis(2))
+        }
+        tries = tries + 1u64
+    }
+    false
+}
+
+test "browser formats project summaries and relative ages" {
+    let parsed = try { std.time.parse_rfc3339("2027-01-02T12:00:00.000Z")? } catch { std.Malformed { .. } => std.time.Timestamp { ns: 0i64 } }
+    let now_ns = parsed.ns
+    assert browser_relative_day("2027-01-02T08:00:00.000Z", now_ns) == "Today"
+    assert browser_relative_day("2027-01-01T08:00:00.000Z", now_ns) == "Yesterday"
+    assert browser_relative_day("2026-12-30T12:00:00.000Z", now_ns) == "3 days ago"
+    assert browser_relative_day("2026-11-20T12:00:00.000Z", now_ns) == "20 Nov 2026"
+    assert browser_relative_day("1970-01-01T00:00:00.000Z", now_ns) == "1 Jan 1970"
+    assert browser_relative_day("not-a-date", now_ns) == ""
+    assert browser_format_duration(26.4) == "26s"
+    assert browser_format_duration(65.0) == "1:05"
+    assert browser_format_duration(0.0) == ""
+    let summary = core.ProjectSummary {
+        root: "/tmp/take-one",
+        name: "Take one",
+        has_media: true,
+        transcript_words: 3u64,
+        removed_words: 0u64,
+        duration_seconds: 26.4,
+        created_at: "2027-01-02T08:00:00.000Z",
+        old_version: false,
+        damaged: false,
+        error: .None,
+    }
+    let entry = core.BrowserEntry { name: "take-one", path: "/tmp/take-one", is_project: true, summary: .Some(summary) }
+    assert browser_entry_title(entry.clone()) == "Take one"
+    assert browser_entry_meta(entry.clone(), now_ns) == "3 words · 26s · Media · Today"
+    let damaged = core.BrowserEntry {
+        name: "bad",
+        path: "/tmp/bad",
+        is_project: true,
+        summary: .Some(core.ProjectSummary {
+            root: "/tmp/bad", name: "bad", has_media: false, transcript_words: 0u64, removed_words: 0u64,
+            duration_seconds: 0.0, created_at: "1970-01-01T00:00:00.000Z", old_version: false, damaged: true, error: .Some("bad bytes"),
+        }),
+    }
+    assert browser_entry_meta(damaged, now_ns) == "Damaged project"
+    let old = core.BrowserEntry {
+        name: "old",
+        path: "/tmp/old",
+        is_project: true,
+        summary: .Some(core.ProjectSummary {
+            root: "/tmp/old", name: "Old", has_media: false, transcript_words: 0u64, removed_words: 0u64,
+            duration_seconds: 0.0, created_at: "2026-11-20T12:00:00.000Z", old_version: true, damaged: false, error: .None,
+        }),
+    }
+    assert browser_entry_meta(old, now_ns) == "Made with an older version · 20 Nov 2026"
+}
+
+test "browser initial folder uses the saved folder or home and jobs path uses XDG data home" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.with_prefix("app_browser_env")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.join("home")?
+        let config = td.join("config")?
+        std.sys.Env.Test.set("HOME", home.clone())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", config.clone())
+        std.sys.Env.Test.set("XDG_DATA_HOME", td.join("data")?)
+        assert browser_initial_folder() == home
+        let saved = td.join("projects/last")?
+        match core.remember_saved_last_folder(saved.clone())? {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert browser_initial_folder() == saved
+        assert browser_jobs_path_from_env() == std.path.join(td.join("data")?, "verbal/jobs.json")
+    }
+}
+
+test "browser worker scan lists summaries, remembers the folder, and renders rows in FakeShell" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        core.Collator,
+        core.BrowserCollator,
+        core.JobStore.Memory(core.MemoryJobStore.new([])),
+        ui.desktop.Host.Memory,
+        std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("app_browser_scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let config = td.join("config")?
+        let home = td.join("home")?
+        bt_make_project(std.path.join(root.clone(), "take-one"), "Take one", "2026-11-21T00:00:00.000Z", true, true)?
+        bt_make_old(std.path.join(root.clone(), "old-one"), "Old one", "2026-11-20T00:00:00.000Z")?
+        bt_make_damaged(std.path.join(root.clone(), "bad"))?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "alpha"))?
+        let env_map = bt_fixed_env(home, config.clone())?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let registry = core.JobRegistry.open()?
+            defer core.JobRegistry.close(move registry)
+            let job_sub = registry.subscribe()
+            let scanner = core.BrowserScanner.new()
+            let worker_scanner = scanner.share()
+            let scan_sub = scanner.subscribe()
+            let requests = std.sync.Channel.unbounded<BrowserScanRequest>()
+            let request_rx = requests.with_receiver { r => std.sync.Receiver.share(r) }
+            let request_sink = requests.sink()
+                    scope {
+                let task = fork { let rx = std.sync.Receiver.share(request_rx); browser_worker(move rx, worker_scanner) }
+                let _selected: Option<str> = provide { BrowserRuntime.Channel(move request_sink, move scanner, move scan_sub, .Some(move job_sub)) } {
+                    let page = browser_page(root.clone())
+                    let start_cmds = ui.Cmds.new<BrowserMsg>()
+                    browser_begin(mut page, mut start_cmds)
+                    assert page.loading
+                    bt_poll_until_settled(mut page)
+                    assert page.error == ""
+                    assert page.listing is .Some(_)
+                    let entries = match page.listing.clone() {
+                        .Some(listing) => listing.entries.clone(),
+                        .None => [],
+                    }
+                    assert entries.len() == 4u64
+                    assert entries[0u64].name == "bad"
+                    assert entries[1u64].name == "old-one"
+                    assert entries[2u64].name == "take-one"
+                    assert entries[3u64].name == "alpha"
+                    let take = bt_find_entry(entries.clone(), "take-one")
+                    match take.summary {
+                        .Some(summary) => {
+                            assert summary.name == "Take one"
+                            assert summary.has_media
+                            assert summary.transcript_words == 3u64
+                            assert summary.duration_seconds == 10.0
+                        },
+                        .None => assert false,
+                    }
+                    let expected_saved = std.path.join(config.clone(), "verbal/browser.json")
+                    assert bt_exists(expected_saved.clone())
+                    assert core.read_last_folder(expected_saved) == .Some(root.clone())
+                    let w = ui.Scene.open<BrowserMsg>(64u64, 900.0, 700.0)
+                    bt_render(mut w, page)
+                    let take_ix = bt_entry_index(entries.clone(), "take-one")
+                    let bad_ix = bt_entry_index(entries.clone(), "bad")
+                    let old_ix = bt_entry_index(entries.clone(), "old-one")
+                    assert w.a11y.speak(bt_row_name_id(take_ix)).contains("Take one")
+                    assert w.a11y.speak(bt_row_meta_id(take_ix)).contains("3 words · 10s · Media")
+                    assert w.a11y.speak(bt_row_meta_id(bad_ix)).contains("Damaged project")
+                    assert w.a11y.speak(bt_row_meta_id(old_ix)).contains("Made with an older version")
+                    assert w.rect_of(bt_row_action_id(take_ix)) is .Some(_)
+                    assert w.rect_of(bt_row_action_id(bad_ix)) is .Some(_)
+                    assert w.rect_of(bt_folder_field_id()) is .Some(_)
+                    assert w.rect_of(bt_choose_id()) is .Some(_)
+                    assert w.rect_of(bt_create_id()) is .Some(_)
+                    // Native folder dialog: choose a child folder and rescan it.
+                    let chosen = std.path.join(root.clone(), "alpha")
+                    ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([chosen.clone()]))
+                    let choose_cmds = ui.Cmds.new<BrowserMsg>()
+                    browser_update(mut page, BrowserMsg.ChooseFolder, mut choose_cmds)
+                    let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+                    assert calls.len() == 1u64
+                    assert !calls[0u64].can_choose_files
+                    assert calls[0u64].can_choose_directories
+                    assert !calls[0u64].allows_multiple
+                    assert calls[0u64].directory == .Some(root.clone())
+                    bt_poll_until_settled(mut page)
+                    match page.listing {
+                        .Some(listing) => assert listing.path == chosen,
+                        .None => assert false,
+                    }
+                    assert core.read_last_folder(expected_saved) == .Some(chosen)
+                    BrowserRuntime.shutdown()
+                    BrowserRuntime.shutdown()
+                    .None
+                }
+                let _ = task.join_ok()
+                std.sync.Receiver.release(move request_rx)
+                core.BrowserScanner.close(move worker_scanner)
+                std.sync.Channel.release<BrowserScanRequest>(move requests)
+            }
+        }
+    }
+}
+
+test "browser opens a guarded project from a row and refuses old and damaged rows in FakeShell" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        core.Collator,
+        core.BrowserCollator,
+        core.JobStore.Memory(core.MemoryJobStore.new([])),
+        ui.desktop.Host.Memory,
+        std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("app_browser_open")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        bt_make_project(std.path.join(root.clone(), "good"), "Good", "2026-11-21T00:00:00.000Z", false, false)?
+        bt_make_old(std.path.join(root.clone(), "old-one"), "Old one", "2026-11-20T00:00:00.000Z")?
+        bt_make_damaged(std.path.join(root.clone(), "bad"))?
+        let env_map = bt_fixed_env(td.join("home")?, td.join("config")?)?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let registry = core.JobRegistry.open()?
+            defer core.JobRegistry.close(move registry)
+            let job_sub = registry.subscribe()
+            let scanner = core.BrowserScanner.new()
+            let worker_scanner = scanner.share()
+            let scan_sub = scanner.subscribe()
+            let requests = std.sync.Channel.unbounded<BrowserScanRequest>()
+            let request_rx = requests.with_receiver { r => std.sync.Receiver.share(r) }
+            let request_sink = requests.sink()
+                    scope {
+                let task = fork { let rx = std.sync.Receiver.share(request_rx); browser_worker(move rx, worker_scanner) }
+                let _selected: Option<str> = provide { BrowserRuntime.Channel(move request_sink, move scanner, move scan_sub, .Some(move job_sub)) } {
+                    let page = browser_page(root.clone())
+                    let begin_cmds = ui.Cmds.new<BrowserMsg>()
+                    browser_begin(mut page, mut begin_cmds)
+                    bt_poll_until_settled(mut page)
+                    let entries = match page.listing.clone() {
+                        .Some(listing) => listing.entries.clone(),
+                        .None => [],
+                    }
+                    let old_ix = bt_entry_index(entries.clone(), "old-one")
+                    let bad_ix = bt_entry_index(entries.clone(), "bad")
+                    let good_ix = bt_entry_index(entries.clone(), "good")
+                    let old_entry = bt_find_entry(entries.clone(), "old-one")
+                    let bad_entry = bt_find_entry(entries.clone(), "bad")
+                    let good_entry = bt_find_entry(entries.clone(), "good")
+                    let old_reason = match core.browser_entry_blocked_reason(old_entry.clone()) {
+                        .Some(value) => value,
+                        .None => {
+                            assert false
+                            ""
+                        },
+                    }
+                    let bad_reason = match core.browser_entry_blocked_reason(bad_entry.clone()) {
+                        .Some(value) => value,
+                        .None => {
+                            assert false
+                            ""
+                        },
+                    }
+                    let w = ui.Scene.open<BrowserMsg>(64u64, 900.0, 700.0)
+                    bt_render(mut w, page)
+                    // Blocked rows never open and show their message inline.
+                    bt_click(mut w, mut page, bt_row_action_id(old_ix))
+                    assert BrowserRuntime.take_open_path() is .None
+                    assert page.blocked_path == .Some(old_entry.path.clone())
+                    assert page.blocked_message == old_reason
+                    bt_render(mut w, page)
+                    assert w.a11y.speak(bt_row_blocked_id(old_ix)).contains("older version")
+                    bt_click(mut w, mut page, bt_row_action_id(bad_ix))
+                    assert BrowserRuntime.take_open_path() is .None
+                    assert page.blocked_path == .Some(bad_entry.path.clone())
+                    assert page.blocked_message == bad_reason
+                    bt_render(mut w, page)
+                    assert w.a11y.speak(bt_row_blocked_id(bad_ix)).contains("damaged")
+                    // Good row opens through the shared guard.
+                    bt_click(mut w, mut page, bt_row_action_id(good_ix))
+                    assert BrowserRuntime.take_open_path() == .Some(good_entry.path.clone())
+                    BrowserRuntime.shutdown()
+                    .None
+                }
+                let _ = task.join_ok()
+                std.sync.Receiver.release(move request_rx)
+                core.BrowserScanner.close(move worker_scanner)
+                std.sync.Channel.release<BrowserScanRequest>(move requests)
+            }
+        }
+    }
+}
+
+test "browser creates a project from FakeShell fields and preserves recovery files on refusal" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        core.Collator,
+        core.BrowserCollator,
+        core.JobStore.Memory(core.MemoryJobStore.new([])),
+        ui.desktop.Host.Memory,
+        std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("app_browser_create")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "blocked create"))?
+        std.sys.write_text(std.path.join(root.clone(), "blocked create/project.db-wal"), "keep me")?
+        let env_map = bt_fixed_env(td.join("home")?, td.join("config")?)?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let registry = core.JobRegistry.open()?
+            defer core.JobRegistry.close(move registry)
+            let job_sub = registry.subscribe()
+            let scanner = core.BrowserScanner.new()
+            let worker_scanner = scanner.share()
+            let scan_sub = scanner.subscribe()
+            let requests = std.sync.Channel.unbounded<BrowserScanRequest>()
+            let request_rx = requests.with_receiver { r => std.sync.Receiver.share(r) }
+            let request_sink = requests.sink()
+                    scope {
+                let task = fork { let rx = std.sync.Receiver.share(request_rx); browser_worker(move rx, worker_scanner) }
+                let _selected: Option<str> = provide { BrowserRuntime.Channel(move request_sink, move scanner, move scan_sub, .Some(move job_sub)) } {
+                    let page = browser_page(root.clone())
+                    let begin_cmds = ui.Cmds.new<BrowserMsg>()
+                    browser_begin(mut page, mut begin_cmds)
+                    bt_poll_until_settled(mut page)
+                    let w = ui.Scene.open<BrowserMsg>(64u64, 900.0, 700.0)
+                    bt_render(mut w, page)
+                    bt_type(mut w, mut page, bt_name_field_id(), "Fresh project")
+                    assert page.new_name == "Fresh project"
+                    bt_render(mut w, page)
+                    bt_click(mut w, mut page, bt_create_id())
+                    assert page.loading
+                    bt_poll_until_settled(mut page)
+                    let created_root = std.path.join(root.clone(), "Fresh project")
+                    assert bt_exists(std.path.join(created_root.clone(), "project.db"))
+                    assert bt_exists(std.path.join(created_root.clone(), "assets/sources"))
+                    assert bt_exists(std.path.join(created_root.clone(), "cache"))
+                    assert bt_exists(std.path.join(created_root.clone(), "exports"))
+                    let entries = match page.listing.clone() {
+                        .Some(listing) => listing.entries.clone(),
+                        .None => [],
+                    }
+                    let fresh = bt_find_entry(entries, "Fresh project")
+                    match fresh.summary {
+                        .Some(summary) => assert summary.name == "Fresh project",
+                        .None => assert false,
+                    }
+                    assert page.new_name == ""
+                    // Existing recovery files make creation refuse without overwriting them.
+                    bt_type(mut w, mut page, bt_name_field_id(), "blocked create")
+                    bt_render(mut w, page)
+                    bt_click(mut w, mut page, bt_create_id())
+                    assert page.error != ""
+                    assert page.error.contains("recovery")
+                    assert bt_exists(std.path.join(root.clone(), "blocked create/project.db-wal"))
+                    assert !bt_exists(std.path.join(root.clone(), "blocked create/project.db"))
+                    BrowserRuntime.shutdown()
+                    .None
+                }
+                let _ = task.join_ok()
+                std.sync.Receiver.release(move request_rx)
+                core.BrowserScanner.close(move worker_scanner)
+                std.sync.Channel.release<BrowserScanRequest>(move requests)
+            }
+        }
+    }
+}
+
+test "browser opens a private golden copy from its row into the guarded transcript editor" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        core.Collator,
+        core.BrowserCollator,
+        core.JobStore.Memory(core.MemoryJobStore.new([])),
+        ui.desktop.Host.Memory,
+        std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("app_browser_golden")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let golden = if std.sys.Fs.exists("sample/golden/project.db")? {
+            "sample/golden/project.db"
+        } else {
+            "../../sample/golden/project.db"
+        }
+        let original = std.sys.Fs.read(golden)?
+        let root = td.path().clone()
+        let copy_root = std.path.join(root.clone(), "golden-copy")
+        std.sys.Fs.make_dir_all(copy_root.clone())?
+        let copy_db = std.path.join(copy_root.clone(), "project.db")
+        let _ = std.sys.Fs.copy_file(golden, copy_db.clone())?
+        let env_map = bt_fixed_env(td.join("home")?, td.join("config")?)?
+        let opened_path: Option<str> = .None
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let registry = core.JobRegistry.open()?
+            defer core.JobRegistry.close(move registry)
+            let job_sub = registry.subscribe()
+            let scanner = core.BrowserScanner.new()
+            let worker_scanner = scanner.share()
+            let scan_sub = scanner.subscribe()
+            let requests = std.sync.Channel.unbounded<BrowserScanRequest>()
+            let request_rx = requests.with_receiver { r => std.sync.Receiver.share(r) }
+            let request_sink = requests.sink()
+                    scope {
+                let task = fork { let rx = std.sync.Receiver.share(request_rx); browser_worker(move rx, worker_scanner) }
+                let path = provide { BrowserRuntime.Channel(move request_sink, move scanner, move scan_sub, .Some(move job_sub)) } {
+                    let page = browser_page(root.clone())
+                    let begin_cmds = ui.Cmds.new<BrowserMsg>()
+                    browser_begin(mut page, mut begin_cmds)
+                    bt_poll_until_settled(mut page)
+                    let entries = match page.listing.clone() {
+                        .Some(listing) => listing.entries.clone(),
+                        .None => [],
+                    }
+                    let golden_ix = bt_entry_index(entries, "golden-copy")
+                    let w = ui.Scene.open<BrowserMsg>(64u64, 900.0, 700.0)
+                    bt_render(mut w, page)
+                    bt_click(mut w, mut page, bt_row_action_id(golden_ix))
+                    let selected = BrowserRuntime.take_open_path()
+                    BrowserRuntime.shutdown()
+                    selected
+                }
+                let _ = task.join_ok()
+                std.sync.Receiver.release(move request_rx)
+                core.BrowserScanner.close(move worker_scanner)
+                std.sync.Channel.release<BrowserScanRequest>(move requests)
+                opened_path = path
+            }
+        }
+        let root = match opened_path {
+            .Some(value) => value,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let guarded = match guard_project_path(root.clone())? {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        provide { sql.sqlite.Open(guarded.db_path.clone(), .{}) } {
+            let page = match open_guarded_project() {
+                .Ok(value) => value,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert page.project_name == "Golden demo"
+            assert page.editor.document.words.len() > 0u64
+            let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+            let sh = ui.FakeShell {}
+            w.invalidate()
+            let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 8.5 }, draw)
+            assert w.a11y.speak(ui.key("root").child("title")).contains("Golden demo")
+            assert w.rect_of(ui.key("root").child("transcript")) is .Some(_)
+        }
+        let after = std.sys.Fs.read(golden)?
+        assert after.len() == original.len()
+        assert std.bytes.common_prefix_len(original.view_of(), after.view_of()) == original.len()
+    }
+}
+
+test "browser delivers background job events and cancels a running scan on shutdown" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        core.Collator,
+        core.BrowserCollator,
+        core.JobStore.Memory(core.MemoryJobStore.new([])),
+        ui.desktop.Host.Memory,
+        std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("app_browser_async")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        bt_make_project(std.path.join(root.clone(), "alpha"), "Alpha", "2026-11-21T00:00:00.000Z", false, false)?
+        let env_map = bt_fixed_env(td.join("home")?, td.join("config")?)?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let registry = core.JobRegistry.open()?
+            defer core.JobRegistry.close(move registry)
+            let job_sub = registry.subscribe()
+            let scanner = core.BrowserScanner.new()
+            let observe = scanner.share()
+            let worker_scanner = scanner.share()
+            let scan_sub = scanner.subscribe()
+            let requests = std.sync.Channel.unbounded<BrowserScanRequest>()
+            let request_rx = requests.with_receiver { r => std.sync.Receiver.share(r) }
+            let request_sink = requests.sink()
+            provide { BtSlowListFs(600i64) } {
+                scope {
+                    let task = fork { let rx = std.sync.Receiver.share(request_rx); browser_worker(move rx, worker_scanner) }
+                    let _selected: Option<str> = provide { BrowserRuntime.Channel(move request_sink, move scanner, move scan_sub, .Some(move job_sub)) } {
+                        let page = browser_page(root.clone())
+                        let job_outcome: Result<core.JobRecord, core.JobError> = scope {
+                            let job_task = fork {
+                                let created = core.JobRegistry.create(registry, .Probe)?
+                                let _ = core.JobRegistry.start(registry, created.id.clone())?
+                                let _ = core.JobRegistry.progress(registry, created.id.clone(), 0.5f64, .Some("half"))?
+                                core.JobRegistry.complete(registry, created.id.clone(), std.json.Value.Null)?
+                            }
+                            job_task.join()
+                        }
+                        match job_outcome {
+                            .Ok(done_job) => {
+                                let sink = ui.Cmds.new<BrowserMsg>()
+                                browser_update(mut page, BrowserMsg.Poll, mut sink)
+                                assert page.jobs.len() == 1u64
+                                assert page.jobs[0u64].id == done_job.id
+                                assert page.jobs[0u64].status is core.JobStatus.Done
+                                assert page.jobs[0u64].progress == 1.0f64
+                                assert browser_jobs_line(page.jobs.clone()).contains("done")
+                            },
+                            .Err(_) => assert false,
+                        }
+                        let start_cmds = ui.Cmds.new<BrowserMsg>()
+                        browser_update(mut page, BrowserMsg.OpenFolder, mut start_cmds)
+                        assert page.loading
+                        assert bt_wait_status(mut page)
+                        assert observe.status() is core.BrowserScanStatus.Running
+                        BrowserRuntime.shutdown()
+                        assert observe.status() is core.BrowserScanStatus.Cancelled
+                        assert BrowserRuntime.poll_jobs() is .None
+                        .None
+                    }
+                    let _ = task.join_ok()
+                    std.sync.Receiver.release(move request_rx)
+                    core.BrowserScanner.close(move worker_scanner)
+                    std.sync.Channel.release<BrowserScanRequest>(move requests)
+                }
+            }
+            core.BrowserScanner.close(move observe)
+        }
+    }
+}

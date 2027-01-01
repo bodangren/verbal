@@ -1,0 +1,91 @@
+namespace cleanup
+
+@derive(Copy, Eq, Show)
+pub enum ProposalCategory {
+    Stutter,
+    Filler,
+    DeadAir,
+    FalseStart,
+    Repetition,
+}
+
+pub fn proposal_categories() -> Vec<ProposalCategory> {
+    let categories: Vec<ProposalCategory> = [
+        ProposalCategory.Stutter,
+        ProposalCategory.Filler,
+        ProposalCategory.DeadAir,
+        ProposalCategory.FalseStart,
+        ProposalCategory.Repetition,
+    ]
+    categories
+}
+
+pub fn ProposalCategory.text(category: ProposalCategory) -> str {
+    match category {
+        .Stutter => "stutter",
+        .Filler => "filler",
+        .DeadAir => "dead-air",
+        .FalseStart => "false-start",
+        .Repetition => "repetition",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VisualCover {
+    PunchIn,
+    Cutaway,
+    Slide,
+    None,
+}
+
+pub fn VisualCover.text(cover: VisualCover) -> str {
+    match cover {
+        .PunchIn => "punch-in",
+        .Cutaway => "cutaway",
+        .Slide => "slide",
+        .None => "none",
+    }
+}
+
+@derive(Eq, Show)
+pub struct CleanupProposal {
+    pub id: str,
+    pub category: ProposalCategory,
+    pub from_index: u64,
+    pub to_index: u64,
+    pub word_ids: Option<Vec<str>>,
+    pub confidence: f64,
+    pub reason: str,
+    pub cover: VisualCover,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioFixKind {
+    Hum,
+    Rumble,
+    Level,
+}
+
+@derive(Eq, Show)
+pub struct AudioFix {
+    pub id: str,
+    pub kind: AudioFixKind,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct Acceptance {
+    pub categories: Vec<ProposalCategory>,
+    pub ids: Vec<str>,
+    pub aggressiveness: f64,
+}
+
+pub fn default_acceptance() -> Acceptance {
+    let categories: Vec<ProposalCategory> = []
+    let ids: Vec<str> = []
+    Acceptance {
+        categories: categories,
+        ids: ids,
+        aggressiveness: 0.5,
+    }
+}

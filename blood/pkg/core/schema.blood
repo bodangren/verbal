@@ -1,0 +1,281 @@
+namespace core
+
+pub const PROJECT_DB_VERSION: i64 = 5
+
+/// The full v5 schema, matching packages/core/src/project-db.ts SCHEMA_SQL.
+pub const SCHEMA_SQL: str = """
+CREATE TABLE sources (
+  id TEXT PRIMARY KEY,
+  content_hash TEXT UNIQUE NOT NULL,
+  path TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('copy', 'external')),
+  size_bytes INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL,
+  duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
+  has_video INTEGER NOT NULL CHECK (has_video IN (0, 1)),
+  has_audio INTEGER NOT NULL CHECK (has_audio IN (0, 1)),
+  origin TEXT NOT NULL DEFAULT 'recording' CHECK (origin IN ('recording', 'preview')),
+  media_hash TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE project (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  active_source_id TEXT REFERENCES sources(id),
+  single_row INTEGER NOT NULL DEFAULT 1 CHECK (single_row = 1) UNIQUE,
+  language TEXT CHECK (language IN ('th', 'en', 'auto')),
+  voice_id TEXT,
+  voice_consent_at TEXT
+);
+
+CREATE TABLE transcripts (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL REFERENCES sources(id),
+  version INTEGER NOT NULL CHECK (version >= 1),
+  engine TEXT NOT NULL,
+  language TEXT NOT NULL,
+  words_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (source_id, version)
+);
+
+CREATE TABLE sequences (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL UNIQUE REFERENCES sources(id),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  state_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE operations (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  sequence_id TEXT NOT NULL REFERENCES sequences(id),
+  revision INTEGER NOT NULL,
+  op_id TEXT UNIQUE NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  target_seq INTEGER,
+  label TEXT,
+  state_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (sequence_id, revision)
+);
+
+CREATE TABLE freezes (
+  id TEXT PRIMARY KEY,
+  sequence_id TEXT REFERENCES sequences(id),
+  revision INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,
+  cutlist_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE takes (
+  id TEXT PRIMARY KEY,
+  source_id TEXT REFERENCES sources(id),
+  upload_path TEXT NOT NULL,
+  normalized_path TEXT,
+  script_json TEXT NOT NULL,
+  script_revision TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en', 'auto')),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds > 0),
+  draft_step TEXT NOT NULL CHECK (draft_step IN
+    ('uploaded', 'normalized', 'registered', 'transcribed', 'drafted', 'skipped')),
+  draft_error TEXT,
+  draft_error_code TEXT,
+  draft_transcript_version INTEGER,
+  draft_first_revision INTEGER,
+  draft_last_revision INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE take_markers (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('start', 'next', 'retry')),
+  beat_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt >= 1),
+  recorded_seconds REAL NOT NULL CHECK (recorded_seconds >= 0),
+  PRIMARY KEY (take_id, seq)
+);
+
+CREATE TABLE review_decisions (
+  take_id TEXT NOT NULL REFERENCES takes(id),
+  script_revision TEXT NOT NULL,
+  beat_id TEXT NOT NULL,
+  choice TEXT NOT NULL CHECK (choice IN ('keep')),
+  ranges_fingerprint TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  PRIMARY KEY (take_id, script_revision, beat_id)
+);
+
+CREATE TABLE editor_scripts (
+  project_id TEXT PRIMARY KEY,
+  script_text TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  script_revision TEXT NOT NULL,
+  speech_settings_json TEXT NOT NULL,
+  settings_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_pricing (
+  model TEXT PRIMARY KEY,
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  currency TEXT NOT NULL CHECK (currency = 'USD'),
+  usd_per_character REAL NOT NULL CHECK (usd_per_character > 0),
+  first_use_fee_usd REAL NOT NULL CHECK (first_use_fee_usd >= 0),
+  approved_by TEXT NOT NULL,
+  approved_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_live_languages (
+  language TEXT PRIMARY KEY CHECK (language IN ('th', 'en')),
+  model TEXT NOT NULL,
+  probe_id TEXT NOT NULL,
+  approved_by TEXT NOT NULL,
+  approved_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_live_texts (
+  text_hash TEXT PRIMARY KEY,
+  language TEXT NOT NULL CHECK (language = 'th'),
+  approved_by TEXT NOT NULL,
+  approved_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_quotes (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK (purpose IN ('punch-in', 'preview')),
+  kind TEXT NOT NULL CHECK (kind IN ('single', 'batch')),
+  voice_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en')),
+  context_json TEXT NOT NULL,
+  context_hash TEXT NOT NULL,
+  script_revision TEXT,
+  settings_hash TEXT,
+  characters INTEGER NOT NULL CHECK (characters > 0),
+  part_count INTEGER NOT NULL CHECK (part_count >= 1),
+  beat_count INTEGER NOT NULL CHECK (beat_count >= 0),
+  ordered_keys_hash TEXT NOT NULL,
+  quote_hash TEXT NOT NULL,
+  pricing_revision INTEGER NOT NULL,
+  voice_consent_at TEXT NOT NULL,
+  price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+  confirmed_price_cents INTEGER CHECK (confirmed_price_cents >= 0),
+  currency TEXT NOT NULL CHECK (currency = 'USD'),
+  breakdown_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT,
+  confirmation_id TEXT UNIQUE,
+  job_id TEXT
+);
+
+CREATE TABLE speech_quote_parts (
+  quote_id TEXT NOT NULL REFERENCES speech_quotes(id),
+  request_key TEXT NOT NULL,
+  first_ordinal INTEGER NOT NULL CHECK (first_ordinal >= 0),
+  text TEXT NOT NULL,
+  settings_json TEXT NOT NULL,
+  characters INTEGER NOT NULL CHECK (characters > 0),
+  price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+  confirmed_price_cents INTEGER CHECK (confirmed_price_cents >= 0),
+  cached INTEGER NOT NULL CHECK (cached IN (0, 1)),
+  asset_id TEXT,
+  duration_seconds REAL,
+  failure_revision INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (quote_id, request_key)
+);
+
+CREATE TABLE speech_quote_beats (
+  quote_id TEXT NOT NULL REFERENCES speech_quotes(id),
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  beat_id TEXT NOT NULL,
+  request_key TEXT NOT NULL,
+  PRIMARY KEY (quote_id, ordinal)
+);
+
+CREATE TABLE speech_requests (
+  request_key TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK (provider IN ('minimax', 'fake')),
+  project_id TEXT NOT NULL,
+  voice_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  language TEXT NOT NULL CHECK (language IN ('th', 'en')),
+  text TEXT NOT NULL,
+  settings_json TEXT NOT NULL,
+  characters INTEGER NOT NULL CHECK (characters > 0),
+  pricing_revision INTEGER,
+  status TEXT NOT NULL CHECK (status IN ('reserved', 'running', 'ready', 'failed')),
+  charge_state TEXT NOT NULL CHECK (charge_state IN ('none', 'unknown', 'charged')),
+  asset_id TEXT,
+  duration_seconds REAL,
+  words_json TEXT,
+  usage_characters INTEGER,
+  voice_fee_incurred INTEGER NOT NULL DEFAULT 0 CHECK (voice_fee_incurred IN (0, 1)),
+  trace_id TEXT,
+  cost_usd REAL,
+  error_code TEXT,
+  error_message TEXT,
+  job_id TEXT,
+  sent_at TEXT,
+  failure_revision INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE speech_assets (
+  asset_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK (provider IN ('minimax', 'fake')),
+  kind TEXT NOT NULL CHECK (kind IN ('provider', 'matched')),
+  path TEXT NOT NULL UNIQUE,
+  media_type TEXT NOT NULL,
+  duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
+  sample_rate INTEGER NOT NULL CHECK (sample_rate > 0),
+  channels INTEGER NOT NULL CHECK (channels IN (1, 2)),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE hear_records (
+  heard_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  sequence_id TEXT NOT NULL,
+  transcript_version INTEGER NOT NULL CHECK (transcript_version >= 1),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  targets_json TEXT NOT NULL,
+  card_json TEXT,
+  text_hash TEXT NOT NULL,
+  settings_hash TEXT NOT NULL,
+  asset_id TEXT NOT NULL,
+  provider_asset_id TEXT NOT NULL,
+  duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
+  words_json TEXT NOT NULL,
+  cover_source_seconds REAL NOT NULL CHECK (cover_source_seconds >= 0),
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+CREATE TABLE preview_sources (
+  project_id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL REFERENCES sources(id),
+  sequence_id TEXT NOT NULL REFERENCES sequences(id),
+  transcript_version INTEGER NOT NULL CHECK (transcript_version >= 1),
+  script_revision TEXT NOT NULL,
+  settings_hash TEXT NOT NULL,
+  ordered_keys_hash TEXT NOT NULL,
+  beat_keys_hash TEXT NOT NULL,
+  bytes_hash TEXT NOT NULL,
+  timing_hash TEXT NOT NULL,
+  preview_identity TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX speech_requests_status ON speech_requests(status);
+"""

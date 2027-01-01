@@ -1,0 +1,1145 @@
+namespace sequence
+
+priv const ST_DURATION: f64 = 12.5
+
+priv fn st_clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn st_removed(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: .None,
+    })
+}
+
+priv fn st_gap(id: str, seconds: f64) -> SequenceItem {
+    SequenceItem.Gap(Gap { id: id.clone(), seconds: seconds })
+}
+
+priv fn st_state(items: Vec<SequenceItem>) -> SequenceState {
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "seq-1",
+        source_id: "src-1",
+        source_duration_seconds: ST_DURATION,
+        items: items.clone(),
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn st_empty_state() -> SequenceState {
+    let items: Vec<SequenceItem> = []
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "",
+        source_id: "",
+        source_duration_seconds: 0.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn st_english_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "w0", text: "Good", start: 0.2, end: 0.44 },
+        SourceWord { id: "w1", text: "morning", start: 0.52, end: 0.98 },
+        SourceWord { id: "w2", text: "everyone", start: 1.1, end: 1.56 },
+        SourceWord { id: "w3", text: "today", start: 1.72, end: 2.06 },
+        SourceWord { id: "w4", text: "I", start: 2.14, end: 2.18 },
+        SourceWord { id: "w5", text: "want", start: 2.26, end: 2.5 },
+        SourceWord { id: "w6", text: "to", start: 2.54, end: 2.64 },
+        SourceWord { id: "w7", text: "show", start: 2.7, end: 3.0 },
+        SourceWord { id: "w8", text: "you", start: 3.06, end: 3.24 },
+        SourceWord { id: "w9", text: "how", start: 3.34, end: 3.56 },
+        SourceWord { id: "w10", text: "we", start: 3.66, end: 3.78 },
+        SourceWord { id: "w11", text: "built", start: 3.86, end: 4.14 },
+        SourceWord { id: "w12", text: "this", start: 4.22, end: 4.44 },
+        SourceWord { id: "w13", text: "new", start: 4.52, end: 4.72 },
+        SourceWord { id: "w14", text: "reading", start: 4.8, end: 5.24 },
+        SourceWord { id: "w15", text: "program", start: 5.34, end: 5.86 },
+        SourceWord { id: "w16", text: "for", start: 6.4, end: 6.56 },
+        SourceWord { id: "w17", text: "Thai", start: 6.64, end: 6.86 },
+        SourceWord { id: "w18", text: "classrooms", start: 6.96, end: 7.56 },
+        SourceWord { id: "w19", text: "in", start: 7.9, end: 8.0 },
+        SourceWord { id: "w20", text: "the", start: 8.06, end: 8.16 },
+        SourceWord { id: "w21", text: "north", start: 8.24, end: 8.54 },
+        SourceWord { id: "w22", text: "next", start: 8.64, end: 8.9 },
+        SourceWord { id: "w23", text: "term", start: 8.98, end: 9.3 },
+        SourceWord { id: "w24", text: "every", start: 9.44, end: 9.72 },
+        SourceWord { id: "w25", text: "student", start: 9.8, end: 10.24 },
+        SourceWord { id: "w26", text: "gets", start: 10.32, end: 10.6 },
+        SourceWord { id: "w27", text: "a", start: 10.66, end: 10.72 },
+        SourceWord { id: "w28", text: "brand", start: 10.8, end: 11.1 },
+        SourceWord { id: "w29", text: "new", start: 11.18, end: 11.4 },
+    ]
+    words
+}
+
+priv fn st_english_overlap_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "o0", text: "Good", start: 1.0, end: 2.0 },
+        SourceWord { id: "o1", text: "morning", start: 1.2, end: 2.3 },
+        SourceWord { id: "o2", text: "everyone", start: 2.4, end: 3.0 },
+    ]
+    words
+}
+
+priv fn st_alt_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "w0", text: "w0", start: 0.16, end: 0.4 },
+        SourceWord { id: "w1", text: "w1", start: 0.64, end: 0.72 },
+        SourceWord { id: "w2", text: "w2", start: 0.96, end: 1.04 },
+        SourceWord { id: "w3", text: "w3", start: 1.04, end: 1.12 },
+        SourceWord { id: "w4", text: "w4", start: 1.36, end: 1.44 },
+        SourceWord { id: "w5", text: "w5", start: 1.52, end: 1.6 },
+        SourceWord { id: "w6", text: "w6", start: 1.68, end: 1.76 },
+        SourceWord { id: "w7", text: "w7", start: 1.84, end: 1.92 },
+        SourceWord { id: "w8", text: "w8", start: 2.08, end: 2.16 },
+        SourceWord { id: "w9", text: "w9", start: 2.24, end: 2.32 },
+        SourceWord { id: "w10", text: "w10", start: 2.32, end: 2.4 },
+        SourceWord { id: "w11", text: "w11", start: 2.72, end: 2.8 },
+        SourceWord { id: "w12", text: "w12", start: 2.88, end: 3.28 },
+        SourceWord { id: "w13", text: "w13", start: 3.84, end: 3.92 },
+        SourceWord { id: "w14", text: "w14", start: 4.24, end: 4.32 },
+        SourceWord { id: "w15", text: "w15", start: 4.32, end: 4.4 },
+        SourceWord { id: "w16", text: "w16", start: 4.72, end: 4.8 },
+        SourceWord { id: "w17", text: "w17", start: 5.44, end: 5.52 },
+        SourceWord { id: "w18", text: "w18", start: 5.76, end: 5.84 },
+        SourceWord { id: "w19", text: "w19", start: 6.08, end: 6.16 },
+        SourceWord { id: "w20", text: "w20", start: 6.4, end: 6.48 },
+        SourceWord { id: "w21", text: "w21", start: 6.96, end: 7.04 },
+        SourceWord { id: "w22", text: "w22", start: 7.28, end: 7.68 },
+        SourceWord { id: "w23", text: "w23", start: 7.84, end: 7.92 },
+        SourceWord { id: "w24", text: "w24", start: 8.08, end: 8.16 },
+        SourceWord { id: "w25", text: "w25", start: 9.12, end: 9.2 },
+        SourceWord { id: "w26", text: "w26", start: 9.52, end: 9.6 },
+        SourceWord { id: "w27", text: "w27", start: 9.84, end: 9.92 },
+        SourceWord { id: "w28", text: "w28", start: 10.0, end: 10.08 },
+        SourceWord { id: "w29", text: "w29", start: 10.16, end: 10.32 },
+    ]
+    words
+}
+
+priv fn st_alt_overlap_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "o0", text: "o0", start: 1.0, end: 2.0 },
+        SourceWord { id: "o1", text: "o1", start: 1.2, end: 2.3 },
+        SourceWord { id: "o2", text: "o2", start: 2.4, end: 3.0 },
+    ]
+    words
+}
+
+priv fn st_neighbours() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 1.0 },
+        SourceWord { id: "b", text: "two", start: 1.3, end: 2.0 },
+        SourceWord { id: "c", text: "three", start: 3.0, end: 4.0 },
+    ]
+    words
+}
+
+priv fn st_as_targets(result: Result<Vec<Target>, Refusal>) -> Vec<Target> {
+    match result {
+        .Ok(targets) => targets.clone(),
+        .Err(_) => {
+            assert false
+            Vec.new<Target>()
+        }
+    }
+}
+
+priv fn st_expect_target_refusal(result: Result<Vec<Target>, Refusal>) {
+    match result {
+        .Err(refusal) => assert refusal.code == RefusalCode.InvalidOperation,
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn st_expect_target_refusal_contains(result: Result<Vec<Target>, Refusal>, text: str) {
+    match result {
+        .Err(refusal) => {
+            assert refusal.code == RefusalCode.InvalidOperation
+            assert refusal.message.contains(text)
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn st_expect_target_refusal_message(result: Result<Vec<Target>, Refusal>, text: str) {
+    match result {
+        .Err(refusal) => {
+            assert refusal.code == RefusalCode.InvalidOperation
+            assert refusal.message == text
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn st_expect_point_refusal(result: Result<Point, Refusal>) {
+    match result {
+        .Err(refusal) => assert refusal.code == RefusalCode.InvalidOperation,
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn st_find_entry(view: Vec<ProjectedWord>, key: str) -> Option<ProjectedWord> {
+    for entry in view {
+        if entry.key == key {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn st_find_state_entry(view: Vec<ProjectedWord>, word_id: str) -> Option<ProjectedWord> {
+    for entry in view {
+        if entry.word_id == word_id {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn st_find_removed_key(view: Vec<ProjectedWord>) -> str {
+    for entry in view {
+        if entry.state == WordState.Removed {
+            return entry.key.clone()
+        }
+    }
+    ""
+}
+
+priv fn st_find_removed_item_id(view: Vec<ProjectedWord>) -> str {
+    for entry in view {
+        if entry.state == WordState.Removed {
+            if entry.item_id is .Some(id) {
+                return id.clone()
+            }
+        }
+    }
+    ""
+}
+
+struct StCutOutcome {
+    targets: Vec<Target>,
+    state: SequenceState,
+    after: Vec<ProjectedWord>,
+    removed: Vec<str>,
+    kept: Vec<str>,
+}
+
+priv fn st_cut_one(state: SequenceState, words: Vec<SourceWord>, key: str) -> StCutOutcome {
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state.clone(), view, words.clone(), [key.clone()]))
+    let cut = apply(
+        state.clone(),
+        EditOperation.Cut(CutOperation { targets: targets.clone(), card: .None, cleanup: false }),
+        "cut",
+    )
+    let after_state = match cut {
+        .Applied(value) => value.clone(),
+        .Refused(_) => {
+            assert false
+            st_empty_state()
+        }
+    }
+    let after = project(after_state.clone(), words)
+    let removed: Vec<str> = []
+    let kept: Vec<str> = []
+    for entry in after.clone() {
+        if entry.state == WordState.Removed {
+            removed.push(entry.word_id.clone())
+        } else {
+            kept.push(entry.word_id.clone())
+        }
+    }
+    StCutOutcome {
+        targets: targets,
+        state: after_state,
+        after: after,
+        removed: removed,
+        kept: kept,
+    }
+}
+
+priv fn st_restore_all(
+    state: SequenceState,
+    words: Vec<SourceWord>,
+    view: Vec<ProjectedWord>,
+) -> SequenceState {
+    let keys: Vec<str> = []
+    for entry in view {
+        if entry.state == WordState.Removed {
+            keys.push(entry.key.clone())
+        }
+    }
+    let targets = st_as_targets(resolve_restore_keys(state.clone(), project(state.clone(), words.clone()), words.clone(), keys))
+    let restored = apply(
+        state,
+        EditOperation.Restore(RestoreOperation { targets: targets }),
+        "rs",
+    )
+    match restored {
+        .Applied(value) => value.clone(),
+        .Refused(_) => {
+            assert false
+            st_empty_state()
+        }
+    }
+}
+
+priv fn st_cut_words(keys: Vec<str>) -> SequenceState {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let targets = st_as_targets(resolve_cut(
+        state.clone(),
+        project(state.clone(), words.clone()),
+        words,
+        keys,
+    ))
+    let cut = apply(
+        state,
+        EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false }),
+        "cut",
+    )
+    match cut {
+        .Applied(value) => value.clone(),
+        .Refused(_) => {
+            assert false
+            st_empty_state()
+        }
+    }
+}
+
+test "boundaryAfter takes the midpoint when the gap fits the handle" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 1.0 },
+        SourceWord { id: "b", text: "two", start: 1.04, end: 2.0 },
+    ]
+    assert boundary_after(words, 0, 10.0) == 1.02
+}
+
+test "boundaryAfter caps the boundary at the earlier handle position when the gap is wide" {
+    let wide: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 1.0 },
+        SourceWord { id: "b", text: "two", start: 1.3, end: 2.0 },
+    ]
+    assert boundary_after(wide, 0, 10.0) == 1.05
+    assert boundary_after(st_neighbours(), 0, 10.0) == 1.05
+    assert boundary_after(st_neighbours(), 1, 10.0) == 2.05
+}
+
+test "boundaryAfter wins the equal distance case with the earlier position" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 1.0 },
+        SourceWord { id: "b", text: "two", start: 1.1, end: 2.0 },
+    ]
+    assert boundary_after(words, 0, 10.0) == 1.05
+}
+
+test "boundaryAfter never lands after the next word start" {
+    let overlapping: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 1.0 },
+        SourceWord { id: "b", text: "two", start: 0.9, end: 2.0 },
+    ]
+    assert boundary_after(overlapping, 0, 10.0) == 0.9
+    let touching: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 1.0 },
+        SourceWord { id: "b", text: "two", start: 1.0, end: 2.0 },
+    ]
+    assert boundary_after(touching, 0, 10.0) == 1.0
+}
+
+test "boundaryAfter rounds the boundary to microseconds" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 1.0 },
+        SourceWord { id: "b", text: "two", start: 1.0400001, end: 2.0 },
+    ]
+    assert boundary_after(words, 0, 10.0) == 1.02
+}
+
+test "boundaryAfter uses the source duration for the last word" {
+    assert boundary_after(st_neighbours(), 2, 10.0) == 4.05
+    assert boundary_after(st_neighbours(), 2, 3.0) == 3.0
+    assert boundary_after(st_neighbours(), 99, 10.0) == 4.05
+    let empty: Vec<SourceWord> = []
+    assert boundary_after(empty, 0, 10.0) == 0.0
+}
+
+test "boundaryBefore starts a zero word at the source start" {
+    assert boundary_before(st_neighbours(), 0, 10.0) == 0.0
+    let late: Vec<SourceWord> = [SourceWord { id: "a", text: "one", start: 0.02, end: 1.0 }]
+    assert boundary_before(late, 0, 10.0) == 0.0
+}
+
+test "boundaryBefore keeps the handle distance before the first word" {
+    let late: Vec<SourceWord> = [SourceWord { id: "a", text: "one", start: 0.5, end: 1.0 }]
+    assert boundary_before(late, 0, 10.0) == 0.45
+}
+
+test "boundaryBefore is the boundary after the previous word" {
+    assert boundary_before(st_neighbours(), 1, 10.0) == 1.05
+    assert boundary_before(st_neighbours(), 2, 10.0) == 2.05
+}
+
+test "overlapping words clamp the boundary into (midpoint, next midpoint] in whole microseconds" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 1.0, end: 1.000001 },
+        SourceWord { id: "b", text: "two", start: 1.000001, end: 1.000002 },
+    ]
+    assert boundary_after(words, 0, 10.0) == 1.000001
+}
+
+test "overlapping words cut and restore nearly aligned midpoints apart" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 2.000001 },
+        SourceWord { id: "b", text: "two", start: 0.1, end: 1.900003 },
+    ]
+    let state = st_state([st_clip("a", 0.0, 10.0)])
+    let outcome = st_cut_one(state.clone(), words.clone(), "b@a")
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 1.000001, out_seconds: 1.950003 }]
+    assert outcome.targets == expected
+    let removed: Vec<str> = ["b"]
+    let kept: Vec<str> = ["a"]
+    assert outcome.removed == removed
+    assert outcome.kept == kept
+    assert st_restore_all(outcome.state, words, outcome.after) == state
+}
+
+test "overlapping words cut and restore the earlier English overlap word" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_overlap_words()
+    let outcome = st_cut_one(state.clone(), words.clone(), "o0@a")
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 0.95, out_seconds: 1.500001 }]
+    assert outcome.targets == expected
+    let removed: Vec<str> = ["o0"]
+    let kept: Vec<str> = ["o1", "o2"]
+    assert outcome.removed == removed
+    assert outcome.kept == kept
+    assert st_restore_all(outcome.state, words, outcome.after) == state
+}
+
+test "overlapping words cut and restore the later English overlap word" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_overlap_words()
+    let outcome = st_cut_one(state.clone(), words.clone(), "o1@a")
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 1.500001, out_seconds: 2.35 }]
+    assert outcome.targets == expected
+    let removed: Vec<str> = ["o1"]
+    let kept: Vec<str> = ["o0", "o2"]
+    assert outcome.removed == removed
+    assert outcome.kept == kept
+    assert st_restore_all(outcome.state, words, outcome.after) == state
+}
+
+test "overlapping words cut and restore the earlier Thai overlap word" {
+    let state = st_state([st_clip("a", 0.0, 12.0)])
+    let words = st_alt_overlap_words()
+    let outcome = st_cut_one(state.clone(), words.clone(), "o0@a")
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 0.95, out_seconds: 1.500001 }]
+    assert outcome.targets == expected
+    let removed: Vec<str> = ["o0"]
+    let kept: Vec<str> = ["o1", "o2"]
+    assert outcome.removed == removed
+    assert outcome.kept == kept
+    assert st_restore_all(outcome.state, words, outcome.after) == state
+}
+
+test "overlapping words cut and restore the later Thai overlap word" {
+    let state = st_state([st_clip("a", 0.0, 12.0)])
+    let words = st_alt_overlap_words()
+    let outcome = st_cut_one(state.clone(), words.clone(), "o1@a")
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 1.500001, out_seconds: 2.35 }]
+    assert outcome.targets == expected
+    let removed: Vec<str> = ["o1"]
+    let kept: Vec<str> = ["o0", "o2"]
+    assert outcome.removed == removed
+    assert outcome.kept == kept
+    assert st_restore_all(outcome.state, words, outcome.after) == state
+}
+
+test "overlapping words cut and restore an overlapping word across a clip boundary" {
+    for pair_index in 0..2u64 {
+        let outer_text = if pair_index == 0u64 { "outer" } else { "left" }
+        let inner_text = if pair_index == 0u64 { "inner" } else { "right" }
+        let words: Vec<SourceWord> = [
+            SourceWord { id: "outer", text: outer_text, start: 0.0, end: 4.0 },
+            SourceWord { id: "inner", text: inner_text, start: 2.5, end: 3.5 },
+        ]
+        let state = st_state([st_clip("a", 0.0, 2.5), st_gap("g", 1.0), st_clip("b", 2.5, 10.0)])
+        let view = project(state.clone(), words.clone())
+        let inner_entry = match st_find_state_entry(view, "inner") {
+            .Some(entry) => entry,
+            .None => {
+                assert false
+                ProjectedWord {
+                    key: "",
+                    word_id: "",
+                    text: "",
+                    start: 0.0,
+                    end: 0.0,
+                    state: WordState.Removed,
+                    item_id: .None,
+                    paragraph_start: false,
+                    origin: WordOrigin.Source,
+                }
+            }
+        }
+        assert inner_entry.state == WordState.Kept
+        let outcome = st_cut_one(state.clone(), words.clone(), "inner@b")
+        let expected: Vec<Target> = [Target.Range { item_id: "b", in_seconds: 2.5, out_seconds: 3.55 }]
+        assert outcome.targets == expected
+        let removed: Vec<str> = ["inner"]
+        let kept: Vec<str> = ["outer"]
+        assert outcome.removed == removed
+        assert outcome.kept == kept
+        assert st_restore_all(outcome.state, words, outcome.after) == state
+    }
+}
+
+test "overlapping words cut only the selected duplicate occurrences (S2-22)" {
+    for pair_index in 0..2u64 {
+        let x_text = if pair_index == 0u64 { "x" } else { "p" }
+        let y_text = if pair_index == 0u64 { "y" } else { "q" }
+        let words: Vec<SourceWord> = [
+            SourceWord { id: "x", text: x_text, start: 0.5, end: 1.0 },
+            SourceWord { id: "y", text: y_text, start: 2.0, end: 2.5 },
+        ]
+        let state = st_state([st_clip("a", 0.0, 4.0), st_clip("b", 0.0, 4.0)])
+        let view = project(state.clone(), words.clone())
+        let keys: Vec<str> = ["x@a", "y@b"]
+        let targets = st_as_targets(resolve_cut(state.clone(), view, words.clone(), keys))
+        let expected_targets: Vec<Target> = [
+            Target.Range { item_id: "a", in_seconds: 0.45, out_seconds: 1.05 },
+            Target.Range { item_id: "b", in_seconds: 1.05, out_seconds: 2.55 },
+        ]
+        assert targets == expected_targets
+        let cut = apply(
+            state.clone(),
+            EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false }),
+            "cut",
+        )
+        let cut_state = match cut {
+            .Applied(value) => value.clone(),
+            .Refused(_) => {
+                assert false
+                st_empty_state()
+            }
+        }
+        let after = project(cut_state.clone(), words.clone())
+        let removed: Vec<str> = []
+        let kept: Vec<str> = []
+        for entry in after.clone() {
+            if entry.state == WordState.Removed {
+                removed.push(entry.word_id.clone())
+            } else {
+                kept.push(entry.word_id.clone())
+            }
+        }
+        let expected_removed: Vec<str> = ["x", "y"]
+        let expected_kept: Vec<str> = ["y", "x"]
+        assert removed == expected_removed
+        assert kept == expected_kept
+        assert st_restore_all(cut_state, words, after) == state
+    }
+}
+
+test "overlapping words place the English boundary after the first midpoint" {
+    let boundary = boundary_after(st_english_overlap_words(), 0, 12.5)
+    assert boundary > 1.5
+    assert boundary <= 1.75
+    assert boundary == 1.500001
+}
+
+test "overlapping words cut the earlier English word away and keep the neighbour" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_overlap_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words.clone(), ["o0@a"]))
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 0.95, out_seconds: 1.500001 }]
+    assert targets.len() == 1u64
+    assert targets[0u64] == expected[0u64]
+    let after_state = st_state([
+        st_clip("a", 0.0, 0.95),
+        st_removed("r", 0.95, 1.500001),
+        st_clip("b", 1.500001, 12.5),
+    ])
+    let after_view = project(after_state, words)
+    assert st_find_state_entry(after_view.clone(), "o0") is .Some(entry) && entry.state == WordState.Removed
+    assert st_find_state_entry(after_view.clone(), "o1") is .Some(entry) && entry.state == WordState.Kept
+    assert st_find_state_entry(after_view, "o2") is .Some(entry) && entry.state == WordState.Kept
+}
+
+test "overlapping words cut the later English word and keep the earlier one" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_overlap_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words.clone(), ["o1@a"]))
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 1.500001, out_seconds: 2.35 }]
+    assert targets.len() == 1u64
+    assert targets[0u64] == expected[0u64]
+    let after_state = st_state([
+        st_clip("a", 0.0, 1.500001),
+        st_removed("r", 1.500001, 2.35),
+        st_clip("b", 2.35, 12.5),
+    ])
+    let after_view = project(after_state, words)
+    assert st_find_state_entry(after_view.clone(), "o0") is .Some(entry) && entry.state == WordState.Kept
+    assert st_find_state_entry(after_view.clone(), "o1") is .Some(entry) && entry.state == WordState.Removed
+    assert st_find_state_entry(after_view, "o2") is .Some(entry) && entry.state == WordState.Kept
+}
+
+test "overlapping words place the Thai boundary after the first midpoint" {
+    let boundary = boundary_after(st_alt_overlap_words(), 0, 12.0)
+    assert boundary > 1.5
+    assert boundary <= 1.75
+    assert boundary == 1.500001
+}
+
+test "overlapping words cut the earlier Thai word away and keep the neighbour" {
+    let state = st_state([st_clip("a", 0.0, 12.0)])
+    let words = st_alt_overlap_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words.clone(), ["o0@a"]))
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 0.95, out_seconds: 1.500001 }]
+    assert targets.len() == 1u64
+    assert targets[0u64] == expected[0u64]
+    let after_state = st_state([
+        st_clip("a", 0.0, 0.95),
+        st_removed("r", 0.95, 1.500001),
+        st_clip("b", 1.500001, 12.0),
+    ])
+    let after_view = project(after_state, words)
+    assert st_find_state_entry(after_view.clone(), "o0") is .Some(entry) && entry.state == WordState.Removed
+    assert st_find_state_entry(after_view.clone(), "o1") is .Some(entry) && entry.state == WordState.Kept
+    assert st_find_state_entry(after_view, "o2") is .Some(entry) && entry.state == WordState.Kept
+}
+
+test "overlapping words cut the later Thai word and keep the earlier one" {
+    let state = st_state([st_clip("a", 0.0, 12.0)])
+    let words = st_alt_overlap_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words.clone(), ["o1@a"]))
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 1.500001, out_seconds: 2.35 }]
+    assert targets.len() == 1u64
+    assert targets[0u64] == expected[0u64]
+    let after_state = st_state([
+        st_clip("a", 0.0, 1.500001),
+        st_removed("r", 1.500001, 2.35),
+        st_clip("b", 2.35, 12.0),
+    ])
+    let after_view = project(after_state, words)
+    assert st_find_state_entry(after_view.clone(), "o0") is .Some(entry) && entry.state == WordState.Kept
+    assert st_find_state_entry(after_view.clone(), "o1") is .Some(entry) && entry.state == WordState.Removed
+    assert st_find_state_entry(after_view, "o2") is .Some(entry) && entry.state == WordState.Kept
+}
+
+test "selection refuses a transcript that is not normalised first" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 4.0 },
+        SourceWord { id: "b", text: "two", start: 1.0, end: 1.5 },
+    ]
+    let state = st_state([st_clip("a", 0.0, 10.0)])
+    let view = project(state.clone(), words.clone())
+    st_expect_target_refusal_message(resolve_cut(state.clone(), view.clone(), words.clone(), []), "The transcript words are not normalised.")
+    let keys: Vec<str> = ["a@a"]
+    st_expect_target_refusal_message(resolve_move(state.clone(), view.clone(), words.clone(), keys), "The transcript words are not normalised.")
+    let removed_state = st_state([st_removed("r", 0.0, 10.0)])
+    let removed_view = project(removed_state.clone(), words.clone())
+    let keys: Vec<str> = ["a@r"]
+    st_expect_target_refusal_message(resolve_restore_keys(removed_state, removed_view, words, keys), "The transcript words are not normalised.")
+}
+
+test "resolveCut refuses an empty selection" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    st_expect_target_refusal(resolve_cut(state, view, words, []))
+}
+
+test "resolveCut refuses an unknown key" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let keys: Vec<str> = ["w99@a"]
+    st_expect_target_refusal(resolve_cut(state, view, words, keys))
+}
+
+test "resolveCut refuses a removed key" {
+    let state = st_state([st_clip("a", 0.0, 3.0), st_removed("r", 3.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let removed_key = st_find_removed_key(view.clone())
+    st_expect_target_refusal(resolve_cut(state, view, words, [removed_key]))
+}
+
+test "resolveCut cuts one word between its source neighbours" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words, ["w7@a"]))
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 2.67, out_seconds: 3.03 }]
+    assert targets == expected
+}
+
+test "resolveCut cuts a run of consecutive words as one range" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words, ["w7@a", "w8@a", "w9@a"]))
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 2.67, out_seconds: 3.61 }]
+    assert targets == expected
+}
+
+test "resolveCut keeps the selection order independent and drops duplicate keys" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words, ["w8@a", "w7@a", "w7@a"]))
+    let expected: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 2.67, out_seconds: 3.29 }]
+    assert targets == expected
+}
+
+test "resolveCut splits non-consecutive words into separate ranges" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words, ["w7@a", "w9@a"]))
+    let expected: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 2.67, out_seconds: 3.03 },
+        Target.Range { item_id: "a", in_seconds: 3.29, out_seconds: 3.61 },
+    ]
+    assert targets == expected
+}
+
+test "resolveCut gives each occurrence of one range its own target in sequence order" {
+    let state = st_state([st_clip("a", 0.0, 12.5), st_clip("b", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words, ["w7@b", "w7@a"]))
+    let expected: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 2.67, out_seconds: 3.03 },
+        Target.Range { item_id: "b", in_seconds: 2.67, out_seconds: 3.03 },
+    ]
+    assert targets == expected
+}
+
+test "resolveCut returns one target per clip range in sequence order" {
+    let state = st_state([st_clip("b", 6.0, 12.5), st_clip("a", 0.0, 3.0)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words, ["w7@a", "w16@b"]))
+    let expected: Vec<Target> = [
+        Target.Range { item_id: "b", in_seconds: 6.0, out_seconds: 6.6 },
+        Target.Range { item_id: "a", in_seconds: 2.67, out_seconds: 3.0 },
+    ]
+    assert targets == expected
+}
+
+test "resolveCut clamps the range to the clip bounds" {
+    let state = st_state([st_clip("c", 0.5, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_cut(state, view, words, ["w1@c"]))
+    let expected: Vec<Target> = [Target.Range { item_id: "c", in_seconds: 0.5, out_seconds: 1.03 }]
+    assert targets == expected
+}
+
+test "resolveMove moves one clip like a cut" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let keys: Vec<str> = ["w7@a", "w8@a"]
+    let moved = st_as_targets(resolve_move(state.clone(), view.clone(), words.clone(), keys.clone()))
+    let cut = st_as_targets(resolve_cut(state, view, words, keys))
+    assert moved == cut
+}
+
+test "resolveMove refuses an empty selection" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    st_expect_target_refusal(resolve_move(state, view, words, []))
+}
+
+test "resolveMove refuses a hole of unselected kept words" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    st_expect_target_refusal_contains(resolve_move(state, view, words, ["w7@a", "w9@a"]), "continuous")
+}
+
+test "resolveMove refuses a hole across two clips" {
+    let state = st_state([st_clip("a", 0.0, 3.0), st_clip("b", 6.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    st_expect_target_refusal(resolve_move(state, view, words, ["w7@a", "w17@b"]))
+}
+
+test "resolveMove moves across removed words with no kept hole" {
+    let state = st_state([st_clip("a", 0.0, 3.0), st_removed("r", 3.0, 6.0), st_clip("b", 6.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_move(state, view, words, ["w7@a", "w16@b"]))
+    let expected: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 2.67, out_seconds: 3.0 },
+        Target.Whole { item_id: "r" },
+        Target.Range { item_id: "b", in_seconds: 6.0, out_seconds: 6.6 },
+    ]
+    assert targets == expected
+}
+
+test "resolveMove includes the gap and both clips between the selected words" {
+    let state = st_state([
+        st_clip("a", 0.0, 1.0),
+        st_gap("g", 1.0),
+        st_clip("b", 1.0, 2.0),
+        st_clip("c", 2.0, 3.0),
+    ])
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.05, end: 0.95 },
+        SourceWord { id: "b", text: "two", start: 1.05, end: 1.95 },
+        SourceWord { id: "c", text: "three", start: 2.05, end: 2.95 },
+    ]
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_move(state, view, words, ["a@a", "b@b"]))
+    let expected: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 1.0 },
+        Target.Whole { item_id: "g" },
+        Target.Range { item_id: "b", in_seconds: 1.0, out_seconds: 2.0 },
+    ]
+    assert targets == expected
+}
+
+test "resolveMove moves a silent clip between the selected words as a whole" {
+    let state = st_state([st_clip("a", 0.0, 1.0), st_clip("quiet", 1.0, 2.0), st_clip("b", 2.0, 3.0)])
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "x", text: "one", start: 0.05, end: 0.95 },
+        SourceWord { id: "y", text: "two", start: 2.05, end: 2.95 },
+    ]
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_move(state, view, words, ["x@a", "y@b"]))
+    let expected: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 1.0 },
+        Target.Range { item_id: "quiet", in_seconds: 1.0, out_seconds: 2.0 },
+        Target.Range { item_id: "b", in_seconds: 2.0, out_seconds: 3.0 },
+    ]
+    assert targets == expected
+}
+
+test "resolveMove moves a whole removed range between the selected words" {
+    let state = st_state([st_clip("a", 0.0, 1.0), st_removed("r", 1.0, 2.0), st_clip("b", 2.0, 3.0)])
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "x", text: "one", start: 0.05, end: 0.95 },
+        SourceWord { id: "z", text: "gone", start: 1.05, end: 1.95 },
+        SourceWord { id: "y", text: "two", start: 2.05, end: 2.95 },
+    ]
+    let view = project(state.clone(), words.clone())
+    assert st_find_state_entry(view.clone(), "z") is .Some(entry) && entry.state == WordState.Removed
+    let targets = st_as_targets(resolve_move(state, view, words, ["x@a", "y@b"]))
+    let expected: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 1.0 },
+        Target.Whole { item_id: "r" },
+        Target.Range { item_id: "b", in_seconds: 2.0, out_seconds: 3.0 },
+    ]
+    assert targets == expected
+}
+
+test "resolveMove extends the first clip of a move to its end" {
+    let state = st_state([st_clip("a", 0.0, 5.0), st_clip("b", 5.0, 10.0)])
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "x", text: "one", start: 0.1, end: 0.5 },
+        SourceWord { id: "y", text: "two", start: 6.0, end: 6.5 },
+    ]
+    let view = project(state.clone(), words.clone())
+    let targets = st_as_targets(resolve_move(state, view, words, ["x@a", "y@b"]))
+    let expected: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 0.05, out_seconds: 5.0 },
+        Target.Range { item_id: "b", in_seconds: 5.0, out_seconds: 6.55 },
+    ]
+    assert targets == expected
+}
+
+test "resolveRestoreKeys gives the same range as the cut for removed keys" {
+    let state = st_cut_words(["w7@a", "w8@a"])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let removed_id = st_find_removed_item_id(view.clone())
+    let keys: Vec<str> = []
+    for entry in view.clone() {
+        if entry.state == WordState.Removed {
+            keys.push(entry.key.clone())
+        }
+    }
+    let expected_keys: Vec<str> = ["w7@${removed_id}", "w8@${removed_id}"]
+    assert keys == expected_keys
+    let targets = st_as_targets(resolve_restore_keys(state, view, words, keys))
+    let expected: Vec<Target> = [Target.Range { item_id: removed_id, in_seconds: 2.67, out_seconds: 3.29 }]
+    assert targets == expected
+}
+
+test "resolveRestoreKeys orders the selection in source time" {
+    let state = st_cut_words(["w7@a", "w8@a"])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let removed_id = st_find_removed_item_id(view.clone())
+    let keys: Vec<str> = ["w8@${removed_id}", "w7@${removed_id}"]
+    let targets = st_as_targets(resolve_restore_keys(state, view, words, keys))
+    let expected: Vec<Target> = [Target.Range { item_id: removed_id, in_seconds: 2.67, out_seconds: 3.29 }]
+    assert targets == expected
+}
+
+test "resolveRestoreKeys gives the same range for Thai words" {
+    let words = st_alt_words()
+    let thai = st_state([st_clip("a", 0.0, 12.0)])
+    let targets = st_as_targets(resolve_cut(
+        thai.clone(),
+        project(thai.clone(), words.clone()),
+        words.clone(),
+        ["w5@a", "w6@a"],
+    ))
+    let cut = apply(
+        thai,
+        EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false }),
+        "cut",
+    )
+    let cut_state = match cut {
+        .Applied(value) => value.clone(),
+        .Refused(_) => {
+            assert false
+            st_empty_state()
+        }
+    }
+    let view = project(cut_state.clone(), words.clone())
+    let removed_id = st_find_removed_item_id(view.clone())
+    let keys: Vec<str> = []
+    for entry in view.clone() {
+        if entry.state == WordState.Removed {
+            keys.push(entry.key.clone())
+        }
+    }
+    let restore_targets = st_as_targets(resolve_restore_keys(cut_state, view, words, keys))
+    let expected: Vec<Target> = [Target.Range { item_id: removed_id, in_seconds: 1.48, out_seconds: 1.8 }]
+    assert restore_targets == expected
+}
+
+test "resolveRestoreKeys gives one target per run, so an unselected word between two words stays removed" {
+    let state = st_cut_words(["w7@a", "w8@a", "w9@a"])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let removed_id = st_find_removed_item_id(view.clone())
+    let keys: Vec<str> = ["w7@${removed_id}", "w9@${removed_id}"]
+    let targets = st_as_targets(resolve_restore_keys(state, view, words, keys))
+    let expected: Vec<Target> = [
+        Target.Range { item_id: removed_id.clone(), in_seconds: 2.67, out_seconds: 3.03 },
+        Target.Range { item_id: removed_id, in_seconds: 3.29, out_seconds: 3.61 },
+    ]
+    assert targets == expected
+}
+
+test "resolveRestoreKeys clamps the target to the removed range" {
+    let state = st_state([st_clip("a", 0.0, 2.8), st_removed("r", 2.8, 3.5), st_clip("b", 3.5, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let keys: Vec<str> = []
+    for entry in view.clone() {
+        if entry.word_id == "w7" || entry.word_id == "w8" {
+            keys.push(entry.key.clone())
+        }
+    }
+    let expected_keys: Vec<str> = ["w7@r", "w8@r"]
+    assert keys == expected_keys
+    let targets = st_as_targets(resolve_restore_keys(state, view, words, keys))
+    let expected: Vec<Target> = [Target.Range { item_id: "r", in_seconds: 2.8, out_seconds: 3.29 }]
+    assert targets == expected
+}
+
+test "resolveRestoreKeys groups the targets by removed range" {
+    let state = st_cut_words(["w7@a", "w9@a"])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let ids: Vec<str> = []
+    for entry in view.clone() {
+        if entry.state == WordState.Removed {
+            if entry.item_id is .Some(id) {
+                if !contains_str(ids, id) {
+                    ids.push(id.clone())
+                }
+            }
+        }
+    }
+    assert ids.len() == 2u64
+    let keys: Vec<str> = []
+    for entry in view.clone() {
+        if entry.state == WordState.Removed {
+            keys.push(entry.key.clone())
+        }
+    }
+    let targets = st_as_targets(resolve_restore_keys(state, view, words, keys))
+    assert targets.len() == 2u64
+    for id in ids {
+        let found = false
+        for target in targets {
+            if target_item_id(target) == id {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "resolveRestoreKeys refuses an empty selection" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    st_expect_target_refusal(resolve_restore_keys(state, view, words, []))
+}
+
+test "resolveRestoreKeys refuses a stale key by name" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    st_expect_target_refusal_contains(resolve_restore_keys(state, view, words, ["w8@r"]), "w8@r")
+}
+
+test "resolveRestoreKeys refuses a kept key by name" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    st_expect_target_refusal_contains(resolve_restore_keys(state, view, words, ["w7@a"]), "w7@a")
+}
+
+test "resolveRestoreKeys refuses a key whose range now plays again" {
+    let state = st_cut_words(["w7@a"])
+    let words = st_english_words()
+    let view = project(state.clone(), words.clone())
+    let removed_id = st_find_removed_item_id(view.clone())
+    let targets: Vec<Target> = [Target.Whole { item_id: removed_id.clone() }]
+    let restored = apply(
+        state,
+        EditOperation.Restore(RestoreOperation { targets: targets }),
+        "rs",
+    )
+    let restored_state = match restored {
+        .Applied(value) => value.clone(),
+        .Refused(_) => {
+            assert false
+            st_empty_state()
+        }
+    }
+    let stale_view = project(restored_state.clone(), words.clone())
+    assert st_find_state_entry(stale_view, "w7") is .Some(entry) && entry.state == WordState.Kept
+    let keys: Vec<str> = ["w7@${removed_id}"]
+    st_expect_target_refusal(resolve_restore_keys(restored_state, view, words, keys))
+}
+
+test "gapPointAfterWord points at the end of the word inside the clip" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words)
+    let result = gap_point_after_word(state, view, "w10@a")
+    match result {
+        .Ok(point) => assert point == Point.At { item_id: "a", at_seconds: 3.78 },
+        .Err(_) => assert false,
+    }
+}
+
+test "gapPointAfterWord points before the next item when the word ends at the clip end" {
+    let state = st_state([st_clip("a", 0.0, 11.4), st_clip("b", 0.0, 11.4)])
+    let words = st_english_words()
+    let view = project(state.clone(), words)
+    match gap_point_after_word(state, view, "w29@a") {
+        .Ok(point) => assert point == Point.Before { item_id: "b" },
+        .Err(_) => assert false,
+    }
+}
+
+test "gapPointAfterWord points before a gap that follows the clip, which the view does not show" {
+    let state = st_state([st_clip("a", 0.0, 11.4), st_gap("g", 1.0), st_clip("b", 0.0, 11.4)])
+    let words = st_english_words()
+    let view = project(state.clone(), words)
+    match gap_point_after_word(state, view, "w29@a") {
+        .Ok(point) => assert point == Point.Before { item_id: "g" },
+        .Err(_) => assert false,
+    }
+}
+
+test "gapPointAfterWord points at the end when no item follows" {
+    let state = st_state([st_clip("a", 0.0, 11.4)])
+    let words = st_english_words()
+    let view = project(state.clone(), words)
+    match gap_point_after_word(state, view, "w29@a") {
+        .Ok(point) => assert point == Point.End,
+        .Err(_) => assert false,
+    }
+}
+
+test "gapPointAfterWord refuses an unknown key" {
+    let state = st_state([st_clip("a", 0.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words)
+    st_expect_point_refusal(gap_point_after_word(state, view, "w99@a"))
+}
+
+test "gapPointAfterWord refuses a removed key" {
+    let state = st_state([st_clip("a", 0.0, 3.0), st_removed("r", 3.0, 12.5)])
+    let words = st_english_words()
+    let view = project(state.clone(), words)
+    let removed_key = st_find_removed_key(view.clone())
+    st_expect_point_refusal(gap_point_after_word(state, view, removed_key))
+}
+
+test "boundaryAfter breaks a half-microsecond tie toward the earlier position" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "first", start: 0.5, end: 1.0 },
+        SourceWord { id: "b", text: "second", start: 1.000001, end: 1.5 },
+    ]
+    assert boundary_after(words, 0, 2.0) == 1.0
+}
+
+@timeout(ms: 120)
+test "cut projects and adapts five thousand words within the edit budget" {
+    let count = 5000u64
+    let words: Vec<SourceWord> = []
+    for index in 0..count {
+        let start = index.to_f64() * 0.25
+        words.push(SourceWord {
+            id: "lw${index}",
+            text: "word${index}",
+            start: start,
+            end: start + 0.2,
+        })
+    }
+    let state = create_sequence("seq-large", "src-large", count.to_f64() * 0.25 + 1.0)
+    let projection = project(state, words)
+    let keys: Vec<str> = [
+        projection[count - 3u64].key.clone(),
+        projection[count - 2u64].key.clone(),
+        projection[count - 1u64].key.clone(),
+    ]
+    let resolved = match resolve_cut(state, projection, words, keys) {
+        .Ok(found) => found,
+        .Err(_) => {
+            assert false
+            Vec.new<Target>()
+        }
+    }
+    let next_state = match apply(
+        state,
+        EditOperation.Cut(CutOperation { targets: resolved, card: .None, cleanup: false }),
+        "cut-large",
+    ) {
+        .Applied(next) => next,
+        .Refused(_) => {
+            assert false
+            state
+        }
+    }
+    let next_projection = project(next_state, words)
+    let document = to_transcript_document(next_state, next_projection).document
+    assert document.words.len() == count
+    assert document.removed_word_ids == ["lw4997", "lw4998", "lw4999"]
+}

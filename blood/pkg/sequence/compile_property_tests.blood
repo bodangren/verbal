@@ -1,0 +1,232 @@
+namespace sequence
+
+priv const CROP_SOURCE_SECONDS: f64 = 300.0
+
+priv const CROP_OPS_SOURCE_SECONDS: f64 = 120.0
+
+@derive(Copy)
+priv struct CpropRng {
+    state: u64,
+}
+
+priv fn CpropRng.next(mut rng: CpropRng) -> f64 {
+    rng.state = (rng.state + 0x6d2b79f5u64) & 0xffffffffu64
+    let t1 = ((rng.state ^ (rng.state >> 15u64)) * (1u64 | rng.state)) & 0xffffffffu64
+    let t2 = (t1 + (((t1 ^ (t1 >> 7u64)) * (61u64 | t1)) & 0xffffffffu64)) & 0xffffffffu64
+    let t3 = (t2 ^ t1) & 0xffffffffu64
+    let out = (t3 ^ (t3 >> 14u64)) & 0xffffffffu64
+    out.to_f64() / 4294967296.0
+}
+
+priv fn cprop_clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn cprop_gap(id: str, seconds: f64) -> SequenceItem {
+    SequenceItem.Gap(Gap { id: id.clone(), seconds: seconds })
+}
+
+priv fn cprop_random_state(mut rand: CpropRng, tag: str) -> SequenceState {
+    let count = 1u64 + std.f64.floor(rand.next() * 20.0).to_u64()
+    let items: Vec<SequenceItem> = []
+    for i in 0..count {
+        if rand.next() < 0.3 {
+            let seconds = round_seconds(0.01 + rand.next() * 4.99)
+            items.push(cprop_gap("${tag}:g${i}", seconds))
+        } else {
+            let in_seconds = round_seconds(rand.next() * (CROP_SOURCE_SECONDS - 0.01))
+            let inner = round_seconds(0.001 + rand.next() * 5.0)
+            let out_seconds = round_seconds(min_f64(in_seconds + inner, CROP_SOURCE_SECONDS))
+            items.push(cprop_clip("${tag}:c${i}", in_seconds, out_seconds))
+        }
+    }
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: tag.clone(),
+        source_id: "src",
+        source_duration_seconds: CROP_SOURCE_SECONDS,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn cprop_state_total(state: SequenceState) -> f64 {
+    let sum: f64 = 0.0
+    for item in state.items {
+        match item {
+            .Clip(clip) => sum = sum + (clip.out_seconds - clip.in_seconds),
+            .Gap(gap) => sum = sum + gap.seconds,
+            _ => {},
+        }
+    }
+    sum
+}
+
+priv fn cprop_random_edit(state: SequenceState, mut rng: CpropRng) -> Option<EditOperation> {
+    let items = state.items.clone()
+    let clips: Vec<Clip> = []
+    let removeds: Vec<Removed> = []
+    for item in items.clone() {
+        match item {
+            .Clip(clip) => clips.push(clip.clone()),
+            .Removed(removed) => removeds.push(removed.clone()),
+            _ => {},
+        }
+    }
+    let roll = rng.next()
+    if roll < 0.35 && clips.len() > 0u64 {
+        let clip = clips[std.f64.floor(rng.next() * clips.len().to_f64()).to_u64()].clone()
+        if clip.out_seconds - clip.in_seconds < 0.05 {
+            return .None
+        }
+        let from = round_seconds(clip.in_seconds + rng.next() * (clip.out_seconds - 0.02 - clip.in_seconds))
+        let to = round_seconds(from + 0.01 + rng.next() * (clip.out_seconds - from - 0.01))
+        let targets: Vec<Target> = [Target.Range {
+            item_id: clip.id.clone(),
+            in_seconds: from,
+            out_seconds: to,
+        }]
+        return .Some(EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false }))
+    }
+    if roll < 0.5 && removeds.len() > 0u64 {
+        let gone = removeds[std.f64.floor(rng.next() * removeds.len().to_f64()).to_u64()].clone()
+        if rng.next() < 0.5 || gone.out_seconds - gone.in_seconds < 0.05 {
+            let targets: Vec<Target> = [Target.Whole { item_id: gone.id.clone() }]
+            return .Some(EditOperation.Restore(RestoreOperation { targets: targets }))
+        }
+        let from = round_seconds(gone.in_seconds + rng.next() * (gone.out_seconds - 0.02 - gone.in_seconds))
+        let to = round_seconds(from + 0.01 + rng.next() * (gone.out_seconds - from - 0.01))
+        let targets: Vec<Target> = [Target.Range {
+            item_id: gone.id.clone(),
+            in_seconds: from,
+            out_seconds: to,
+        }]
+        return .Some(EditOperation.Restore(RestoreOperation { targets: targets }))
+    }
+    if roll < 0.7 && items.len() > 0u64 {
+        let start = std.f64.floor(rng.next() * items.len().to_f64()).to_u64()
+        let remaining = items.len() - start
+        let cap = if remaining < 3u64 { remaining } else { 3u64 }
+        let count = 1u64 + std.f64.floor(rng.next() * cap.to_f64()).to_u64()
+        let selected = items.slice(start, start + count)
+        let ids: Vec<str> = []
+        let targets: Vec<Target> = []
+        for item in selected {
+            let id = item.id().to_owned()
+            ids.push(id.clone())
+            match item {
+                .Gap(_) => targets.push(Target.Whole { item_id: id }),
+                .Clip(clip) => targets.push(Target.Range {
+                    item_id: id,
+                    in_seconds: clip.in_seconds,
+                    out_seconds: clip.out_seconds,
+                }),
+                .Removed(removed) => targets.push(Target.Range {
+                    item_id: id,
+                    in_seconds: removed.in_seconds,
+                    out_seconds: removed.out_seconds,
+                }),
+                .Generated(generated) => targets.push(Target.Range {
+                    item_id: id,
+                    in_seconds: generated.in_seconds,
+                    out_seconds: generated.out_seconds,
+                }),
+            }
+        }
+        let rest: Vec<SequenceItem> = []
+        for item in items {
+            let id = item.id().to_owned()
+            if !contains_str(ids.clone(), id) {
+                rest.push(item.clone())
+            }
+        }
+        let to: Point = if rest.len() > 0u64 && rng.next() < 0.7 {
+            let picked = rest[std.f64.floor(rng.next() * rest.len().to_f64()).to_u64()].clone()
+            Point.Before { item_id: picked.id().to_owned() }
+        } else {
+            Point.End
+        }
+        return .Some(EditOperation.Move(MoveOperation { targets: targets, to: to }))
+    }
+    if roll < 0.75 && items.len() > 0u64 {
+        let at: Point = if rng.next() < 0.7 {
+            let picked = items[std.f64.floor(rng.next() * items.len().to_f64()).to_u64()].clone()
+            Point.Before { item_id: picked.id().to_owned() }
+        } else {
+            Point.End
+        }
+        let seconds = round_seconds(0.5 + rng.next() * 4.5)
+        return .Some(EditOperation.InsertGap(InsertGapOperation { at: at, seconds: seconds }))
+    }
+    if roll < 0.75 {
+        let seconds = round_seconds(0.5 + rng.next() * 4.5)
+        return .Some(EditOperation.InsertGap(InsertGapOperation { at: Point.End, seconds: seconds }))
+    }
+    .None
+}
+
+test "compile properties keeps the compiled duration within one frame over 1,000 random states" {
+    let rand = CpropRng { state: 20261128u64 }
+    for n in 0..1000u64 {
+        let current = cprop_random_state(mut rand, "s${n}")
+        let compiled = compile_sequence(current.clone())
+        assert std.f64.abs(compiled_duration(compiled) - cprop_state_total(current)) < (1.0 / 30.0)
+    }
+}
+
+priv fn cprop_check_frame_error(seed: u64, fps: f64) -> () fails { InvalidFps } {
+    let rand = CpropRng { state: seed }
+    for n in 0..1000u64 {
+        let current = cprop_random_state(mut rand, "s${n}")
+        let compiled = compile_sequence(current)
+        let duration = compiled_duration(compiled.clone())
+        let bounds = frame_boundaries(compiled, fps)?
+        let total_frames: f64 = 0.0
+        for bound in bounds {
+            total_frames = total_frames + (bound.end_frame - bound.start_frame)
+        }
+        assert std.f64.abs(total_frames - duration * fps) < 1.0
+    }
+}
+
+test "compile properties keeps the frame error below one frame at 30 fps over 1,000 random states" {
+    cprop_check_frame_error(20261158u64, 30.0)?
+}
+
+test "compile properties keeps the frame error below one frame at 25 fps over 1,000 random states" {
+    cprop_check_frame_error(20261153u64, 25.0)?
+}
+
+test "compile properties matches the sequence duration within one frame over 1,000 seeded operation lists" {
+    let rand = CpropRng { state: 4451u64 }
+    let accepted = 0u64
+    for run in 0..1000u64 {
+        let current = create_sequence("o${run}", "src", CROP_OPS_SOURCE_SECONDS)
+        let steps = 5u64 + std.f64.floor(rand.next() * 11.0).to_u64()
+        for n in 0..steps {
+            match cprop_random_edit(current.clone(), mut rand) {
+                .Some(op) => {
+                    match apply(current.clone(), op, "o${run}:op${n}") {
+                        .Applied(state) => {
+                            current = state
+                            accepted = accepted + 1u64
+                        }
+                        .Refused(_) => {},
+                    }
+                }
+                .None => {},
+            }
+        }
+        let compiled = compile_sequence(current.clone())
+        let duration = compiled_duration(compiled.clone())
+        assert std.f64.abs(duration - sequence_duration(current)) < (1.0 / 30.0)
+        let bounds = frame_boundaries(compiled, 30.0)?
+        let total_frames: f64 = 0.0
+        for bound in bounds {
+            total_frames = total_frames + (bound.end_frame - bound.start_frame)
+        }
+        assert std.f64.abs(total_frames - duration * 30.0) < 1.0
+    }
+    assert accepted > 5000u64
+    assert accepted == 7419u64
+}

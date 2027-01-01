@@ -1,0 +1,592 @@
+namespace core.interop
+
+@derive(sql.Row)
+priv struct TakeDraftRow {
+    pub draft_step: str,
+    pub draft_transcript_version: Option<i64>,
+    pub draft_first_revision: Option<i64>,
+    pub draft_last_revision: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct IntegrityRow {
+    pub integrity_check: str,
+}
+
+fn write_line(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))?
+}
+
+fn opt_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+fn opt_i64(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => std.text.show(n),
+        .None => "",
+    }
+}
+
+fn active_sequence() -> core.SequenceRow needs { sql.Db } fails { sql.Error } {
+    let project = core.read_project()?
+    let source_id = match project.active_source_id {
+        .Some(v) => v,
+        .None => fail sql.Error.NotFound,
+    }
+    match core.read_sequence_for_source(source_id)? {
+        .Some(v) => v,
+        .None => fail sql.Error.NotFound,
+    }
+}
+
+fn run_read() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let sequence = active_sequence()?
+    let rows = core.list_operations(sequence.id.clone())?
+    write_line("project_name=${core.read_project()?.name}")?
+    write_line("sequence=${sequence.id}")?
+    write_line("revision=${sequence.revision}")?
+    write_line("operations=${rows.len()}")?
+    if rows.len() > 0u64 {
+        let last = rows[rows.len() - 1u64].clone()
+        write_line("last_op_id=${last.op_id}")?
+        write_line("last_kind=${last.kind}")?
+        write_line("last_revision=${last.revision}")?
+        write_line("last_label=${opt_str(last.label)}")?
+    }
+    write_line("has_break_2=${sequence.state_json.contains("\"paragraphBreaks\":[2]")}")?
+    0u8
+}
+
+fn run_append_paragraph_break() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let sequence = active_sequence()?
+    let new_state = sequence.state_json.replace("\"paragraphBreaks\":[]", "\"paragraphBreaks\":[2]")
+    if new_state == sequence.state_json {
+        write_line("FAIL no empty paragraph breaks")?
+        return 5u8
+    }
+    let revision = sequence.revision + 1i64
+    let input = core.NewOperation {
+        sequence_id: sequence.id.clone(),
+        revision: revision,
+        op_id: "interop-paragraph-split".clone(),
+        kind: "setParagraphBreak".clone(),
+        payload_json: "{\"kind\":\"setParagraphBreak\",\"atSeconds\":2,\"on\":true}".clone(),
+        target_seq: .None,
+        label: .Some("paragraph split".clone()),
+        state_json: new_state,
+        created_at: "2027-01-01T00:00:00.000Z".clone(),
+    }
+    let _ = core.append_operation(input)?
+    write_line("ACK ${revision}")?
+    0u8
+}
+
+fn run_verify_crash(min_revision: i64, absent_op_id: str) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let sequence = active_sequence()?
+    let rows = core.list_operations(sequence.id.clone())?
+    let ok = sequence.revision == rows.len().to_i64()
+    let seq_ok = ok
+    for i in 0..rows.len() {
+        if rows[i].revision != i.to_i64() + 1i64 {
+            seq_ok = false
+        }
+        if absent_op_id != "" && rows[i].op_id == absent_op_id {
+            seq_ok = false
+        }
+    }
+    let min_ok = rows.len().to_i64() >= min_revision
+    let integrity = sql.query_one<IntegrityRow>("PRAGMA integrity_check", [])?.integrity_check
+    if !(seq_ok && min_ok && integrity == "ok") {
+        write_line("FAIL revision=${sequence.revision} operations=${rows.len()} integrity=${integrity}")?
+        return 1u8
+    }
+    write_line("PASS revision=${sequence.revision} operations=${rows.len()} integrity=${integrity}")?
+    0u8
+}
+
+fn join_op_ids(rows: Vec<core.OperationRow>) -> str {
+    let out = ""
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(rows[i].op_id.clone())
+    }
+    out
+}
+
+fn join_revisions(rows: Vec<core.OperationRow>) -> str {
+    let out = ""
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        std.text.push_i64(mut out, rows[i].revision)
+    }
+    out
+}
+
+fn run_read_draft(take_id: str) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let sequence = active_sequence()?
+    let rows = core.list_operations(sequence.id.clone())?
+    let take = sql.query_opt<TakeDraftRow>(
+        "SELECT draft_step, draft_transcript_version, draft_first_revision, draft_last_revision FROM takes WHERE id = ?",
+        [sql.text(take_id)],
+    )?
+    write_line("sequence=${sequence.id}")?
+    write_line("revision=${sequence.revision}")?
+    write_line("operations=${rows.len()}")?
+    write_line("op_ids=${join_op_ids(rows.clone())}")?
+    write_line("op_revisions=${join_revisions(rows)}")?
+    match take {
+        .Some(t) => {
+            write_line("take_step=${t.draft_step}")?
+            write_line("take_transcript=${opt_i64(t.draft_transcript_version)}")?
+            write_line("take_first=${opt_i64(t.draft_first_revision)}")?
+            write_line("take_last=${opt_i64(t.draft_last_revision)}")?
+        },
+        .None => {
+            write_line("take_step=missing")?
+        },
+    }
+    0u8
+}
+
+fn run_crash_writer(crash_at: i64) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let sequence = active_sequence()?
+    let state = sequence.state_json.clone()
+    let revision = sequence.revision
+    for i in 0i64..200i64 {
+        let has_break = state.contains("\"paragraphBreaks\":[2]")
+        let next_state = if has_break {
+            state.replace("\"paragraphBreaks\":[2]", "\"paragraphBreaks\":[]")
+        } else {
+            state.replace("\"paragraphBreaks\":[]", "\"paragraphBreaks\":[2]")
+        }
+        let payload = if has_break {
+            "{\"kind\":\"setParagraphBreak\",\"atSeconds\":2,\"on\":false}"
+        } else {
+            "{\"kind\":\"setParagraphBreak\",\"atSeconds\":2,\"on\":true}"
+        }
+        let label = if has_break { "restore paragraph" } else { "paragraph split" }
+        let next_revision = revision + 1i64
+        let op_id = "blood-crash-${i}"
+        let input = core.NewOperation {
+            sequence_id: sequence.id.clone(),
+            revision: next_revision,
+            op_id: op_id,
+            kind: "setParagraphBreak",
+            payload_json: payload,
+            target_seq: .None,
+            label: .Some(label),
+            state_json: next_state.clone(),
+            created_at: "2027-01-01T00:00:00.000Z",
+        }
+        if crash_at >= 0i64 && i == crash_at {
+            let _ = core.write_transaction<i64, sql.Error>(|mut tx: sql.Tx| -> i64 {
+                let _ = core.append_operation_tx(tx, input.clone())?
+                assert false
+                0i64
+            })?
+            return 0u8
+        }
+        let _ = core.append_operation(input)?
+        write_line("ACK ${next_revision}")?
+        revision = next_revision
+        state = next_state
+    }
+    0u8
+}
+
+@derive(Eq, Show)
+priv enum OpenOutcome {
+    Ready(i64),
+    Problem(core.ProjectOpenError),
+    SqlFailed,
+}
+
+fn write_open_problem(e: core.ProjectOpenError) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_line("result=error")?
+    write_line("code=${core.project_error_code(e)}")?
+    write_line("message=${core.project_error_message(e)}")?
+}
+
+fn run_guard_project(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    match core.guard_project_folder(root)? {
+        .Ok(version) => {
+            write_line("result=ok")?
+            write_line("version=${version}")?
+        },
+        .Err(e) => write_open_problem(e)?,
+    }
+    0u8
+}
+
+fn open_and_migrate(root: str) -> OpenOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    match core.guard_project_folder(root.clone())? {
+        .Ok(_) => {},
+        .Err(e) => return OpenOutcome.Problem(e),
+    }
+    let db_path = std.path.join(root, core.PROJECT_DB_FILE)
+    try {
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            match core.migrate_database()? {
+                .Ok(_) => OpenOutcome.Ready(core.read_user_version()?),
+                .Err(e) => OpenOutcome.Problem(e),
+            }
+        }
+    } catch { _ => OpenOutcome.SqlFailed }
+}
+
+fn run_open_project(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    match open_and_migrate(root)? {
+        .Ready(version) => {
+            write_line("result=ok")?
+            write_line("version=${version}")?
+        },
+        .Problem(e) => write_open_problem(e)?,
+        .SqlFailed => {
+            write_line("result=error")?
+            write_line("code=invalid-document")?
+            write_line("message=${core.UNREADABLE_DATABASE_MESSAGE}")?
+        },
+    }
+    0u8
+}
+
+priv layer InteropFailFs(mode: u8): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if mode == 1u8 {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 28i32 }, path: "simulated disk full" }
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        if mode == 2u8 {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: to.clone() }
+        }
+        std.sys.Fs.rename(r#from, to)?
+    }
+    ..
+}
+
+fn write_path_result(move result: Result<str, core.ProjectError>) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match result {
+        .Ok(value) => {
+            write_line("result=ok")?
+            write_line("value=${value}")?
+        },
+        .Err(e) => {
+            write_line("result=error")?
+            write_line("code=${e.code}")?
+            write_line("message=${e.message}")?
+        },
+    }
+}
+
+fn write_media_result(move result: Result<Option<str>, core.ProjectError>) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match result {
+        .Ok(value) => {
+            write_line("result=ok")?
+            match value {
+                .Some(path) => write_line("value=${path}")?,
+                .None => write_line("value=")?,
+            }
+        },
+        .Err(e) => {
+            write_line("result=error")?
+            write_line("code=${e.code}")?
+            write_line("message=${e.message}")?
+        },
+    }
+}
+
+fn run_write_atomic(path: str, data: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let outcome = try core.write_file_atomic(path, data)
+    match outcome {
+        .Ok(_) => write_line("result=ok")?,
+        .Err(e) => {
+            write_line("result=error")?
+            write_line("kind=${e.kind}")?
+        },
+    }
+    0u8
+}
+
+fn run_write_atomic_fail(path: str, data: str, mode: u8) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let outcome = provide { InteropFailFs(mode) } {
+        try core.write_file_atomic(path, data)
+    }
+    match outcome {
+        .Ok(_) => write_line("result=ok")?,
+        .Err(e) => {
+            write_line("result=error")?
+            write_line("kind=${e.kind}")?
+        },
+    }
+    0u8
+}
+
+fn run_resolve_contained(root: str, value: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let outcome = try core.resolve_contained_file(root, value)
+    match outcome {
+        .Ok(result) => write_path_result(result)?,
+        .Err(e) => fail e,
+    }
+    0u8
+}
+
+fn run_media_path(root: str, asset: str, external: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let media = core.ProjectMedia {
+        asset_path: if asset == "-" { .None } else { .Some(asset.clone()) },
+        external_path: if external == "-" { .None } else { .Some(external.clone()) },
+    }
+    let project = core.ProjectDocument {
+        schema_version: 1i64,
+        id: "p1".clone(),
+        name: "Playback".clone(),
+        created_at: "2026-11-21T00:00:00.000Z".clone(),
+        media: .Some(media),
+    }
+    write_media_result(core.resolve_media_path(project, root)?)?;
+    0u8
+}
+
+fn run_media_path_none(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let project = core.ProjectDocument {
+        schema_version: 1i64,
+        id: "p1".clone(),
+        name: "Playback".clone(),
+        created_at: "2026-11-21T00:00:00.000Z".clone(),
+        media: .None,
+    }
+    write_media_result(core.resolve_media_path(project, root)?)?;
+    0u8
+}
+
+fn run_project_paths(root: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let paths = core.project_paths(root)
+    write_line("result=ok")?
+    write_line("root=${paths.root}")?
+    write_line("project=${paths.project}")?
+    write_line("transcript=${paths.transcript}")?
+    write_line("edit=${paths.edit}")?
+    write_line("storyboard=${paths.storyboard}")?
+    write_line("comments=${paths.comments}")?
+    write_line("assets=${paths.assets}")?
+    write_line("cache=${paths.cache}")?
+    write_line("exports=${paths.exports}")?
+    0u8
+}
+
+fn run_copy_asset(root: str, hash: str, file_name: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match core.copy_asset_location(root, hash, file_name) {
+        .Ok(location) => {
+            write_line("result=ok")?
+            write_line("asset_path=${location.asset_path}")?
+            write_line("absolute_path=${location.absolute_path}")?
+            write_line("hash=${location.hash}")?
+        },
+        .Err(e) => {
+            write_line("result=error")?
+            write_line("code=${e.code}")?
+            write_line("message=${e.message}")?
+        },
+    }
+    0u8
+}
+
+fn run_scan_library(folder: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, core.Collator } fails { std.sys.IoError, core.CollationError } {
+    let summaries = core.scan_library(folder)?
+    for summary in summaries {
+        write_line("PROJECT\t${summary.root}\t${summary.name}\t${summary.has_media}\t${summary.transcript_words}\t${summary.removed_words}\t${summary.duration_seconds}\t${summary.created_at}\t${summary.old_version}\t${summary.damaged}\t${opt_str(summary.error)}")?
+    }
+    0u8
+}
+
+fn run_validate_transcript(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    match try core.validate_transcript_json(text) {
+        .Ok(document) => {
+            write_line("OK\t${document.schema_version}\t${document.words.len()}\t${document.segments.len()}\t${document.removed_word_ids.len()}\t${document.silences.len()}")?
+        },
+        .Err(error) => {
+            write_line("ERROR\t${error.code}\t${error.message}")?
+        },
+    }
+    0u8
+}
+
+fn run_search_transcript(path: str, query: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    match try core.validate_transcript_json(text) {
+        .Ok(document) => {
+            let ranges = core.search_transcript(document, query)
+            for range in ranges {
+                write_line("RANGE\t${range.from_index}\t${range.to_index}")?
+            }
+        },
+        .Err(error) => {
+            write_line("ERROR\t${error.code}\t${error.message}")?
+        },
+    }
+    0u8
+}
+
+pub fn run_interop() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, core.Collator } fails { sql.Error, std.sys.IoError, std.Malformed, std.Overflow, core.CollationError } {
+        let args = std.os.args()
+        if args.len() < 2u64 {
+            write_line("FAIL usage")?
+            return 2u8
+        }
+        let mode = args[0u64].clone()
+        let path = args[1u64].clone()
+        if mode == "write-atomic" {
+            if args.len() < 3u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            return run_write_atomic(path, args[2u64].clone())?
+        }
+        if mode == "write-atomic-fail-write" {
+            if args.len() < 3u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            return run_write_atomic_fail(path, args[2u64].clone(), 1u8)?
+        }
+        if mode == "write-atomic-fail-rename" {
+            if args.len() < 3u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            return run_write_atomic_fail(path, args[2u64].clone(), 2u8)?
+        }
+        if mode == "assert-relative" {
+            write_path_result(core.assert_relative_path(path))?;
+            return 0u8
+        }
+        if mode == "resolve-inside" {
+            if args.len() < 3u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            let outcome = try core.resolve_inside_project(path, args[2u64].clone())
+            match outcome {
+                .Ok(result) => write_path_result(result)?,
+                .Err(e) => fail e,
+            }
+            return 0u8
+        }
+        if mode == "assert-project-relative" {
+            write_path_result(core.assert_project_relative_path(path))?;
+            return 0u8
+        }
+        if mode == "assert-project-relative-nul" {
+            if args.len() < 3u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            let value = "${path}\u{0}${args[2u64].clone()}"
+            write_path_result(core.assert_project_relative_path(value))?;
+            return 0u8
+        }
+        if mode == "project-paths" {
+            return run_project_paths(path)?
+        }
+        if mode == "resolve-contained" {
+            if args.len() < 3u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            return run_resolve_contained(path, args[2u64].clone())?
+        }
+        if mode == "resolve-contained-nul" {
+            if args.len() < 4u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            let value = "${args[2u64].clone()}\u{0}${args[3u64].clone()}"
+            return run_resolve_contained(path, value)?
+        }
+        if mode == "media-path-none" {
+            return run_media_path_none(path)?
+        }
+        if mode == "media-path" {
+            if args.len() < 4u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            return run_media_path(path, args[2u64].clone(), args[3u64].clone())?
+        }
+        if mode == "copy-asset" {
+            if args.len() < 4u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            return run_copy_asset(path, args[2u64].clone(), args[3u64].clone())?
+        }
+        if mode == "append-paragraph-break" {
+            return provide { sql.sqlite.Open(path, .{}) } {
+                run_append_paragraph_break()?
+            }
+        }
+        if mode == "read" {
+            return provide { sql.sqlite.Open(path, .{}) } {
+                run_read()?
+            }
+        }
+        if mode == "verify-crash" {
+            if args.len() < 4u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            let min_revision = std.num.parse_i64(args[2u64])?
+            let absent_op_id = args[3u64].clone()
+            return provide { sql.sqlite.Open(path, .{}) } {
+                run_verify_crash(min_revision, absent_op_id)?
+            }
+        }
+        if mode == "read-draft" {
+            if args.len() < 3u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            let take_id = args[2u64].clone()
+            return provide { sql.sqlite.Open(path, .{}) } {
+                run_read_draft(take_id)?
+            }
+        }
+        if mode == "crash-writer" {
+            if args.len() < 3u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            let crash_at = std.num.parse_i64(args[2u64])?
+            return provide { sql.sqlite.Open(path, .{}) } {
+                run_crash_writer(crash_at)?
+            }
+        }
+        if mode == "guard-project" {
+            return run_guard_project(path)?
+        }
+        if mode == "open-project" {
+            return run_open_project(path)?
+        }
+        if mode == "scan-library" {
+            return run_scan_library(path)?
+        }
+        if mode == "validate-transcript" {
+            return run_validate_transcript(path)?
+        }
+        if mode == "search-transcript" {
+            if args.len() < 3u64 {
+                write_line("FAIL usage")?
+                return 2u8
+            }
+            return run_search_transcript(path, args[2u64].clone())?
+        }
+        write_line("FAIL unknown mode ${mode}")?
+        2u8
+}

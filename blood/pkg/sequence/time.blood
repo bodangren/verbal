@@ -1,0 +1,33 @@
+namespace sequence
+
+pub const SEQUENCE_MICROSECONDS: f64 = 1_000_000.0
+
+pub const EPSILON: f64 = 5e-7
+
+priv fn js_round(value: f64) -> f64 {
+    if std.f64.is_nan(value) || std.f64.is_infinite(value) || value == 0.0 {
+        return value
+    }
+    if value > 0.0 && value < 0.5 {
+        return 0.0
+    }
+    if value >= -0.5 && value < 0.0 {
+        return -0.0
+    }
+    if value == std.f64.trunc(value) {
+        return value
+    }
+    std.f64.floor(value + 0.5)
+}
+
+pub fn round_seconds(value: f64) -> f64 {
+    js_round(value * SEQUENCE_MICROSECONDS) / SEQUENCE_MICROSECONDS
+}
+
+pub fn to_microseconds(seconds: f64) -> f64 {
+    js_round(seconds * SEQUENCE_MICROSECONDS)
+}
+
+pub fn from_microseconds(microseconds: f64) -> f64 {
+    microseconds / SEQUENCE_MICROSECONDS
+}

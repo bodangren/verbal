@@ -1,0 +1,303 @@
+namespace sequence
+
+test "json_number matches JavaScript JSON.stringify formatting" {
+    assert json_number(0.0) == "0"
+    assert json_number(-0.0) == "0"
+    assert json_number(10.0) == "10"
+    assert json_number(0.85) == "0.85"
+    assert json_number(0.000001) == "0.000001"
+    assert json_number(1.0e-7) == "1e-7"
+    assert json_number(1.0e21) == "1e+21"
+    assert json_number(1.0e20) == "100000000000000000000"
+    assert json_number(1000000.0) == "1000000"
+    assert json_number(1.2345678901234567) == "1.2345678901234567"
+    assert json_number(0.1 + 0.2) == "0.30000000000000004"
+    assert json_number(17.960656) == "17.960656"
+    assert json_number(-2.5) == "-2.5"
+    assert json_number(5.0e-7) == "5e-7"
+    assert json_number(1.0e-21) == "1e-21"
+    assert json_number(123456789012345680000.0) == "123456789012345680000"
+}
+
+test "json_number writes null for non-finite values" {
+    assert json_number(std.f64.NAN) == "null"
+    assert json_number(std.f64.INFINITY) == "null"
+    assert json_number(std.f64.NEG_INFINITY) == "null"
+}
+
+test "json_string escapes quotes backslashes and control characters" {
+    assert json_string("a\"b\\c\nd\te\r") == "\"a\\\"b\\\\c\\nd\\te\\r\""
+    assert json_string("plain") == "\"plain\""
+}
+
+test "encode_sequence_state matches the stored JSON shape" {
+    let state = create_sequence("seq_x", "src_x", 10.0)
+    assert encode_sequence_state(state.clone()) ==
+        "{\"sequenceId\":\"seq_x\",\"sourceId\":\"src_x\",\"sourceDurationSeconds\":10,\"items\":[{\"kind\":\"clip\",\"id\":\"seq_x:c0\",\"inSeconds\":0,\"outSeconds\":10}],\"paragraphBreaks\":[]}"
+
+    let cut = apply(state, EditOperation.Cut(CutOperation {
+        targets: [Target.Range { item_id: "seq_x:c0", in_seconds: 2.0, out_seconds: 3.0 }],
+        card: .None,
+        cleanup: false,
+    }), "op-cut")
+    let after_cut = match cut {
+        .Applied(s) => s.clone(),
+        .Refused(_) => {
+            assert false
+            state.clone()
+        }
+    }
+    assert encode_sequence_state(after_cut) ==
+        "{\"sequenceId\":\"seq_x\",\"sourceId\":\"src_x\",\"sourceDurationSeconds\":10,\"items\":[{\"kind\":\"clip\",\"id\":\"seq_x:c0\",\"inSeconds\":0,\"outSeconds\":2},{\"kind\":\"removed\",\"id\":\"op-cut:1\",\"inSeconds\":2,\"outSeconds\":3},{\"kind\":\"clip\",\"id\":\"op-cut:2\",\"inSeconds\":3,\"outSeconds\":10}],\"paragraphBreaks\":[]}"
+}
+
+test "encode_sequence_state includes generated fields and punch-in markers" {
+    let state = SequenceState {
+        sequence_id: "seq_x",
+        source_id: "src_x",
+        source_duration_seconds: 6.0,
+        items: [
+            SequenceItem.Clip(Clip { id: "c0", in_seconds: 0.0, out_seconds: 1.0 }),
+            SequenceItem.Removed(Removed {
+                id: "r1",
+                in_seconds: 1.0,
+                out_seconds: 2.0,
+                punch_in_id: .Some("p1"),
+            }),
+            SequenceItem.Generated(Generated {
+                id: "g1",
+                asset_id: "sha",
+                asset_duration_seconds: 2.0,
+                in_seconds: 0.5,
+                out_seconds: 1.5,
+                punch_in_id: "p1",
+                words: [
+                    SourceWord { id: "p1:w1", text: "fixed", start: 0.5, end: 1.0 },
+                ],
+                text: "fixed",
+                cover: Cover.KeepPicture,
+                cover_source_seconds: 1.0,
+            }),
+            SequenceItem.Gap(Gap { id: "gap1", seconds: 0.25 }),
+            SequenceItem.Clip(Clip { id: "c2", in_seconds: 2.0, out_seconds: 6.0 }),
+        ],
+        paragraph_breaks: [1.5, 2.0],
+    }
+    assert encode_sequence_state(state) ==
+        "{\"sequenceId\":\"seq_x\",\"sourceId\":\"src_x\",\"sourceDurationSeconds\":6,\"items\":[{\"kind\":\"clip\",\"id\":\"c0\",\"inSeconds\":0,\"outSeconds\":1},{\"kind\":\"removed\",\"id\":\"r1\",\"inSeconds\":1,\"outSeconds\":2,\"punchInId\":\"p1\"},{\"kind\":\"generated\",\"id\":\"g1\",\"assetId\":\"sha\",\"assetDurationSeconds\":2,\"inSeconds\":0.5,\"outSeconds\":1.5,\"punchInId\":\"p1\",\"words\":[{\"id\":\"p1:w1\",\"text\":\"fixed\",\"start\":0.5,\"end\":1}],\"text\":\"fixed\",\"cover\":\"keep-picture\",\"coverSourceSeconds\":1},{\"kind\":\"gap\",\"id\":\"gap1\",\"seconds\":0.25},{\"kind\":\"clip\",\"id\":\"c2\",\"inSeconds\":2,\"outSeconds\":6}],\"paragraphBreaks\":[1.5,2]}"
+}
+
+test "decode_sequence_state round-trips an encoded state" {
+    let state = SequenceState {
+        sequence_id: "seq_x",
+        source_id: "src_x",
+        source_duration_seconds: 6.0,
+        items: [
+            SequenceItem.Clip(Clip { id: "c0", in_seconds: 0.0, out_seconds: 1.0 }),
+            SequenceItem.Removed(Removed {
+                id: "r1",
+                in_seconds: 1.0,
+                out_seconds: 2.0,
+                punch_in_id: .Some("p1"),
+            }),
+            SequenceItem.Generated(Generated {
+                id: "g1",
+                asset_id: "sha",
+                asset_duration_seconds: 2.0,
+                in_seconds: 0.5,
+                out_seconds: 1.5,
+                punch_in_id: "p1",
+                words: [
+                    SourceWord { id: "p1:w1", text: "fixed", start: 0.5, end: 1.0 },
+                    SourceWord { id: "p1:w2", text: "line", start: 1.0, end: 1.5 },
+                ],
+                text: "fixed line",
+                cover: Cover.Auto,
+                cover_source_seconds: 1.0,
+            }),
+            SequenceItem.Gap(Gap { id: "gap1", seconds: 0.25 }),
+            SequenceItem.Clip(Clip { id: "c2", in_seconds: 2.0, out_seconds: 6.0 }),
+        ],
+        paragraph_breaks: [1.5, 2.0],
+    }
+    let text = encode_sequence_state(state.clone())
+    let back = decode_sequence_state(text)?
+    assert back == state
+}
+
+test "encode_stored_edit_operation matches the stored payload order" {
+    let op = EditOperation.Cut(CutOperation {
+        targets: [Target.Range { item_id: "seq_x:c0", in_seconds: 1.05, out_seconds: 1.4 }],
+        card: .Some(CardIdentity {
+            take_id: "take-1",
+            script_revision: "rev-1",
+            beat_id: "b0",
+            attempt_index: .Some(2),
+        }),
+        cleanup: true,
+    })
+    let facts = EditFacts {
+        kind: EditKind.Cut,
+        words: ["this"],
+        word_count: 1,
+        at_seconds: .Some(1.05),
+        seconds: .None,
+        direction: .None,
+        cleanup: true,
+        on: .None,
+        beat: .Some(1.0),
+    }
+    assert encode_stored_edit_operation(op, facts) ==
+        "{\"kind\":\"cut\",\"targets\":[{\"itemId\":\"seq_x:c0\",\"inSeconds\":1.05,\"outSeconds\":1.4}],\"card\":{\"takeId\":\"take-1\",\"scriptRevision\":\"rev-1\",\"beatId\":\"b0\",\"attemptIndex\":2},\"cleanup\":true,\"facts\":{\"kind\":\"cut\",\"words\":[\"this\"],\"wordCount\":1,\"atSeconds\":1.05,\"beat\":1,\"cleanup\":true}}"
+}
+
+test "encode_stored_edit_operation covers move gap paragraph restore and swap" {
+    let targets: Vec<Target> = [Target.Range { item_id: "seq_x:c0", in_seconds: 1.45, out_seconds: 2.5 }]
+    let moved_op = EditOperation.Move(MoveOperation {
+        targets: targets.clone(),
+        to: Point.At { item_id: "seq_x:c0", at_seconds: 0.85 },
+    })
+    let move_facts = EditFacts {
+        kind: EditKind.Move,
+        words: ["golden", "demo"],
+        word_count: 2,
+        at_seconds: .Some(1.45),
+        seconds: .None,
+        direction: .Some(EditDirection.Earlier),
+        cleanup: false,
+        on: .None,
+        beat: .None,
+    }
+    assert encode_stored_edit_operation(moved_op, move_facts) ==
+        "{\"kind\":\"move\",\"targets\":[{\"itemId\":\"seq_x:c0\",\"inSeconds\":1.45,\"outSeconds\":2.5}],\"to\":{\"itemId\":\"seq_x:c0\",\"atSeconds\":0.85},\"facts\":{\"kind\":\"move\",\"words\":[\"golden\",\"demo\"],\"wordCount\":2,\"atSeconds\":1.45,\"direction\":\"earlier\"}}"
+
+    let gap = EditOperation.InsertGap(InsertGapOperation {
+        at: Point.Before { item_id: "seq_x:c0" },
+        seconds: 0.5,
+    })
+    let gap_facts = EditFacts {
+        kind: EditKind.InsertGap,
+        words: [],
+        word_count: 0,
+        at_seconds: .Some(2.55),
+        seconds: .Some(0.5),
+        direction: .None,
+        cleanup: false,
+        on: .None,
+        beat: .None,
+    }
+    assert encode_stored_edit_operation(gap, gap_facts) ==
+        "{\"kind\":\"insertGap\",\"at\":{\"itemId\":\"seq_x:c0\"},\"seconds\":0.5,\"facts\":{\"kind\":\"insertGap\",\"words\":[],\"wordCount\":0,\"atSeconds\":2.55,\"seconds\":0.5}}"
+
+    let paragraph = EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 3.15, on: true })
+    let paragraph_facts = EditFacts {
+        kind: EditKind.SetParagraphBreak,
+        words: [],
+        word_count: 0,
+        at_seconds: .Some(3.15),
+        seconds: .None,
+        direction: .None,
+        cleanup: false,
+        on: .Some(true),
+        beat: .None,
+    }
+    assert encode_stored_edit_operation(paragraph, paragraph_facts) ==
+        "{\"kind\":\"setParagraphBreak\",\"atSeconds\":3.15,\"on\":true,\"facts\":{\"kind\":\"setParagraphBreak\",\"words\":[],\"wordCount\":0,\"atSeconds\":3.15,\"on\":true}}"
+
+    let restore = EditOperation.Restore(RestoreOperation { targets: targets.clone() })
+    let restore_facts = EditFacts {
+        kind: EditKind.Restore,
+        words: [],
+        word_count: 0,
+        at_seconds: .None,
+        seconds: .None,
+        direction: .None,
+        cleanup: false,
+        on: .None,
+        beat: .None,
+    }
+    assert encode_stored_edit_operation(restore, restore_facts) ==
+        "{\"kind\":\"restore\",\"targets\":[{\"itemId\":\"seq_x:c0\",\"inSeconds\":1.45,\"outSeconds\":2.5}],\"facts\":{\"kind\":\"restore\",\"words\":[],\"wordCount\":0,\"atSeconds\":null}}"
+
+    let swap = EditOperation.Swap(SwapOperation {
+        restore: [Target.Whole { item_id: "r1" }],
+        cut: targets.clone(),
+        card: .None,
+    })
+    let swap_facts = EditFacts {
+        kind: EditKind.Swap,
+        words: [],
+        word_count: 0,
+        at_seconds: .Some(1.45),
+        seconds: .None,
+        direction: .None,
+        cleanup: false,
+        on: .None,
+        beat: .None,
+    }
+    assert encode_stored_edit_operation(swap, swap_facts) ==
+        "{\"kind\":\"swap\",\"restore\":[{\"itemId\":\"r1\"}],\"cut\":[{\"itemId\":\"seq_x:c0\",\"inSeconds\":1.45,\"outSeconds\":2.5}],\"facts\":{\"kind\":\"swap\",\"words\":[],\"wordCount\":0,\"atSeconds\":1.45}}"
+}
+
+test "decode_logged_operation reads stored edit payloads and undo or redo" {
+    let cut = decode_logged_operation(
+        "{\"kind\":\"cut\",\"targets\":[{\"itemId\":\"c0\",\"inSeconds\":1,\"outSeconds\":2}],\"label\":\"ignored\",\"facts\":{\"kind\":\"cut\",\"words\":[],\"wordCount\":0,\"atSeconds\":1}}"
+    )?
+    match cut {
+        .Edit(EditOperation.Cut(op)) => {
+            assert op.targets.len() == 1u64
+            assert op.cleanup == false
+            match op.targets[0u64] {
+                .Range{ item_id, in_seconds, out_seconds } => {
+                    assert item_id == "c0"
+                    assert in_seconds == 1.0
+                    assert out_seconds == 2.0
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    assert decode_logged_operation("{\"kind\":\"undo\"}")? == LoggedOperation.Undo
+    assert decode_logged_operation("{\"kind\":\"redo\"}")? == LoggedOperation.Redo
+}
+
+test "decode_source_words reads a transcript words_json array" {
+    let words = decode_source_words(
+        "[{\"id\":\"w0\",\"text\":\"one\",\"start\":0.5,\"end\":1},{\"id\":\"w1\",\"text\":\"two\",\"start\":1.5,\"end\":2}]"
+    )?
+    assert words.len() == 2u64
+    assert words[0u64] == SourceWord { id: "w0", text: "one", start: 0.5, end: 1.0 }
+    assert words[1u64] == SourceWord { id: "w1", text: "two", start: 1.5, end: 2.0 }
+}
+
+test "encode_transcript_document uses the TranscriptDocument JSON shape" {
+    let result = to_transcript_document(
+        SequenceState {
+            sequence_id: "seq_x",
+            source_id: "src_x",
+            source_duration_seconds: 3.0,
+            items: [
+                SequenceItem.Clip(Clip { id: "c1", in_seconds: 0.0, out_seconds: 2.0 }),
+                SequenceItem.Gap(Gap { id: "g1", seconds: 0.5 }),
+                SequenceItem.Clip(Clip { id: "c2", in_seconds: 2.0, out_seconds: 3.0 }),
+            ],
+            paragraph_breaks: [],
+        },
+        [
+            ProjectedWord {
+                key: "w1@c1",
+                word_id: "w1",
+                text: "alpha",
+                start: 0.0,
+                end: 0.5,
+                state: WordState.Kept,
+                item_id: .Some("c1"),
+                paragraph_start: true,
+                origin: WordOrigin.Source,
+            },
+        ],
+    )
+    assert encode_transcript_document(result.document) ==
+        "{\"schemaVersion\":1,\"words\":[{\"id\":\"w1\",\"text\":\"alpha\",\"start\":0,\"end\":0.5}],\"segments\":[{\"id\":\"s0\",\"wordIds\":[\"w1\"]}],\"removedWordIds\":[],\"silences\":[{\"afterWordId\":\"w1\",\"seconds\":0.5}]}"
+}

@@ -1,0 +1,229 @@
+namespace core
+
+priv fn path_test_error<T>(move result: Result<T, ProjectError>) -> ProjectError {
+    match result {
+        .Ok(_) => {
+            assert false
+            ProjectError { code: "missing".clone(), message: "missing".clone() }
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn path_test_ok(move result: Result<str, ProjectError>) -> str {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(_) => {
+            assert false
+            "".clone()
+        },
+    }
+}
+
+test "assertRelativePath accepts a simple relative path" {
+    assert path_test_ok(assert_relative_path("assets/clip.mp4")) == "assets/clip.mp4"
+}
+
+test "assertRelativePath normalises redundant segments" {
+    assert path_test_ok(assert_relative_path("./assets//clip.mp4")) == "assets/clip.mp4"
+}
+
+test "assertRelativePath rejects an empty path" {
+    let err = path_test_error(assert_relative_path(""))
+    assert err.code == "invalid-path"
+    assert err.message == "path is empty"
+}
+
+test "assertRelativePath rejects a whitespace-only path" {
+    let err = path_test_error(assert_relative_path("   "))
+    assert err.code == "invalid-path"
+    assert err.message == "path is empty"
+}
+
+test "assertRelativePath rejects an absolute path" {
+    let err = path_test_error(assert_relative_path("/etc/passwd"))
+    assert err.code == "invalid-path"
+    assert err.message == "absolute paths are not allowed: /etc/passwd"
+}
+
+test "assertRelativePath rejects parent traversal" {
+    let err = path_test_error(assert_relative_path("../secrets"))
+    assert err.code == "invalid-path"
+    assert err.message == "path points outside the project: ../secrets"
+}
+
+test "assertRelativePath rejects traversal hidden in the middle of a path" {
+    let err = path_test_error(assert_relative_path("assets/../../secrets"))
+    assert err.code == "invalid-path"
+    assert err.message == "path points outside the project: assets/../../secrets"
+}
+
+test "assertRelativePath rejects a Windows drive path" {
+    let err = path_test_error(assert_relative_path("C:\\Windows\\system32"))
+    assert err.code == "invalid-path"
+    assert err.message == "absolute paths are not allowed: C:\\Windows\\system32"
+}
+
+test "assertRelativePath accepts a dot in a filename" {
+    assert path_test_ok(assert_relative_path("assets/take.1.mp4")) == "assets/take.1.mp4"
+}
+
+test "resolveInsideProject resolves a relative path under the project root" {
+    provide { std.sys.SystemFs } {
+        let result = path_test_ok(resolve_inside_project("/projects/demo", "assets/clip.mp4")?)
+        assert result == "/projects/demo/assets/clip.mp4"
+    }
+}
+
+test "resolveInsideProject throws when a path escapes the root" {
+    provide { std.sys.SystemFs } {
+        let err = path_test_error(resolve_inside_project("/projects/demo", "../demo-evil/clip.mp4")?)
+        assert err.code == "invalid-path"
+        assert err.message == "path points outside the project: ../demo-evil/clip.mp4"
+    }
+}
+
+test "resolveInsideProject resolves relative roots against the working directory" {
+    provide { std.sys.SystemFs } {
+        let cwd = std.path.resolve(".".clone())?
+        let parent = std.path.parent(cwd.clone())?
+        assert path_test_ok(resolve_inside_project("", "assets/clip.mp4")?) == "${cwd}/assets/clip.mp4"
+        assert path_test_ok(resolve_inside_project(".", "assets/clip.mp4")?) == "${cwd}/assets/clip.mp4"
+        assert path_test_ok(resolve_inside_project("..", "assets/clip.mp4")?) == "${parent}/assets/clip.mp4"
+        assert path_test_ok(resolve_inside_project("nested", "assets/clip.mp4")?) == "${cwd}/nested/assets/clip.mp4"
+        assert path_test_ok(resolve_inside_project("nested/dir", "assets/clip.mp4")?) == "${cwd}/nested/dir/assets/clip.mp4"
+        assert path_test_ok(resolve_inside_project("./nested//dir/.", "assets/clip.mp4")?) == "${cwd}/nested/dir/assets/clip.mp4"
+        assert path_test_ok(resolve_inside_project("nested/..", "assets/clip.mp4")?) == "${cwd}/assets/clip.mp4"
+        assert path_test_ok(resolve_inside_project("nested/../..", "assets/clip.mp4")?) == "${parent}/assets/clip.mp4"
+        assert path_test_ok(resolve_inside_project("nested", ".")?) == "${cwd}/nested"
+    }
+}
+
+test "projectPaths returns the standard project paths" {
+    let paths = project_paths("/projects/demo")
+    assert paths.root == "/projects/demo"
+    assert paths.project == "/projects/demo/project.json"
+    assert paths.transcript == "/projects/demo/transcript.json"
+    assert paths.edit == "/projects/demo/edit.json"
+    assert paths.storyboard == "/projects/demo/storyboard.json"
+    assert paths.comments == "/projects/demo/comments.json"
+    assert paths.assets == "/projects/demo/assets"
+    assert paths.cache == "/projects/demo/cache"
+    assert paths.exports == "/projects/demo/exports"
+}
+
+test "assertProjectRelativePath accepts a relative path with Unicode and spaces" {
+    let value = path_test_ok(assert_project_relative_path("assets/music one ✓.mp3"))
+    assert value == "assets/music one ✓.mp3"
+}
+
+test "assertProjectRelativePath rejects a null byte" {
+    let err = path_test_error(assert_project_relative_path("assets/music\u{0}.mp3"))
+    assert err.code == "invalid-path"
+    assert err.message == "path contains a null byte"
+}
+
+test "assertProjectRelativePath rejects parent traversal" {
+    let err = path_test_error(assert_project_relative_path("../../etc/passwd"))
+    assert err.code == "invalid-path"
+    assert err.message == "path points outside the project: ../../etc/passwd"
+}
+
+test "assertProjectRelativePath rejects an absolute path" {
+    let err = path_test_error(assert_project_relative_path("/etc/passwd"))
+    assert err.code == "invalid-path"
+    assert err.message == "absolute paths are not allowed: /etc/passwd"
+}
+
+test "resolveContainedFile resolves a Unicode, spaced path inside the project" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_contained_unicode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.join("project")?
+        let assets = std.path.join(root.clone(), "assets")
+        std.sys.Fs.make_dir_all(assets.clone())?
+        let file = std.path.join(assets, "clip one ✓.mp4")
+        std.sys.write_text(file.clone(), "video")?
+        let resolved = path_test_ok(resolve_contained_file(root.clone(), "assets/clip one ✓.mp4")?)
+        let expected = std.sys.Fs.resolve(file)?
+        assert resolved == expected
+    }
+}
+
+test "resolveContainedFile rejects a parent-directory escape" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = "/projects/Demo Ünï ✓"
+        let err = path_test_error(resolve_contained_file(root.clone(), "../secret.mp3")?)
+        assert err.code == "invalid-path"
+        assert err.message == "path points outside the project: ../secret.mp3"
+    }
+}
+
+test "resolveContainedFile rejects a null byte" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = "/projects/Demo Ünï ✓"
+        let err = path_test_error(resolve_contained_file(root.clone(), "assets/a\u{0}b.mp3")?)
+        assert err.code == "invalid-path"
+        assert err.message == "path contains a null byte"
+    }
+}
+
+test "resolveContainedFile rejects a real path that leaves the project" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_contained_escape")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.join("project")?
+        let assets = std.path.join(root.clone(), "assets")
+        std.sys.Fs.make_dir_all(assets.clone())?
+        let outside = td.join("outside.mp3")?
+        std.sys.write_text(outside.clone(), "secret")?
+        let link = std.path.join(assets, "link.mp3")
+        std.sys.Fs.symlink(outside.clone(), link)?
+        let err = path_test_error(resolve_contained_file(root.clone(), "assets/link.mp3")?)
+        assert err.code == "invalid-path"
+        assert err.message == "path points outside the project: assets/link.mp3"
+    }
+}
+
+test "resolveContainedFile reports a missing file as not found" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_contained_missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.join("project")?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "assets"))?
+        let err = path_test_error(resolve_contained_file(root.clone(), "assets/x.mp3")?)
+        assert err.code == "not-found"
+        assert err.message == "file not found: assets/x.mp3"
+    }
+}
+
+test "resolveContainedFile on a real disk accepts an ordinary file inside the project" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_contained_ordinary")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.join("project")?
+        let assets = std.path.join(root.clone(), "assets")
+        std.sys.Fs.make_dir_all(assets.clone())?
+        let file = std.path.join(assets, "take one.mp4")
+        std.sys.write_text(file.clone(), "video")?
+        let resolved = path_test_ok(resolve_contained_file(root.clone(), "assets/take one.mp4")?)
+        assert resolved == (std.sys.Fs.resolve(file)?)
+    }
+}
+
+test "resolveContainedFile on a real disk rejects a symlink that points out of the project" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_contained_symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.join("project")?
+        let assets = std.path.join(root.clone(), "assets")
+        std.sys.Fs.make_dir_all(assets.clone())?
+        let outside = td.join("outside.mp3")?
+        std.sys.write_text(outside.clone(), "secret")?
+        let link = std.path.join(assets, "link.mp3")
+        std.sys.Fs.symlink(outside.clone(), link)?
+        let err = path_test_error(resolve_contained_file(root.clone(), "assets/link.mp3")?)
+        assert err.code == "invalid-path"
+        assert err.message == "path points outside the project: assets/link.mp3"
+    }
+}

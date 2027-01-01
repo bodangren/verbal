@@ -1,0 +1,7 @@
+namespace core.interop
+
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError, std.Malformed, std.Overflow, core.CollationError } {
+    provide { std.sys.Host, core.Collator } {
+        core.interop.run_interop()?
+    }
+}

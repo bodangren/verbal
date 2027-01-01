@@ -1,0 +1,190 @@
+namespace cleanup
+
+priv fn detect_word(index: u64, text: str) -> sequence.TranscriptWord {
+    let start = index.to_f64() * 0.5
+    sequence.TranscriptWord {
+        id: "w${index}",
+        text: text.clone(),
+        start: start,
+        end: start + 0.4,
+        origin: .None,
+    }
+}
+
+priv fn detect_transcript(texts: Vec<str>) -> sequence.TranscriptDocument {
+    let words: Vec<sequence.TranscriptWord> = []
+    for index in 0..texts.len() {
+        words.push(detect_word(index, texts[index].clone()))
+    }
+    let segments: Vec<sequence.TranscriptSegment> = []
+    let removed: Vec<str> = []
+    let silences: Vec<sequence.TranscriptSilence> = []
+    sequence.TranscriptDocument {
+        schema_version: 1,
+        words: words,
+        segments: segments,
+        removed_word_ids: removed,
+        silences: silences,
+    }
+}
+
+priv fn detect_with_removed(
+    texts: Vec<str>,
+    removed: Vec<str>,
+) -> sequence.TranscriptDocument {
+    let base = detect_transcript(texts)
+    sequence.TranscriptDocument {
+        schema_version: base.schema_version,
+        words: base.words.clone(),
+        segments: base.segments.clone(),
+        removed_word_ids: removed.clone(),
+        silences: base.silences.clone(),
+    }
+}
+
+priv fn detect_from_indices(proposals: Vec<CleanupProposal>) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for proposal in proposals {
+        indices.push(proposal.from_index)
+    }
+    indices
+}
+
+priv fn detect_ids(proposals: Vec<CleanupProposal>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for proposal in proposals {
+        ids.push(proposal.id.clone())
+    }
+    ids
+}
+
+priv fn detect_categories(proposals: Vec<CleanupProposal>) -> Vec<ProposalCategory> {
+    let categories: Vec<ProposalCategory> = []
+    for proposal in proposals {
+        categories.push(proposal.category)
+    }
+    categories
+}
+
+test "detectProposals finds nothing in a clean transcript" {
+    let words: Vec<str> = ["we", "shipped", "the", "feature"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    assert proposals.len() == 0u64
+}
+
+test "detectProposals proposes a filler word with high confidence" {
+    let words: Vec<str> = ["so", "um", "today"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    assert proposals.len() == 1u64
+    let proposal = proposals[0u64].clone()
+    assert proposal.id == "p1"
+    assert proposal.category == ProposalCategory.Filler
+    assert proposal.confidence == 0.95
+    assert proposal.cover == VisualCover.PunchIn
+    assert proposal.from_index == 1u64
+    assert proposal.to_index == 1u64
+    assert proposal.reason.contains("um")
+}
+
+test "detectProposals ignores case and punctuation when matching fillers" {
+    let words: Vec<str> = ["Um,", "yes", "uhh"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    assert detect_from_indices(proposals) == [0u64, 2u64]
+}
+
+test "detectProposals proposes the repeats of a stutter, not the first word" {
+    let words: Vec<str> = ["I", "I", "I", "think"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    assert proposals.len() == 1u64
+    let proposal = proposals[0u64].clone()
+    assert proposal.category == ProposalCategory.Stutter
+    assert proposal.confidence == 0.9
+    assert proposal.from_index == 1u64
+    assert proposal.to_index == 2u64
+    assert proposal.cover == VisualCover.PunchIn
+}
+
+test "detectProposals proposes the second half of a repeated bigram as a repetition" {
+    let words: Vec<str> = ["I", "think", "I", "think", "we", "should"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    assert proposals.len() == 1u64
+    let proposal = proposals[0u64].clone()
+    assert proposal.category == ProposalCategory.Repetition
+    assert proposal.confidence == 0.8
+    assert proposal.from_index == 2u64
+    assert proposal.to_index == 3u64
+    assert proposal.cover == VisualCover.Cutaway
+    assert proposal.reason.contains("I think")
+}
+
+test "detectProposals orders proposals by position and ids by order" {
+    let words: Vec<str> = ["um", "we", "shipped", "we", "shipped", "uh"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    assert detect_from_indices(proposals.clone()) == [0u64, 3u64, 5u64]
+    assert detect_ids(proposals) == ["p1", "p2", "p3"]
+}
+
+test "detectProposals never proposes the same word twice" {
+    let words: Vec<str> = ["um", "um", "um"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    let covered: Vec<u64> = []
+    for proposal in proposals {
+        let offset = 0u64
+        while offset <= proposal.to_index - proposal.from_index {
+            covered.push(proposal.from_index + offset)
+            offset = offset + 1u64
+        }
+    }
+    let unique: Vec<u64> = []
+    for index in covered.clone() {
+        if !unique.contains(index) {
+            unique.push(index)
+        }
+    }
+    assert covered.len() == unique.len()
+}
+
+test "detectProposals skips words that are already removed" {
+    let words: Vec<str> = ["so", "um", "today"]
+    let removed: Vec<str> = ["w1"]
+    let transcript = detect_with_removed(words, removed)
+    let proposals = detect_proposals(transcript)
+    assert proposals.len() == 0u64
+}
+
+test "detectProposals prefers the filler category over a stutter for the same words" {
+    let words: Vec<str> = ["um", "um", "today"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    assert detect_categories(proposals) == [ProposalCategory.Filler, ProposalCategory.Filler]
+}
+
+test "detectProposals accepts a custom filler list" {
+    let words: Vec<str> = ["so", "like", "um", "today"]
+    let transcript = detect_transcript(words)
+    let fillers: Vec<str> = ["like"]
+    let proposals = detect_proposals_with(transcript, DetectOptions { fillers: .Some(fillers) })
+    assert proposals.len() == 1u64
+    assert proposals[0u64].from_index == 1u64
+}
+
+test "detectProposals never matches punctuation-only tokens against each other" {
+    let words: Vec<str> = ["...", "!!!"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    assert proposals.len() == 0u64
+}
+
+test "detectProposals still matches Um, and umm as fillers" {
+    let words: Vec<str> = ["Um,", "yes", "umm"]
+    let transcript = detect_transcript(words)
+    let proposals = detect_proposals(transcript)
+    assert detect_from_indices(proposals) == [0u64, 2u64]
+}

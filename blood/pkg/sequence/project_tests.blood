@@ -1,0 +1,534 @@
+namespace sequence
+
+priv const PR_DURATION: f64 = 12.5
+
+priv fn pr_clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn pr_removed(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: .None,
+    })
+}
+
+priv fn pr_gap(id: str, seconds: f64) -> SequenceItem {
+    SequenceItem.Gap(Gap { id: id.clone(), seconds: seconds })
+}
+
+priv fn pr_state(items: Vec<SequenceItem>, paragraph_breaks: Vec<f64>) -> SequenceState {
+    SequenceState {
+        sequence_id: "seq-1",
+        source_id: "src-1",
+        source_duration_seconds: PR_DURATION,
+        items: items.clone(),
+        paragraph_breaks: paragraph_breaks.clone(),
+    }
+}
+
+priv fn pr_no_breaks_state(items: Vec<SequenceItem>) -> SequenceState {
+    let breaks: Vec<f64> = []
+    pr_state(items, breaks)
+}
+
+priv fn pr_english_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "w0", text: "Good", start: 0.2, end: 0.44 },
+        SourceWord { id: "w1", text: "morning", start: 0.52, end: 0.98 },
+        SourceWord { id: "w2", text: "everyone", start: 1.1, end: 1.56 },
+        SourceWord { id: "w3", text: "today", start: 1.72, end: 2.06 },
+        SourceWord { id: "w4", text: "I", start: 2.14, end: 2.18 },
+        SourceWord { id: "w5", text: "want", start: 2.26, end: 2.5 },
+        SourceWord { id: "w6", text: "to", start: 2.54, end: 2.64 },
+        SourceWord { id: "w7", text: "show", start: 2.7, end: 3.0 },
+        SourceWord { id: "w8", text: "you", start: 3.06, end: 3.24 },
+        SourceWord { id: "w9", text: "how", start: 3.34, end: 3.56 },
+        SourceWord { id: "w10", text: "we", start: 3.66, end: 3.78 },
+        SourceWord { id: "w11", text: "built", start: 3.86, end: 4.14 },
+        SourceWord { id: "w12", text: "this", start: 4.22, end: 4.44 },
+        SourceWord { id: "w13", text: "new", start: 4.52, end: 4.72 },
+        SourceWord { id: "w14", text: "reading", start: 4.8, end: 5.24 },
+        SourceWord { id: "w15", text: "program", start: 5.34, end: 5.86 },
+        SourceWord { id: "w16", text: "for", start: 6.4, end: 6.56 },
+        SourceWord { id: "w17", text: "Thai", start: 6.64, end: 6.86 },
+        SourceWord { id: "w18", text: "classrooms", start: 6.96, end: 7.56 },
+        SourceWord { id: "w19", text: "in", start: 7.9, end: 8.0 },
+        SourceWord { id: "w20", text: "the", start: 8.06, end: 8.16 },
+        SourceWord { id: "w21", text: "north", start: 8.24, end: 8.54 },
+        SourceWord { id: "w22", text: "next", start: 8.64, end: 8.9 },
+        SourceWord { id: "w23", text: "term", start: 8.98, end: 9.3 },
+        SourceWord { id: "w24", text: "every", start: 9.44, end: 9.72 },
+        SourceWord { id: "w25", text: "student", start: 9.8, end: 10.24 },
+        SourceWord { id: "w26", text: "gets", start: 10.32, end: 10.6 },
+        SourceWord { id: "w27", text: "a", start: 10.66, end: 10.72 },
+        SourceWord { id: "w28", text: "brand", start: 10.8, end: 11.1 },
+        SourceWord { id: "w29", text: "new", start: 11.18, end: 11.4 },
+    ]
+    words
+}
+
+priv fn pr_thai_placeholder_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "w0", text: "w0", start: 0.16, end: 0.4 },
+        SourceWord { id: "w1", text: "w1", start: 0.64, end: 0.72 },
+        SourceWord { id: "w2", text: "w2", start: 0.96, end: 1.04 },
+        SourceWord { id: "w3", text: "w3", start: 1.04, end: 1.12 },
+        SourceWord { id: "w4", text: "w4", start: 1.36, end: 1.44 },
+        SourceWord { id: "w5", text: "w5", start: 1.52, end: 1.6 },
+        SourceWord { id: "w6", text: "w6", start: 1.68, end: 1.76 },
+        SourceWord { id: "w7", text: "w7", start: 1.84, end: 1.92 },
+        SourceWord { id: "w8", text: "w8", start: 2.08, end: 2.16 },
+        SourceWord { id: "w9", text: "w9", start: 2.24, end: 2.32 },
+        SourceWord { id: "w10", text: "w10", start: 2.32, end: 2.4 },
+        SourceWord { id: "w11", text: "w11", start: 2.72, end: 2.8 },
+        SourceWord { id: "w12", text: "w12", start: 2.88, end: 3.28 },
+        SourceWord { id: "w13", text: "w13", start: 3.84, end: 3.92 },
+        SourceWord { id: "w14", text: "w14", start: 4.24, end: 4.32 },
+        SourceWord { id: "w15", text: "w15", start: 4.32, end: 4.4 },
+        SourceWord { id: "w16", text: "w16", start: 4.72, end: 4.8 },
+        SourceWord { id: "w17", text: "w17", start: 5.44, end: 5.52 },
+        SourceWord { id: "w18", text: "w18", start: 5.76, end: 5.84 },
+        SourceWord { id: "w19", text: "w19", start: 6.08, end: 6.16 },
+        SourceWord { id: "w20", text: "w20", start: 6.4, end: 6.48 },
+        SourceWord { id: "w21", text: "w21", start: 6.96, end: 7.04 },
+        SourceWord { id: "w22", text: "w22", start: 7.28, end: 7.68 },
+        SourceWord { id: "w23", text: "w23", start: 7.84, end: 7.92 },
+        SourceWord { id: "w24", text: "w24", start: 8.08, end: 8.16 },
+        SourceWord { id: "w25", text: "w25", start: 9.12, end: 9.2 },
+        SourceWord { id: "w26", text: "w26", start: 9.52, end: 9.6 },
+        SourceWord { id: "w27", text: "w27", start: 9.84, end: 9.92 },
+        SourceWord { id: "w28", text: "w28", start: 10.0, end: 10.08 },
+        SourceWord { id: "w29", text: "w29", start: 10.16, end: 10.32 },
+    ]
+    words
+}
+
+priv fn pr_keys_of(state: SequenceState, words: Vec<SourceWord>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for entry in project(state, words) {
+        keys.push(entry.key.clone())
+    }
+    keys
+}
+
+priv fn pr_english_keys(state: SequenceState) -> Vec<str> {
+    pr_keys_of(state, pr_english_words())
+}
+
+priv fn pr_marked_state() -> SequenceState {
+    pr_no_breaks_state([
+        pr_clip("a", 0.0, 3.0),
+        pr_removed("r", 3.0, 6.0),
+        pr_clip("b", 6.0, 12.5),
+    ])
+}
+
+priv fn pr_marked_keys(view: Vec<ProjectedWord>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for entry in view {
+        if entry.paragraph_start {
+            keys.push(entry.key.clone())
+        }
+    }
+    keys
+}
+
+test "project keeps clip words in sequence order keeps every word of one clip in source order" {
+    let state = pr_no_breaks_state([pr_clip("a", 0.0, 12.5)])
+    let result = project(state.clone(), pr_english_words())
+    assert result.len() == 30u64
+    let expected_keys: Vec<str> = []
+    for word in pr_english_words() {
+        expected_keys.push("${word.id}@a")
+    }
+    assert pr_english_keys(state) == expected_keys
+    for entry in result {
+        assert entry.state == WordState.Kept
+        assert entry.item_id == .Some("a")
+        assert entry.text.len() > 0u64
+    }
+}
+
+test "project keeps clip words in sequence order marks only the first word of the view as a paragraph start without breaks" {
+    let state = pr_no_breaks_state([pr_clip("a", 0.0, 12.5)])
+    let result = project(state, pr_english_words())
+    for index in 0..result.len() {
+        assert result[index].paragraph_start == (index == 0u64)
+    }
+}
+
+test "project keeps clip words in sequence order keeps a word in two clips as two occurrences with two keys" {
+    let state = pr_no_breaks_state([pr_clip("a", 0.0, 12.5), pr_clip("b", 0.0, 12.5)])
+    let result = project(state.clone(), pr_english_words())
+    assert result.len() == 60u64
+    let keys = pr_english_keys(state)
+    let expected: Vec<str> = []
+    for word in pr_english_words() {
+        expected.push("${word.id}@a")
+    }
+    for word in pr_english_words() {
+        expected.push("${word.id}@b")
+    }
+    assert keys == expected
+    let found_w5: Vec<ProjectedWord> = []
+    for entry in result {
+        if entry.word_id == "w5" {
+            found_w5.push(entry.clone())
+        }
+    }
+    assert found_w5.len() == 2u64
+    assert found_w5[0u64].key == "w5@a"
+    assert found_w5[0u64].item_id == .Some("a")
+    assert found_w5[0u64].state == WordState.Kept
+    assert found_w5[1u64].key == "w5@b"
+    assert found_w5[1u64].item_id == .Some("b")
+    assert found_w5[1u64].state == WordState.Kept
+}
+
+test "project keeps clip words in sequence order keeps a half-open clip range by word midpoint" {
+    let state = pr_no_breaks_state([pr_clip("a", 0.0, 6.0), pr_removed("r", 6.0, 12.5)])
+    let view = project(state, pr_english_words())
+    let kept_count = 0u64
+    let last_kept_key = ""
+    for entry in view.clone() {
+        if entry.state == WordState.Kept {
+            kept_count = kept_count + 1u64
+            last_kept_key = entry.key.clone()
+        }
+    }
+    assert kept_count == 16u64
+    assert last_kept_key == "w15@a"
+    assert view.len() == 30u64
+}
+
+test "project keeps clip words in sequence order sorts a copy of the words and leaves the input alone" {
+    let english = pr_english_words()
+    let input: Vec<SourceWord> = []
+    for index in 0..english.len() {
+        input.push(english[english.len() - 1u64 - index].clone())
+    }
+    let before: Vec<str> = []
+    for word in input.clone() {
+        before.push(word.id.clone())
+    }
+    let state = pr_no_breaks_state([pr_clip("a", 0.0, 12.5)])
+    assert pr_keys_of(state.clone(), input.clone()) == pr_english_keys(state)
+    let after: Vec<str> = []
+    for word in input {
+        after.push(word.id.clone())
+    }
+    assert after == before
+}
+
+test "project keeps clip words in sequence order projects an empty transcript to an empty view" {
+    let state = pr_no_breaks_state([pr_clip("a", 0.0, 12.5)])
+    let words: Vec<SourceWord> = []
+    assert project(state, words).len() == 0u64
+}
+
+test "project shows removed words at their removed range shows a word inside a removed range as removed with the range key" {
+    let marked = pr_marked_state()
+    let gone: Vec<str> = []
+    for entry in project(marked, pr_english_words()) {
+        if entry.state == WordState.Removed {
+            gone.push(entry.word_id.clone())
+            assert entry.item_id == .Some("r")
+            assert entry.key == "${entry.word_id}@r"
+        }
+    }
+    let expected: Vec<str> = ["w8", "w9", "w10", "w11", "w12", "w13", "w14", "w15"]
+    assert gone == expected
+}
+
+test "project shows removed words at their removed range places removed words at the removed range position in sequence order" {
+    let marked = pr_marked_state()
+    let expected: Vec<str> = [
+        "w0@a", "w1@a", "w2@a", "w3@a", "w4@a", "w5@a", "w6@a", "w7@a",
+        "w8@r", "w9@r", "w10@r", "w11@r",
+        "w12@r", "w13@r", "w14@r", "w15@r",
+        "w16@b", "w17@b", "w18@b", "w19@b", "w20@b", "w21@b", "w22@b",
+        "w23@b", "w24@b", "w25@b", "w26@b", "w27@b", "w28@b", "w29@b",
+    ]
+    assert pr_english_keys(marked) == expected
+}
+
+test "project shows removed words at their removed range places removed words at the start when the sequence starts with them" {
+    let state = pr_no_breaks_state([pr_removed("r", 0.0, 6.0), pr_clip("b", 6.0, 12.5)])
+    let result = project(state, pr_english_words())
+    assert result.len() == 30u64
+    for index in 0..16u64 {
+        assert result[index].state == WordState.Removed
+        assert result[index].word_id == "w${index}"
+    }
+    assert result[16u64].key == "w16@b"
+    assert result[0u64].paragraph_start
+}
+
+test "project shows removed words at their removed range shows each occurrence separately for a repeated range" {
+    let state = pr_no_breaks_state([
+        pr_clip("a", 0.0, 3.0),
+        pr_clip("c", 0.0, 3.0),
+        pr_removed("r", 3.0, 6.0),
+        pr_clip("d", 6.0, 12.5),
+    ])
+    let result = project(state, pr_english_words())
+    assert result.len() == 38u64
+    let keys: Vec<str> = []
+    for entry in result {
+        keys.push(entry.key.clone())
+    }
+    let first: Vec<str> = []
+    let second: Vec<str> = []
+    let removed_keys: Vec<str> = []
+    let tail: Vec<str> = []
+    for index in 0..8u64 {
+        first.push("w${index}@a")
+        second.push("w${index}@c")
+    }
+    for index in 8u64..16u64 {
+        removed_keys.push("w${index}@r")
+    }
+    for index in 16u64..30u64 {
+        tail.push("w${index}@d")
+    }
+    assert keys.slice(0u64, 8u64) == first
+    assert keys.slice(8u64, 16u64) == second
+    assert keys.slice(16u64, 24u64) == removed_keys
+    assert keys.slice(24u64, 38u64) == tail
+}
+
+test "project shows removed words at their removed range skips gaps and keeps the order of clips and removed ranges" {
+    let state = pr_no_breaks_state([
+        pr_clip("a", 0.0, 3.0),
+        pr_gap("g", 1.0),
+        pr_removed("r", 3.0, 6.0),
+        pr_clip("b", 6.0, 12.5),
+    ])
+    let keys = pr_english_keys(state)
+    assert keys[7u64] == "w7@a"
+    assert keys[8u64] == "w8@r"
+    assert keys[16u64] == "w16@b"
+}
+
+test "project shows removed words at their removed range gives a removed word no paragraph start unless it is first in the view" {
+    let breaks: Vec<f64> = [3.0]
+    let state = pr_state([
+        pr_clip("a", 0.0, 3.0),
+        pr_removed("r", 3.0, 6.0),
+        pr_clip("b", 6.0, 12.5),
+    ], breaks)
+    let marked_keys = pr_marked_keys(project(state, pr_english_words()))
+    assert marked_keys == ["w0@a", "w16@b"]
+}
+
+test "project marks paragraph starts marks the first kept word at or after each break" {
+    let breaks: Vec<f64> = [6.1, 8.5]
+    let state = pr_state([pr_clip("a", 0.0, 12.5)], breaks)
+    let marked_keys = pr_marked_keys(project(state, pr_english_words()))
+    assert marked_keys == ["w0@a", "w16@a", "w22@a"]
+}
+
+test "project marks paragraph starts marks at most one word for each break" {
+    let breaks: Vec<f64> = [6.1, 6.2]
+    let state = pr_state([pr_clip("a", 0.0, 12.5)], breaks)
+    let marked_keys = pr_marked_keys(project(state, pr_english_words()))
+    assert marked_keys == ["w0@a", "w16@a"]
+}
+
+test "project marks paragraph starts marks a word whose start equals the break" {
+    let breaks: Vec<f64> = [6.4]
+    let state = pr_state([pr_clip("a", 0.0, 12.5)], breaks)
+    let marked_keys = pr_marked_keys(project(state, pr_english_words()))
+    assert marked_keys == ["w0@a", "w16@a"]
+}
+
+test "project marks paragraph starts keeps the break mark on its source word after a move" {
+    let breaks: Vec<f64> = [2.0]
+    let state = pr_state([pr_clip("late", 5.0, 10.0), pr_clip("early", 0.0, 4.0)], breaks)
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 1.0, end: 1.5 },
+        SourceWord { id: "b", text: "two", start: 2.0, end: 2.5 },
+        SourceWord { id: "c", text: "three", start: 6.0, end: 7.0 },
+    ]
+    let result = project(state, words)
+    let keys: Vec<str> = ["c@late", "a@early", "b@early"]
+    let actual: Vec<str> = []
+    for entry in result.clone() {
+        actual.push(entry.key.clone())
+    }
+    assert actual == keys
+    assert pr_marked_keys(result) == ["c@late", "b@early"]
+}
+
+test "project follows the same rules for Thai words keeps every Thai word of one clip in source order" {
+    let state = pr_no_breaks_state([pr_clip("a", 0.0, 12.0)])
+    let placeholder = pr_thai_placeholder_words()
+    let result = project(state, placeholder.clone())
+    let expected: Vec<str> = []
+    for word in placeholder {
+        expected.push("${word.id}@a")
+    }
+    let actual: Vec<str> = []
+    for entry in result.clone() {
+        actual.push(entry.key.clone())
+    }
+    assert actual == expected
+    assert result[0u64].paragraph_start
+    for index in 1..result.len() {
+        assert !result[index].paragraph_start
+    }
+}
+
+test "project follows the same rules for Thai words places Thai removed words at their removed range" {
+    let state = pr_no_breaks_state([
+        pr_clip("a", 0.0, 4.0),
+        pr_removed("r", 4.0, 5.0),
+        pr_clip("b", 5.0, 12.0),
+    ])
+    let result = project(state, pr_thai_placeholder_words())
+    let ids: Vec<str> = []
+    for entry in result.clone() {
+        ids.push(entry.word_id.clone())
+    }
+    let expected: Vec<str> = []
+    for index in 0..30u64 {
+        expected.push("w${index}")
+    }
+    assert ids == expected
+    assert result[13u64].key == "w13@a"
+    for index in 14u64..17u64 {
+        assert result[index].state == WordState.Removed
+        assert result[index].item_id == .Some("r")
+    }
+    assert result[17u64].key == "w17@b"
+}
+
+test "project decides membership in whole microseconds keeps a word whose exact midpoint equals the clip start (S2-26)" {
+    let word = SourceWord { id: "b", text: "two", start: 1.11208, end: 2.081778 }
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 3.0,
+        items: [pr_removed("r", 0.0, 1.596929), pr_clip("c", 1.596929, 3.0)],
+        paragraph_breaks: breaks,
+    }
+    let words: Vec<SourceWord> = [word]
+    let view = project(state, words)
+    assert view.len() == 1u64
+    assert view[0u64].key == "b@c"
+    assert view[0u64].state == WordState.Kept
+}
+
+priv fn pr_large_words(count: u64) -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = []
+    for index in 0..count {
+        let start = index.to_f64() * 0.25
+        words.push(SourceWord {
+            id: "lw${index}",
+            text: "word${index}",
+            start: start,
+            end: start + 0.2,
+        })
+    }
+    words
+}
+
+test "project places uncovered source words after their kept predecessor and skips ids seen in a clip" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "zero", start: 0.0, end: 0.4 },
+        SourceWord { id: "b", text: "one", start: 0.5, end: 0.9 },
+        SourceWord { id: "a", text: "two", start: 1.0, end: 1.4 },
+        SourceWord { id: "c", text: "three", start: 1.5, end: 1.9 },
+        SourceWord { id: "d", text: "four", start: 2.0, end: 2.4 },
+    ]
+    let state = pr_state([pr_clip("x", 0.0, 0.6), pr_clip("y", 1.5, 2.0)], [])
+    let view = project(state, words)
+    let keys: Vec<str> = []
+    for entry in view.clone() {
+        keys.push(entry.key.clone())
+    }
+    assert keys == ["a@x", "b@removed", "c@y", "d@removed"]
+    let removed_b = view[1u64]
+    assert removed_b.word_id == "b"
+    assert removed_b.state == WordState.Removed
+    assert removed_b.item_id is .None
+    assert removed_b.origin == WordOrigin.Source
+    assert removed_b.paragraph_start == false
+    assert view[0u64].paragraph_start
+}
+
+test "project places uncovered words before the view first and after each kept anchor" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "pre", text: "before", start: 0.0, end: 0.4 },
+        SourceWord { id: "k", text: "kept", start: 1.5, end: 1.9 },
+        SourceWord { id: "post", text: "after", start: 2.5, end: 2.9 },
+    ]
+    let state = pr_state([pr_clip("y", 1.5, 2.0)], [])
+    let view = project(state, words)
+    let keys: Vec<str> = []
+    for entry in view.clone() {
+        keys.push(entry.key.clone())
+    }
+    assert keys == ["pre@removed", "k@y", "post@removed"]
+    assert view[0u64].state == WordState.Removed
+    assert view[0u64].item_id is .None
+    assert view[0u64].paragraph_start
+    assert view[1u64].state == WordState.Kept
+    assert view[2u64].state == WordState.Removed
+    assert view[2u64].paragraph_start == false
+}
+
+@timeout(ms: 150)
+test "project keeps five thousand words in order with repeated clips generated words and removed ranges" {
+    let count = 5000u64
+    let words = pr_large_words(count)
+    let generated_words: Vec<SourceWord> = [
+        SourceWord { id: "lw4999", text: "generated-one", start: 0.1, end: 0.2 },
+        SourceWord { id: "gen-only", text: "generated-two", start: 0.3, end: 0.4 },
+    ]
+    let state = pr_state([
+        pr_clip("a", 0.0, 500.0),
+        pr_removed("r", 500.0, 550.0),
+        pr_gap("g", 1.0),
+        pr_clip("b", 0.0, 50.0),
+        SequenceItem.Generated(Generated {
+            id: "gen",
+            asset_id: "asset",
+            asset_duration_seconds: 1.0,
+            in_seconds: 0.0,
+            out_seconds: 1.0,
+            punch_in_id: "p1",
+            words: generated_words,
+            text: "gen",
+            cover: Cover.Auto,
+            cover_source_seconds: 0.0,
+        }),
+        pr_clip("c", 550.0, 1250.0),
+    ], [500.1, 550.0, 1000.1])
+    let view = project(state, words)
+    assert view.len() == 5202u64
+    assert view[0u64].key == "lw0@a" && view[0u64].state == WordState.Kept
+    assert view[1999u64].key == "lw1999@a"
+    assert view[2000u64].key == "lw2000@r" && view[2000u64].state == WordState.Removed
+    assert view[2199u64].key == "lw2199@r"
+    assert view[2200u64].key == "lw0@b" && view[2200u64].state == WordState.Kept
+    assert view[2399u64].key == "lw199@b"
+    assert view[2400u64].key == "lw4999@gen"
+    assert view[2400u64].origin == WordOrigin.Generated
+    assert view[2400u64].state == WordState.Kept
+    assert view[2401u64].key == "gen-only@gen"
+    assert view[2401u64].origin == WordOrigin.Generated
+    assert view[2402u64].key == "lw2200@c" && view[2402u64].origin == WordOrigin.Source
+    assert view[5201u64].key == "lw4999@c" && view[5201u64].state == WordState.Kept
+    let marked: Vec<u64> = []
+    for index in 0..view.len() {
+        if view[index].paragraph_start {
+            marked.push(index)
+        }
+    }
+    assert marked == [0u64, 2402u64, 4203u64]
+}

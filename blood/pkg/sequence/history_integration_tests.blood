@@ -1,0 +1,388 @@
+namespace sequence
+
+priv const HI_DURATION: f64 = 12.5
+
+priv fn hi_english_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "w0", text: "Good", start: 0.2, end: 0.44 },
+        SourceWord { id: "w1", text: "morning", start: 0.52, end: 0.98 },
+        SourceWord { id: "w2", text: "everyone", start: 1.1, end: 1.56 },
+        SourceWord { id: "w3", text: "today", start: 1.72, end: 2.06 },
+        SourceWord { id: "w4", text: "I", start: 2.14, end: 2.18 },
+        SourceWord { id: "w5", text: "want", start: 2.26, end: 2.5 },
+        SourceWord { id: "w6", text: "to", start: 2.54, end: 2.64 },
+        SourceWord { id: "w7", text: "show", start: 2.7, end: 3.0 },
+        SourceWord { id: "w8", text: "you", start: 3.06, end: 3.24 },
+        SourceWord { id: "w9", text: "how", start: 3.34, end: 3.56 },
+        SourceWord { id: "w10", text: "we", start: 3.66, end: 3.78 },
+        SourceWord { id: "w11", text: "built", start: 3.86, end: 4.14 },
+        SourceWord { id: "w12", text: "this", start: 4.22, end: 4.44 },
+        SourceWord { id: "w13", text: "new", start: 4.52, end: 4.72 },
+        SourceWord { id: "w14", text: "reading", start: 4.8, end: 5.24 },
+        SourceWord { id: "w15", text: "program", start: 5.34, end: 5.86 },
+        SourceWord { id: "w16", text: "for", start: 6.4, end: 6.56 },
+        SourceWord { id: "w17", text: "Thai", start: 6.64, end: 6.86 },
+        SourceWord { id: "w18", text: "classrooms", start: 6.96, end: 7.56 },
+        SourceWord { id: "w19", text: "in", start: 7.9, end: 8.0 },
+        SourceWord { id: "w20", text: "the", start: 8.06, end: 8.16 },
+        SourceWord { id: "w21", text: "north", start: 8.24, end: 8.54 },
+        SourceWord { id: "w22", text: "next", start: 8.64, end: 8.9 },
+        SourceWord { id: "w23", text: "term", start: 8.98, end: 9.3 },
+        SourceWord { id: "w24", text: "every", start: 9.44, end: 9.72 },
+        SourceWord { id: "w25", text: "student", start: 9.8, end: 10.24 },
+        SourceWord { id: "w26", text: "gets", start: 10.32, end: 10.6 },
+        SourceWord { id: "w27", text: "a", start: 10.66, end: 10.72 },
+        SourceWord { id: "w28", text: "brand", start: 10.8, end: 11.1 },
+        SourceWord { id: "w29", text: "new", start: 11.18, end: 11.4 },
+    ]
+    words
+}
+
+priv fn hi_find_key(projection: Vec<ProjectedWord>, word_id: str) -> str {
+    for entry in projection {
+        if entry.word_id == word_id && entry.state == WordState.Kept {
+            return entry.key.clone()
+        }
+    }
+    assert false
+    ""
+}
+
+priv fn hi_add_cut(
+    state: SequenceState,
+    words: Vec<SourceWord>,
+    word_index: u64,
+    seq: i64,
+) -> (SequenceState, LogEntry, i64) {
+    let word = words[word_index].clone()
+    let view = project(state.clone(), words.clone())
+    let key = hi_find_key(view.clone(), word.id.clone())
+    let keys: Vec<str> = [key]
+    let targets = match resolve_cut(state.clone(), view, words, keys) {
+        .Ok(found) => found.clone(),
+        .Err(_) => {
+            assert false
+            Vec.new<Target>()
+        }
+    }
+    let op = EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false })
+    let next_seq = seq + 1
+    let op_id = "history-cut-${word.id}-${next_seq}"
+    let result = apply(state, op.clone(), op_id.clone())
+    let next_state = match result {
+        .Applied(next) => next.clone(),
+        .Refused(reason) => {
+            assert false
+            SequenceState {
+                sequence_id: "",
+                source_id: "",
+                source_duration_seconds: 0.0,
+                items: [],
+                paragraph_breaks: [],
+            }
+        }
+    }
+    let entry = LogEntry {
+        seq: next_seq,
+        op_id: op_id,
+        op: LoggedOperation.Edit(op),
+        label: .Some("cut \"${word.text}\""),
+    }
+    (next_state, entry, next_seq)
+}
+
+priv fn hi_undo_entry(seq: i64) -> LogEntry {
+    LogEntry {
+        seq: seq,
+        op_id: "history-undo-${seq}",
+        op: LoggedOperation.Undo,
+        label: .None,
+    }
+}
+
+priv fn hi_redo_entry(seq: i64) -> LogEntry {
+    LogEntry {
+        seq: seq,
+        op_id: "history-redo-${seq}",
+        op: LoggedOperation.Redo,
+        label: .None,
+    }
+}
+
+priv fn hi_item_ids(state: SequenceState) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in state.items {
+        ids.push(item.id().to_owned())
+    }
+    ids
+}
+
+priv fn hi_prefix(
+    initial: SequenceState,
+    log: Vec<LogEntry>,
+    count: u64,
+) -> SequenceState fails { CorruptLog } {
+    if count == 0u64 {
+        return initial.clone()
+    }
+    let prefix: Vec<LogEntry> = []
+    for index in 0..count {
+        prefix.push(log[index].clone())
+    }
+    let view = fold(initial, prefix, apply)?
+    view.state.clone()
+}
+
+priv fn hi_edit_at(log: Vec<LogEntry>, index: u64) -> EditOperation {
+    match log[index].clone().op {
+        .Edit(op) => op.clone(),
+        .Undo => {
+            assert false
+            EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 0.0, on: false })
+        }
+        .Redo => {
+            assert false
+            EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 0.0, on: false })
+        }
+    }
+}
+
+test "sequence history integration folds real edits, redoes an undo with the same item ids, and clears redo on a new edit" {
+    let initial = create_sequence("history-seq", "history-src", HI_DURATION)
+    let words = hi_english_words()
+    let log: Vec<LogEntry> = []
+    let state = initial.clone()
+    let seq: i64 = 0
+
+    let step = hi_add_cut(state, words.clone(), 1u64, seq)
+    let state = step.0.clone()
+    log.push(step.1.clone())
+    let seq = step.2
+
+    let step = hi_add_cut(state, words.clone(), 4u64, seq)
+    let state = step.0.clone()
+    log.push(step.1.clone())
+    let seq = step.2
+
+    let before_undo = state
+    log.push(hi_undo_entry(seq + 1))
+    let seq = seq + 1
+    let _after_undo = fold(initial.clone(), log.clone(), apply)?
+    match check_undo(log.clone())? {
+        .Ok(target) => {
+            assert target.target_seq == 1
+            assert target.label == "cut \"morning\""
+        }
+        .Err(_) => assert false,
+    }
+
+    log.push(hi_redo_entry(seq + 1))
+    let seq = seq + 1
+    let after_redo = fold(initial.clone(), log.clone(), apply)?
+    let state = after_redo.state.clone()
+    assert state.items.len() == before_undo.items.len()
+    assert hi_item_ids(state.clone()) == hi_item_ids(before_undo.clone())
+    assert state == before_undo
+
+    let step = hi_add_cut(state, words.clone(), 8u64, seq)
+    log.push(step.1.clone())
+    let seq = step.2
+    match check_redo(log.clone())? {
+        .Err(refusal) => assert refusal.code == RefusalCode.NothingToRedo,
+        .Ok(_) => assert false,
+    }
+
+    let effective: Vec<(EditOperation, str)> = []
+    let undone: Vec<(EditOperation, str)> = []
+    for entry in log.clone() {
+        match entry.op {
+            .Undo => {
+                if effective.len() > 0u64 {
+                    let last = effective.len() - 1u64
+                    let removed_op = effective[last].clone()
+                    effective.truncate(last)
+                    undone.push(removed_op)
+                }
+            }
+            .Redo => {
+                if undone.len() > 0u64 {
+                    let last = undone.len() - 1u64
+                    let restored_op = undone[last].clone()
+                    undone.truncate(last)
+                    effective.push(restored_op)
+                }
+            }
+            .Edit(op) => {
+                effective.push((op.clone(), entry.op_id.clone()))
+                undone.clear()
+            }
+        }
+    }
+    let replay_state = initial.clone()
+    for pair in effective {
+        let result = apply(replay_state, pair.0.clone(), pair.1.clone())
+        match result {
+            .Applied(next) => replay_state = next,
+            .Refused(_) => assert false,
+        }
+    }
+    let first = fold(initial.clone(), log.clone(), apply)?
+    let second = fold(initial, log, apply)?
+    assert first.state == replay_state
+    assert second.state == first.state
+    assert hi_item_ids(second.state.clone()) == hi_item_ids(first.state.clone())
+    assert first.undo == .Some(HistoryLabel { label: "cut \"you\"" })
+    assert first.redo is .None
+    assert seq == 5
+}
+
+test "seeded mixed operations fold, window and facts match the TypeScript port" {
+    let initial = create_sequence("parity-seq-21", "parity-src-21", HI_DURATION)
+    let words = hi_english_words()
+    let log: Vec<LogEntry> = [
+        LogEntry { seq: 1, op_id: "parity-21-op-1", op: LoggedOperation.Edit(EditOperation.Cut(CutOperation { targets: [Target.Range { item_id: "parity-seq-21:c0", in_seconds: 10.63, out_seconds: 10.76 }], card: .None, cleanup: true })), label: .None },
+        LogEntry { seq: 2, op_id: "parity-21-op-2", op: LoggedOperation.Edit(EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 4.0, on: true })), label: .None },
+        LogEntry { seq: 3, op_id: "parity-21-op-3", op: LoggedOperation.Edit(EditOperation.Cut(CutOperation { targets: [Target.Range { item_id: "parity-seq-21:c0", in_seconds: 3.29, out_seconds: 3.61 }], card: .None, cleanup: false })), label: .None },
+        LogEntry { seq: 4, op_id: "parity-21-op-4", op: LoggedOperation.Edit(EditOperation.Swap(SwapOperation { restore: [Target.Range { item_id: "parity-21-op-1:1", in_seconds: 10.63, out_seconds: 10.76 }], cut: [Target.Range { item_id: "parity-21-op-3:2", in_seconds: 8.94, out_seconds: 9.35 }], card: .Some(CardIdentity { take_id: "take-1", script_revision: "rev-1", beat_id: "b0", attempt_index: .None }) })), label: .None },
+        LogEntry { seq: 5, op_id: "parity-21-op-5", op: LoggedOperation.Edit(EditOperation.Move(MoveOperation { targets: [Target.Range { item_id: "parity-seq-21:c0", in_seconds: 2.22, out_seconds: 2.52 }], to: Point.Before { item_id: "parity-21-op-3:2" } })), label: .None },
+        LogEntry { seq: 6, op_id: "parity-21-op-6", op: LoggedOperation.Undo, label: .None },
+        LogEntry { seq: 7, op_id: "parity-21-op-7", op: LoggedOperation.Edit(EditOperation.Swap(SwapOperation { restore: [Target.Range { item_id: "parity-21-op-3:1", in_seconds: 3.29, out_seconds: 3.61 }], cut: [Target.Range { item_id: "parity-21-op-3:2", in_seconds: 8.03, out_seconds: 8.2 }], card: .None })), label: .Some("swap attempt") },
+        LogEntry { seq: 8, op_id: "parity-21-op-8", op: LoggedOperation.Edit(EditOperation.Restore(RestoreOperation { targets: [Target.Range { item_id: "parity-21-op-4:1", in_seconds: 8.94, out_seconds: 9.35 }] })), label: .None },
+        LogEntry { seq: 9, op_id: "parity-21-op-9", op: LoggedOperation.Edit(EditOperation.Cut(CutOperation { targets: [Target.Range { item_id: "parity-seq-21:c0", in_seconds: 1.03, out_seconds: 1.61 }], card: .None, cleanup: true })), label: .None },
+        LogEntry { seq: 10, op_id: "parity-21-op-10", op: LoggedOperation.Edit(EditOperation.InsertGap(InsertGapOperation { at: Point.At { item_id: "parity-21-op-7:2", at_seconds: 8.54 }, seconds: 1.0 })), label: .None },
+        LogEntry { seq: 11, op_id: "parity-21-op-11", op: LoggedOperation.Undo, label: .None },
+        LogEntry { seq: 12, op_id: "parity-21-op-12", op: LoggedOperation.Redo, label: .None },
+        LogEntry { seq: 13, op_id: "parity-21-op-13", op: LoggedOperation.Undo, label: .None },
+        LogEntry { seq: 14, op_id: "parity-21-op-14", op: LoggedOperation.Edit(EditOperation.Cut(CutOperation { targets: [Target.Range { item_id: "parity-21-op-9:2", in_seconds: 3.82, out_seconds: 4.18 }], card: .None, cleanup: false })), label: .None },
+        LogEntry { seq: 15, op_id: "parity-21-op-15", op: LoggedOperation.Undo, label: .None },
+    ]
+    assert log.len() == 15u64
+    for index in 0..log.len() {
+        assert log[index].seq == index.to_i64() + 1
+    }
+
+    let before_invalidation: Vec<LogEntry> = []
+    for index in 0..13u64 {
+        before_invalidation.push(log[index].clone())
+    }
+    match check_redo(before_invalidation)? {
+        .Ok(target) => {
+            assert target.target_seq == 10
+            assert target.label == "insertGap"
+        }
+        .Err(_) => assert false,
+    }
+    let after_invalidation: Vec<LogEntry> = []
+    for index in 0..14u64 {
+        after_invalidation.push(log[index].clone())
+    }
+    match check_redo(after_invalidation)? {
+        .Err(refusal) => assert refusal.code == RefusalCode.NothingToRedo,
+        .Ok(_) => assert false,
+    }
+
+    let view = fold(initial.clone(), log.clone(), apply)?
+    let breaks: Vec<f64> = [4.0]
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "parity-seq-21:c0", in_seconds: 0.0, out_seconds: 1.03 }),
+        SequenceItem.Removed(Removed {
+            id: "parity-21-op-9:1",
+            in_seconds: 1.03,
+            out_seconds: 1.61,
+            punch_in_id: .None,
+        }),
+        SequenceItem.Clip(Clip { id: "parity-21-op-9:2", in_seconds: 1.61, out_seconds: 8.03 }),
+        SequenceItem.Removed(Removed {
+            id: "parity-21-op-7:1",
+            in_seconds: 8.03,
+            out_seconds: 8.2,
+            punch_in_id: .None,
+        }),
+        SequenceItem.Clip(Clip { id: "parity-21-op-7:2", in_seconds: 8.2, out_seconds: 12.5 }),
+    ]
+    let expected = SequenceState {
+        sequence_id: "parity-seq-21",
+        source_id: "parity-src-21",
+        source_duration_seconds: HI_DURATION,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    assert view.state == expected
+    assert view.undo == .Some(HistoryLabel { label: "cut" })
+    assert view.redo == .Some(HistoryLabel { label: "cut" })
+    match check_undo(log.clone())? {
+        .Ok(target) => {
+            assert target.target_seq == 9
+            assert target.label == "cut"
+        }
+        .Err(_) => assert false,
+    }
+    match check_redo(log.clone())? {
+        .Ok(target) => {
+            assert target.target_seq == 14
+            assert target.label == "cut"
+        }
+        .Err(_) => assert false,
+    }
+
+    let window = history_window(log.clone(), 20u64)?
+    let window_seqs: Vec<i64> = []
+    for entry in window.clone() {
+        window_seqs.push(entry.seq)
+    }
+    assert window_seqs == [14i64, 9i64, 8i64, 7i64, 4i64, 3i64, 2i64, 1i64]
+    assert !window[0u64].applied && !window[0u64].current
+    assert window[1u64].applied && window[1u64].current
+    assert window[2u64].applied && !window[2u64].current
+
+    match plan_jump(log.clone(), 3)? {
+        .Ok(plan) => {
+            let steps: Vec<JumpStep> = [
+                JumpStep { kind: JumpKind.Undo, target_seq: 9 },
+                JumpStep { kind: JumpKind.Undo, target_seq: 8 },
+                JumpStep { kind: JumpKind.Undo, target_seq: 7 },
+                JumpStep { kind: JumpKind.Undo, target_seq: 4 },
+            ]
+            assert plan.steps == steps
+        }
+        .Err(_) => assert false,
+    }
+
+    let cut_one = describe_edit(hi_prefix(initial.clone(), log.clone(), 0u64)?, words.clone(), hi_edit_at(log.clone(), 0u64))
+    assert cut_one.kind == EditKind.Cut
+    assert cut_one.words == ["a"]
+    assert cut_one.at_seconds == .Some(10.66)
+    assert cut_one.cleanup
+
+    let paragraph = describe_edit(hi_prefix(initial.clone(), log.clone(), 1u64)?, words.clone(), hi_edit_at(log.clone(), 1u64))
+    assert paragraph.kind == EditKind.SetParagraphBreak
+    assert paragraph.at_seconds == .Some(4.0)
+    assert paragraph.on == .Some(true)
+
+    let swap_one = describe_edit(hi_prefix(initial.clone(), log.clone(), 3u64)?, words.clone(), hi_edit_at(log.clone(), 3u64))
+    assert swap_one.kind == EditKind.Swap
+    assert swap_one.words == ["term"]
+    assert swap_one.at_seconds == .Some(8.98)
+    assert swap_one.beat == .Some(1.0)
+
+    let move_one = describe_edit(hi_prefix(initial.clone(), log.clone(), 4u64)?, words.clone(), hi_edit_at(log.clone(), 4u64))
+    assert move_one.kind == EditKind.Move
+    assert move_one.words == ["want"]
+    assert move_one.at_seconds == .Some(2.26)
+    assert move_one.direction == .Some(EditDirection.Later)
+
+    let restore_one = describe_edit(hi_prefix(initial.clone(), log.clone(), 7u64)?, words.clone(), hi_edit_at(log.clone(), 7u64))
+    assert restore_one.kind == EditKind.Restore
+    assert restore_one.words == ["term"]
+    assert restore_one.at_seconds == .Some(8.98)
+
+    let gap_one = describe_edit(hi_prefix(initial.clone(), log.clone(), 9u64)?, words.clone(), hi_edit_at(log.clone(), 9u64))
+    assert gap_one.kind == EditKind.InsertGap
+    assert gap_one.at_seconds == .Some(8.54)
+    assert gap_one.seconds == .Some(1.0)
+
+    let cut_two = describe_edit(hi_prefix(initial.clone(), log.clone(), 13u64)?, words, hi_edit_at(log.clone(), 13u64))
+    assert cut_two.kind == EditKind.Cut
+    assert cut_two.words == ["built"]
+    assert cut_two.at_seconds == .Some(3.86)
+}

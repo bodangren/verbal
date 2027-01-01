@@ -1,0 +1,299 @@
+namespace sequence
+
+priv fn sw_clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn sw_removed(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: .None,
+    })
+}
+
+priv fn sw_state(items: Vec<SequenceItem>) -> SequenceState {
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "s",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items.clone(),
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn sw_card() -> CardIdentity {
+    CardIdentity {
+        take_id: "take-1",
+        script_revision: "rev-1",
+        beat_id: "b0",
+        attempt_index: .None,
+    }
+}
+
+priv fn sw_op(restore: Vec<Target>, cut: Vec<Target>, card: Option<CardIdentity>) -> EditOperation {
+    EditOperation.Swap(SwapOperation {
+        restore: restore.clone(),
+        cut: cut.clone(),
+        card: card.clone(),
+    })
+}
+
+priv fn sw_empty_state() -> SequenceState {
+    let items: Vec<SequenceItem> = []
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "",
+        source_id: "",
+        source_duration_seconds: 0.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn sw_accepted(result: ApplyResult) -> SequenceState {
+    match result {
+        .Applied(state) => state.clone(),
+        .Refused(_) => {
+            assert false
+            sw_empty_state()
+        }
+    }
+}
+
+priv fn sw_refused(result: ApplyResult) -> str {
+    match result {
+        .Refused(refusal) => {
+            assert refusal.code == RefusalCode.InvalidOperation
+            refusal.message.clone()
+        }
+        .Applied(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn sw_expect_coverage(state: SequenceState) {
+    let spans: Vec<(f64, f64)> = []
+    for item in state.items {
+        match item {
+            .Clip(clip) => spans.push((clip.in_seconds, clip.out_seconds)),
+            .Removed(removed) => spans.push((removed.in_seconds, removed.out_seconds)),
+            _ => {},
+        }
+    }
+    spans.sort_by(sw_cmp_pair)
+    let cursor: f64 = 0.0
+    for span in spans {
+        assert std.f64.abs(span.0 - cursor) < 0.000001
+        assert span.1 > span.0
+        cursor = span.1
+    }
+    assert std.f64.abs(cursor - state.source_duration_seconds) < 0.000001
+}
+
+priv fn sw_cmp_pair(a: (f64, f64), b: (f64, f64)) -> std.Ordering {
+    if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+test "swap restores the alternative and cuts the kept attempt in one step" {
+    let state = sw_state([
+        sw_clip("left", 0.0, 1.0),
+        sw_clip("first", 1.0, 3.0),
+        sw_removed("gap", 3.0, 5.0),
+        sw_removed("alt", 5.0, 7.0),
+        sw_removed("tail", 7.0, 8.0),
+        sw_clip("right", 8.0, 10.0),
+    ])
+    let restore: Vec<Target> = [Target.Range { item_id: "alt", in_seconds: 5.0, out_seconds: 7.0 }]
+    let cut: Vec<Target> = [Target.Range { item_id: "first", in_seconds: 1.0, out_seconds: 3.0 }]
+    let result = sw_accepted(apply(state.clone(), sw_op(restore, cut, .None), "op"))
+    let expected: Vec<SequenceItem> = [
+        sw_clip("left", 0.0, 1.0),
+        sw_removed("first", 1.0, 3.0),
+        sw_removed("gap", 3.0, 5.0),
+        sw_clip("alt", 5.0, 7.0),
+        sw_removed("tail", 7.0, 8.0),
+        sw_clip("right", 8.0, 10.0),
+    ]
+    assert result.items == expected
+    assert state.items.len() == 6u64
+    sw_expect_coverage(result)
+}
+
+test "swap restores part of a removed range and cuts part of a clip" {
+    let state = sw_state([sw_clip("a", 0.0, 4.0), sw_removed("alt", 4.0, 8.0), sw_clip("b", 8.0, 10.0)])
+    let restore: Vec<Target> = [Target.Range { item_id: "alt", in_seconds: 5.0, out_seconds: 7.0 }]
+    let cut: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 1.0, out_seconds: 2.0 }]
+    let result = sw_accepted(apply(state, sw_op(restore, cut, .None), "op"))
+    let expected: Vec<SequenceItem> = [
+        sw_clip("a", 0.0, 1.0),
+        sw_removed("op:1", 1.0, 2.0),
+        sw_clip("op:2", 2.0, 4.0),
+        sw_removed("alt", 4.0, 5.0),
+        sw_clip("op:3", 5.0, 7.0),
+        sw_removed("op:4", 7.0, 8.0),
+        sw_clip("b", 8.0, 10.0),
+    ]
+    assert result.items == expected
+    sw_expect_coverage(result)
+}
+
+test "swap refuses every invalid pair before it changes anything" {
+    let state = sw_state([sw_clip("a", 0.0, 4.0), sw_removed("alt", 4.0, 8.0), sw_clip("b", 8.0, 10.0)])
+    let restore: Vec<Target> = [Target.Range { item_id: "gone", in_seconds: 4.0, out_seconds: 5.0 }]
+    let cut: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 1.0, out_seconds: 2.0 }]
+    let message = sw_refused(apply(state.clone(), sw_op(restore, cut, .None), "op"))
+    assert message.lower().contains("does not exist")
+    let restore: Vec<Target> = [Target.Range { item_id: "alt", in_seconds: 4.0, out_seconds: 5.0 }]
+    let cut: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 3.0, out_seconds: 5.0 }]
+    let message = sw_refused(apply(state.clone(), sw_op(restore, cut, .None), "op"))
+    assert message.lower().contains("outside")
+    let restore: Vec<Target> = [
+        Target.Range { item_id: "alt", in_seconds: 4.0, out_seconds: 6.0 },
+        Target.Range { item_id: "alt", in_seconds: 5.0, out_seconds: 7.0 },
+    ]
+    let cut: Vec<Target> = []
+    let message = sw_refused(apply(state.clone(), sw_op(restore, cut, .None), "op"))
+    assert message.lower().contains("overlap")
+    let overlapping = sw_state([sw_clip("a", 0.0, 5.0), sw_removed("r", 4.0, 6.0)])
+    let restore: Vec<Target> = [Target.Range { item_id: "r", in_seconds: 4.0, out_seconds: 6.0 }]
+    let cut: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 4.0, out_seconds: 5.0 }]
+    let message = sw_refused(apply(overlapping.clone(), sw_op(restore, cut, .None), "op"))
+    assert message.lower().contains("overlap")
+    assert state.items.len() == 3u64
+    assert overlapping.items.len() == 2u64
+}
+
+test "swap applies the cut list alone when no alternative is restored" {
+    let state = sw_state([sw_clip("a", 0.0, 4.0), sw_removed("alt", 4.0, 8.0), sw_clip("b", 8.0, 10.0)])
+    let restore: Vec<Target> = []
+    let cut: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 1.0, out_seconds: 2.0 }]
+    let result = sw_accepted(apply(state, sw_op(restore, cut, .None), "op"))
+    let expected: Vec<SequenceItem> = [
+        sw_clip("a", 0.0, 1.0),
+        sw_removed("op:1", 1.0, 2.0),
+        sw_clip("op:2", 2.0, 4.0),
+        sw_removed("alt", 4.0, 8.0),
+        sw_clip("b", 8.0, 10.0),
+    ]
+    assert result.items == expected
+}
+
+test "swap applies the restore list alone when no kept material is cut" {
+    let state = sw_state([sw_clip("a", 0.0, 4.0), sw_removed("alt", 4.0, 8.0), sw_clip("b", 8.0, 10.0)])
+    let restore: Vec<Target> = [Target.Range { item_id: "alt", in_seconds: 5.0, out_seconds: 7.0 }]
+    let cut: Vec<Target> = []
+    let result = sw_accepted(apply(state, sw_op(restore, cut, .None), "op"))
+    let expected: Vec<SequenceItem> = [
+        sw_clip("a", 0.0, 4.0),
+        sw_removed("alt", 4.0, 5.0),
+        sw_clip("op:1", 5.0, 7.0),
+        sw_removed("op:2", 7.0, 8.0),
+        sw_clip("b", 8.0, 10.0),
+    ]
+    assert result.items == expected
+}
+
+test "swap refuses a swap whose restore and cut lists are both empty" {
+    let state = sw_state([sw_clip("a", 0.0, 10.0)])
+    let restore: Vec<Target> = []
+    let cut: Vec<Target> = []
+    let message = sw_refused(apply(state, sw_op(restore, cut, .None), "op"))
+    assert message.lower().contains("restore or cut") || message.lower().contains("empty")
+}
+
+test "swap merges the clips that the swap makes touch, once" {
+    let state = sw_state([
+        sw_clip("first", 0.0, 2.0),
+        sw_clip("middle", 2.0, 4.0),
+        sw_removed("alt", 4.0, 6.0),
+        sw_clip("right", 6.0, 10.0),
+    ])
+    let restore: Vec<Target> = [Target.Range { item_id: "alt", in_seconds: 4.0, out_seconds: 6.0 }]
+    let cut: Vec<Target> = [Target.Range { item_id: "first", in_seconds: 0.0, out_seconds: 2.0 }]
+    let result = sw_accepted(apply(state, sw_op(restore, cut, .None), "op"))
+    let expected: Vec<SequenceItem> = [sw_removed("first", 0.0, 2.0), sw_clip("middle", 2.0, 10.0)]
+    assert result.items == expected
+    sw_expect_coverage(result)
+}
+
+test "swap keeps the card identity in the operation" {
+    let op = sw_op(
+        [Target.Whole { item_id: "alt" }],
+        [Target.Range { item_id: "first", in_seconds: 0.0, out_seconds: 1.0 }],
+        .Some(sw_card()),
+    )
+    match op {
+        .Swap(swap) => {
+            assert swap.card is .Some(_)
+            match swap.card {
+                .Some(card) => {
+                    assert card.take_id == "take-1"
+                    assert card.script_revision == "rev-1"
+                    assert card.beat_id == "b0"
+                }
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "swap restores the exact state through Undo and Redo" {
+    let initial = create_sequence("s", "src", 10.0)
+    let cut_targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 2.0, out_seconds: 4.0 }]
+    let cut_entry = LogEntry {
+        seq: 1,
+        op_id: "op-cut",
+        op: LoggedOperation.Edit(EditOperation.Cut(CutOperation {
+            targets: cut_targets,
+            card: .None,
+            cleanup: false,
+        })),
+        label: .Some("Cut beat 1"),
+    }
+    let restore_targets: Vec<Target> = [
+        Target.Range { item_id: "op-cut:1", in_seconds: 2.0, out_seconds: 4.0 },
+    ]
+    let cut_again_targets: Vec<Target> = [
+        Target.Range { item_id: "op-cut:2", in_seconds: 4.0, out_seconds: 6.0 },
+    ]
+    let card = CardIdentity {
+        take_id: "take-1",
+        script_revision: "rev-1",
+        beat_id: "b0",
+        attempt_index: .None,
+    }
+    let swap_entry = LogEntry {
+        seq: 2,
+        op_id: "op-swap",
+        op: LoggedOperation.Edit(sw_op(restore_targets, cut_again_targets, .Some(card))),
+        label: .Some("Swap beat 1"),
+    }
+    let undo_entry = LogEntry { seq: 3, op_id: "op-undo", op: LoggedOperation.Undo, label: .None }
+    let redo_entry = LogEntry { seq: 4, op_id: "op-redo", op: LoggedOperation.Redo, label: .None }
+
+    let cut_log: Vec<LogEntry> = [cut_entry.clone()]
+    let after_cut = fold(initial.clone(), cut_log, apply)?
+    let swap_log: Vec<LogEntry> = [cut_entry.clone(), swap_entry.clone()]
+    let after_swap = fold(initial.clone(), swap_log, apply)?
+    assert after_swap.state != after_cut.state
+
+    let undo_log: Vec<LogEntry> = [cut_entry.clone(), swap_entry.clone(), undo_entry.clone()]
+    let undone = fold(initial.clone(), undo_log, apply)?
+    assert undone.state == after_cut.state
+
+    let redo_log: Vec<LogEntry> = [
+        cut_entry,
+        swap_entry,
+        undo_entry,
+        redo_entry,
+    ]
+    let redone = fold(initial.clone(), redo_log, apply)?
+    assert redone.state == after_swap.state
+    assert initial == create_sequence("s", "src", 10.0)
+}

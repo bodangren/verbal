@@ -1,0 +1,31 @@
+namespace core
+
+pub const TRANSCRIPT_SCHEMA_VERSION: i64 = sequence.TRANSCRIPT_SCHEMA_VERSION
+
+pub const DEFAULT_SEGMENT_GAP_SECONDS: f64 = sequence.DEFAULT_SEGMENT_GAP_SECONDS
+
+pub fn group_segments(
+    words: Vec<sequence.TranscriptWord>,
+    gap_seconds: f64,
+) -> Vec<sequence.TranscriptSegment> {
+    sequence.group_segments(words, gap_seconds)
+}
+
+pub fn create_transcript(
+    input: Vec<sequence.SpokenWord>,
+) -> sequence.TranscriptDocument fails { sequence.TranscriptError } {
+    sequence.create_transcript(input)?
+}
+
+pub fn validate_transcript(
+    document: sequence.TranscriptDocument,
+) -> sequence.TranscriptDocument fails { sequence.TranscriptError } {
+    sequence.validate_transcript(document)?
+}
+
+/// Validates untrusted JSON text and returns a typed transcript.
+pub fn validate_transcript_json(
+    text: str,
+) -> sequence.TranscriptDocument fails { sequence.TranscriptError } {
+    sequence.validate_transcript_json(text)?
+}

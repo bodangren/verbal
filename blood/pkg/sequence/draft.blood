@@ -1,0 +1,112 @@
+namespace sequence
+
+@derive(Copy, Eq, Show)
+pub struct DraftRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+@derive(Eq, Show)
+pub struct DraftStep {
+    pub op_id: str,
+    pub op: EditOperation,
+    pub label: str,
+}
+
+@derive(Eq, Show)
+pub enum DraftBuilder {
+    Null,
+    CutRanges { op_id: str, label: str, ranges: Vec<DraftRange> },
+    CutLiteral { op_id: str, label: str, cut: CutOperation },
+}
+
+priv fn draft_cmp_range(a: DraftRange, b: DraftRange) -> std.Ordering {
+    if a.start < b.start { std.Ordering.Less }
+    else if a.start > b.start { std.Ordering.Greater }
+    else if a.end < b.end { std.Ordering.Less }
+    else if a.end > b.end { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+pub fn merge_ranges(ranges: Vec<DraftRange>) -> Vec<DraftRange> {
+    let sorted: Vec<DraftRange> = []
+    for range in ranges {
+        let start = round_seconds(range.start)
+        let end = round_seconds(range.end)
+        if end > start {
+            sorted.push(DraftRange { start: start, end: end })
+        }
+    }
+    sorted.sort_by(draft_cmp_range)
+    let merged: Vec<DraftRange> = []
+    for range in sorted {
+        if merged.len() > 0u64 {
+            let last_index = merged.len() - 1u64
+            let last = merged[last_index]
+            if range.start <= last.end {
+                let end = if range.end > last.end { range.end } else { last.end }
+                merged[last_index] = DraftRange { start: last.start, end: end }
+                continue
+            }
+        }
+        merged.push(range)
+    }
+    merged
+}
+
+pub fn cut_step(op_id: str, label: str, ranges: Vec<DraftRange>) -> DraftBuilder {
+    DraftBuilder.CutRanges {
+        op_id: op_id.clone(),
+        label: label.clone(),
+        ranges: merge_ranges(ranges),
+    }
+}
+
+pub fn attempt_cut_step(take_id: str, ranges: Vec<DraftRange>) -> DraftBuilder {
+    cut_step("draft:${take_id}:attempts", "draft attempts", ranges)
+}
+
+pub fn pause_cut_step(take_id: str, ranges: Vec<DraftRange>) -> DraftBuilder {
+    cut_step("draft:${take_id}:pauses", "draft pauses", ranges)
+}
+
+pub fn build_draft(builder: DraftBuilder, state: SequenceState) -> Option<DraftStep> {
+    match builder.clone() {
+        .Null => .None,
+        .CutRanges { op_id, label, ranges } => {
+            let targets: Vec<Target> = []
+            let items = state.items.clone()
+            for range in ranges {
+                for index in 0..items.len() {
+                    match items[index].clone() {
+                        .Clip(clip) => {
+                            let start = if range.start > clip.in_seconds { range.start } else { clip.in_seconds }
+                            let end = if range.end < clip.out_seconds { range.end } else { clip.out_seconds }
+                            if end > start {
+                                targets.push(Target.Range {
+                                    item_id: clip.id.clone(),
+                                    in_seconds: start,
+                                    out_seconds: end,
+                                })
+                            }
+                        }
+                        _ => {},
+                    }
+                }
+            }
+            if targets.len() == 0u64 {
+                return .None
+            }
+            .Some(DraftStep {
+                op_id: op_id.clone(),
+                op: EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false }),
+                label: label.clone(),
+            })
+        }
+        .CutLiteral { op_id, label, cut } => .Some(DraftStep {
+            op_id: op_id.clone(),
+            op: EditOperation.Cut(cut.clone()),
+            label: label.clone(),
+        }),
+    }
+}

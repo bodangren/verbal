@@ -1,0 +1,485 @@
+namespace sequence
+
+priv fn ad_word(id: str, text: str, start: f64, end: f64) -> SourceWord {
+    SourceWord { id: id.clone(), text: text.clone(), start: start, end: end }
+}
+
+priv fn ad_kept(source: SourceWord, item_id: str, paragraph_start: bool) -> ProjectedWord {
+    ProjectedWord {
+        key: "${source.id}@${item_id}",
+        word_id: source.id.clone(),
+        text: source.text.clone(),
+        start: source.start,
+        end: source.end,
+        state: WordState.Kept,
+        item_id: .Some(item_id.clone()),
+        paragraph_start: paragraph_start,
+        origin: WordOrigin.Source,
+    }
+}
+
+priv fn ad_removed_word(source: SourceWord, removed_id: str) -> ProjectedWord {
+    ProjectedWord {
+        key: "${source.id}@${removed_id}",
+        word_id: source.id.clone(),
+        text: source.text.clone(),
+        start: source.start,
+        end: source.end,
+        state: WordState.Removed,
+        item_id: .Some(removed_id.clone()),
+        paragraph_start: false,
+        origin: WordOrigin.Source,
+    }
+}
+
+priv fn ad_generated_origin(source: SourceWord, item_id: str) -> ProjectedWord {
+    ProjectedWord {
+        key: "${source.id}@${item_id}",
+        word_id: source.id.clone(),
+        text: source.text.clone(),
+        start: source.start,
+        end: source.end,
+        state: WordState.Kept,
+        item_id: .Some(item_id.clone()),
+        paragraph_start: false,
+        origin: WordOrigin.Generated,
+    }
+}
+
+priv fn ad_clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn ad_removed(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: .None,
+    })
+}
+
+priv fn ad_gap(id: str, seconds: f64) -> SequenceItem {
+    SequenceItem.Gap(Gap { id: id.clone(), seconds: seconds })
+}
+
+priv fn ad_generated(
+    id: str,
+    asset_id: str,
+    asset_duration_seconds: f64,
+    in_seconds: f64,
+    out_seconds: f64,
+    punch_in_id: str,
+    text: str,
+) -> SequenceItem {
+    let words: Vec<SourceWord> = []
+    SequenceItem.Generated(Generated {
+        id: id.clone(),
+        asset_id: asset_id.clone(),
+        asset_duration_seconds: asset_duration_seconds,
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: punch_in_id.clone(),
+        words: words,
+        text: text.clone(),
+        cover: Cover.Auto,
+        cover_source_seconds: 0.0,
+    })
+}
+
+priv fn ad_state(items: Vec<SequenceItem>) -> SequenceState {
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "seq_1",
+        source_id: "src_1",
+        source_duration_seconds: 10.0,
+        items: items.clone(),
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn ad_empty_state() -> SequenceState {
+    let items: Vec<SequenceItem> = []
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "",
+        source_id: "",
+        source_duration_seconds: 0.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+test "toTranscriptDocument assigns unique ids when a cut removes a repeated occurrence" {
+    let initial = create_sequence("seq_1", "src_1", 2.0)
+    let items: Vec<SequenceItem> = [
+        ad_clip("c1", 0.0, 2.0),
+        ad_clip("c2", 0.0, 2.0),
+    ]
+    let duplicated = SequenceState {
+        sequence_id: initial.sequence_id.clone(),
+        source_id: initial.source_id.clone(),
+        source_duration_seconds: initial.source_duration_seconds,
+        items: items,
+        paragraph_breaks: initial.paragraph_breaks.clone(),
+    }
+    let cut = apply(
+        duplicated,
+        EditOperation.Cut(CutOperation {
+            targets: [Target.Range { item_id: "c2", in_seconds: 0.0, out_seconds: 2.0 }],
+            card: .None,
+            cleanup: false,
+        }),
+        "cut",
+    )
+    let cut_state = match cut {
+        .Applied(value) => value.clone(),
+        .Refused(_) => {
+            assert false
+            ad_empty_state()
+        }
+    }
+    let words: Vec<SourceWord> = [
+        ad_word("w1", "first", 0.0, 1.0),
+        ad_word("w2", "second", 1.0, 2.0),
+    ]
+    let projection = project(cut_state.clone(), words)
+    let result = to_transcript_document(cut_state, projection)
+    let ids: Vec<str> = []
+    for word in result.document.words.clone() {
+        ids.push(word.id.clone())
+    }
+    assert ids == ["w1", "w2", "w1#2", "w2#2"]
+    assert result.document.removed_word_ids == ["w1#2", "w2#2"]
+    let validated = validate_transcript(result.document.clone())?
+    assert validated == result.document
+}
+
+test "toTranscriptDocument keeps view order and lists removed words by id" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "hello", 0.0, 0.5), "c1", true),
+        ad_removed_word(ad_word("w2", "cut", 1.0, 1.4), "r1"),
+        ad_kept(ad_word("w3", "sir", 2.0, 2.5), "c2", false),
+    ]
+    let state = ad_state([
+        ad_clip("c1", 0.0, 1.0),
+        ad_removed("r1", 1.0, 2.0),
+        ad_gap("g1", 0.5),
+        ad_clip("c2", 2.0, 3.0),
+    ])
+    let result = to_transcript_document(state, projection)
+    let document = result.document.clone()
+    assert document.schema_version == 1
+    let expected_words: Vec<TranscriptWord> = [
+        TranscriptWord { id: "w1", text: "hello", start: 0.0, end: 0.5, origin: .None },
+        TranscriptWord { id: "w2", text: "cut", start: 1.0, end: 1.4, origin: .None },
+        TranscriptWord { id: "w3", text: "sir", start: 2.0, end: 2.5, origin: .None },
+    ]
+    assert document.words == expected_words
+    assert document.removed_word_ids == ["w2"]
+    let expected_silences: Vec<TranscriptSilence> = [
+        TranscriptSilence { after_word_id: "w1", seconds: 0.5 },
+    ]
+    assert document.silences == expected_silences
+    assert result.dropped_leading_gap_seconds == 0.0
+}
+
+test "toTranscriptDocument keeps the generated origin on generated words" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "alpha", 0.0, 0.4), "c1", true),
+        ad_generated_origin(ad_word("gw1", "fixed", 0.1, 0.5), "g1"),
+    ]
+    let state = ad_state([
+        ad_clip("c1", 0.0, 1.0),
+        ad_generated("g1", "sha", 1.0, 0.0, 1.0, "p1", "fixed"),
+    ])
+    let document = to_transcript_document(state, projection).document
+    assert document.words.len() == 2u64
+    assert document.words[0u64].id == "w1"
+    assert document.words[0u64].origin is .None
+    assert document.words[1u64].id == "gw1"
+    assert document.words[1u64].origin == .Some(WordOrigin.Generated)
+}
+
+test "toTranscriptDocument attaches a gap after generated speech to the generated word" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "alpha", 0.0, 0.4), "c1", true),
+        ad_generated_origin(ad_word("gw1", "fixed", 0.1, 0.5), "g1"),
+    ]
+    let state = ad_state([
+        ad_clip("c1", 0.0, 1.0),
+        ad_generated("g1", "sha", 1.0, 0.0, 1.0, "p1", "fixed"),
+        ad_gap("g2", 0.6),
+        ad_clip("c2", 1.0, 2.0),
+    ])
+    let document = to_transcript_document(state, projection).document
+    let expected: Vec<TranscriptSilence> = [
+        TranscriptSilence { after_word_id: "gw1", seconds: 0.6 },
+    ]
+    assert document.silences == expected
+}
+
+test "toTranscriptDocument numbers repeated kept occurrences" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "go", 0.0, 0.4), "c1", true),
+        ad_kept(ad_word("w1", "go", 1.0, 1.4), "c1", false),
+        ad_kept(ad_word("w2", "on", 2.0, 2.4), "c1", false),
+        ad_kept(ad_word("w1", "go", 2.5, 2.9), "c1", false),
+    ]
+    let document = to_transcript_document(ad_state([ad_clip("c1", 0.0, 3.0)]), projection).document
+    let ids: Vec<str> = []
+    for word in document.words {
+        ids.push(word.id.clone())
+    }
+    assert ids == ["w1", "w1#2", "w2", "w1#3"]
+}
+
+test "toTranscriptDocument starts a segment at each paragraph start" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "a", 0.0, 0.4), "c1", true),
+        ad_kept(ad_word("w2", "b", 0.5, 0.9), "c1", false),
+        ad_kept(ad_word("w3", "c", 1.0, 1.4), "c2", true),
+        ad_removed_word(ad_word("w4", "d", 1.5, 1.9), "r1"),
+        ad_kept(ad_word("w5", "e", 2.0, 2.4), "c2", false),
+    ]
+    let state = ad_state([ad_clip("c1", 0.0, 1.0), ad_clip("c2", 1.0, 2.0)])
+    let document = to_transcript_document(state, projection).document
+    let expected: Vec<TranscriptSegment> = [
+        TranscriptSegment { id: "s0", word_ids: ["w1", "w2"] },
+        TranscriptSegment { id: "s1", word_ids: ["w3", "w4", "w5"] },
+    ]
+    assert document.segments == expected
+}
+
+test "toTranscriptDocument attaches a gap to the last kept word before it and adds consecutive gaps" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "a", 0.0, 0.4), "c1", true),
+        ad_kept(ad_word("w2", "b", 2.0, 2.4), "c2", false),
+        ad_kept(ad_word("w3", "c", 4.0, 4.4), "c3", false),
+    ]
+    let state = ad_state([
+        ad_clip("c1", 0.0, 1.0),
+        ad_gap("g1", 0.3),
+        ad_gap("g2", 0.2),
+        ad_clip("c2", 2.0, 3.0),
+        ad_gap("g3", 0.4),
+        ad_clip("c3", 4.0, 5.0),
+        ad_gap("g4", 0.1),
+    ])
+    let document = to_transcript_document(state, projection).document
+    let expected: Vec<TranscriptSilence> = [
+        TranscriptSilence { after_word_id: "w1", seconds: 0.5 },
+        TranscriptSilence { after_word_id: "w2", seconds: 0.4 },
+        TranscriptSilence { after_word_id: "w3", seconds: 0.1 },
+    ]
+    assert document.silences == expected
+}
+
+test "toTranscriptDocument looks back past a removed range for the last kept word before a gap" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "a", 0.0, 0.4), "c1", true),
+        ad_removed_word(ad_word("w2", "gone", 1.0, 1.4), "r1"),
+        ad_kept(ad_word("w3", "c", 2.0, 2.4), "c2", false),
+    ]
+    let state = ad_state([
+        ad_clip("c1", 0.0, 1.0),
+        ad_removed("r1", 1.0, 2.0),
+        ad_gap("g1", 0.6),
+        ad_clip("c2", 2.0, 3.0),
+    ])
+    let document = to_transcript_document(state, projection).document
+    let expected: Vec<TranscriptSilence> = [
+        TranscriptSilence { after_word_id: "w1", seconds: 0.6 },
+    ]
+    assert document.silences == expected
+}
+
+test "toTranscriptDocument anchors a gap to a repeated occurrence by its numbered id" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "go", 0.0, 0.4), "c1", true),
+        ad_kept(ad_word("w1", "go", 1.0, 1.4), "c2", false),
+    ]
+    let state = ad_state([
+        ad_clip("c1", 0.0, 1.0),
+        ad_clip("c2", 1.0, 2.0),
+        ad_gap("g1", 0.6),
+    ])
+    let document = to_transcript_document(state, projection).document
+    let expected: Vec<TranscriptSilence> = [
+        TranscriptSilence { after_word_id: "w1#2", seconds: 0.6 },
+    ]
+    assert document.silences == expected
+}
+
+test "toTranscriptDocument drops gaps with no kept word before them and reports their seconds" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "a", 0.0, 0.4), "c1", true),
+    ]
+    let state = ad_state([
+        ad_removed("r0", 0.0, 0.5),
+        ad_gap("g0", 0.7),
+        ad_gap("g0b", 0.3),
+        ad_clip("c1", 0.0, 1.0),
+        ad_gap("g1", 0.2),
+    ])
+    let result = to_transcript_document(state, projection)
+    assert result.dropped_leading_gap_seconds == 1.0
+    let expected: Vec<TranscriptSilence> = [
+        TranscriptSilence { after_word_id: "w1", seconds: 0.2 },
+    ]
+    assert result.document.silences == expected
+}
+
+test "toTranscriptDocument avoids generated ids that collide with real word ids" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w", "first", 0.0, 0.4), "c1", true),
+        ad_kept(ad_word("w", "second", 1.0, 1.4), "c1", false),
+        ad_kept(ad_word("w", "third", 2.0, 2.4), "c1", false),
+        ad_kept(ad_word("w#2", "real", 3.0, 3.4), "c1", false),
+    ]
+    let document = to_transcript_document(ad_state([ad_clip("c1", 0.0, 4.0)]), projection).document
+    let ids: Vec<str> = []
+    for word in document.words.clone() {
+        ids.push(word.id.clone())
+    }
+    assert ids == ["w", "w#3", "w#4", "w#2"]
+    let validated = validate_transcript(document.clone())?
+    assert validated == document
+}
+
+test "toTranscriptDocument produces a document that validateTranscript accepts" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "hello", 0.0, 0.5), "c1", true),
+        ad_kept(ad_word("w1", "hello", 1.0, 1.5), "c2", false),
+        ad_removed_word(ad_word("w2", "cut", 2.0, 2.4), "r1"),
+        ad_kept(ad_word("w3", "sir", 3.0, 3.5), "c3", true),
+    ]
+    let state = ad_state([
+        ad_clip("c1", 0.0, 1.0),
+        ad_gap("g1", 0.2),
+        ad_clip("c2", 1.0, 2.0),
+        ad_removed("r1", 2.0, 3.0),
+        ad_clip("c3", 3.0, 4.0),
+        ad_gap("g2", 0.4),
+    ])
+    let document = to_transcript_document(state, projection).document
+    let validated = validate_transcript(document.clone())?
+    assert validated == document
+}
+
+test "toTranscriptDocument output passes real search and stops at removed words" {
+    let projection: Vec<ProjectedWord> = [
+        ad_kept(ad_word("w1", "Hello,", 0.0, 0.4), "c1", true),
+        ad_removed_word(ad_word("w2", "world", 0.5, 0.9), "r1"),
+        ad_kept(ad_word("w3", "again", 1.0, 1.4), "c2", false),
+    ]
+    let state = ad_state([
+        ad_clip("c1", 0.0, 1.0),
+        ad_removed("r1", 1.0, 2.0),
+        ad_clip("c2", 2.0, 3.0),
+    ])
+    let document = validate_transcript(to_transcript_document(state, projection).document)?
+    assert search_transcript(document.clone(), "hello again").len() == 0u64
+    assert search_transcript(document.clone(), "world").len() == 0u64
+    assert search_transcript(document.clone(), "HELLO,") == [MatchRange { from_index: 0, to_index: 0 }]
+    assert search_transcript(document, "again") == [MatchRange { from_index: 2, to_index: 2 }]
+}
+
+test "toTranscriptDocument sums gaps exactly adds 0.1 s and 0.2 s of silence to exactly 0.3 s (S2-28)" {
+    let words: Vec<SourceWord> = [ad_word("w0", "one", 0.2, 0.6)]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 1.0,
+        items: [
+            ad_clip("c", 0.0, 1.0),
+            ad_gap("g1", 0.1),
+            ad_gap("g2", 0.2),
+        ],
+        paragraph_breaks: breaks,
+    }
+    let projection = project(state.clone(), words)
+    let document = to_transcript_document(state, projection).document
+    let expected: Vec<TranscriptSilence> = [
+        TranscriptSilence { after_word_id: "w0", seconds: 0.3 },
+    ]
+    assert document.silences == expected
+}
+
+priv fn ad_large_words(count: u64) -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = []
+    for index in 0..count {
+        let start = index.to_f64() * 0.25
+        words.push(ad_word("w${index}", "word${index}", start, start + 0.2))
+    }
+    words
+}
+
+@timeout(ms: 150)
+test "toTranscriptDocument converts five thousand projected words with repeats generated words and nested gaps" {
+    let source = ad_large_words(5000u64)
+    let projection: Vec<ProjectedWord> = []
+    for index in 0..2000u64 {
+        projection.push(ad_kept(source[index], "c1", index == 0u64 || index == 1000u64))
+    }
+    for index in 2000u64..2200u64 {
+        projection.push(ad_removed_word(source[index], "r1"))
+    }
+    for index in 0..200u64 {
+        projection.push(ad_kept(source[index], "c2", index == 0u64))
+    }
+    projection.push(ad_generated_origin(ad_word("w5", "generated", 0.05, 0.2), "g1"))
+    for index in 2200u64..5000u64 {
+        projection.push(ad_kept(source[index], "c3", index == 2200u64))
+    }
+    let state = ad_state([
+        ad_gap("gap0", 0.7),
+        ad_clip("c1", 0.0, 500.0),
+        ad_gap("gap1", 0.1),
+        ad_gap("gap2", 0.2),
+        ad_removed("r1", 500.0, 550.0),
+        ad_clip("c2", 0.0, 50.0),
+        ad_gap("gap3", 0.5),
+        ad_generated("g1", "sha", 1.0, 0.0, 1.0, "p1", "generated"),
+        ad_clip("c3", 550.0, 1250.0),
+        ad_gap("gap4", 0.4),
+    ])
+    let result = to_transcript_document(state, projection)
+    let document = result.document
+    assert document.words.len() == 5201u64
+    assert document.words[0u64].id == "w0"
+    assert document.words[1999u64].id == "w1999"
+    assert document.words[2000u64].id == "w2000"
+    assert document.words[2200u64].id == "w0#2"
+    assert document.words[2399u64].id == "w199#2"
+    assert document.words[2400u64].id == "w5#3"
+    assert document.words[2400u64].origin == .Some(WordOrigin.Generated)
+    assert document.words[2401u64].id == "w2200"
+    assert document.words[5200u64].id == "w4999"
+    assert document.removed_word_ids.len() == 200u64
+    assert document.removed_word_ids[0u64] == "w2000"
+    assert document.removed_word_ids[199u64] == "w2199"
+    assert document.segments.len() == 4u64
+    assert document.segments[0u64].id == "s0"
+    assert document.segments[0u64].word_ids.len() == 1000u64
+    assert document.segments[0u64].word_ids[0u64] == "w0"
+    assert document.segments[0u64].word_ids[999u64] == "w999"
+    assert document.segments[1u64].word_ids.len() == 1200u64
+    assert document.segments[1u64].word_ids[0u64] == "w1000"
+    assert document.segments[1u64].word_ids[1199u64] == "w2199"
+    assert document.segments[2u64].word_ids.len() == 201u64
+    assert document.segments[2u64].word_ids[0u64] == "w0#2"
+    assert document.segments[2u64].word_ids[200u64] == "w5#3"
+    assert document.segments[3u64].word_ids.len() == 2800u64
+    assert document.segments[3u64].word_ids[0u64] == "w2200"
+    assert document.segments[3u64].word_ids[2799u64] == "w4999"
+    assert document.silences.len() == 3u64
+    assert document.silences[0u64].after_word_id == "w1999"
+    assert document.silences[0u64].seconds == 0.3
+    assert document.silences[1u64].after_word_id == "w199#2"
+    assert document.silences[1u64].seconds == 0.5
+    assert document.silences[2u64].after_word_id == "w4999"
+    assert document.silences[2u64].seconds == 0.4
+    assert result.dropped_leading_gap_seconds == 0.7
+}

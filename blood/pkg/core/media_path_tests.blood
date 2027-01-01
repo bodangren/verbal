@@ -1,0 +1,187 @@
+namespace core
+
+priv fn media_test_error<T>(move result: Result<T, ProjectError>) -> ProjectError {
+    match result {
+        .Ok(_) => {
+            assert false
+            ProjectError { code: "missing".clone(), message: "missing".clone() }
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn media_test_project(media: Option<ProjectMedia>) -> ProjectDocument {
+    ProjectDocument {
+        schema_version: 1i64,
+        id: "p1".clone(),
+        name: "Playback".clone(),
+        created_at: "2026-11-21T00:00:00.000Z".clone(),
+        media: media.clone(),
+    }
+}
+
+priv fn media_test_path(project: ProjectDocument, root: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match resolve_media_path(project, root)? {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            .None
+        },
+    }
+}
+
+test "resolveMediaPath returns null when the project has no media" {
+    provide { std.sys.SystemFs } {
+        assert media_test_path(media_test_project(.None), "/tmp/verbal-project")? is .None
+    }
+}
+
+test "resolveMediaPath prefers the project-relative asset path" {
+    provide { std.sys.SystemFs } {
+        let media = ProjectMedia {
+            asset_path: .Some("assets/take.mp4".clone()),
+            external_path: .Some("/media/other.mp4".clone()),
+        }
+        let result = media_test_path(media_test_project(.Some(media)), "/tmp/verbal-project")?
+        assert result == .Some("/tmp/verbal-project/assets/take.mp4".clone())
+    }
+}
+
+test "resolveMediaPath falls back to the absolute external path" {
+    provide { std.sys.SystemFs } {
+        let media = ProjectMedia {
+            asset_path: .None,
+            external_path: .Some("/media/take.mp4".clone()),
+        }
+        let result = media_test_path(media_test_project(.Some(media)), "/tmp/verbal-project")?
+        assert result == .Some("/media/take.mp4".clone())
+    }
+}
+
+test "resolveMediaPath refuses an asset path that climbs out of the project" {
+    provide { std.sys.SystemFs } {
+        let media = ProjectMedia {
+            asset_path: .Some("../escape.mp4".clone()),
+            external_path: .None,
+        }
+        let project = media_test_project(.Some(media))
+        let err = media_test_error(resolve_media_path(project, "/tmp/verbal-project")?)
+        assert err.code == "invalid-path"
+        assert err.message == "path points outside the project: ../escape.mp4"
+    }
+}
+
+test "resolveMediaPath refuses a relative external path" {
+    provide { std.sys.SystemFs } {
+        let media = ProjectMedia {
+            asset_path: .None,
+            external_path: .Some("media/take.mp4".clone()),
+        }
+        let project = media_test_project(.Some(media))
+        let err = media_test_error(resolve_media_path(project, "/tmp/verbal-project")?)
+        assert err.code == "invalid-path"
+        assert err.message == "external media path must be absolute: media/take.mp4"
+    }
+}
+
+test "resolveMediaPath returns null when the media object is empty" {
+    provide { std.sys.SystemFs } {
+        let media = ProjectMedia { asset_path: .None, external_path: .None }
+        assert media_test_path(media_test_project(.Some(media)), "/tmp/verbal-project")? is .None
+    }
+}
+
+test "resolveMediaPath resolves a hash-named copied asset inside the project" {
+    provide { std.sys.SystemFs } {
+        let hash = std.text.repeat("a", 64u64)
+        let asset = "assets/sources/${hash}.mp4"
+        let media = ProjectMedia { asset_path: .Some(asset.clone()), external_path: .None }
+        let result = media_test_path(media_test_project(.Some(media)), "/tmp/verbal-project")?
+        assert result == .Some("/tmp/verbal-project/assets/sources/${hash}.mp4".clone())
+    }
+}
+
+test "resolveMediaPath resolves a relative root against the working directory" {
+    provide { std.sys.SystemFs } {
+        let cwd = std.path.resolve(".".clone())?
+        let media = ProjectMedia { asset_path: .Some("assets/take.mp4".clone()), external_path: .None }
+        let result = media_test_path(media_test_project(.Some(media)), ".")?
+        assert result == .Some("${cwd}/assets/take.mp4".clone())
+        let parent = std.path.parent(cwd.clone())?
+        let media2 = ProjectMedia { asset_path: .Some("assets/take.mp4".clone()), external_path: .None }
+        let result2 = media_test_path(media_test_project(.Some(media2)), "..")?
+        assert result2 == .Some("${parent}/assets/take.mp4".clone())
+    }
+}
+
+test "copyAssetLocation names a copied asset by content hash" {
+    let hash = std.text.repeat("a", 64u64)
+    let location = match copy_asset_location("/projects/demo", hash.clone(), "take.mp4") {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert location.asset_path == "assets/sources/${hash}.mp4"
+    assert location.absolute_path == "/projects/demo/assets/sources/${hash}.mp4"
+    assert location.hash == hash
+}
+
+test "copyAssetLocation stores two different hashes at two paths" {
+    let hash_a = std.text.repeat("a", 64u64)
+    let hash_b = std.text.repeat("b", 64u64)
+    let first = match copy_asset_location("/projects/demo", hash_a, "clip.mp4") {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let second = match copy_asset_location("/projects/demo", hash_b, "clip.mp4") {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert first.asset_path != second.asset_path
+}
+
+test "copyAssetLocation uses an explicit file name extension" {
+    let hash = std.text.repeat("c", 64u64)
+    let location = match copy_asset_location("/projects/demo", hash, "intro.mov") {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert location.asset_path == "assets/sources/${hash}.mov"
+}
+
+test "copyAssetLocation rejects a file name containing a path separator" {
+    let hash = std.text.repeat("a", 64u64)
+    let err = media_test_error(copy_asset_location("/projects/demo", hash, "../escape.mp4"))
+    assert err.code == "invalid-filename"
+    assert err.message == "file name must not contain a path: ../escape.mp4"
+}
+
+test "copyAssetLocation rejects an empty file name" {
+    let hash = std.text.repeat("a", 64u64)
+    let err = media_test_error(copy_asset_location("/projects/demo", hash, "   "))
+    assert err.code == "invalid-filename"
+    assert err.message == "file name must not be empty"
+}
+
+test "copyAssetLocation accepts a dot in a file name" {
+    let hash = std.text.repeat("a", 64u64)
+    let location = match copy_asset_location("/projects/demo", hash.clone(), "take.1.mp4") {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert location.asset_path == "assets/sources/${hash}.mp4"
+}

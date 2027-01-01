@@ -1,0 +1,95 @@
+namespace sequence
+
+priv fn ot_generated() -> Generated {
+    let words: Vec<SourceWord> = []
+    Generated {
+        id: "n0",
+        asset_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        asset_duration_seconds: 2.0,
+        in_seconds: 0.5,
+        out_seconds: 2.0,
+        punch_in_id: "op1",
+        words: words,
+        text: "again",
+        cover: Cover.Auto,
+        cover_source_seconds: 1.0,
+    }
+}
+
+priv fn ot_state() -> SequenceState {
+    let breaks: Vec<f64> = []
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "late", in_seconds: 5.0, out_seconds: 6.0 }),
+        SequenceItem.Removed(Removed {
+            id: "cut",
+            in_seconds: 1.0,
+            out_seconds: 5.0,
+            punch_in_id: .None,
+        }),
+        SequenceItem.Gap(Gap { id: "air", seconds: 0.25 }),
+        SequenceItem.Generated(ot_generated()),
+        SequenceItem.Clip(Clip { id: "early", in_seconds: 0.0, out_seconds: 1.0 }),
+    ]
+    SequenceState {
+        sequence_id: "seq1",
+        source_id: "src1",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+test "outputSpans places every item on the output timeline in play order, in microseconds" {
+    let spans = output_spans(ot_state())
+    let keys = spans.keys()
+    let expected_keys: Vec<str> = ["late", "cut", "air", "n0", "early"]
+    assert keys == expected_keys
+    assert spans.lookup("late") == .Some(OutputSpan { start_us: 0.0, end_us: 1000000.0 })
+    assert spans.lookup("cut") == .Some(OutputSpan { start_us: 1000000.0, end_us: 1000000.0 })
+    assert spans.lookup("air") == .Some(OutputSpan { start_us: 1000000.0, end_us: 1250000.0 })
+    assert spans.lookup("n0") == .Some(OutputSpan { start_us: 1250000.0, end_us: 2750000.0 })
+    assert spans.lookup("early") == .Some(OutputSpan { start_us: 2750000.0, end_us: 3750000.0 })
+}
+
+test "playedSpans lays compiled pieces end to end without drift" {
+    let pieces: Vec<PlayedPiece> = [
+        PlayedPiece.Video { start_seconds: 0.1, end_seconds: 0.2 },
+        PlayedPiece.Silence { duration_seconds: 0.2 },
+        PlayedPiece.Video { start_seconds: 0.0, end_seconds: 0.1 },
+    ]
+    let expected: Vec<OutputSpan> = [
+        OutputSpan { start_us: 0.0, end_us: 100000.0 },
+        OutputSpan { start_us: 100000.0, end_us: 300000.0 },
+        OutputSpan { start_us: 300000.0, end_us: 400000.0 },
+    ]
+    assert played_spans(pieces) == expected
+}
+
+test "playedMicroseconds measures each played piece in whole microseconds" {
+    let video = PlayedPiece.Video { start_seconds: 0.1, end_seconds: 0.3 }
+    let silence = PlayedPiece.Silence { duration_seconds: 0.25 }
+    let generated = PlayedPiece.Generated { duration_seconds: 1.5 }
+    assert played_microseconds(video) == 200000.0
+    assert played_microseconds(silence) == 250000.0
+    assert played_microseconds(generated) == 1500000.0
+}
+
+test "indexAtOutputTime gives a boundary to the later span and skips an empty one" {
+    let spans: Vec<OutputSpan> = [
+        OutputSpan { start_us: 0.0, end_us: 10.0 },
+        OutputSpan { start_us: 10.0, end_us: 10.0 },
+        OutputSpan { start_us: 10.0, end_us: 20.0 },
+    ]
+    assert index_at_output_time(spans.clone(), 0.0) == 0i64
+    assert index_at_output_time(spans, 10.0) == 2i64
+}
+
+test "indexAtOutputTime answers -1 outside the timeline" {
+    let spans: Vec<OutputSpan> = [
+        OutputSpan { start_us: 0.0, end_us: 10.0 },
+        OutputSpan { start_us: 10.0, end_us: 10.0 },
+        OutputSpan { start_us: 10.0, end_us: 20.0 },
+    ]
+    assert index_at_output_time(spans.clone(), -1.0) == -1i64
+    assert index_at_output_time(spans, 20.0) == -1i64
+}

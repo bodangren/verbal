@@ -1,0 +1,43 @@
+namespace core
+
+@derive(Eq, Show)
+pub struct CollationError {
+    pub code: str,
+    pub message: str,
+}
+
+pub extern service Collator {
+    fn verbal_collate_compare(
+        a: [u8],
+        b: [u8],
+        mut comparison: i32,
+    ) -> i32 = "verbal_collate_compare";
+}
+
+priv fn collation_error(status: i32) -> CollationError {
+    CollationError {
+        code: "collation-unavailable".clone(),
+        message: "native string comparison failed with status ${status}",
+    }
+}
+
+pub fn compare_names(a: str, b: str) -> std.Ordering needs { Collator } fails { CollationError } {
+    let a_bytes = std.bytes.of_str(a)
+    let b_bytes = std.bytes.of_str(b)
+    let comparison: i32 = 0i32
+    let status = Collator.verbal_collate_compare(
+        a_bytes.view_of(),
+        b_bytes.view_of(),
+        mut comparison,
+    )
+    if status != 0i32 {
+        fail collation_error(status)
+    }
+    if comparison < 0i32 {
+        return std.Ordering.Less
+    }
+    if comparison > 0i32 {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}

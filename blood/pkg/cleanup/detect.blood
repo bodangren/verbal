@@ -1,0 +1,360 @@
+namespace cleanup
+
+pub fn default_fillers() -> Vec<str> {
+    let fillers: Vec<str> = [
+        "ah",
+        "er",
+        "erm",
+        "hmm",
+        "mm",
+        "uh",
+        "uhh",
+        "um",
+        "umm",
+    ]
+    fillers
+}
+
+pub struct DetectOptions {
+    pub fillers: Option<Vec<str>>,
+}
+
+priv fn detect_is_word_char(c: std.text.Char) -> bool {
+    std.text.is_alphanumeric(c) || std.text.mark_kind(c).is_some()
+}
+
+priv const CASED_RANGES: [u32; 316] = [
+    0x41u32, 0x5Au32, 0x61u32, 0x7Au32, 0xAAu32, 0xAAu32, 0xB5u32, 0xB5u32, 0xBAu32, 0xBAu32, 0xC0u32, 0xD6u32, 0xD8u32, 0xF6u32, 0xF8u32, 0x1BAu32,
+    0x1BCu32, 0x1BFu32, 0x1C4u32, 0x293u32, 0x296u32, 0x2B8u32, 0x2C0u32, 0x2C1u32, 0x2E0u32, 0x2E4u32, 0x345u32, 0x345u32, 0x370u32, 0x373u32, 0x376u32, 0x377u32,
+    0x37Au32, 0x37Du32, 0x37Fu32, 0x37Fu32, 0x386u32, 0x386u32, 0x388u32, 0x38Au32, 0x38Cu32, 0x38Cu32, 0x38Eu32, 0x3A1u32, 0x3A3u32, 0x3F5u32, 0x3F7u32, 0x481u32,
+    0x48Au32, 0x52Fu32, 0x531u32, 0x556u32, 0x560u32, 0x588u32, 0x10A0u32, 0x10C5u32, 0x10C7u32, 0x10C7u32, 0x10CDu32, 0x10CDu32, 0x10D0u32, 0x10FAu32, 0x10FCu32, 0x10FFu32,
+    0x13A0u32, 0x13F5u32, 0x13F8u32, 0x13FDu32, 0x1C80u32, 0x1C8Au32, 0x1C90u32, 0x1CBAu32, 0x1CBDu32, 0x1CBFu32, 0x1D00u32, 0x1DBFu32, 0x1E00u32, 0x1F15u32, 0x1F18u32, 0x1F1Du32,
+    0x1F20u32, 0x1F45u32, 0x1F48u32, 0x1F4Du32, 0x1F50u32, 0x1F57u32, 0x1F59u32, 0x1F59u32, 0x1F5Bu32, 0x1F5Bu32, 0x1F5Du32, 0x1F5Du32, 0x1F5Fu32, 0x1F7Du32, 0x1F80u32, 0x1FB4u32,
+    0x1FB6u32, 0x1FBCu32, 0x1FBEu32, 0x1FBEu32, 0x1FC2u32, 0x1FC4u32, 0x1FC6u32, 0x1FCCu32, 0x1FD0u32, 0x1FD3u32, 0x1FD6u32, 0x1FDBu32, 0x1FE0u32, 0x1FECu32, 0x1FF2u32, 0x1FF4u32,
+    0x1FF6u32, 0x1FFCu32, 0x2071u32, 0x2071u32, 0x207Fu32, 0x207Fu32, 0x2090u32, 0x209Cu32, 0x2102u32, 0x2102u32, 0x2107u32, 0x2107u32, 0x210Au32, 0x2113u32, 0x2115u32, 0x2115u32,
+    0x2119u32, 0x211Du32, 0x2124u32, 0x2124u32, 0x2126u32, 0x2126u32, 0x2128u32, 0x2128u32, 0x212Au32, 0x212Du32, 0x212Fu32, 0x2134u32, 0x2139u32, 0x2139u32, 0x213Cu32, 0x213Fu32,
+    0x2145u32, 0x2149u32, 0x214Eu32, 0x214Eu32, 0x2160u32, 0x217Fu32, 0x2183u32, 0x2184u32, 0x24B6u32, 0x24E9u32, 0x2C00u32, 0x2CE4u32, 0x2CEBu32, 0x2CEEu32, 0x2CF2u32, 0x2CF3u32,
+    0x2D00u32, 0x2D25u32, 0x2D27u32, 0x2D27u32, 0x2D2Du32, 0x2D2Du32, 0xA640u32, 0xA66Du32, 0xA680u32, 0xA69Du32, 0xA722u32, 0xA787u32, 0xA78Bu32, 0xA78Eu32, 0xA790u32, 0xA7DCu32,
+    0xA7F1u32, 0xA7F6u32, 0xA7F8u32, 0xA7FAu32, 0xAB30u32, 0xAB5Au32, 0xAB5Cu32, 0xAB69u32, 0xAB70u32, 0xABBFu32, 0xFB00u32, 0xFB06u32, 0xFB13u32, 0xFB17u32, 0xFF21u32, 0xFF3Au32,
+    0xFF41u32, 0xFF5Au32, 0x10400u32, 0x1044Fu32, 0x104B0u32, 0x104D3u32, 0x104D8u32, 0x104FBu32, 0x10570u32, 0x1057Au32, 0x1057Cu32, 0x1058Au32, 0x1058Cu32, 0x10592u32, 0x10594u32, 0x10595u32,
+    0x10597u32, 0x105A1u32, 0x105A3u32, 0x105B1u32, 0x105B3u32, 0x105B9u32, 0x105BBu32, 0x105BCu32, 0x10780u32, 0x10780u32, 0x10783u32, 0x10785u32, 0x10787u32, 0x107B0u32, 0x107B2u32, 0x107BAu32,
+    0x10C80u32, 0x10CB2u32, 0x10CC0u32, 0x10CF2u32, 0x10D50u32, 0x10D65u32, 0x10D70u32, 0x10D85u32, 0x118A0u32, 0x118DFu32, 0x16E40u32, 0x16E7Fu32, 0x16EA0u32, 0x16EB8u32, 0x16EBBu32, 0x16ED3u32,
+    0x1D400u32, 0x1D454u32, 0x1D456u32, 0x1D49Cu32, 0x1D49Eu32, 0x1D49Fu32, 0x1D4A2u32, 0x1D4A2u32, 0x1D4A5u32, 0x1D4A6u32, 0x1D4A9u32, 0x1D4ACu32, 0x1D4AEu32, 0x1D4B9u32, 0x1D4BBu32, 0x1D4BBu32,
+    0x1D4BDu32, 0x1D4C3u32, 0x1D4C5u32, 0x1D505u32, 0x1D507u32, 0x1D50Au32, 0x1D50Du32, 0x1D514u32, 0x1D516u32, 0x1D51Cu32, 0x1D51Eu32, 0x1D539u32, 0x1D53Bu32, 0x1D53Eu32, 0x1D540u32, 0x1D544u32,
+    0x1D546u32, 0x1D546u32, 0x1D54Au32, 0x1D550u32, 0x1D552u32, 0x1D6A5u32, 0x1D6A8u32, 0x1D6C0u32, 0x1D6C2u32, 0x1D6DAu32, 0x1D6DCu32, 0x1D6FAu32, 0x1D6FCu32, 0x1D714u32, 0x1D716u32, 0x1D734u32,
+    0x1D736u32, 0x1D74Eu32, 0x1D750u32, 0x1D76Eu32, 0x1D770u32, 0x1D788u32, 0x1D78Au32, 0x1D7A8u32, 0x1D7AAu32, 0x1D7C2u32, 0x1D7C4u32, 0x1D7CBu32, 0x1DF00u32, 0x1DF09u32, 0x1DF0Bu32, 0x1DF1Eu32,
+    0x1DF25u32, 0x1DF2Au32, 0x1E030u32, 0x1E06Du32, 0x1E900u32, 0x1E943u32, 0x1F130u32, 0x1F149u32, 0x1F150u32, 0x1F169u32, 0x1F170u32, 0x1F189u32,
+]
+priv const CASE_IGNORABLE_RANGES: [u32; 260] = [
+    0x27u32, 0x27u32, 0x2Eu32, 0x2Eu32, 0x3Au32, 0x3Au32, 0x5Eu32, 0x5Eu32, 0x60u32, 0x60u32, 0xA8u32, 0xA8u32, 0xADu32, 0xADu32, 0xAFu32, 0xAFu32,
+    0xB4u32, 0xB4u32, 0xB7u32, 0xB8u32, 0x2B0u32, 0x2FFu32, 0x374u32, 0x375u32, 0x37Au32, 0x37Au32, 0x384u32, 0x385u32, 0x387u32, 0x387u32, 0x559u32, 0x559u32,
+    0x55Fu32, 0x55Fu32, 0x5F4u32, 0x5F4u32, 0x600u32, 0x605u32, 0x61Cu32, 0x61Cu32, 0x640u32, 0x640u32, 0x6DDu32, 0x6DDu32, 0x6E5u32, 0x6E6u32, 0x70Fu32, 0x70Fu32,
+    0x7F4u32, 0x7F5u32, 0x7FAu32, 0x7FAu32, 0x81Au32, 0x81Au32, 0x824u32, 0x824u32, 0x828u32, 0x828u32, 0x888u32, 0x888u32, 0x890u32, 0x891u32, 0x8C9u32, 0x8C9u32,
+    0x8E2u32, 0x8E2u32, 0x971u32, 0x971u32, 0xE46u32, 0xE46u32, 0xEC6u32, 0xEC6u32, 0x10FCu32, 0x10FCu32, 0x17D7u32, 0x17D7u32, 0x180Eu32, 0x180Eu32, 0x1843u32, 0x1843u32,
+    0x1AA7u32, 0x1AA7u32, 0x1C78u32, 0x1C7Du32, 0x1D2Cu32, 0x1D6Au32, 0x1D78u32, 0x1D78u32, 0x1D9Bu32, 0x1DBFu32, 0x1FBDu32, 0x1FBDu32, 0x1FBFu32, 0x1FC1u32, 0x1FCDu32, 0x1FCFu32,
+    0x1FDDu32, 0x1FDFu32, 0x1FEDu32, 0x1FEFu32, 0x1FFDu32, 0x1FFEu32, 0x200Bu32, 0x200Fu32, 0x2018u32, 0x2019u32, 0x2024u32, 0x2024u32, 0x2027u32, 0x2027u32, 0x202Au32, 0x202Eu32,
+    0x2060u32, 0x2064u32, 0x2066u32, 0x206Fu32, 0x2071u32, 0x2071u32, 0x207Fu32, 0x207Fu32, 0x2090u32, 0x209Cu32, 0x2C7Cu32, 0x2C7Du32, 0x2D6Fu32, 0x2D6Fu32, 0x2E2Fu32, 0x2E2Fu32,
+    0x3005u32, 0x3005u32, 0x3031u32, 0x3035u32, 0x303Bu32, 0x303Bu32, 0x309Bu32, 0x309Eu32, 0x30FCu32, 0x30FEu32, 0xA015u32, 0xA015u32, 0xA4F8u32, 0xA4FDu32, 0xA60Cu32, 0xA60Cu32,
+    0xA67Fu32, 0xA67Fu32, 0xA69Cu32, 0xA69Du32, 0xA700u32, 0xA721u32, 0xA770u32, 0xA770u32, 0xA788u32, 0xA78Au32, 0xA7F1u32, 0xA7F4u32, 0xA7F8u32, 0xA7F9u32, 0xA9CFu32, 0xA9CFu32,
+    0xA9E6u32, 0xA9E6u32, 0xAA70u32, 0xAA70u32, 0xAADDu32, 0xAADDu32, 0xAAF3u32, 0xAAF4u32, 0xAB5Bu32, 0xAB5Fu32, 0xAB69u32, 0xAB6Bu32, 0xFBB2u32, 0xFBC2u32, 0xFE13u32, 0xFE13u32,
+    0xFE52u32, 0xFE52u32, 0xFE55u32, 0xFE55u32, 0xFEFFu32, 0xFEFFu32, 0xFF07u32, 0xFF07u32, 0xFF0Eu32, 0xFF0Eu32, 0xFF1Au32, 0xFF1Au32, 0xFF3Eu32, 0xFF3Eu32, 0xFF40u32, 0xFF40u32,
+    0xFF70u32, 0xFF70u32, 0xFF9Eu32, 0xFF9Fu32, 0xFFE3u32, 0xFFE3u32, 0xFFF9u32, 0xFFFBu32, 0x10780u32, 0x10785u32, 0x10787u32, 0x107B0u32, 0x107B2u32, 0x107BAu32, 0x10D4Eu32, 0x10D4Eu32,
+    0x10D6Fu32, 0x10D6Fu32, 0x10EC5u32, 0x10EC5u32, 0x110BDu32, 0x110BDu32, 0x110CDu32, 0x110CDu32, 0x11DD9u32, 0x11DD9u32, 0x13430u32, 0x1343Fu32, 0x16B40u32, 0x16B43u32, 0x16D40u32, 0x16D42u32,
+    0x16D6Bu32, 0x16D6Cu32, 0x16F93u32, 0x16F9Fu32, 0x16FE0u32, 0x16FE1u32, 0x16FE3u32, 0x16FE3u32, 0x16FF2u32, 0x16FF3u32, 0x1AFF0u32, 0x1AFF3u32, 0x1AFF5u32, 0x1AFFBu32, 0x1AFFDu32, 0x1AFFEu32,
+    0x1BCA0u32, 0x1BCA3u32, 0x1D173u32, 0x1D17Au32, 0x1E030u32, 0x1E06Du32, 0x1E137u32, 0x1E13Du32, 0x1E4EBu32, 0x1E4EBu32, 0x1E6FFu32, 0x1E6FFu32, 0x1E94Bu32, 0x1E94Bu32, 0x1F3FBu32, 0x1F3FFu32,
+    0xE0001u32, 0xE0001u32, 0xE0020u32, 0xE007Fu32,
+]
+
+priv fn detect_range_contains(ranges: [u32], code: u32) -> bool {
+    let low = 0u64
+    let high = ranges.len() / 2u64
+    while low < high {
+        let middle = (low + high) / 2u64
+        let start = ranges[middle * 2u64]
+        let end = ranges[middle * 2u64 + 1u64]
+        if code < start {
+            high = middle
+        } else if code > end {
+            low = middle + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn detect_is_cased(code: u32) -> bool {
+    detect_range_contains(CASED_RANGES, code)
+}
+
+priv fn detect_is_case_ignorable(code: u32) -> bool {
+    let ch = std.text.Char(code)
+    match std.text.mark_kind(ch) {
+        .Some(kind) => match kind {
+            .SpacingCombining => false,
+            _ => true,
+        },
+        .None => detect_range_contains(CASE_IGNORABLE_RANGES, code),
+    }
+}
+
+priv fn detect_sigma_is_final(codes: Vec<u32>, index: u64) -> bool {
+    let cursor = index
+    let preceded = false
+    while cursor > 0u64 {
+        cursor = cursor - 1u64
+        let code = codes[cursor]
+        if detect_is_case_ignorable(code) {
+            continue
+        }
+        preceded = detect_is_cased(code)
+        break
+    }
+    if !preceded {
+        return false
+    }
+    let next = index + 1u64
+    while next < codes.len() {
+        let code = codes[next]
+        if detect_is_case_ignorable(code) {
+            next = next + 1u64
+            continue
+        }
+        if detect_is_cased(code) {
+            return false
+        }
+        break
+    }
+    true
+}
+
+priv fn normalise(text: str) -> str {
+    let codes: Vec<u32> = []
+    for ch in text.chars() {
+        let code: u32 = ch
+        codes.push(code)
+    }
+    let out = ""
+    for index in 0..codes.len() {
+        let code = codes[index]
+        if code == 0x0130u32 {
+            std.text.push_char(mut out, std.text.Char(0x0069u32))
+            std.text.push_char(mut out, std.text.Char(0x0307u32))
+            continue
+        }
+        let mapped = if code == 0x03A3u32 {
+            if detect_sigma_is_final(codes, index) { 0x03C2u32 } else { 0x03C3u32 }
+        } else {
+            let lower = std.text.lower_char(std.text.Char(code))
+            let lower_code: u32 = lower
+            lower_code
+        }
+        let mapped_char = std.text.Char(mapped)
+        if detect_is_word_char(mapped_char) {
+            std.text.push_char(mut out, mapped_char)
+        }
+    }
+    out
+}
+
+priv struct DetectWord {
+    text: str,
+    norm: str,
+    removed: bool,
+}
+
+priv struct DetectCandidate {
+    from_index: u64,
+    to_index: u64,
+    category: ProposalCategory,
+    confidence: f64,
+    reason: str,
+    cover: VisualCover,
+    order: u64,
+}
+
+priv fn detect_available(
+    words: Vec<DetectWord>,
+    claimed: Vec<bool>,
+    index: u64,
+) -> bool {
+    if index >= words.len() {
+        return false
+    }
+    let word = words[index].clone()
+    !word.removed && !claimed[index]
+}
+
+priv fn detect_has_norm(words: Vec<DetectWord>, index: u64) -> bool {
+    if index >= words.len() {
+        return false
+    }
+    words[index].norm != ""
+}
+
+priv fn detect_cmp_candidate(a: DetectCandidate, b: DetectCandidate) -> std.Ordering {
+    if a.from_index < b.from_index {
+        std.Ordering.Less
+    } else if a.from_index > b.from_index {
+        std.Ordering.Greater
+    } else if a.order < b.order {
+        std.Ordering.Less
+    } else if a.order > b.order {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub fn detect_proposals(
+    transcript: sequence.TranscriptDocument,
+) -> Vec<CleanupProposal> {
+    detect_proposals_with(transcript, DetectOptions { fillers: .None })
+}
+
+pub fn detect_proposals_with(
+    transcript: sequence.TranscriptDocument,
+    options: DetectOptions,
+) -> Vec<CleanupProposal> {
+    let fillers: Vec<str> = []
+    match options.fillers {
+        .Some(list) => {
+            for filler in list {
+                fillers.push(normalise(filler))
+            }
+        }
+        .None => {
+            for filler in default_fillers() {
+                fillers.push(normalise(filler))
+            }
+        }
+    }
+
+    let removed_words = transcript.removed_word_ids.clone()
+    let words: Vec<DetectWord> = []
+    for word in transcript.words.clone() {
+        words.push(DetectWord {
+            text: word.text.clone(),
+            norm: normalise(word.text.clone()),
+            removed: removed_words.contains(word.id.clone()),
+        })
+    }
+
+    let claimed: Vec<bool> = []
+    for _ in 0..words.len() {
+        claimed.push(false)
+    }
+
+    let candidates: Vec<DetectCandidate> = []
+
+    for index in 0..words.len() {
+        if !detect_available(words, claimed, index) {
+            continue
+        }
+        let word = words[index].clone()
+        if !fillers.contains(word.norm.clone()) {
+            continue
+        }
+        candidates.push(DetectCandidate {
+            from_index: index,
+            to_index: index,
+            category: ProposalCategory.Filler,
+            confidence: 0.95,
+            reason: "filler word \"${word.text.trim()}\"",
+            cover: VisualCover.PunchIn,
+            order: candidates.len(),
+        })
+        claimed[index] = true
+    }
+
+    let index = 0u64
+    while index < words.len() {
+        if !detect_available(words, claimed, index)
+            || !detect_has_norm(words, index)
+        {
+            index = index + 1u64
+            continue
+        }
+
+        let word = words[index].clone()
+        let end = index + 1u64
+        while end < words.len()
+            && detect_available(words, claimed, end)
+            && words[end].norm == word.norm
+        {
+            end = end + 1u64
+        }
+
+        if end - index >= 2u64 {
+            candidates.push(DetectCandidate {
+                from_index: index + 1u64,
+                to_index: end - 1u64,
+                category: ProposalCategory.Stutter,
+                confidence: 0.9,
+                reason: "\"${word.text}\" repeated immediately",
+                cover: VisualCover.PunchIn,
+                order: candidates.len(),
+            })
+            let repeat = index + 1u64
+            while repeat < end {
+                claimed[repeat] = true
+                repeat = repeat + 1u64
+            }
+            index = end
+            continue
+        }
+
+        index = index + 1u64
+    }
+
+    index = 0u64
+    while index + 3u64 < words.len() {
+        let available = detect_available(words, claimed, index)
+            && detect_available(words, claimed, index + 1u64)
+            && detect_available(words, claimed, index + 2u64)
+            && detect_available(words, claimed, index + 3u64)
+        let norms = detect_has_norm(words, index)
+            && detect_has_norm(words, index + 1u64)
+            && detect_has_norm(words, index + 2u64)
+            && detect_has_norm(words, index + 3u64)
+        if available
+            && norms
+            && words[index].norm == words[index + 2u64].norm
+            && words[index + 1u64].norm == words[index + 3u64].norm
+        {
+            let phrase = "${words[index].text} ${words[index + 1u64].text}".trim()
+            candidates.push(DetectCandidate {
+                from_index: index + 2u64,
+                to_index: index + 3u64,
+                category: ProposalCategory.Repetition,
+                confidence: 0.8,
+                reason: "\"${phrase}\" repeated immediately",
+                cover: VisualCover.Cutaway,
+                order: candidates.len(),
+            })
+            claimed[index + 2u64] = true
+            claimed[index + 3u64] = true
+            index = index + 4u64
+            continue
+        }
+        index = index + 1u64
+    }
+
+    let ordered = candidates.clone()
+    ordered.sort_by(detect_cmp_candidate)
+    let proposals: Vec<CleanupProposal> = []
+    for position in 0..ordered.len() {
+        let candidate = ordered[position].clone()
+        proposals.push(CleanupProposal {
+            id: "p${position + 1u64}",
+            category: candidate.category,
+            from_index: candidate.from_index,
+            to_index: candidate.to_index,
+            word_ids: .None,
+            confidence: candidate.confidence,
+            reason: candidate.reason,
+            cover: candidate.cover,
+        })
+    }
+    proposals
+}

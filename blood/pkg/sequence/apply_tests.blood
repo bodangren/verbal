@@ -1,0 +1,1275 @@
+namespace sequence
+
+priv fn clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn removed(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: .None,
+    })
+}
+
+priv fn gap(id: str, seconds: f64) -> SequenceItem {
+    SequenceItem.Gap(Gap { id: id.clone(), seconds: seconds })
+}
+
+priv fn sequence(items: Vec<SequenceItem>, paragraph_breaks: Vec<f64>) -> SequenceState {
+    SequenceState {
+        sequence_id: "s",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items.clone(),
+        paragraph_breaks: paragraph_breaks.clone(),
+    }
+}
+
+priv fn seq(items: Vec<SequenceItem>) -> SequenceState {
+    let breaks: Vec<f64> = []
+    sequence(items, breaks)
+}
+
+priv fn base() -> SequenceState {
+    create_sequence("s", "src", 10.0)
+}
+
+priv fn cut_of(targets: Vec<Target>) -> EditOperation {
+    EditOperation.Cut(CutOperation { targets: targets.clone(), card: .None, cleanup: false })
+}
+
+priv fn restore_of(targets: Vec<Target>) -> EditOperation {
+    EditOperation.Restore(RestoreOperation { targets: targets.clone() })
+}
+
+priv fn move_of(targets: Vec<Target>, to: Point) -> EditOperation {
+    EditOperation.Move(MoveOperation { targets: targets.clone(), to: to.clone() })
+}
+
+priv fn insert_of(at: Point, seconds: f64) -> EditOperation {
+    EditOperation.InsertGap(InsertGapOperation { at: at.clone(), seconds: seconds })
+}
+
+priv fn empty_state() -> SequenceState {
+    let items: Vec<SequenceItem> = []
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "",
+        source_id: "",
+        source_duration_seconds: 0.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn accepted(result: ApplyResult) -> SequenceState {
+    match result {
+        .Applied(state) => state.clone(),
+        .Refused(_) => {
+            assert false
+            empty_state()
+        }
+    }
+}
+
+priv fn assert_refused(result: ApplyResult) {
+    match result {
+        .Refused(refusal) => assert refusal.code == RefusalCode.InvalidOperation,
+        .Applied(_) => assert false,
+    }
+}
+
+test "createSequence creates one clip that covers the source" {
+    let expected_items: Vec<SequenceItem> = [clip("s:c0", 0.0, 10.0)]
+    let expected_breaks: Vec<f64> = []
+    assert create_sequence("s", "src", 10.0) == SequenceState {
+        sequence_id: "s",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: expected_items,
+        paragraph_breaks: expected_breaks,
+    }
+}
+
+test "sequenceDuration adds the clip and gap seconds and skips the removed seconds" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 2.5), removed("r", 2.5, 4.0), gap("g", 1.25)]
+    assert sequence_duration(seq(items)) == 3.75
+}
+
+test "sequenceDuration counts a generated item by its played range" {
+    let words: Vec<SourceWord> = []
+    let items: Vec<SequenceItem> = [
+        clip("a", 0.0, 2.0),
+        SequenceItem.Generated(Generated {
+            id: "g",
+            asset_id: "sha",
+            asset_duration_seconds: 5.0,
+            in_seconds: 1.0,
+            out_seconds: 3.0,
+            punch_in_id: "p1",
+            words: words,
+            text: "fixed",
+            cover: Cover.Auto,
+            cover_source_seconds: 0.0,
+        }),
+        gap("g1", 1.25),
+    ]
+    assert sequence_duration(seq(items)) == 5.25
+}
+
+test "cut turns the middle of a clip into a removed range in place" {
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 3.0, out_seconds: 7.0 }]
+    let result = accepted(apply(base(), cut_of(targets), "op"))
+    let expected: Vec<SequenceItem> = [clip("s:c0", 0.0, 3.0), removed("op:1", 3.0, 7.0), clip("op:2", 7.0, 10.0)]
+    assert result.items == expected
+}
+
+test "cut keeps the id on the left fragment when the start is cut" {
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 0.0, out_seconds: 3.0 }]
+    let result = accepted(apply(base(), cut_of(targets), "op"))
+    let expected: Vec<SequenceItem> = [removed("s:c0", 0.0, 3.0), clip("op:1", 3.0, 10.0)]
+    assert result.items == expected
+}
+
+test "cut keeps the id on the left fragment when the end is cut" {
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 7.0, out_seconds: 10.0 }]
+    let result = accepted(apply(base(), cut_of(targets), "op"))
+    let expected: Vec<SequenceItem> = [clip("s:c0", 0.0, 7.0), removed("op:1", 7.0, 10.0)]
+    assert result.items == expected
+}
+
+test "cut turns a wholly cut clip into one removed range that keeps the id" {
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 0.0, out_seconds: 10.0 }]
+    let result = accepted(apply(base(), cut_of(targets), "op"))
+    let expected: Vec<SequenceItem> = [removed("s:c0", 0.0, 10.0)]
+    assert result.items == expected
+}
+
+test "cut removes a gap" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 2.0), gap("g", 1.0)]
+    let targets: Vec<Target> = [Target.Whole { item_id: "g" }]
+    let result = accepted(apply(seq(items), cut_of(targets), "op"))
+    let expected: Vec<SequenceItem> = [clip("a", 0.0, 2.0)]
+    assert result.items == expected
+}
+
+test "cut cuts two parts of one clip and numbers the new pieces in order" {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "s:c0", in_seconds: 5.0, out_seconds: 6.0 },
+        Target.Range { item_id: "s:c0", in_seconds: 1.0, out_seconds: 2.0 },
+    ]
+    let result = accepted(apply(base(), cut_of(targets), "op"))
+    let expected: Vec<SequenceItem> = [
+        clip("s:c0", 0.0, 1.0),
+        removed("op:1", 1.0, 2.0),
+        clip("op:2", 2.0, 5.0),
+        removed("op:3", 5.0, 6.0),
+        clip("op:4", 6.0, 10.0),
+    ]
+    assert result.items == expected
+}
+
+test "cut cuts parts of two clips and a gap in one step" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 4.0), gap("g", 2.0), clip("b", 6.0, 10.0)]
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 1.0, out_seconds: 2.0 },
+        Target.Whole { item_id: "g" },
+        Target.Range { item_id: "b", in_seconds: 8.0, out_seconds: 9.0 },
+    ]
+    let result = accepted(apply(seq(items), cut_of(targets), "op"))
+    let expected: Vec<SequenceItem> = [
+        clip("a", 0.0, 1.0),
+        removed("op:1", 1.0, 2.0),
+        clip("op:2", 2.0, 4.0),
+        clip("b", 6.0, 8.0),
+        removed("op:3", 8.0, 9.0),
+        clip("op:4", 9.0, 10.0),
+    ]
+    assert result.items == expected
+}
+
+test "cut keeps touching removed ranges separate (S2-02)" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 4.0), removed("r", 4.0, 6.0), clip("b", 6.0, 10.0)]
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 2.0, out_seconds: 4.0 }]
+    let result = accepted(apply(seq(items), cut_of(targets), "op"))
+    let expected: Vec<SequenceItem> = [
+        clip("a", 0.0, 2.0),
+        removed("op:1", 2.0, 4.0),
+        removed("r", 4.0, 6.0),
+        clip("b", 6.0, 10.0),
+    ]
+    assert result.items == expected
+}
+
+test "cut refuses invalid targets" {
+    let targets: Vec<Target> = []
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), cut_of(targets), "op"))
+    let targets: Vec<Target> = [Target.Range { item_id: "x", in_seconds: 1.0, out_seconds: 2.0 }]
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), cut_of(targets), "op"))
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "s:c0", in_seconds: 1.0, out_seconds: 4.0 },
+        Target.Range { item_id: "s:c0", in_seconds: 3.0, out_seconds: 5.0 },
+    ]
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), cut_of(targets), "op"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "g" }, Target.Whole { item_id: "g" }]
+    assert_refused(apply(seq([gap("g", 1.0)]), cut_of(targets), "op"))
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 5.0, out_seconds: 11.0 }]
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), cut_of(targets), "op"))
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 4.0, out_seconds: 4.0 }]
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), cut_of(targets), "op"))
+    let targets: Vec<Target> = [Target.Range { item_id: "g", in_seconds: 0.0, out_seconds: 1.0 }]
+    assert_refused(apply(seq([gap("g", 1.0)]), cut_of(targets), "op"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "s:c0" }]
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), cut_of(targets), "op"))
+    let targets: Vec<Target> = [Target.Range { item_id: "r", in_seconds: 2.0, out_seconds: 3.0 }]
+    assert_refused(apply(seq([removed("r", 1.0, 5.0)]), cut_of(targets), "op"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "r" }]
+    assert_refused(apply(seq([removed("r", 1.0, 5.0)]), cut_of(targets), "op"))
+}
+
+test "restore turns a whole removed range back into a clip between its neighbours" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 3.0), removed("r", 3.0, 7.0), clip("b", 7.0, 10.0)]
+    let targets: Vec<Target> = [Target.Whole { item_id: "r" }]
+    let result = accepted(apply(seq(items), restore_of(targets), "rs"))
+    let expected: Vec<SequenceItem> = [clip("a", 0.0, 10.0)]
+    assert result.items == expected
+}
+
+test "restore turns part of a removed range into a clip in place" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 3.0), removed("r", 3.0, 7.0), clip("b", 7.0, 10.0)]
+    let targets: Vec<Target> = [Target.Range { item_id: "r", in_seconds: 4.0, out_seconds: 6.0 }]
+    let result = accepted(apply(seq(items), restore_of(targets), "rs"))
+    let expected: Vec<SequenceItem> = [
+        clip("a", 0.0, 3.0),
+        removed("r", 3.0, 4.0),
+        clip("rs:1", 4.0, 6.0),
+        removed("rs:2", 6.0, 7.0),
+        clip("b", 7.0, 10.0),
+    ]
+    assert result.items == expected
+}
+
+test "restore merges a restored part that touches its clip neighbour" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 3.0), removed("r", 3.0, 7.0), clip("b", 7.0, 10.0)]
+    let targets: Vec<Target> = [Target.Range { item_id: "r", in_seconds: 3.0, out_seconds: 5.0 }]
+    let result = accepted(apply(seq(items), restore_of(targets), "rs"))
+    let expected: Vec<SequenceItem> = [clip("a", 0.0, 5.0), removed("rs:1", 5.0, 7.0), clip("b", 7.0, 10.0)]
+    assert result.items == expected
+}
+
+test "restore restores a removed range at the start and keeps the order" {
+    let items: Vec<SequenceItem> = [removed("r", 0.0, 3.0), clip("b", 3.0, 10.0)]
+    let targets: Vec<Target> = [Target.Whole { item_id: "r" }]
+    let result = accepted(apply(seq(items), restore_of(targets), "rs"))
+    let expected: Vec<SequenceItem> = [clip("r", 0.0, 10.0)]
+    assert result.items == expected
+}
+
+test "restore restores several removed ranges in one step and merges what touches" {
+    let items: Vec<SequenceItem> = [removed("r1", 0.0, 2.0), clip("a", 2.0, 4.0), removed("r2", 4.0, 6.0)]
+    let targets: Vec<Target> = [
+        Target.Whole { item_id: "r1" },
+        Target.Range { item_id: "r2", in_seconds: 4.0, out_seconds: 5.0 },
+    ]
+    let result = accepted(apply(seq(items), restore_of(targets), "rs"))
+    let expected: Vec<SequenceItem> = [clip("r1", 0.0, 5.0), removed("rs:1", 5.0, 6.0)]
+    assert result.items == expected
+}
+
+test "restore undoes a cut exactly, with the same items and ids" {
+    let before = base()
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 3.2, out_seconds: 3.9 }]
+    let cut_state = accepted(apply(before, cut_of(targets), "cut"))
+    let removed_id = cut_state.items[1u64].id().to_owned()
+    let targets: Vec<Target> = [Target.Whole { item_id: removed_id }]
+    assert accepted(apply(cut_state, restore_of(targets), "rs")) == before
+}
+
+test "restore restores the original order when a gap precedes the cut (S2-17)" {
+    let before = seq([gap("g", 1.0), clip("s:c0", 0.0, 10.0)])
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 0.0, out_seconds: 3.0 }]
+    let cut_state = accepted(apply(before, cut_of(targets), "cut"))
+    let expected_cut: Vec<SequenceItem> = [gap("g", 1.0), removed("s:c0", 0.0, 3.0), clip("cut:1", 3.0, 10.0)]
+    assert cut_state.items == expected_cut
+    let removed_id = cut_state.items[1u64].id().to_owned()
+    let targets: Vec<Target> = [Target.Whole { item_id: removed_id }]
+    assert accepted(apply(cut_state, restore_of(targets), "rs")) == before
+}
+
+test "restore restores the original order of [2,3],[0,2] after a cut and a restore (S2-17)" {
+    let before = seq([clip("a", 2.0, 3.0), clip("b", 0.0, 2.0)])
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 2.0, out_seconds: 3.0 }]
+    let cut_state = accepted(apply(before, cut_of(targets), "cut"))
+    let expected_cut: Vec<SequenceItem> = [removed("a", 2.0, 3.0), clip("b", 0.0, 2.0)]
+    assert cut_state.items == expected_cut
+    let targets: Vec<Target> = [Target.Whole { item_id: "a" }]
+    assert accepted(apply(cut_state, restore_of(targets), "rs")) == before
+}
+
+test "restore restores only the cut occurrence of a repeated range (S2-18)" {
+    let before = seq([clip("a", 5.0, 6.0), removed("r", 5.0, 6.0), clip("b", 5.0, 6.0)])
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 5.0, out_seconds: 6.0 }]
+    let cut_state = accepted(apply(before, cut_of(targets), "cut"))
+    let expected_cut: Vec<SequenceItem> = [removed("a", 5.0, 6.0), removed("r", 5.0, 6.0), clip("b", 5.0, 6.0)]
+    assert cut_state.items == expected_cut
+    let targets: Vec<Target> = [Target.Whole { item_id: "a" }]
+    let restored = accepted(apply(cut_state, restore_of(targets), "rs"))
+    let expected: Vec<SequenceItem> = [clip("a", 5.0, 6.0), removed("r", 5.0, 6.0), clip("b", 5.0, 6.0)]
+    assert restored.items == expected
+    assert restored == before
+}
+
+test "restore refuses invalid targets" {
+    let targets: Vec<Target> = []
+    assert_refused(apply(seq([removed("r", 0.0, 5.0)]), restore_of(targets), "rs"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "x" }]
+    assert_refused(apply(seq([removed("r", 0.0, 5.0)]), restore_of(targets), "rs"))
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "r", in_seconds: 1.0, out_seconds: 3.0 },
+        Target.Range { item_id: "r", in_seconds: 2.0, out_seconds: 4.0 },
+    ]
+    assert_refused(apply(seq([removed("r", 0.0, 5.0)]), restore_of(targets), "rs"))
+    let targets: Vec<Target> = [Target.Range { item_id: "r", in_seconds: 4.0, out_seconds: 6.0 }]
+    assert_refused(apply(seq([removed("r", 0.0, 5.0)]), restore_of(targets), "rs"))
+    let targets: Vec<Target> = [Target.Range { item_id: "r", in_seconds: 2.0, out_seconds: 2.0 }]
+    assert_refused(apply(seq([removed("r", 0.0, 5.0)]), restore_of(targets), "rs"))
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 1.0, out_seconds: 2.0 }]
+    assert_refused(apply(seq([clip("a", 0.0, 5.0)]), restore_of(targets), "rs"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "a" }]
+    assert_refused(apply(seq([clip("a", 0.0, 5.0)]), restore_of(targets), "rs"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "g" }]
+    assert_refused(apply(seq([gap("g", 1.0)]), restore_of(targets), "rs"))
+}
+
+test "move moves a whole clip to the end and keeps its id" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 2.0), gap("g", 1.0), clip("b", 5.0, 10.0)]
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 2.0 }]
+    let result = accepted(apply(seq(items), move_of(targets, Point.End), "mv"))
+    let expected: Vec<SequenceItem> = [gap("g", 1.0), clip("b", 5.0, 10.0), clip("a", 0.0, 2.0)]
+    assert result.items == expected
+}
+
+test "move moves a gap before a clip" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 2.0), gap("g", 1.0), clip("b", 5.0, 10.0)]
+    let targets: Vec<Target> = [Target.Whole { item_id: "g" }]
+    let result = accepted(apply(seq(items), move_of(targets, Point.Before { item_id: "a" }), "mv"))
+    let expected: Vec<SequenceItem> = [gap("g", 1.0), clip("a", 0.0, 2.0), clip("b", 5.0, 10.0)]
+    assert result.items == expected
+}
+
+test "move moves a whole removed range and keeps its id" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 2.0), removed("r", 2.0, 5.0), clip("b", 5.0, 10.0)]
+    let targets: Vec<Target> = [Target.Whole { item_id: "r" }]
+    let result = accepted(apply(seq(items), move_of(targets, Point.End), "mv"))
+    let expected: Vec<SequenceItem> = [clip("a", 0.0, 2.0), clip("b", 5.0, 10.0), removed("r", 2.0, 5.0)]
+    assert result.items == expected
+}
+
+test "move moves part of a removed range to the end" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 2.0), removed("r", 2.0, 5.0), clip("b", 5.0, 10.0)]
+    let targets: Vec<Target> = [Target.Range { item_id: "r", in_seconds: 2.0, out_seconds: 3.0 }]
+    let result = accepted(apply(seq(items), move_of(targets, Point.End), "mv"))
+    let expected: Vec<SequenceItem> = [
+        clip("a", 0.0, 2.0),
+        removed("mv:1", 3.0, 5.0),
+        clip("b", 5.0, 10.0),
+        removed("r", 2.0, 3.0),
+    ]
+    assert result.items == expected
+}
+
+test "move moves a clip before a removed range" {
+    let items: Vec<SequenceItem> = [removed("r", 2.0, 5.0), clip("a", 0.0, 2.0)]
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 2.0 }]
+    let result = accepted(apply(seq(items), move_of(targets, Point.Before { item_id: "r" }), "mv"))
+    let expected: Vec<SequenceItem> = [clip("a", 0.0, 2.0), removed("r", 2.0, 5.0)]
+    assert result.items == expected
+}
+
+test "move splits its own clip at both edges of a middle selection" {
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 3.0, out_seconds: 5.0 }]
+    let result = accepted(apply(base(), move_of(targets, Point.End), "mv"))
+    let expected: Vec<SequenceItem> = [clip("s:c0", 0.0, 3.0), clip("mv:1", 5.0, 10.0), clip("mv:2", 3.0, 5.0)]
+    assert result.items == expected
+}
+
+test "move splits the clip that the point names before the move" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 10.0), gap("g", 3.0)]
+    let targets: Vec<Target> = [Target.Whole { item_id: "g" }]
+    let result = accepted(apply(seq(items), move_of(targets, Point.At { item_id: "a", at_seconds: 4.0 }), "mv"))
+    let expected: Vec<SequenceItem> = [clip("a", 0.0, 4.0), gap("g", 3.0), clip("mv:1", 4.0, 10.0)]
+    assert result.items == expected
+}
+
+test "move splits a partial target and the clip that the point names, in one move" {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "s:c0", in_seconds: 6.0, out_seconds: 8.0 },
+    ]
+    let result = accepted(apply(base(), move_of(targets, Point.At { item_id: "s:c0", at_seconds: 2.0 }), "mv"))
+    let expected: Vec<SequenceItem> = [
+        clip("s:c0", 0.0, 2.0),
+        clip("mv:1", 6.0, 8.0),
+        clip("mv:2", 2.0, 6.0),
+        clip("mv:3", 8.0, 10.0),
+    ]
+    assert result.items == expected
+}
+
+test "move refuses invalid targets and points" {
+    let targets: Vec<Target> = []
+    assert_refused(apply(seq([clip("a", 0.0, 2.0)]), move_of(targets, Point.End), "mv"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "x" }]
+    assert_refused(apply(seq([clip("a", 0.0, 2.0)]), move_of(targets, Point.End), "mv"))
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 1.0 },
+        Target.Range { item_id: "b", in_seconds: 2.0, out_seconds: 3.0 },
+    ]
+    assert_refused(apply(seq([clip("a", 0.0, 1.0), gap("g", 1.0), clip("b", 2.0, 3.0)]), move_of(targets, Point.End), "mv"))
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 1.0 },
+        Target.Range { item_id: "b", in_seconds: 1.0, out_seconds: 1.5 },
+        Target.Range { item_id: "c", in_seconds: 2.0, out_seconds: 3.0 },
+    ]
+    assert_refused(apply(seq([clip("a", 0.0, 1.0), clip("b", 1.0, 2.0), clip("c", 2.0, 3.0)]), move_of(targets, Point.End), "mv"))
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 1.0 }]
+    assert_refused(apply(seq([clip("a", 0.0, 1.0), gap("g", 1.0)]), move_of(targets, Point.Before { item_id: "a" }), "mv"))
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 3.0, out_seconds: 5.0 }]
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), move_of(targets, Point.At { item_id: "s:c0", at_seconds: 4.0 }), "mv"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "g" }]
+    assert_refused(apply(seq([gap("g", 1.0)]), move_of(targets, Point.Before { item_id: "nope" }), "mv"))
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 1.0 }]
+    assert_refused(apply(seq([clip("a", 0.0, 2.0), gap("g", 1.0)]), move_of(targets, Point.At { item_id: "g", at_seconds: 0.5 }), "mv"))
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 1.0 }]
+    assert_refused(apply(seq([clip("a", 0.0, 2.0), removed("r", 2.0, 5.0)]), move_of(targets, Point.At { item_id: "r", at_seconds: 3.0 }), "mv"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "g" }]
+    assert_refused(apply(seq([clip("a", 0.0, 10.0), gap("g", 1.0)]), move_of(targets, Point.At { item_id: "a", at_seconds: 0.0 }), "mv"))
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 5.0, out_seconds: 12.0 }]
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), move_of(targets, Point.End), "mv"))
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 1.0 },
+        Target.Range { item_id: "a", in_seconds: 2.0, out_seconds: 3.0 },
+    ]
+    assert_refused(apply(seq([clip("a", 0.0, 4.0)]), move_of(targets, Point.End), "mv"))
+}
+
+test "insertGap appends a gap at the end" {
+    let result = accepted(apply(base(), insert_of(Point.End, 2.0), "ig"))
+    let expected: Vec<SequenceItem> = [clip("s:c0", 0.0, 10.0), gap("ig:1", 2.0)]
+    assert result.items == expected
+}
+
+test "insertGap inserts a gap before an item" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 2.0), clip("b", 5.0, 10.0)]
+    let result = accepted(apply(seq(items), insert_of(Point.Before { item_id: "b" }, 1.0), "ig"))
+    let expected: Vec<SequenceItem> = [clip("a", 0.0, 2.0), gap("ig:1", 1.0), clip("b", 5.0, 10.0)]
+    assert result.items == expected
+}
+
+test "insertGap inserts a gap before a removed range" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 2.0), removed("r", 2.0, 5.0)]
+    let result = accepted(apply(seq(items), insert_of(Point.Before { item_id: "r" }, 1.0), "ig"))
+    let expected: Vec<SequenceItem> = [clip("a", 0.0, 2.0), gap("ig:1", 1.0), removed("r", 2.0, 5.0)]
+    assert result.items == expected
+}
+
+test "insertGap splits a clip at the point and puts the gap between the parts" {
+    let result = accepted(apply(base(), insert_of(Point.At { item_id: "s:c0", at_seconds: 4.0 }, 2.0), "ig"))
+    let expected: Vec<SequenceItem> = [
+        clip("s:c0", 0.0, 4.0),
+        gap("ig:1", 2.0),
+        clip("ig:2", 4.0, 10.0),
+    ]
+    assert result.items == expected
+}
+
+test "insertGap accepts the longest gap, 60 seconds" {
+    let result = accepted(apply(base(), insert_of(Point.End, 60.0), "ig"))
+    let expected: Vec<SequenceItem> = [clip("s:c0", 0.0, 10.0), gap("ig:1", 60.0)]
+    assert result.items == expected
+}
+
+test "insertGap refuses invalid gaps and points" {
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), insert_of(Point.End, 0.0), "ig"))
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), insert_of(Point.End, 61.0), "ig"))
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), insert_of(Point.Before { item_id: "nope" }, 1.0), "ig"))
+    assert_refused(apply(seq([gap("g", 1.0)]), insert_of(Point.At { item_id: "g", at_seconds: 0.5 }, 1.0), "ig"))
+    assert_refused(apply(seq([clip("s:c0", 0.0, 10.0)]), insert_of(Point.At { item_id: "s:c0", at_seconds: 10.0 }, 1.0), "ig"))
+}
+
+test "setParagraphBreak adds a break in sorted order and keeps the items" {
+    let items: Vec<SequenceItem> = [clip("s:c0", 0.0, 10.0)]
+    let breaks: Vec<f64> = [2.0]
+    let state = sequence(items, breaks)
+    let result = accepted(apply(state, EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 1.0, on: true }), "p"))
+    let expected_breaks: Vec<f64> = [1.0, 2.0]
+    assert result == SequenceState {
+        sequence_id: "s",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: [clip("s:c0", 0.0, 10.0)],
+        paragraph_breaks: expected_breaks,
+    }
+}
+
+test "setParagraphBreak removes a break and keeps the items" {
+    let items: Vec<SequenceItem> = [clip("s:c0", 0.0, 10.0)]
+    let breaks: Vec<f64> = [1.0, 2.0]
+    let state = sequence(items, breaks)
+    let result = accepted(apply(state, EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 1.0, on: false }), "p"))
+    let expected_breaks: Vec<f64> = [2.0]
+    assert result == SequenceState {
+        sequence_id: "s",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: [clip("s:c0", 0.0, 10.0)],
+        paragraph_breaks: expected_breaks,
+    }
+}
+
+test "setParagraphBreak refuses invalid changes" {
+    let items: Vec<SequenceItem> = [clip("s:c0", 0.0, 10.0)]
+    let empty: Vec<f64> = []
+    assert_refused(apply(sequence(items.clone(), empty), EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: -0.1, on: true }), "p"))
+    let empty: Vec<f64> = []
+    assert_refused(apply(sequence(items.clone(), empty), EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 10.1, on: true }), "p"))
+    let on: Vec<f64> = [2.0]
+    assert_refused(apply(sequence(items.clone(), on), EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 2.0, on: true }), "p"))
+    let off: Vec<f64> = [2.0]
+    assert_refused(apply(sequence(items, off), EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 3.0, on: false }), "p"))
+}
+
+test "item identity numbers the new pieces of two cuts in one cut in sequence order" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 4.0), clip("b", 5.0, 9.0)]
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 1.0, out_seconds: 2.0 },
+        Target.Range { item_id: "b", in_seconds: 6.0, out_seconds: 7.0 },
+    ]
+    let result = accepted(apply(seq(items), cut_of(targets), "op"))
+    let expected: Vec<SequenceItem> = [
+        clip("a", 0.0, 1.0),
+        removed("op:1", 1.0, 2.0),
+        clip("op:2", 2.0, 4.0),
+        clip("b", 5.0, 6.0),
+        removed("op:3", 6.0, 7.0),
+        clip("op:4", 7.0, 9.0),
+    ]
+    assert result.items == expected
+}
+
+test "item identity keeps the earlier id when a restore merges two clips" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 3.0), removed("r", 3.0, 4.0), clip("b", 4.0, 10.0)]
+    let targets: Vec<Target> = [Target.Whole { item_id: "r" }]
+    let result = accepted(apply(seq(items), restore_of(targets), "rs"))
+    let expected: Vec<SequenceItem> = [clip("a", 0.0, 10.0)]
+    assert result.items == expected
+}
+
+test "item identity keeps each cut's exact range when a cut fills the gap between two removed ranges (S2-02)" {
+    let items: Vec<SequenceItem> = [removed("r1", 0.0, 3.0), clip("a", 3.0, 4.0), removed("r2", 4.0, 10.0)]
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 3.0, out_seconds: 4.0 }]
+    let cut_state = accepted(apply(seq(items), cut_of(targets), "cut"))
+    let expected: Vec<SequenceItem> = [removed("r1", 0.0, 3.0), removed("a", 3.0, 4.0), removed("r2", 4.0, 10.0)]
+    assert cut_state.items == expected
+}
+
+test "item identity brings back exactly the second cut and keeps the first marker (S2-02)" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 1.0, end: 1.1 },
+        SourceWord { id: "b", text: "two", start: 1.1, end: 1.55 },
+    ]
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 1.0, out_seconds: 1.1 }]
+    let first = accepted(apply(base(), cut_of(targets), "c1"))
+    let expected_first: Vec<SequenceItem> = [
+        clip("s:c0", 0.0, 1.0),
+        removed("c1:1", 1.0, 1.1),
+        clip("c1:2", 1.1, 10.0),
+    ]
+    assert first.items == expected_first
+    let targets: Vec<Target> = [Target.Range { item_id: "c1:2", in_seconds: 1.1, out_seconds: 1.55 }]
+    let second = accepted(apply(first, cut_of(targets), "c2"))
+    let expected_second: Vec<SequenceItem> = [
+        clip("s:c0", 0.0, 1.0),
+        removed("c1:1", 1.0, 1.1),
+        removed("c1:2", 1.1, 1.55),
+        clip("c2:1", 1.55, 10.0),
+    ]
+    assert second.items == expected_second
+    let view = project(second, words.clone())
+    let removed_key = match find_projected_key(view, "b", WordState.Removed) {
+        .Some(key) => key,
+        .None => {
+            assert false
+            ""
+        }
+    }
+    let restore = resolve_restore_keys(second.clone(), view, words, [removed_key])
+    let restore_targets = match restore {
+        .Ok(targets) => targets,
+        .Err(_) => {
+            assert false
+            Vec.new<Target>()
+        }
+    }
+    let expected_targets: Vec<Target> = [Target.Range { item_id: "c1:2", in_seconds: 1.1, out_seconds: 1.55 }]
+    assert restore_targets == expected_targets
+    let restored = accepted(apply(second, restore_of(restore_targets), "rs"))
+    let expected_restored: Vec<SequenceItem> = [
+        clip("s:c0", 0.0, 1.0),
+        removed("c1:1", 1.0, 1.1),
+        clip("c1:2", 1.1, 10.0),
+    ]
+    assert restored.items == expected_restored
+    let restored_view = project(restored, words)
+    assert find_projected_state(restored_view.clone(), "a") == .Some(WordState.Removed)
+    assert find_projected_state(restored_view, "b") == .Some(WordState.Kept)
+}
+
+priv fn find_item_id(items: Vec<SequenceItem>, target: str) -> Option<str> {
+    for item in items {
+        if item.id() == target {
+            return .Some(item.id().to_owned())
+        }
+    }
+    .None
+}
+
+priv fn find_projected_key(view: Vec<ProjectedWord>, word_id: str, state: WordState) -> Option<str> {
+    for entry in view {
+        if entry.word_id == word_id && entry.state == state {
+            return .Some(entry.key.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_projected_state(view: Vec<ProjectedWord>, word_id: str) -> Option<WordState> {
+    for entry in view {
+        if entry.word_id == word_id {
+            return .Some(entry.state)
+        }
+    }
+    .None
+}
+
+test "item identity gives the same output when the same operation runs twice from one state" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 4.0), gap("g", 1.0), clip("b", 5.0, 10.0)]
+    let state = seq(items)
+    let targets: Vec<Target> = [Target.Range { item_id: "b", in_seconds: 6.0, out_seconds: 8.0 }]
+    let op = move_of(targets, Point.At { item_id: "a", at_seconds: 2.0 })
+    let first = apply(state.clone(), op.clone(), "mv")
+    let second = apply(state, op, "mv")
+    assert second == first
+}
+
+test "input never changes the input state" {
+    let items: Vec<SequenceItem> = [clip("a", 0.0, 4.0), removed("r", 4.0, 6.0), gap("g", 1.0), clip("b", 6.0, 10.0)]
+    let breaks: Vec<f64> = [2.0]
+    let state = sequence(items, breaks)
+    let snapshot = state.clone()
+    let operations: Vec<EditOperation> = [
+        cut_of([Target.Range { item_id: "a", in_seconds: 1.0, out_seconds: 2.0 }]),
+        restore_of([Target.Whole { item_id: "r" }]),
+        move_of([Target.Whole { item_id: "g" }], Point.Before { item_id: "b" }),
+        insert_of(Point.At { item_id: "a", at_seconds: 2.0 }, 1.0),
+        EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 3.0, on: true }),
+    ]
+    for op in operations {
+        let result = apply(state, op, "op")
+        match result {
+            .Applied(_) => {},
+            .Refused(_) => assert false,
+        }
+    }
+    assert state == snapshot
+    let targets: Vec<Target> = [Target.Range { item_id: "a", in_seconds: 9.0, out_seconds: 12.0 }]
+    let refused = apply(state.clone(), cut_of(targets), "bad")
+    match refused {
+        .Refused(_) => {},
+        .Applied(_) => assert false,
+    }
+    assert state == snapshot
+}
+
+test "round trip restores a cut from the middle of a clip with the same ids" {
+    let before = base()
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 3.2, out_seconds: 3.9 }]
+    let cut_state = accepted(apply(before.clone(), cut_of(targets), "cut"))
+    let removed_id = cut_state.items[1u64].id().to_owned()
+    let targets: Vec<Target> = [Target.Whole { item_id: removed_id }]
+    assert accepted(apply(cut_state, restore_of(targets), "rs")) == before
+}
+
+test "round trip restores a cut after another item moves, and keeps that move" {
+    let before = seq([clip("s:c0", 0.0, 10.0), gap("g", 1.0)])
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 3.2, out_seconds: 3.9 }]
+    let cut_state = accepted(apply(before, cut_of(targets), "cut"))
+    let targets: Vec<Target> = [Target.Whole { item_id: "g" }]
+    let moved = accepted(apply(cut_state, move_of(targets, Point.Before { item_id: "s:c0" }), "mv"))
+    let removed_id = match find_item_id(moved.items.clone(), "cut:1") {
+        .Some(id) => id,
+        .None => {
+            assert false
+            ""
+        }
+    }
+    let targets: Vec<Target> = [Target.Whole { item_id: removed_id }]
+    let restored = accepted(apply(moved, restore_of(targets), "rs"))
+    let expected: Vec<SequenceItem> = [gap("g", 1.0), clip("s:c0", 0.0, 10.0)]
+    assert restored.items == expected
+}
+
+test "review S2 cuts and restores a one-microsecond range to the same state" {
+    let before = create_sequence("s", "src", 10.0)
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 1.0, out_seconds: 1.000001 }]
+    let cut_state = accepted(apply(before.clone(), cut_of(targets), "op"))
+    let removed_id = cut_state.items[1u64].id().to_owned()
+    let targets: Vec<Target> = [Target.Whole { item_id: removed_id }]
+    assert accepted(apply(cut_state, restore_of(targets), "rs")) == before
+}
+
+test "review S2 accepts two targets that touch at one microsecond" {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "s:c0", in_seconds: 1.0, out_seconds: 1.000001 },
+        Target.Range { item_id: "s:c0", in_seconds: 1.000001, out_seconds: 1.000002 },
+    ]
+    assert apply(base(), cut_of(targets), "op") is .Applied(_)
+}
+
+test "review S2 refuses two targets that overlap by one microsecond" {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "s:c0", in_seconds: 0.0, out_seconds: 0.000002 },
+        Target.Range { item_id: "s:c0", in_seconds: 0.000001, out_seconds: 0.000003 },
+    ]
+    assert_refused(apply(base(), cut_of(targets), "op"))
+}
+
+test "review S2 refuses NaN times" {
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: std.f64.NAN, out_seconds: 2.0 }]
+    assert_refused(apply(base(), cut_of(targets), "op"))
+    let targets: Vec<Target> = [Target.Range { item_id: "r", in_seconds: std.f64.NAN, out_seconds: 2.0 }]
+    assert_refused(apply(base(), restore_of(targets), "op"))
+    assert_refused(apply(base(), EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: std.f64.NAN, on: true }), "op"))
+    assert_refused(apply(base(), insert_of(Point.At { item_id: "s:c0", at_seconds: std.f64.NAN }, 1.0), "op"))
+}
+
+test "review S2 moves a middle range to the start of its own clip" {
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 3.0, out_seconds: 5.0 }]
+    let moved = accepted(apply(base(), move_of(targets, Point.Before { item_id: "s:c0" }), "mv"))
+    let expected: Vec<SequenceItem> = [clip("mv:1", 3.0, 5.0), clip("s:c0", 0.0, 3.0), clip("mv:2", 5.0, 10.0)]
+    assert moved.items == expected
+}
+
+test "review S2 moves two touching targets of one clip together" {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "s:c0", in_seconds: 3.0, out_seconds: 4.0 },
+        Target.Range { item_id: "s:c0", in_seconds: 4.0, out_seconds: 5.0 },
+    ]
+    let moved = accepted(apply(base(), move_of(targets, Point.End), "mv"))
+    let expected: Vec<SequenceItem> = [clip("s:c0", 0.0, 3.0), clip("mv:1", 5.0, 10.0), clip("mv:2", 3.0, 5.0)]
+    assert moved.items == expected
+}
+
+test "review S2 refuses a point before the clip when the selection starts that clip" {
+    let targets: Vec<Target> = [Target.Range { item_id: "s:c0", in_seconds: 0.0, out_seconds: 3.0 }]
+    assert_refused(apply(base(), move_of(targets, Point.Before { item_id: "s:c0" }), "mv"))
+}
+
+test "review S2 refuses two targets on one clip that a gap separates" {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "s:c0", in_seconds: 1.0, out_seconds: 2.0 },
+        Target.Range { item_id: "s:c0", in_seconds: 3.0, out_seconds: 4.0 },
+    ]
+    assert_refused(apply(base(), move_of(targets, Point.End), "mv"))
+}
+
+priv const APT_SOURCE: f64 = 120.0
+
+@derive(Copy)
+priv struct AptRng {
+    state: u64,
+}
+
+priv fn AptRng.next(mut rng: AptRng) -> f64 {
+    rng.state = (rng.state + 0x6d2b79f5u64) & 0xffffffffu64
+    let t1 = ((rng.state ^ (rng.state >> 15u64)) * (1u64 | rng.state)) & 0xffffffffu64
+    let t2 = (t1 + (((t1 ^ (t1 >> 7u64)) * (61u64 | t1)) & 0xffffffffu64)) & 0xffffffffu64
+    let t3 = (t2 ^ t1) & 0xffffffffu64
+    let out = (t3 ^ (t3 >> 14u64)) & 0xffffffffu64
+    out.to_f64() / 4294967296.0
+}
+
+priv fn apt_pick_index(mut rng: AptRng, len: u64) -> u64 {
+    std.f64.floor(rng.next() * len.to_f64()).to_u64()
+}
+
+priv fn apt_between(mut rng: AptRng, low: f64, high: f64) -> f64 {
+    round_seconds(low + (high - low) * rng.next())
+}
+
+priv fn apt_point(
+    items: Vec<SequenceItem>,
+    mut rng: AptRng,
+    excluded: Vec<str>,
+) -> Point {
+    let candidates: Vec<SequenceItem> = []
+    for item in items.clone() {
+        let id = item.id().to_owned()
+        if !contains_str(excluded, id) {
+            candidates.push(item.clone())
+        }
+    }
+    let roll = rng.next()
+    if roll < 0.25 || candidates.len() == 0u64 {
+        return Point.End
+    }
+    let pick = candidates[apt_pick_index(mut rng, candidates.len())].clone()
+    if !item_is_clip(pick.clone()) || roll >= 0.8 {
+        return Point.Before { item_id: pick.id().to_owned() }
+    }
+    match pick {
+        .Clip(clip) => {
+            if clip.out_seconds - clip.in_seconds < 0.03 {
+                return Point.Before { item_id: clip.id }
+            }
+            let at_seconds = apt_between(mut rng, clip.in_seconds + 0.01, clip.out_seconds - 0.01)
+            Point.At { item_id: clip.id, at_seconds: at_seconds }
+        }
+        _ => Point.End,
+    }
+}
+
+priv fn apt_operation(state: SequenceState, mut rng: AptRng) -> Option<EditOperation> {
+    let items = state.items.clone()
+    let clips: Vec<SequenceItem> = []
+    let removeds: Vec<SequenceItem> = []
+    for item in items.clone() {
+        if item_is_clip(item.clone()) {
+            clips.push(item.clone())
+        }
+        if item_is_removed(item.clone()) {
+            removeds.push(item.clone())
+        }
+    }
+    let roll = rng.next()
+    if roll < 0.2 && clips.len() > 0u64 {
+        let clip_item = clips[apt_pick_index(mut rng, clips.len())].clone()
+        let clip = match clip_item {
+            .Clip(value) => value,
+            _ => {
+                assert false
+                return .None
+            }
+        }
+        if clip.out_seconds - clip.in_seconds < 0.03 {
+            return .None
+        }
+        if rng.next() < 0.2 {
+            let targets: Vec<Target> = [Target.Range {
+                item_id: clip.id.clone(),
+                in_seconds: clip.in_seconds,
+                out_seconds: clip.out_seconds,
+            }]
+            return .Some(cut_of(targets))
+        }
+        let from = apt_between(mut rng, clip.in_seconds + 0.005, clip.out_seconds - 0.015)
+        let to = apt_between(mut rng, from + 0.01, clip.out_seconds - 0.005)
+        if !(from < to) {
+            return .None
+        }
+        let targets: Vec<Target> = [Target.Range { item_id: clip.id.clone(), in_seconds: from, out_seconds: to }]
+        return .Some(cut_of(targets))
+    }
+    if roll < 0.3 && items.len() > 0u64 {
+        let item = items[apt_pick_index(mut rng, items.len())].clone()
+        if item_is_removed(item.clone()) {
+            return .None
+        }
+        let target = if item_is_gap(item.clone()) {
+            Target.Whole { item_id: item.id().to_owned() }
+        } else {
+            match item {
+                .Clip(clip) => Target.Range {
+                    item_id: clip.id.clone(),
+                    in_seconds: clip.in_seconds,
+                    out_seconds: clip.out_seconds,
+                },
+                .Generated(generated) => Target.Range {
+                    item_id: generated.id.clone(),
+                    in_seconds: generated.in_seconds,
+                    out_seconds: generated.out_seconds,
+                },
+                _ => Target.Whole { item_id: item.id().to_owned() },
+            }
+        }
+        let targets: Vec<Target> = [target]
+        return .Some(cut_of(targets))
+    }
+    if roll < 0.42 && removeds.len() > 0u64 {
+        let gone_item = removeds[apt_pick_index(mut rng, removeds.len())].clone()
+        let gone = match gone_item {
+            .Removed(value) => value,
+            _ => {
+                assert false
+                return .None
+            }
+        }
+        if rng.next() < 0.5 || gone.out_seconds - gone.in_seconds < 0.03 {
+            let targets: Vec<Target> = [Target.Whole { item_id: gone.id.clone() }]
+            return .Some(restore_of(targets))
+        }
+        let from = apt_between(mut rng, gone.in_seconds + 0.005, gone.out_seconds - 0.015)
+        let to = apt_between(mut rng, from + 0.01, gone.out_seconds - 0.005)
+        if !(from < to) {
+            let targets: Vec<Target> = [Target.Whole { item_id: gone.id.clone() }]
+            return .Some(restore_of(targets))
+        }
+        let targets: Vec<Target> = [Target.Range { item_id: gone.id.clone(), in_seconds: from, out_seconds: to }]
+        return .Some(restore_of(targets))
+    }
+    if roll < 0.6 && items.len() > 0u64 {
+        let start = std.f64.floor(rng.next() * items.len().to_f64()).to_u64()
+        let span = min_f64(3.0, (items.len() - start).to_f64())
+        let count = 1u64 + std.f64.floor(rng.next() * span).to_u64()
+        let targets: Vec<Target> = []
+        let selected_ids: Vec<str> = []
+        for offset in 0..count {
+            let item = items[start + offset].clone()
+            selected_ids.push(item.id().to_owned())
+            if item_is_gap(item.clone()) {
+                targets.push(Target.Whole { item_id: item.id().to_owned() })
+            } else if item_is_removed(item.clone()) {
+                let removed = match item.clone() {
+                    .Removed(value) => value,
+                    _ => Removed { id: "", in_seconds: 0.0, out_seconds: 0.0, punch_in_id: .None },
+                }
+                if rng.next() < 0.5 || removed.out_seconds - removed.in_seconds < 0.03 {
+                    targets.push(Target.Whole { item_id: removed.id.clone() })
+                } else {
+                    let from = apt_between(mut rng, removed.in_seconds + 0.005, removed.out_seconds - 0.015)
+                    let to = apt_between(mut rng, from + 0.01, removed.out_seconds - 0.005)
+                    if !(from < to) {
+                        targets.push(Target.Whole { item_id: removed.id.clone() })
+                    } else {
+                        targets.push(Target.Range { item_id: removed.id.clone(), in_seconds: from, out_seconds: to })
+                    }
+                }
+            } else {
+                match item {
+                    .Clip(clip) => targets.push(Target.Range {
+                        item_id: clip.id.clone(),
+                        in_seconds: clip.in_seconds,
+                        out_seconds: clip.out_seconds,
+                    }),
+                    .Generated(generated) => targets.push(Target.Range {
+                        item_id: generated.id.clone(),
+                        in_seconds: generated.in_seconds,
+                        out_seconds: generated.out_seconds,
+                    }),
+                    _ => targets.push(Target.Whole { item_id: item.id().to_owned() }),
+                }
+            }
+        }
+        let first = items[start].clone()
+        let last = items[start + count - 1u64].clone()
+        if item_is_clip(first.clone()) && rng.next() < 0.3 {
+            match first.clone() {
+                .Clip(clip) if clip.out_seconds - clip.in_seconds > 0.03 => {
+                    let from = apt_between(mut rng, clip.in_seconds + 0.01, clip.out_seconds - 0.01)
+                    targets[0u64] = Target.Range { item_id: clip.id.clone(), in_seconds: from, out_seconds: clip.out_seconds }
+                }
+                _ => {},
+            }
+        }
+        if item_is_clip(last.clone()) && last.id() != first.id() && rng.next() < 0.3 {
+            match last.clone() {
+                .Clip(clip) if clip.out_seconds - clip.in_seconds > 0.03 => {
+                    let to = apt_between(mut rng, clip.in_seconds + 0.01, clip.out_seconds - 0.01)
+                    let last_index = targets.len() - 1u64
+                    targets[last_index] = Target.Range { item_id: clip.id.clone(), in_seconds: clip.in_seconds, out_seconds: to }
+                }
+                _ => {},
+            }
+        }
+        let to_point = apt_point(items, mut rng, selected_ids)
+        return .Some(move_of(targets, to_point))
+    }
+    if roll < 0.7 {
+        let empty: Vec<str> = []
+        let at = apt_point(items, mut rng, empty)
+        return .Some(insert_of(at, apt_between(mut rng, 0.5, 5.0)))
+    }
+    if roll < 0.8 {
+        let at_seconds = apt_between(mut rng, 0.0, APT_SOURCE)
+        return .Some(EditOperation.SetParagraphBreak(SetParagraphBreakOperation {
+            at_seconds: at_seconds,
+            on: rng.next() < 0.6,
+        }))
+    }
+    .None
+}
+
+priv fn apt_close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= EPSILON
+}
+
+priv fn apt_expect_valid(state: SequenceState) {
+    let ids: Vec<str> = []
+    let total: f64 = 0.0
+    for item in state.items {
+        let id = item.id().to_owned()
+        assert !contains_str(ids, id.clone())
+        ids.push(id)
+        match item {
+            .Clip(clip) => {
+                assert clip.out_seconds > clip.in_seconds
+                assert clip.in_seconds >= 0.0
+                assert clip.out_seconds <= APT_SOURCE
+                total = total + (clip.out_seconds - clip.in_seconds)
+            }
+            .Removed(removed) => {
+                assert removed.out_seconds > removed.in_seconds
+                assert removed.in_seconds >= 0.0
+                assert removed.out_seconds <= APT_SOURCE
+            }
+            .Gap(gap) => {
+                assert gap.seconds > 0.0
+                total = total + gap.seconds
+            }
+            .Generated(generated) => {
+                total = total + (generated.out_seconds - generated.in_seconds)
+            }
+        }
+    }
+    assert std.f64.abs(sequence_duration(state.clone()) - total) < (1.0 / 30.0)
+    let sorted = state.paragraph_breaks.clone()
+    sorted.sort_by(apt_cmp_f64)
+    let unique: Vec<f64> = []
+    for value in sorted.clone() {
+        if unique.len() == 0u64 || unique[unique.len() - 1u64] != value {
+            unique.push(value)
+        }
+    }
+    assert state.paragraph_breaks == sorted
+    assert unique == sorted
+    for time in sorted {
+        assert time >= 0.0 && time <= APT_SOURCE
+    }
+}
+
+priv fn apt_cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+@derive(Copy)
+priv struct AptSpan {
+    from: f64,
+    to: f64,
+}
+
+priv fn apt_cmp_span(a: AptSpan, b: AptSpan) -> std.Ordering {
+    if a.from < b.from { std.Ordering.Less } else if a.from > b.from { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn apt_expect_coverage(state: SequenceState) {
+    let spans: Vec<AptSpan> = []
+    for item in state.items {
+        match item {
+            .Clip(clip) => spans.push(AptSpan {
+                from: to_microseconds(clip.in_seconds),
+                to: to_microseconds(clip.out_seconds),
+            }),
+            .Removed(removed) => spans.push(AptSpan {
+                from: to_microseconds(removed.in_seconds),
+                to: to_microseconds(removed.out_seconds),
+            }),
+            _ => {},
+        }
+    }
+    spans.sort_by(apt_cmp_span)
+    let cursor: f64 = 0.0
+    for span in spans {
+        assert span.from == cursor
+        assert span.to > span.from
+        cursor = span.to
+    }
+    assert cursor == APT_SOURCE * 1000000.0
+}
+
+test "sequence operation properties keeps clip bounds, unique ids, the coverage and the duration over 1,000 seeded lists" {
+    let accepted_count = 0u64
+    for run in 0..1000u64 {
+        let rng = AptRng { state: run + 1u64 }
+        let state = create_sequence("s${run}", "src", APT_SOURCE)
+        let length = 1u64 + std.f64.floor(rng.next() * 15.0).to_u64()
+        for n in 0..length {
+            match apt_operation(state.clone(), mut rng) {
+                .Some(op) => {
+                    match apply(state.clone(), op, "p${run}-${n}") {
+                        .Applied(new_state) => {
+                            state = new_state
+                            accepted_count = accepted_count + 1u64
+                            apt_expect_valid(state.clone())
+                            apt_expect_coverage(state.clone())
+                        }
+                        .Refused(_) => {},
+                    }
+                }
+                .None => {},
+            }
+        }
+    }
+    assert accepted_count > 3000u64
+    assert accepted_count == 5461u64
+}
+
+test "sequence operation properties restores a cut range over 1,000 seeded states, with or without a move between" {
+    let checked = 0u64
+    let exact = 0u64
+    for run in 0..1000u64 {
+        let rng = AptRng { state: 10000u64 + run }
+        let state = create_sequence("r${run}", "src", APT_SOURCE)
+        let steps = std.f64.floor(rng.next() * 6.0).to_u64()
+        for n in 0..steps {
+            match apt_operation(state.clone(), mut rng) {
+                .Some(op) => {
+                    match apply(state.clone(), op, "b${run}-${n}") {
+                        .Applied(new_state) => {
+                            state = new_state
+                        }
+                        .Refused(_) => {},
+                    }
+                }
+                .None => {},
+            }
+        }
+        let clips: Vec<SequenceItem> = []
+        for item in state.items.clone() {
+            if item_is_clip(item.clone()) {
+                clips.push(item.clone())
+            }
+        }
+        if clips.len() == 0u64 {
+            continue
+        }
+        let clip_item = clips[apt_pick_index(mut rng, clips.len())].clone()
+        let clip = match clip_item {
+            .Clip(value) => value,
+            _ => {
+                assert false
+                continue
+            }
+        }
+        if clip.out_seconds - clip.in_seconds < 0.05 {
+            continue
+        }
+        let from = apt_between(mut rng, clip.in_seconds + 0.005, clip.out_seconds - 0.02)
+        let to = apt_between(mut rng, from + 0.015, clip.out_seconds - 0.005)
+        if !(from < to) {
+            continue
+        }
+        let cut_targets: Vec<Target> = [Target.Range { item_id: clip.id.clone(), in_seconds: from, out_seconds: to }]
+        let cut = match apply(state.clone(), cut_of(cut_targets), "cut") {
+            .Applied(value) => value.clone(),
+            .Refused(_) => {
+                assert false
+                continue
+            }
+        }
+        let removed_id: Option<str> = find_removed_id_by_range(cut.items.clone(), from, to)
+        let removed = match removed_id {
+            .Some(value) => value,
+            .None => {
+                assert false
+                continue
+            }
+        }
+        let working = cut.clone()
+        let moved = rng.next() < 0.5
+        let after_move = if moved {
+            let item = working.items[apt_pick_index(mut rng, working.items.len())].clone()
+            let item_id = item.id().to_owned()
+            let target = if item_is_clip(item.clone()) {
+                match item.clone() {
+                    .Clip(value) => Target.Range {
+                        item_id: value.id.clone(),
+                        in_seconds: value.in_seconds,
+                        out_seconds: value.out_seconds,
+                    },
+                    _ => Target.Whole { item_id: item_id.clone() },
+                }
+            } else {
+                Target.Whole { item_id: item_id.clone() }
+            }
+            let others: Vec<SequenceItem> = []
+            for other in working.items.clone() {
+                if other.id() != item.id() {
+                    others.push(other.clone())
+                }
+            }
+            let to_point: Point = if others.len() > 0u64 && rng.next() < 0.7 {
+                let other = others[apt_pick_index(mut rng, others.len())].clone()
+                Point.Before { item_id: other.id().to_owned() }
+            } else {
+                Point.End
+            }
+            let move_targets: Vec<Target> = [target]
+            match apply(working.clone(), move_of(move_targets, to_point), "mv") {
+                .Applied(value) => value.clone(),
+                .Refused(_) => {
+                    assert false
+                    working.clone()
+                }
+            }
+        } else {
+            working.clone()
+        }
+        let restore_targets: Vec<Target> = [Target.Whole { item_id: removed.clone() }]
+        let restored = match apply(after_move, restore_of(restore_targets), "rs") {
+            .Applied(value) => value.clone(),
+            .Refused(_) => {
+                assert false
+                continue
+            }
+        }
+        apt_expect_valid(restored.clone())
+        apt_expect_coverage(restored.clone())
+        let abuts = false
+        for other in state.items.clone() {
+            if item_is_clip(other.clone()) && other.id() != clip.id {
+                match other {
+                    .Clip(value) => {
+                        if apt_close(value.out_seconds, clip.in_seconds) || apt_close(value.in_seconds, clip.out_seconds) {
+                            abuts = true
+                        }
+                    }
+                    _ => {},
+                }
+            }
+        }
+        if !moved && !abuts {
+            assert restored.items == state.items
+            exact = exact + 1u64
+        }
+        checked = checked + 1u64
+    }
+    assert checked > 800u64
+    assert exact > 200u64
+    assert checked == 818u64
+    assert exact == 371u64
+}
+
+priv fn find_removed_id_by_range(items: Vec<SequenceItem>, from: f64, to: f64) -> Option<str> {
+    for item in items {
+        match item {
+            .Removed(removed) => {
+                if apt_close(removed.in_seconds, from) && apt_close(removed.out_seconds, to) {
+                    return .Some(removed.id.clone())
+                }
+            }
+            _ => {},
+        }
+    }
+    .None
+}

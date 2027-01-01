@@ -1,0 +1,1918 @@
+namespace app
+
+@derive(Eq, Show, Copy)
+pub struct WordSelection {
+    pub from_index: u64,
+    pub to_index: u64,
+}
+
+@derive(Eq, Show, Copy)
+pub struct SelectionState {
+    pub caret: u64,
+    pub placed: bool,
+    pub anchor: Option<u64>,
+    pub last_reported: Option<WordSelection>,
+}
+
+pub fn initial_selection() -> SelectionState {
+    SelectionState { caret: 0u64, placed: false, anchor: .None, last_reported: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SelectionAction {
+    Move { delta: i64, count: u64 }
+    Extend { delta: i64, count: u64 }
+    SelectAll { count: u64 }
+    Clear
+    Click { index: u64, shift: bool }
+    Sync
+    Focus { index: u64 }
+    Reset
+}
+
+pub fn move_caret(index: u64, delta: i64, count: u64) -> u64 {
+    if count == 0u64 {
+        return 0u64
+    }
+    let last = count - 1u64
+    let next = index.to_i64() + delta
+    if next < 0i64 {
+        return 0u64
+    }
+    let next_u = next.to_u64()
+    if next_u > last { last } else { next_u }
+}
+
+pub fn extend_caret(index: u64, anchor: Option<u64>, delta: i64, count: u64) -> (u64, Option<u64>) {
+    let next_index = move_caret(index, delta, count)
+    let next_anchor: Option<u64> = match anchor {
+        .Some(value) => Option<u64>.Some(value),
+        .None => if count > 0u64 { Option<u64>.Some(index) } else { Option<u64>.None },
+    }
+    (next_index, next_anchor)
+}
+
+pub fn select_all_bounds(count: u64) -> (u64, Option<WordSelection>) {
+    if count == 0u64 {
+        return (0u64, .None)
+    }
+    (0u64, .Some(WordSelection { from_index: 0u64, to_index: count - 1u64 }))
+}
+
+pub fn reduce_selection(state: SelectionState, action: SelectionAction) -> SelectionState {
+    match action {
+        .Move { delta, count } => {
+            let next = move_caret(state.caret, delta, count)
+            SelectionState { caret: next, placed: true, anchor: .Some(next), last_reported: .None }
+        }
+        .Extend { delta, count } => {
+            let (next_index, next_anchor) = extend_caret(state.caret, state.anchor, delta, count)
+            let anchor_value = match next_anchor {
+                .Some(value) => value,
+                .None => next_index,
+            }
+            let reported = WordSelection {
+                from_index: if anchor_value < next_index { anchor_value } else { next_index },
+                to_index: if anchor_value > next_index { anchor_value } else { next_index },
+            }
+            SelectionState {
+                caret: next_index,
+                placed: true,
+                anchor: .Some(anchor_value),
+                last_reported: .Some(reported),
+            }
+        }
+        .SelectAll { count } => {
+            let (caret, selection) = select_all_bounds(count)
+            let anchor: Option<u64> = match selection {
+                .Some(found) => Option<u64>.Some(found.to_index),
+                .None => Option<u64>.None,
+            }
+            SelectionState { caret: caret, placed: true, anchor: anchor, last_reported: selection }
+        }
+        .Clear => {
+            SelectionState {
+                caret: state.caret,
+                placed: state.placed,
+                anchor: .Some(state.caret),
+                last_reported: .None,
+            }
+        }
+        .Click { index, shift } => {
+            if shift {
+                let anchor = match state.anchor {
+                    .Some(value) => value,
+                    .None => state.caret,
+                }
+                let reported = WordSelection {
+                    from_index: if anchor < index { anchor } else { index },
+                    to_index: if anchor > index { anchor } else { index },
+                }
+                SelectionState {
+                    caret: index,
+                    placed: true,
+                    anchor: .Some(anchor),
+                    last_reported: .Some(reported),
+                }
+            } else {
+                SelectionState { caret: index, placed: true, anchor: .None, last_reported: .None }
+            }
+        }
+        .Sync => {
+            SelectionState {
+                caret: state.caret,
+                placed: state.placed,
+                anchor: .None,
+                last_reported: .None,
+            }
+        }
+        .Focus { index } => {
+            SelectionState { caret: index, placed: true, anchor: .None, last_reported: .None }
+        }
+        .Reset => initial_selection()
+    }
+}
+
+pub fn derive_selection(state: SelectionState, selected_range: Option<WordSelection>) -> Option<WordSelection> {
+    match state.anchor {
+        .None => selected_range,
+        .Some(anchor) => {
+            if anchor == state.caret {
+                .None
+            } else {
+                .Some(WordSelection {
+                    from_index: if anchor < state.caret { anchor } else { state.caret },
+                    to_index: if anchor > state.caret { anchor } else { state.caret },
+                })
+            }
+        }
+    }
+}
+
+pub fn follow_word(
+    previous: Vec<sequence.TranscriptWord>,
+    next: sequence.TranscriptDocument,
+    index: u64,
+) -> u64 {
+    let index_by_id: Map<str, u64> = Map.new<str, u64>()
+    for at in 0..next.words.len() {
+        let id = next.words[at].id
+        if !index_by_id.contains_str(id) {
+            index_by_id.insert_str_view(id, at)
+        }
+    }
+    let removed: Map<str, bool> = Map.new<str, bool>()
+    for id in next.removed_word_ids {
+        removed.insert_str_view(id, true)
+    }
+    if index < previous.len() {
+        let own_id = previous[index].id
+        if own_id.len() > 0u64 && index_by_id.contains_str(own_id) {
+            return index_by_id.get_str(own_id) ?? 0u64
+        }
+    }
+    let from = if index + 1u64 < previous.len() { index + 1u64 } else { previous.len() }
+    if from < previous.len() {
+        for at in from..previous.len() {
+            let id = previous[at].id
+            if index_by_id.contains_str(id) && !removed.contains_str(id) {
+                return index_by_id.get_str(id) ?? 0u64
+            }
+        }
+    }
+    let before = index
+    while before > 0u64 {
+        before = before - 1u64
+        if before < previous.len() {
+            let id = previous[before].id
+            if index_by_id.contains_str(id) && !removed.contains_str(id) {
+                return index_by_id.get_str(id) ?? 0u64
+            }
+        }
+    }
+    0u64
+}
+
+pub fn follow_selection(
+    state: SelectionState,
+    previous: Vec<sequence.TranscriptWord>,
+    next: sequence.TranscriptDocument,
+    page_range: Option<WordSelection>,
+) -> SelectionState {
+    let caret = follow_word(previous, next, state.caret)
+    let anchor: Option<u64> = .None
+    match state.anchor {
+        .None => {},
+        .Some(value) => {
+            if value == state.caret {
+                anchor = .Some(caret)
+            } else {
+                anchor = .Some(follow_word(previous, next, value))
+            }
+        }
+    }
+    match anchor {
+        .Some(anchor_value) => {
+            if anchor_value != caret {
+                let low = if anchor_value < caret { anchor_value } else { caret }
+                let high = if anchor_value > caret { anchor_value } else { caret }
+                let matches = match page_range {
+                    .Some(found) => found.from_index == low && found.to_index == high,
+                    .None => false,
+                }
+                if !matches {
+                    anchor = .None
+                }
+            }
+        }
+        .None => {}
+    }
+    if caret == state.caret && anchor == state.anchor {
+        return state
+    }
+    SelectionState { caret: caret, placed: state.placed, anchor: anchor, last_reported: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WordFlags {
+    pub removed: bool,
+    pub active: bool,
+    pub generated: bool,
+    pub selected: bool,
+    pub caret: bool,
+    pub matched: bool,
+}
+
+pub const WORD_ROW_HEIGHT: f32 = 24.0
+pub const PARAGRAPH_ROW_EXTRA: f32 = 16.0
+pub const VIEWPORT_FALLBACK_MARGIN: f32 = 180.0
+pub const SCROLL_OVERSCAN_ROWS: u64 = 2u64
+
+@derive(Copy, Eq, Show)
+pub struct TranscriptRow {
+    pub word_index: u64,
+    pub y: f32,
+    pub h: f32,
+    pub paragraph_start: bool,
+    pub removed: bool,
+    pub silence_seconds: f64,
+}
+
+@derive(Eq, Show)
+pub struct TranscriptLayout {
+    pub rows: Vec<TranscriptRow>,
+    pub word_row: Vec<u64>,
+    pub total_h: f32,
+}
+
+pub fn empty_layout() -> TranscriptLayout {
+    TranscriptLayout { rows: [], word_row: [], total_h: 0.0 }
+}
+
+priv fn build_layout(document: sequence.TranscriptDocument) -> TranscriptLayout {
+    let rows: Vec<TranscriptRow> = []
+    let word_row: Vec<u64> = Vec.with_capacity<u64>(document.words.len())
+    for _ in 0..document.words.len() {
+        word_row.push(std.u64.MAX)
+    }
+    let removed_map: Map<str, bool> = Map.new<str, bool>()
+    for id in document.removed_word_ids {
+        removed_map.insert_str_view(id, true)
+    }
+    let silence_map: Map<str, f64> = Map.new<str, f64>()
+    for silence in document.silences {
+        silence_map.insert_str_view(silence.after_word_id, silence.seconds)
+    }
+    let y: f32 = 0.0
+    let cursor: u64 = 0u64
+    let word_count = document.words.len()
+    let id_index: Map<str, u64> = Map.new<str, u64>()
+    for at in 0..word_count {
+        let id = document.words[at].id
+        if !id_index.contains_str(id) {
+            id_index.insert_str_view(id, at)
+        }
+    }
+    for segment_index in 0..document.segments.len() {
+        let segment = document.segments[segment_index]
+        let first_in_segment = true
+        for word_id in segment.word_ids {
+            let found = cursor
+            if cursor < word_count && document.words[cursor].id != word_id {
+                let matched = false
+                if id_index.contains_str(word_id) {
+                    let at = id_index.get_str(word_id) ?? 0u64
+                    if at >= cursor && at < word_count {
+                        found = at
+                        matched = true
+                    }
+                }
+                if !matched && id_index.contains_str(word_id) {
+                    let scan = cursor
+                    while scan < word_count {
+                        if document.words[scan].id == word_id {
+                            found = scan
+                            matched = true
+                            break
+                        }
+                        scan = scan + 1u64
+                    }
+                }
+                if !matched {
+                    found = cursor
+                }
+            }
+            if found < word_count {
+                let paragraph_start = segment_index > 0u64 && first_in_segment && rows.len() > 0u64
+                let h = WORD_ROW_HEIGHT
+                    + (if paragraph_start { PARAGRAPH_ROW_EXTRA } else { 0.0 })
+                let removed = removed_map.contains_str(document.words[found].id)
+                let silence_seconds = silence_map.get_str(document.words[found].id) ?? 0.0
+                let row_ix = rows.len()
+                rows.push(TranscriptRow {
+                    word_index: found,
+                    y: y,
+                    h: h,
+                    paragraph_start: paragraph_start,
+                    removed: removed,
+                    silence_seconds: silence_seconds,
+                })
+                if word_row[found] == std.u64.MAX {
+                    word_row[found] = row_ix
+                }
+                y = y + h
+            }
+            cursor = found + 1u64
+            first_in_segment = false
+        }
+    }
+    TranscriptLayout { rows: rows, word_row: word_row, total_h: y }
+}
+
+priv fn row_for_word(layout: TranscriptLayout, word_index: u64) -> Option<u64> {
+    if word_index < layout.word_row.len() {
+        let row = layout.word_row[word_index]
+        if row != std.u64.MAX && row < layout.rows.len() {
+            return .Some(row)
+        }
+    }
+    .None
+}
+
+priv fn max_top_row(layout: TranscriptLayout, view_h: f32) -> u64 {
+    let count = layout.rows.len()
+    if count == 0u64 || view_h <= 0.0 {
+        return 0u64
+    }
+    let max_offset = layout.total_h - view_h
+    if max_offset <= 0.0 {
+        return 0u64
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    loop {
+        if lo >= hi { break () }
+        let mid = lo + (hi - lo) / 2u64
+        if layout.rows[mid].y < max_offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= count { count - 1u64 } else { lo }
+}
+
+priv fn first_row_at_or_after(layout: TranscriptLayout, y: f32) -> u64 {
+    let count = layout.rows.len()
+    if count == 0u64 {
+        return 0u64
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    loop {
+        if lo >= hi { break () }
+        let mid = lo + (hi - lo) / 2u64
+        if layout.rows[mid].y < y {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= count { count - 1u64 } else { lo }
+}
+
+priv fn reveal_top_row(editor: Editor, layout: TranscriptLayout, view_h: f32) -> u64 {
+    let count = layout.rows.len()
+    if count == 0u64 {
+        return 0u64
+    }
+    let start = if editor.scroll_top_row < count { editor.scroll_top_row } else { count - 1u64 }
+    if view_h <= 0.0 {
+        return start
+    }
+    let caret_row = match row_for_word(layout, editor.selection.caret) {
+        .Some(found) => found,
+        .None => start,
+    }
+    let selection = derive_selection(editor.selection, editor.selected_range)
+    let range_rows: Option<(u64, u64)> = match selection {
+        .Some(range) => match row_for_word(layout, range.from_index) {
+            .Some(from_row) => match row_for_word(layout, range.to_index) {
+                .Some(to_row) => if from_row <= to_row {
+                    Option<(u64, u64)>.Some((from_row, to_row))
+                } else {
+                    Option<(u64, u64)>.Some((to_row, from_row))
+                },
+                .None => Option<(u64, u64)>.None,
+            },
+            .None => Option<(u64, u64)>.None,
+        },
+        .None => Option<(u64, u64)>.None,
+    }
+    let next_top = start
+    let used_range = false
+    match range_rows {
+        .Some(rows) => {
+            let (low, high) = rows
+            let span_top = layout.rows[low].y
+            let span_bottom = layout.rows[high].y + layout.rows[high].h
+            if span_bottom - span_top <= view_h {
+                used_range = true
+                if span_top < layout.rows[next_top].y {
+                    next_top = low
+                }
+                let top_y = layout.rows[next_top].y
+                if span_bottom > top_y + view_h {
+                    let threshold = span_bottom - view_h
+                    let candidate = first_row_at_or_after(layout, threshold)
+                    next_top = if candidate <= low { candidate } else { low }
+                }
+            }
+        }
+        .None => {}
+    }
+    if !used_range {
+        let caret_top = layout.rows[caret_row].y
+        let caret_bottom = caret_top + layout.rows[caret_row].h
+        if caret_top < layout.rows[next_top].y {
+            next_top = caret_row
+        } else if caret_bottom > layout.rows[next_top].y + view_h {
+            let threshold = caret_bottom - view_h
+            let candidate = first_row_at_or_after(layout, threshold)
+            next_top = if candidate <= caret_row { candidate } else { caret_row }
+        }
+    }
+    let limit = max_top_row(layout, view_h)
+    if next_top > limit {
+        next_top = limit
+    }
+    next_top
+}
+
+pub fn reveal_editor(mut editor: Editor) {
+    if editor.layout.rows.len() == 0u64 {
+        return
+    }
+    if editor.viewport_h > 0.0 {
+        editor.scroll_top_row = reveal_top_row(editor, editor.layout, editor.viewport_h)
+        editor.reveal_pending = false
+    } else {
+        editor.reveal_pending = true
+    }
+}
+
+priv fn quantize_centi(value: f32) -> i64 {
+    if !std.f32.is_finite(value) {
+        return 0i64
+    }
+    let scaled = std.f32.round(value * 100.0)
+    if scaled > 9_000_000_000_000_000.0 {
+        return 9_000_000_000_000_000i64
+    }
+    if scaled < -9_000_000_000_000_000.0 {
+        return -9_000_000_000_000_000i64
+    }
+    scaled.to_i64()
+}
+
+priv fn quantize_viewport(value: f32) -> u64 {
+    if !std.f32.is_finite(value) || value <= 0.0 {
+        return 0u64
+    }
+    let scaled = std.f32.round(value * 100.0)
+    if scaled > 1_000_000_000_000.0 {
+        return 1_000_000_000_000u64
+    }
+    scaled.to_u64()
+}
+
+pub fn contains_str(values: Vec<str>, needle: str) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_selected(selection: Option<WordSelection>, index: u64) -> bool {
+    match selection {
+        .Some(range) => index >= range.from_index && index <= range.to_index,
+        .None => false,
+    }
+}
+
+pub fn is_matched(ranges: Vec<WordSelection>, index: u64) -> bool {
+    for range in ranges {
+        if index >= range.from_index && index <= range.to_index {
+            return true
+        }
+    }
+    false
+}
+
+pub fn word_flags(
+    document: sequence.TranscriptDocument,
+    selection: Option<WordSelection>,
+    active_word_id: str,
+    caret: u64,
+    matched_ranges: Vec<WordSelection>,
+    index: u64,
+) -> WordFlags {
+    if index >= document.words.len() {
+        return WordFlags {
+            removed: false,
+            active: false,
+            generated: false,
+            selected: false,
+            caret: false,
+            matched: false,
+        }
+    }
+    let word = document.words[index]
+    let removed = contains_str(document.removed_word_ids, word.id)
+    let generated = word.origin is .Some(sequence.WordOrigin.Generated)
+    WordFlags {
+        removed: removed,
+        active: active_word_id.len() > 0u64 && word.id == active_word_id,
+        generated: generated,
+        selected: is_selected(selection, index),
+        caret: index == caret,
+        matched: is_matched(matched_ranges, index),
+    }
+}
+
+pub fn silence_after(document: sequence.TranscriptDocument, word_id: str) -> Option<f64> {
+    for silence in document.silences {
+        if silence.after_word_id == word_id {
+            return .Some(silence.seconds)
+        }
+    }
+    .None
+}
+
+pub fn format_seconds_short(seconds: f64) -> str {
+    let tenths = std.f64.round(seconds * 10.0).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    if frac == 0u64 { "${whole}" } else { "${whole}.${frac}" }
+}
+
+pub fn format_one_decimal(seconds: f64) -> str {
+    let tenths = std.f64.round(seconds * 10.0).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}"
+}
+
+pub fn silence_visible(seconds: f64) -> str {
+    "${format_seconds_short(seconds)} s silence"
+}
+
+pub fn silence_label(seconds: f64) -> str {
+    let unit = if std.f64.round(seconds * 10.0).to_u64() == 10u64 { "second" } else { "seconds" }
+    "${format_seconds_short(seconds)} ${unit} of silence"
+}
+
+pub fn word_accessible_label(word: sequence.TranscriptWord) -> str {
+    if word.origin is .Some(sequence.WordOrigin.Generated) {
+        "${word.text} (generated)"
+    } else {
+        word.text.clone()
+    }
+}
+
+pub fn search_match_label(
+    document: sequence.TranscriptDocument,
+    match_range: WordSelection,
+    cursor: u64,
+    count: u64,
+) -> str {
+    let generated = false
+    if document.words.len() > 0u64 {
+        let last = document.words.len() - 1u64
+        let from = match_range.from_index
+        let to = if match_range.to_index < last { match_range.to_index } else { last }
+        if from <= to && from < document.words.len() {
+            for index in from..=to {
+                if document.words[index].origin is .Some(sequence.WordOrigin.Generated) {
+                    generated = true
+                    break
+                }
+            }
+        }
+    }
+    "Match ${cursor + 1u64} of ${count}${if generated { " (generated)" } else { "" }}"
+}
+
+pub fn next_kept_after_cut(document: sequence.TranscriptDocument, from_index: u64, to_index: u64) -> Option<u64> {
+    let removed: Map<str, bool> = Map.new<str, bool>()
+    for id in document.removed_word_ids {
+        removed.insert_str_view(id, true)
+    }
+    let index = to_index + 1u64
+    while index < document.words.len() {
+        if !removed.contains_str(document.words[index].id) {
+            return .Some(index)
+        }
+        index = index + 1u64
+    }
+    let back = from_index
+    while back > 0u64 {
+        back = back - 1u64
+        if back < document.words.len() && !removed.contains_str(document.words[back].id) {
+            return .Some(back)
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Editor {
+    pub document: sequence.TranscriptDocument,
+    pub state: sequence.SequenceState,
+    pub projection: Vec<sequence.ProjectedWord>,
+    pub words: Vec<sequence.SourceWord>,
+    pub sequence_id: str,
+    pub source_id: str,
+    pub revision: i64,
+    pub undo_label: Option<str>,
+    pub redo_label: Option<str>,
+    pub selection: SelectionState,
+    pub selected_range: Option<WordSelection>,
+    pub active_word_id: str,
+    pub matched_ranges: Vec<WordSelection>,
+    pub match_cursor: u64,
+    pub status: str,
+    pub announcement: str,
+    pub gap_seconds: f64 = 1.0,
+    pub op_seq: u64 = 0u64,
+    pub layout: TranscriptLayout = TranscriptLayout { rows: [], word_row: [], total_h: 0.0 },
+    pub scroll_top_row: u64 = 0u64,
+    pub scroll_wheel_px: f32 = 0.0,
+    pub viewport_h: f32 = 0.0,
+    pub reveal_pending: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct Page {
+    pub project_name: str,
+    pub editor: Editor,
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Quit,
+    FocusTranscript,
+    WordDown { index: u64, shift: bool }
+    MoveLeft
+    MoveRight
+    MoveStart
+    MoveEnd
+    ExtendLeft
+    ExtendRight
+    ExtendStart
+    ExtendEnd
+    SelectAll
+    Clear
+    Cut
+    Restore
+    MoveBack
+    MoveForward
+    InsertGap
+    Split
+    Viewport { viewport_q: u64 }
+    Scroll { dy_q: i64, viewport_q: u64 }
+}
+
+pub fn source_words_from_projection(projection: Vec<sequence.ProjectedWord>) -> Vec<sequence.SourceWord> {
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let found: Vec<sequence.SourceWord> = []
+    for entry in projection {
+        if seen.contains_str(entry.word_id) {
+            continue
+        }
+        seen.insert_str_view(entry.word_id, true)
+        found.push(sequence.SourceWord {
+            id: entry.word_id.clone(),
+            text: entry.text.clone(),
+            start: entry.start,
+            end: entry.end,
+        })
+    }
+    sort_source_words(found)
+}
+
+priv fn sort_source_words(move words: Vec<sequence.SourceWord>) -> Vec<sequence.SourceWord> {
+    std.sort.sort_by_key(mut words.view_of_mut(), { word => (word.start, word.end) })
+    words
+}
+
+pub fn empty_state() -> sequence.SequenceState {
+    sequence.SequenceState {
+        sequence_id: "",
+        source_id: "",
+        source_duration_seconds: 0.0,
+        items: [],
+        paragraph_breaks: [],
+    }
+}
+
+pub fn editor_from_document(document: sequence.TranscriptDocument) -> Editor {
+    let layout = build_layout(document)
+    Editor {
+        document: document.clone(),
+        state: empty_state(),
+        projection: [],
+        words: [],
+        sequence_id: "",
+        source_id: "",
+        revision: 0i64,
+        undo_label: .None,
+        redo_label: .None,
+        selection: initial_selection(),
+        selected_range: .None,
+        active_word_id: "",
+        matched_ranges: [],
+        match_cursor: 0u64,
+        status: "",
+        announcement: "",
+        gap_seconds: 1.0,
+        op_seq: 0u64,
+        layout: layout,
+        scroll_top_row: 0u64,
+        scroll_wheel_px: 0.0,
+        viewport_h: 0.0,
+        reveal_pending: true,
+    }
+}
+
+pub fn editor_from_state(state: sequence.SequenceState, words: Vec<sequence.SourceWord>) -> Editor {
+    let projection = sequence.project(state, words)
+    let document = sequence.to_transcript_document(state, projection).document
+    let layout = build_layout(document)
+    Editor {
+        document: document,
+        state: state.clone(),
+        projection: projection.clone(),
+        words: source_words_from_projection(projection),
+        sequence_id: state.sequence_id.clone(),
+        source_id: state.source_id.clone(),
+        revision: 0i64,
+        undo_label: .None,
+        redo_label: .None,
+        selection: initial_selection(),
+        selected_range: .None,
+        active_word_id: "",
+        matched_ranges: [],
+        match_cursor: 0u64,
+        status: "",
+        announcement: "",
+        gap_seconds: 1.0,
+        op_seq: 0u64,
+        layout: layout,
+        scroll_top_row: 0u64,
+        scroll_wheel_px: 0.0,
+        viewport_h: 0.0,
+        reveal_pending: true,
+    }
+}
+
+pub fn editor_from_view(view: sequence.SequenceView, document: sequence.TranscriptDocument) -> Editor {
+    let layout = build_layout(document)
+    Editor {
+        document: document.clone(),
+        state: view.state.clone(),
+        projection: view.projection.clone(),
+        words: source_words_from_projection(view.projection),
+        sequence_id: view.sequence_id.clone(),
+        source_id: view.source_id.clone(),
+        revision: view.revision,
+        undo_label: view.undo.clone(),
+        redo_label: view.redo.clone(),
+        selection: initial_selection(),
+        selected_range: .None,
+        active_word_id: "",
+        matched_ranges: [],
+        match_cursor: 0u64,
+        status: "",
+        announcement: "",
+        gap_seconds: 1.0,
+        op_seq: 0u64,
+        layout: layout,
+        scroll_top_row: 0u64,
+        scroll_wheel_px: 0.0,
+        viewport_h: 0.0,
+        reveal_pending: true,
+    }
+}
+
+@derive(sql.Row)
+priv struct ProjectNameRow {
+    pub name: str,
+}
+
+pub fn load_editor() -> Option<Editor> needs { sql.Db } fails { sql.Error } {
+    let view = sequence.read_view()?
+    if view.sequence_id.len() == 0u64 {
+        return .None
+    }
+    let document = match sequence.read_transcript_document()? {
+        .Some(found) => found.document,
+        .None => return .None,
+    };
+    .Some(editor_from_view(view, document))
+}
+
+pub fn blank_page(project_name: str) -> Page {
+    let document = sequence.TranscriptDocument {
+        schema_version: 1,
+        words: [],
+        segments: [],
+        removed_word_ids: [],
+        silences: [],
+    }
+    Page { project_name: project_name.clone(), editor: editor_from_document(document) }
+}
+
+pub fn load_page() -> Option<Page> needs { sql.Db } fails { sql.Error } {
+    let name_row = sql.query_opt<ProjectNameRow>("SELECT name FROM project", [])?
+    if name_row is .None {
+        return .None
+    }
+    let project_name = match name_row {
+        .Some(row) => row.name.clone(),
+        .None => "",
+    }
+    let editor = match load_editor()? {
+        .Some(found) => found,
+        .None => return .None,
+    };
+    .Some(Page { project_name: project_name, editor: editor })
+}
+
+@derive(Eq, Show)
+pub struct OpenProblem {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub struct GuardedProject {
+    pub db_path: str,
+    pub version: i64,
+}
+
+pub fn open_problem(error: core.ProjectOpenError) -> OpenProblem {
+    OpenProblem { code: core.project_error_code(error), message: core.project_error_message(error) }
+}
+
+priv fn path_is_project_db(value: str) -> bool {
+    let name_result = try std.path.file_name(value.clone())
+    match name_result {
+        .Ok(name) => name == core.PROJECT_DB_FILE,
+        .Err(_) => false,
+    }
+}
+
+pub fn guard_project_path(path_arg: str) -> Result<GuardedProject, OpenProblem> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    if path_is_project_db(path_arg.clone()) {
+        match core.guard_project_file(path_arg.clone())? {
+            .Ok(version) => .Ok(GuardedProject { db_path: path_arg.clone(), version: version }),
+            .Err(error) => .Err(open_problem(error)),
+        }
+    } else {
+        let db_path = std.path.join(path_arg.clone(), core.PROJECT_DB_FILE)
+        match core.guard_project_folder(path_arg)? {
+            .Ok(version) => .Ok(GuardedProject { db_path: db_path, version: version }),
+            .Err(error) => .Err(open_problem(error)),
+        }
+    }
+}
+
+pub fn open_guarded_project() -> Result<Page, OpenProblem> needs { sql.Db } {
+    let outcome: Result<Result<Page, OpenProblem>, sql.Error> = try {
+        match core.migrate_database()? {
+            .Ok(_) => match load_page()? {
+                .Some(page) => .Ok(page),
+                .None => match sql.query_opt<ProjectNameRow>("SELECT name FROM project", [])? {
+                    .Some(row) => .Ok(blank_page(row.name)),
+                    .None => .Err(open_problem(core.ProjectOpenError.Unreadable)),
+                },
+            },
+            .Err(error) => .Err(open_problem(error)),
+        }
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => .Err(OpenProblem {
+            code: "invalid-document",
+            message: core.UNREADABLE_DATABASE_MESSAGE.clone(),
+        }),
+    }
+}
+
+pub fn editor_word_flags(editor: Editor, index: u64) -> WordFlags {
+    word_flags(
+        editor.document,
+        derive_selection(editor.selection, editor.selected_range),
+        editor.active_word_id,
+        editor.selection.caret,
+        editor.matched_ranges,
+        index,
+    )
+}
+
+priv fn effective_selection(editor: Editor) -> Option<WordSelection> {
+    derive_selection(editor.selection, editor.selected_range)
+}
+
+pub fn handle_navigation(mut editor: Editor, msg: Msg) -> bool {
+    let count = editor.document.words.len()
+    editor.reveal_pending = true
+    match msg {
+        .WordDown { index, shift } => {
+            if count == 0u64 {
+                return true
+            }
+            let target = if index >= count { count - 1u64 } else { index }
+            if shift {
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Click { index: target, shift: true })
+                editor.selected_range = match editor.selection.last_reported {
+                    .Some(found) => .Some(found),
+                    .None => .None,
+                }
+            } else {
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Click { index: target, shift: false })
+                editor.selected_range = .Some(WordSelection { from_index: target, to_index: target })
+            }
+            true
+        }
+        .MoveLeft => {
+            if count > 0u64 {
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Move { delta: -1i64, count: count })
+                editor.selected_range = .None
+            }
+            true
+        }
+        .MoveRight => {
+            if count > 0u64 {
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Move { delta: 1i64, count: count })
+                editor.selected_range = .None
+            }
+            true
+        }
+        .MoveStart => {
+            if count > 0u64 {
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Focus { index: 0u64 })
+                editor.selected_range = .None
+            }
+            true
+        }
+        .MoveEnd => {
+            if count > 0u64 {
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Focus { index: count - 1u64 })
+                editor.selected_range = .None
+            }
+            true
+        }
+        .ExtendLeft => {
+            if count > 0u64 {
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Extend { delta: -1i64, count: count })
+                editor.selected_range = match editor.selection.last_reported {
+                    .Some(found) => .Some(found),
+                    .None => .None,
+                }
+            }
+            true
+        }
+        .ExtendRight => {
+            if count > 0u64 {
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Extend { delta: 1i64, count: count })
+                editor.selected_range = match editor.selection.last_reported {
+                    .Some(found) => .Some(found),
+                    .None => .None,
+                }
+            }
+            true
+        }
+        .ExtendStart => {
+            if count > 0u64 {
+                let delta = 0i64 - editor.selection.caret.to_i64()
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Extend { delta: delta, count: count })
+                editor.selected_range = match editor.selection.last_reported {
+                    .Some(found) => .Some(found),
+                    .None => .None,
+                }
+            }
+            true
+        }
+        .ExtendEnd => {
+            if count > 0u64 {
+                let target = count - 1u64
+                let delta = target.to_i64() - editor.selection.caret.to_i64()
+                editor.selection = reduce_selection(editor.selection, SelectionAction.Extend { delta: delta, count: count })
+                editor.selected_range = match editor.selection.last_reported {
+                    .Some(found) => .Some(found),
+                    .None => .None,
+                }
+            }
+            true
+        }
+        .SelectAll => {
+            editor.selection = reduce_selection(editor.selection, SelectionAction.SelectAll { count: count })
+            editor.selected_range = match editor.selection.last_reported {
+                .Some(found) => .Some(found),
+                .None => .None,
+            }
+            true
+        }
+        .Clear => {
+            editor.selection = reduce_selection(editor.selection, SelectionAction.Clear)
+            editor.selected_range = .None
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn quoted_words(texts: Vec<str>) -> str {
+    let shown = ""
+    let limit = if texts.len() > 3u64 { 3u64 } else { texts.len() }
+    for index in 0..limit {
+        if index > 0u64 { shown.push(" ") }
+        shown.push(texts[index].clone())
+    }
+    if texts.len() > 3u64 {
+        shown.push(" …")
+    }
+    shown
+}
+
+priv fn format_subject(verb: str, texts: Vec<str>) -> str {
+    if texts.len() == 0u64 {
+        verb
+    } else {
+        "${verb} \"${quoted_words(texts)}\""
+    }
+}
+
+priv fn format_count(verb: str, count: u64) -> str {
+    let unit = if count == 1u64 { "word" } else { "words" }
+    "${verb} ${count} ${unit}"
+}
+
+priv fn edit_label(kind: str, texts: Vec<str>) -> str {
+    if texts.len() == 0u64 {
+        kind
+    } else {
+        "${kind} \"${quoted_words(texts)}\""
+    }
+}
+
+priv struct ProjectionIndex {
+    groups: Vec<Vec<u64>>,
+    group_of: Map<str, u64>,
+}
+
+priv fn projection_orders(projection: Vec<sequence.ProjectedWord>) -> Vec<u64> {
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    let orders: Vec<u64> = Vec.with_capacity<u64>(projection.len())
+    for index in 0..projection.len() {
+        let word_id = projection[index].word_id
+        let ordinal = if counts.contains_str(word_id) {
+            counts.get_str(word_id) ?? 0u64
+        } else {
+            0u64
+        }
+        orders.push(ordinal)
+        counts.insert_str_view(word_id, ordinal + 1u64)
+    }
+    orders
+}
+
+priv fn projection_index(projection: Vec<sequence.ProjectedWord>) -> ProjectionIndex {
+    let groups: Vec<Vec<u64>> = []
+    let group_of: Map<str, u64> = Map.new<str, u64>()
+    for index in 0..projection.len() {
+        let word_id = projection[index].word_id
+        if group_of.contains_str(word_id) {
+            let group_ix = group_of.get_str(word_id) ?? 0u64
+            groups[group_ix].push(index)
+        } else {
+            let group_ix = groups.len()
+            groups.push([index])
+            group_of.insert_str_view(word_id, group_ix)
+        }
+    }
+    ProjectionIndex { groups: groups, group_of: group_of }
+}
+
+priv fn follow_index_occurrence(
+    old_projection: Vec<sequence.ProjectedWord>,
+    old_orders: Vec<u64>,
+    new_index: ProjectionIndex,
+    old_index: u64,
+) -> Option<u64> {
+    if old_index >= old_projection.len() || old_index >= old_orders.len() {
+        return .None
+    }
+    let word_id = old_projection[old_index].word_id
+    if !new_index.group_of.contains_str(word_id) {
+        return .None
+    }
+    let group_ix = new_index.group_of.get_str(word_id) ?? 0u64
+    if group_ix >= new_index.groups.len() {
+        return .None
+    }
+    let ordinal = old_orders[old_index]
+    let found = new_index.groups[group_ix]
+    if ordinal < found.len() {
+        .Some(found[ordinal])
+    } else {
+        .None
+    }
+}
+
+priv fn follow_index_range(
+    old_projection: Vec<sequence.ProjectedWord>,
+    old_orders: Vec<u64>,
+    new_index: ProjectionIndex,
+    old_range: WordSelection,
+) -> Option<WordSelection> {
+    let low: Option<u64> = .None
+    let high: Option<u64> = .None
+    for index in old_range.from_index..=old_range.to_index {
+        match follow_index_occurrence(old_projection, old_orders, new_index, index) {
+            .None => return .None,
+            .Some(found) => {
+                match low {
+                    .None => low = .Some(found),
+                    .Some(value) => if found < value { low = .Some(found) }
+                }
+                match high {
+                    .None => high = .Some(found),
+                    .Some(value) => if found > value { high = .Some(found) }
+                }
+            }
+        }
+    }
+    match low {
+        .Some(low_value) => match high {
+            .Some(high_value) => .Some(WordSelection { from_index: low_value, to_index: high_value }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PlanKind {
+    Cut { from_index: u64, to_index: u64 }
+    Restore
+    Move
+    Gap
+    Split
+}
+
+priv struct EditPlan {
+    op: sequence.EditOperation,
+    label: str,
+    success: str,
+    subject: str,
+    kind: PlanKind,
+}
+
+priv enum PlanResult {
+    NoOp
+    Fail { message: str }
+    Ready { plan: EditPlan }
+}
+
+priv fn failure_message(subject: str, reason: str) -> str {
+    "${subject}. ${reason}"
+}
+
+priv fn plan_cut(editor: Editor) -> PlanResult {
+    let sel = match effective_selection(editor) {
+        .Some(found) => found,
+        .None => return PlanResult.NoOp,
+    }
+    let kept_keys: Vec<str> = []
+    let kept_texts: Vec<str> = []
+    for index in sel.from_index..=sel.to_index {
+        if index < editor.projection.len() && index < editor.document.words.len() {
+            if editor.projection[index].state == sequence.WordState.Kept {
+                kept_keys.push(editor.projection[index].key.clone())
+                kept_texts.push(editor.projection[index].text.clone())
+            }
+        }
+    }
+    if kept_keys.len() == 0u64 {
+        return PlanResult.NoOp
+    }
+    let subject = format_subject("Could not cut", kept_texts.clone())
+    let targets = match sequence.resolve_cut(editor.state, editor.projection, editor.words, kept_keys) {
+        .Ok(found) => found,
+        .Err(refusal) => return PlanResult.Fail { message: failure_message(subject, refusal.message) },
+    }
+    let count = kept_texts.len()
+    let plan = EditPlan {
+        op: sequence.EditOperation.Cut(sequence.CutOperation { targets: targets, card: .None, cleanup: false }),
+        label: edit_label("cut", kept_texts),
+        success: format_count("Removed", count),
+        subject: subject,
+        kind: PlanKind.Cut { from_index: sel.from_index, to_index: sel.to_index },
+    }
+    PlanResult.Ready { plan: plan }
+}
+
+priv fn plan_restore(editor: Editor) -> PlanResult {
+    let sel = match effective_selection(editor) {
+        .Some(found) => found,
+        .None => return PlanResult.NoOp,
+    }
+    let keys: Vec<str> = []
+    let texts: Vec<str> = []
+    for index in sel.from_index..=sel.to_index {
+        if index < editor.projection.len() && index < editor.document.words.len() {
+            if editor.projection[index].state == sequence.WordState.Removed {
+                keys.push(editor.projection[index].key.clone())
+                texts.push(editor.projection[index].text.clone())
+            }
+        }
+    }
+    if keys.len() == 0u64 {
+        return PlanResult.NoOp
+    }
+    let subject = format_subject("Could not restore", texts.clone())
+    let targets = match sequence.resolve_restore_keys(editor.state, editor.projection, editor.words, keys) {
+        .Ok(found) => found,
+        .Err(refusal) => return PlanResult.Fail { message: failure_message(subject, refusal.message) },
+    }
+    let count = texts.len()
+    let plan = EditPlan {
+        op: sequence.EditOperation.Restore(sequence.RestoreOperation { targets: targets }),
+        label: edit_label("restore", texts),
+        success: format_count("Restored", count),
+        subject: subject,
+        kind: PlanKind.Restore,
+    }
+    PlanResult.Ready { plan: plan }
+}
+
+priv fn plan_move(editor: Editor, direction: i64) -> PlanResult {
+    let sel = match effective_selection(editor) {
+        .Some(found) => found,
+        .None => return PlanResult.NoOp,
+    }
+    let kept_keys: Vec<str> = []
+    let kept_texts: Vec<str> = []
+    let all_texts: Vec<str> = []
+    for index in sel.from_index..=sel.to_index {
+        if index < editor.projection.len() && index < editor.document.words.len() {
+            let entry = editor.projection[index]
+            all_texts.push(entry.text.clone())
+            if entry.state == sequence.WordState.Kept {
+                kept_keys.push(entry.key.clone())
+                kept_texts.push(entry.text.clone())
+            }
+        }
+    }
+    if kept_keys.len() == 0u64 {
+        return PlanResult.NoOp
+    }
+    let subject = format_subject("Could not move", all_texts)
+    let targets = match sequence.resolve_move(editor.state, editor.projection, editor.words, kept_keys) {
+        .Ok(found) => found,
+        .Err(refusal) => return PlanResult.Fail { message: failure_message(subject, refusal.message) },
+    }
+    let start = sel.from_index
+    let length = sel.to_index - sel.from_index + 1u64
+    let target = start.to_i64() + direction * length.to_i64()
+    let max_target = editor.projection.len().to_i64() - length.to_i64()
+    if target < 0i64 || target > max_target || target == start.to_i64() {
+        return PlanResult.NoOp
+    }
+    let dest_index = if target <= start.to_i64() { target } else { target + length.to_i64() }
+    let dest: Option<u64> = if dest_index >= 0i64 && dest_index.to_u64() < editor.projection.len() {
+        .Some(dest_index.to_u64())
+    } else {
+        .None
+    }
+    let point = sequence.Point.End
+    if dest is .Some(dest_u) {
+        let entry = editor.projection[dest_u]
+        match entry.item_id {
+            .None => return PlanResult.Fail { message: failure_message(subject, "The project changed in another window. Check the transcript and try again.") },
+            .Some(item_id) => {
+                let item_found = false
+                let item_clip_in = 0.0
+                let is_clip = false
+                for item in editor.state.items {
+                    if item.id() == item_id {
+                        item_found = true
+                        match item {
+                            .Clip(clip) => { is_clip = true; item_clip_in = clip.in_seconds }
+                            _ => {}
+                        }
+                        break
+                    }
+                }
+                if !item_found {
+                    return PlanResult.Fail { message: failure_message(subject, "The clip is not in the sequence.") }
+                }
+                if entry.state == sequence.WordState.Kept && is_clip {
+                    let source_index: Option<u64> = .None
+                    for index in 0..editor.words.len() {
+                        if editor.words[index].id == entry.word_id {
+                            source_index = .Some(index)
+                            break
+                        }
+                    }
+                    match source_index {
+                        .None => return PlanResult.Fail { message: failure_message(subject, "The selection is not in the transcript.") },
+                        .Some(found_index) => {
+                            let at = sequence.boundary_before(editor.words, found_index.to_i64(), editor.state.source_duration_seconds)
+                            if sequence.to_microseconds(at) > sequence.to_microseconds(item_clip_in) {
+                                point = sequence.Point.At { item_id: item_id.clone(), at_seconds: at }
+                            } else {
+                                point = sequence.Point.Before { item_id: item_id.clone() }
+                            }
+                        }
+                    }
+                } else {
+                    point = sequence.Point.Before { item_id: item_id.clone() }
+                }
+            }
+        }
+    }
+    let count = kept_texts.len()
+    let plan = EditPlan {
+        op: sequence.EditOperation.Move(sequence.MoveOperation { targets: targets, to: point }),
+        label: edit_label("move", kept_texts),
+        success: format_count("Moved", count),
+        subject: subject,
+        kind: PlanKind.Move,
+    }
+    PlanResult.Ready { plan: plan }
+}
+
+priv fn plan_gap(editor: Editor) -> PlanResult {
+    let sel = match effective_selection(editor) {
+        .Some(found) => found,
+        .None => return PlanResult.NoOp,
+    }
+    if sel.from_index >= editor.projection.len() || sel.from_index >= editor.document.words.len() {
+        return PlanResult.NoOp
+    }
+    if !(editor.gap_seconds > 0.0) {
+        return PlanResult.NoOp
+    }
+    let texts: Vec<str> = [editor.projection[sel.from_index].text.clone()]
+    let subject = format_subject("Could not insert silence", texts)
+    let key = editor.projection[sel.from_index].key.clone()
+    let point = match sequence.gap_point_after_word(editor.state, editor.projection, key) {
+        .Ok(found) => found,
+        .Err(refusal) => return PlanResult.Fail { message: failure_message(subject, refusal.message) },
+    }
+    let plan = EditPlan {
+        op: sequence.EditOperation.InsertGap(sequence.InsertGapOperation { at: point, seconds: editor.gap_seconds }),
+        label: "insert ${format_one_decimal(editor.gap_seconds)} s of silence",
+        success: "Inserted ${format_seconds_short(editor.gap_seconds)}s of silence",
+        subject: subject,
+        kind: PlanKind.Gap,
+    }
+    PlanResult.Ready { plan: plan }
+}
+
+priv fn plan_split(editor: Editor) -> PlanResult {
+    let sel = match effective_selection(editor) {
+        .Some(found) => found,
+        .None => return PlanResult.NoOp,
+    }
+    if sel.from_index >= editor.projection.len() || sel.from_index >= editor.document.words.len() {
+        return PlanResult.NoOp
+    }
+    let at = editor.projection[sel.from_index].start
+    let subject = "Could not start a new segment"
+    let plan = EditPlan {
+        op: sequence.EditOperation.SetParagraphBreak(sequence.SetParagraphBreakOperation { at_seconds: at, on: true }),
+        label: "split paragraph",
+        success: "Started a new segment",
+        subject: subject,
+        kind: PlanKind.Split,
+    }
+    PlanResult.Ready { plan: plan }
+}
+
+priv fn prepare_edit(editor: Editor, msg: Msg) -> PlanResult {
+    match msg {
+        .Cut => plan_cut(editor),
+        .Restore => plan_restore(editor),
+        .MoveBack => plan_move(editor, -1i64),
+        .MoveForward => plan_move(editor, 1i64),
+        .InsertGap => plan_gap(editor),
+        .Split => plan_split(editor),
+        _ => PlanResult.NoOp,
+    }
+}
+
+priv fn set_message(mut editor: Editor, message: str) {
+    editor.status = message.clone()
+    editor.announcement = message.clone()
+}
+
+priv fn next_op_id(mut editor: Editor) -> str {
+    editor.op_seq = editor.op_seq + 1u64
+    "app-${std.perf.now_ns()}-${editor.op_seq}"
+}
+
+priv fn finish_success(
+    mut editor: Editor,
+    plan: EditPlan,
+    next_state: sequence.SequenceState,
+    next_projection: Vec<sequence.ProjectedWord>,
+    next_document: sequence.TranscriptDocument,
+    next_revision: i64,
+    next_undo: Option<str>,
+    next_redo: Option<str>,
+) {
+    let old_selection = editor.selection
+    let old_range = derive_selection(old_selection, editor.selected_range)
+    let old_caret = editor.selection.caret
+    let next_selection = old_selection
+    let next_range = old_range
+    match plan.kind {
+        .Cut { from_index, to_index } => {
+            let caret = match next_kept_after_cut(next_document, from_index, to_index) {
+                .Some(found) => found,
+                .None => 0u64,
+            }
+            next_selection = SelectionState {
+                caret: caret,
+                placed: true,
+                anchor: .Some(caret),
+                last_reported: .None,
+            }
+            next_range = .None
+        }
+        .Move => {
+            let old_orders = projection_orders(editor.projection)
+            let new_index = projection_index(next_projection)
+            let chosen_range: Option<WordSelection> = match old_range {
+                .Some(found) => follow_index_range(editor.projection, old_orders, new_index, found),
+                .None => Option<WordSelection>.None,
+            }
+            next_range = chosen_range
+            let caret = match follow_index_occurrence(editor.projection, old_orders, new_index, old_caret) {
+                .Some(found) => found,
+                .None => 0u64,
+            }
+            let anchor: Option<u64> = match old_selection.anchor {
+                .Some(value) => match follow_index_occurrence(editor.projection, old_orders, new_index, value) {
+                    .Some(found) => Option<u64>.Some(found),
+                    .None => Option<u64>.Some(caret),
+                },
+                .None => Option<u64>.None,
+            }
+            next_selection = SelectionState {
+                caret: caret,
+                placed: old_selection.placed,
+                anchor: anchor,
+                last_reported: .None,
+            }
+        }
+        .Restore | .Gap | .Split => {}
+    }
+    editor.state = next_state.clone()
+    editor.projection = next_projection.clone()
+    editor.words = source_words_from_projection(editor.projection)
+    editor.document = next_document.clone()
+    editor.layout = build_layout(editor.document)
+    editor.revision = next_revision
+    editor.undo_label = next_undo.clone()
+    editor.redo_label = next_redo.clone()
+    editor.selection = next_selection
+    editor.selected_range = next_range
+    editor.active_word_id = ""
+    editor.reveal_pending = true
+    set_message(mut editor, plan.success.clone())
+}
+
+priv fn apply_local(mut editor: Editor, plan: EditPlan) {
+    let op_id = next_op_id(mut editor)
+    match sequence.apply(editor.state, plan.op, op_id) {
+        .Applied(next_state) => {
+            let next_projection = sequence.project(next_state, editor.words)
+            let next_document = sequence.to_transcript_document(next_state, next_projection).document
+            let revision = editor.revision + 1i64
+            let undo = editor.undo_label.clone()
+            let redo = editor.redo_label.clone()
+            finish_success(
+                mut editor,
+                plan,
+                next_state,
+                next_projection,
+                next_document,
+                revision,
+                undo,
+                redo,
+            )
+        }
+        .Refused(refusal) => {
+            set_message(mut editor, failure_message(plan.subject.clone(), refusal.message.clone()))
+            editor.reveal_pending = true
+        }
+    }
+}
+
+priv fn apply_scroll(mut editor: Editor, dy_q: i64, viewport_q: u64) {
+    editor.viewport_h = viewport_q.to_f32() / 100.0
+    editor.reveal_pending = false
+    if editor.layout.rows.len() == 0u64 {
+        return
+    }
+    let pixels = dy_q.to_f32() / 100.0
+    editor.scroll_wheel_px = editor.scroll_wheel_px + pixels
+    let raw = editor.scroll_wheel_px / WORD_ROW_HEIGHT
+    let whole = if raw >= 0.0 { std.f32.floor(raw) } else { std.f32.ceil(raw) }
+    let delta = whole.to_i64()
+    editor.scroll_wheel_px = editor.scroll_wheel_px - whole * WORD_ROW_HEIGHT
+    let next = editor.scroll_top_row.to_i64() + delta
+    let clamped = if next < 0i64 { 0u64 } else { next.to_u64() }
+    let limit = max_top_row(editor.layout, editor.viewport_h)
+    editor.scroll_top_row = if clamped > limit { limit } else { clamped }
+}
+
+pub fn perform_memory(mut editor: Editor, msg: Msg) {
+    if handle_navigation(mut editor, msg) {
+        reveal_editor(mut editor)
+        return
+    }
+    match prepare_edit(editor, msg) {
+        .NoOp => {}
+        .Fail { message } => set_message(mut editor, message),
+        .Ready { plan } => apply_local(mut editor, plan),
+    }
+    reveal_editor(mut editor)
+}
+
+pub fn update_memory(mut editor: Editor, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Quit {
+        cmds.quit()
+        return
+    }
+    if msg is .Viewport { viewport_q } {
+        editor.viewport_h = viewport_q.to_f32() / 100.0
+        reveal_editor(mut editor)
+        return
+    }
+    if msg is .Scroll { dy_q, viewport_q } {
+        apply_scroll(mut editor, dy_q, viewport_q)
+        return
+    }
+    if msg is .WordDown { .. } {
+        let _ = handle_navigation(mut editor, msg)
+        reveal_editor(mut editor)
+        cmds.focus(transcript_focus_path())
+        return
+    }
+    if msg is .FocusTranscript {
+        reveal_editor(mut editor)
+        cmds.focus(transcript_focus_path())
+        return
+    }
+    if handle_navigation(mut editor, msg) {
+        reveal_editor(mut editor)
+        return
+    }
+    match prepare_edit(editor, msg) {
+        .NoOp => {}
+        .Fail { message } => set_message(mut editor, message),
+        .Ready { plan } => apply_local(mut editor, plan),
+    }
+    reveal_editor(mut editor)
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+}
+
+pub fn update(mut editor: Editor, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    if msg is .Quit {
+        cmds.quit()
+        return
+    }
+    if msg is .Viewport { viewport_q } {
+        editor.viewport_h = viewport_q.to_f32() / 100.0
+        reveal_editor(mut editor)
+        return
+    }
+    if msg is .Scroll { dy_q, viewport_q } {
+        apply_scroll(mut editor, dy_q, viewport_q)
+        return
+    }
+    if msg is .WordDown { .. } {
+        let _ = handle_navigation(mut editor, msg)
+        reveal_editor(mut editor)
+        cmds.focus(transcript_focus_path())
+        return
+    }
+    if msg is .FocusTranscript {
+        reveal_editor(mut editor)
+        cmds.focus(transcript_focus_path())
+        return
+    }
+    if handle_navigation(mut editor, msg) {
+        reveal_editor(mut editor)
+        return
+    }
+    match prepare_edit(editor, msg) {
+        .NoOp => {}
+        .Fail { message } => set_message(mut editor, message),
+        .Ready { plan } => {
+            let request = sequence.OperationRequest {
+                op_id: next_op_id(mut editor),
+                sequence_id: editor.sequence_id.clone(),
+                expected_revision: editor.revision,
+                op: sequence.Operation.Edit(plan.op.clone()),
+            }
+            let created = now_iso()
+            let outcome = sequence.apply_operation(request, .Some(plan.label.clone()), created) ?? sequence.ApplyOutcome.Conflict {
+                code: "save-error",
+                message: "The save failed. Check the transcript and try again.",
+            }
+            match outcome {
+                .Applied { view, replayed: _ } => {
+                    let next_projection = view.projection
+                    let next_document = sequence.to_transcript_document(view.state, next_projection).document
+                    finish_success(
+                        mut editor,
+                        plan,
+                        view.state,
+                        next_projection,
+                        next_document,
+                        view.revision,
+                        view.undo,
+                        view.redo,
+                    )
+                }
+                .Stale { revision: _ } => {
+                    let _ = refresh_from_db(mut editor) ?? ()
+                    set_message(mut editor, failure_message(plan.subject.clone(), "The project changed in another window. Check the transcript and try again."))
+                }
+                .Conflict { code: _, message } => set_message(mut editor, failure_message(plan.subject.clone(), message)),
+                .Refused { code: _, message } => set_message(mut editor, failure_message(plan.subject.clone(), message)),
+            }
+        }
+    }
+    reveal_editor(mut editor)
+}
+
+pub fn refresh_from_db(mut editor: Editor) needs { sql.Db } fails { sql.Error } {
+    let view = sequence.read_view()?
+    let document = match sequence.read_transcript_document()? {
+        .Some(found) => found.document,
+        .None => return,
+    };
+    editor.state = view.state
+    editor.projection = view.projection.clone()
+    editor.words = source_words_from_projection(view.projection)
+    editor.document = document
+    editor.layout = build_layout(editor.document)
+    editor.revision = view.revision
+    editor.undo_label = view.undo
+    editor.redo_label = view.redo
+    editor.reveal_pending = true
+}
+
+pub fn handle(mut page: Page, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock } {
+    update(mut page.editor, msg, mut cmds)
+}
+
+pub fn transcript_focus_path() -> ui.Id {
+    ui.key("root").child("transcript").child("transcript-focus")
+}
+
+priv fn design_bg() -> ui.Color { ui.Color.from_rgb(0x1E1E1Eu32, 1.0) }
+priv fn design_surface() -> ui.Color { ui.Color.from_rgb(0x2A2A2Au32, 1.0) }
+priv fn design_border() -> ui.Color { ui.Color.from_rgb(0x3D3D3Du32, 1.0) }
+priv fn design_text() -> ui.Color { ui.Color.from_rgb(0xF5F5F5u32, 1.0) }
+priv fn design_muted() -> ui.Color { ui.Color.from_rgb(0xA0A0A0u32, 1.0) }
+priv fn design_tertiary() -> ui.Color { ui.Color.from_rgb(0x909090u32, 1.0) }
+priv fn design_primary() -> ui.Color { ui.Color.from_rgb(0x6366F1u32, 1.0) }
+priv fn design_primary_hover() -> ui.Color { ui.Color.from_rgb(0x818CF8u32, 1.0) }
+
+priv fn bind_keys(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let select_all_ctrl = ui.Mods { ctrl: true }
+    let select_all_cmd = ui.Mods { cmd: true }
+    let alt = ui.Mods { opt: true }
+    v.on_key(ui.KeyIn.Left, plain, Msg.MoveLeft)
+    v.on_key(ui.KeyIn.Right, plain, Msg.MoveRight)
+    v.on_key(ui.KeyIn.Home, plain, Msg.MoveStart)
+    v.on_key(ui.KeyIn.End, plain, Msg.MoveEnd)
+    v.on_key(ui.KeyIn.Left, shift, Msg.ExtendLeft)
+    v.on_key(ui.KeyIn.Right, shift, Msg.ExtendRight)
+    v.on_key(ui.KeyIn.Home, shift, Msg.ExtendStart)
+    v.on_key(ui.KeyIn.End, shift, Msg.ExtendEnd)
+    v.on_key(ui.KeyIn.Char { ch: 'a' }, select_all_ctrl, Msg.SelectAll)
+    v.on_key(ui.KeyIn.Char { ch: 'a' }, select_all_cmd, Msg.SelectAll)
+    v.on_key(ui.KeyIn.Escape, plain, Msg.Clear)
+    v.on_key(ui.KeyIn.Delete, plain, Msg.Cut)
+    v.on_key(ui.KeyIn.Backspace, plain, Msg.Cut)
+    v.on_key(ui.KeyIn.Space, plain, Msg.Restore)
+    v.on_key(ui.KeyIn.Left, alt, Msg.MoveBack)
+    v.on_key(ui.KeyIn.Right, alt, Msg.MoveForward)
+    v.on_key(ui.KeyIn.Up, alt, Msg.InsertGap)
+    v.on_key(ui.KeyIn.Down, alt, Msg.Split)
+}
+
+priv fn draw_word(
+    editor: Editor,
+    row: TranscriptRow,
+    selection: Option<WordSelection>,
+    mut v: ui.View<Msg>,
+) {
+    let index = row.word_index
+    if index >= editor.document.words.len() {
+        return
+    }
+    let word = editor.document.words[index]
+    let flags = WordFlags {
+        removed: row.removed,
+        active: editor.active_word_id.len() > 0u64 && word.id == editor.active_word_id,
+        generated: word.origin is .Some(sequence.WordOrigin.Generated),
+        selected: is_selected(selection, index),
+        caret: index == editor.selection.caret,
+        matched: is_matched(editor.matched_ranges, index),
+    }
+    let bg: Option<ui.Color> = if flags.selected {
+        .Some(ui.Color.over_srgb(design_surface(), design_primary(), 0.32))
+    } else if flags.matched {
+        .Some(ui.Color.over_srgb(design_surface(), design_primary(), 0.14))
+    } else {
+        .None
+    }
+    let border_col: Option<ui.Color> = if flags.caret {
+        .Some(design_primary())
+    } else if flags.active {
+        .Some(design_primary_hover())
+    } else if flags.matched {
+        .Some(design_primary())
+    } else {
+        .None
+    }
+    let border_w: f32 = if flags.caret { 2.0 } else if flags.active || flags.matched { 1.0 } else { 0.0 }
+    let word_color = if flags.removed { design_tertiary() } else if flags.generated || flags.active { design_primary_hover() } else { design_text() }
+    let style = v.style(ui.Style {
+        bg: bg,
+        border_w: border_w,
+        border: border_col,
+        color: .Some(word_color),
+        radius: 4.0,
+        pad: ui.Insets.xy(5.0, 2.0),
+    })
+    let text_style = v.style(ui.Style { color: .Some(word_color) })
+    let silence: Option<f64> = if row.silence_seconds > 0.0 { .Some(row.silence_seconds) } else { .None }
+    let label = word_accessible_label(word)
+    v.row("w${index}", ui.Box { gap: 6.0, align: .Center, h: .Fixed(row.h) }) { mut v =>
+        v.stack("word", ui.Box { w: .Hug, h: .Hug, style: style, gap: 0.0 }) { mut v =>
+            v.text("text", word.text, text_style)
+            if flags.removed {
+                let width = v.measure_text(word.text, ui.Font {})
+                let line_w = if width > 0.0 { width } else { 1.0 }
+                v.canvas_static_styled("strike", ui.Size { w: line_w, h: 16.0 }, style, |mut c| {
+                    let stroke = ui.canvas.StrokeStyle { width: 1.5, ink: design_tertiary() }
+                    c.line(ui.canvas.Pt.new(0.0, 8.0), ui.canvas.Pt.new(line_w, 8.0), stroke)
+                })
+            }
+        }
+        v.describe_label(label)
+        let flag_bits = 0u8
+        if flags.selected { flag_bits = flag_bits | ui.SELECTED }
+        if flags.removed { flag_bits = flag_bits | ui.DISABLED }
+        let empty_value: [u8] = []
+        v.describe_bytes(flag_bits, empty_value)
+        v.on_input_masked(ui.InputMask.of(.Down), |move e| match e.kind {
+            .Down { button: .Left, clicks: _ } => ui.Reply.Send(Msg.WordDown { index: index, shift: e.mods.shift }),
+            _ => ui.Reply.Pass,
+        })
+        match silence {
+            .Some(seconds) => {
+                v.text("silence", silence_visible(seconds), v.style(ui.Style {
+                    color: .Some(design_muted()),
+                    bg: .Some(ui.Color.over_srgb(design_surface(), design_border(), 0.35)),
+                    radius: 4.0,
+                    pad: ui.Insets.xy(4.0, 1.0),
+                }))
+                v.describe_label(silence_label(seconds))
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn draw(s: Page, mut v: ui.View<Msg>) {
+    if s.editor.layout.rows.len() == 0u64 && s.editor.document.words.len() > 0u64 {
+        let layout = build_layout(s.editor.document)
+        draw_with_layout(s, layout, mut v)
+    } else {
+        draw_with_layout(s, s.editor.layout, mut v)
+    }
+}
+
+priv fn draw_with_layout(s: Page, layout: TranscriptLayout, mut v: ui.View<Msg>) {
+    let editor = s.editor
+    let window_h = v.height()
+    let view_h = if editor.viewport_h > 0.0 {
+        editor.viewport_h
+    } else {
+        let fallback = window_h - VIEWPORT_FALLBACK_MARGIN
+        std.num.max<f32>(1.0, fallback)
+    }
+    let limit = max_top_row(layout, view_h)
+    let top_row = if editor.reveal_pending || editor.scroll_top_row >= layout.rows.len() {
+        reveal_top_row(editor, layout, view_h)
+    } else if editor.scroll_top_row > limit {
+        limit
+    } else {
+        editor.scroll_top_row
+    }
+    let top_y: f32 = if top_row < layout.rows.len() { layout.rows[top_row].y } else { 0.0 }
+    let end_y = top_y + window_h + WORD_ROW_HEIGHT * SCROLL_OVERSCAN_ROWS.to_f32()
+    let end_row = top_row
+    if top_row < layout.rows.len() {
+        end_row = top_row
+        while end_row < layout.rows.len() && layout.rows[end_row].y < end_y {
+            end_row = end_row + 1u64
+        }
+        if end_row <= top_row {
+            end_row = top_row + 1u64
+        }
+    }
+    let selection = derive_selection(editor.selection, editor.selected_range)
+    let root = v.style(ui.Style { bg: .Some(design_bg()), pad: ui.Insets.all(16.0) })
+    let focus_style = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0 })
+    let scroll_style = v.style(ui.Style { clip_children: true })
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+    v.col("root", ui.Box { h: .Fill, w: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.text("title", "Verbal — ${s.project_name}", v.style(ui.Style { color: .Some(design_text()), font: ui.Font { scale: 1.4 } }))
+        let removed_count = editor.document.removed_word_ids.len()
+        let live = if editor.document.words.len() >= removed_count { editor.document.words.len() - removed_count } else { 0u64 }
+        let unit = if live == 1u64 { "word" } else { "words" }
+        v.text("meta", "transcript ${live} ${unit} · ${removed_count} removed", v.style(ui.Style { color: .Some(design_muted()) }))
+        v.text("status", editor.status, v.style(ui.Style { color: .Some(if editor.status.contains("Could not") { ui.Color.from_rgb(0xF87171u32, 1.0) } else { design_muted() }) }))
+        v.describe_live_polite()
+        v.stack("transcript", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.button_box("transcript-focus", "", .Fill, .Fill, focus_style, Msg.FocusTranscript)
+            v.describe_label("Transcript")
+            v.on_input_masked(ui.InputMask.of(.Focus)) { move e => ui.Reply.Send(Msg.Viewport { viewport_q: quantize_viewport(e.rect.h) }) }
+            bind_keys(mut v)
+            v.stack("scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_style }) { mut v =>
+                v.col("words", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                    if top_row < end_row {
+                        for row_ix in top_row..end_row {
+                            draw_word(editor, layout.rows[row_ix], selection, mut v)
+                        }
+                    }
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind {
+                .Wheel { dy, .. } => if std.f32.is_finite(dy) && dy != 0.0 {
+                    ui.Reply.Send(Msg.Scroll { dy_q: quantize_centi(dy), viewport_q: quantize_viewport(e.rect.h) })
+                } else {
+                    ui.Reply.Pass
+                },
+                _ => ui.Reply.Pass,
+            }}
+        }
+        v.text("hint", "Arrows move · Shift extends · Delete cuts · Space restores · Alt+arrows move, gap, split", v.style(ui.Style { color: .Some(design_tertiary()), font: ui.Font { scale: 0.9 } }))
+    }
+}
+
+pub fn draw_page(s: Page, mut v: ui.View<Msg>) {
+    draw(s, mut v)
+}

@@ -1,0 +1,945 @@
+namespace sequence
+
+priv const PI_OP_ID: str = "11111111-2222-4333-8444-555555555555"
+priv const PI_SECOND_OP_ID: str = "22222222-3333-4444-8555-666666666666"
+
+priv fn pi_word(id: str, text: str, start: f64, end: f64) -> SourceWord {
+    SourceWord { id: id.clone(), text: text.clone(), start: start, end: end }
+}
+
+priv fn pi_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        pi_word("w0", "alpha", 0.2, 0.6),
+        pi_word("w1", "beta", 1.2, 1.6),
+        pi_word("w2", "gamma", 3.2, 3.6),
+        pi_word("w3", "delta", 5.2, 5.6),
+        pi_word("w4", "echo", 7.2, 7.6),
+    ]
+    words
+}
+
+priv fn pi_heard_words() -> Vec<SourceWord> {
+    let words: Vec<SourceWord> = [
+        pi_word("placeholder", "fixed", 0.1, 0.5),
+        pi_word("placeholder", "words", 0.6, 1.0),
+    ]
+    words
+}
+
+priv fn pi_stored(targets: Vec<Target>) -> PunchInOperation {
+    PunchInOperation {
+        targets: targets.clone(),
+        asset_id: "asset-sha",
+        heard_id: "heard-1",
+        transcript_version: 1,
+        heard_settings_hash: "settings-hash",
+        text: "fixed words",
+        cover: Cover.Auto,
+        card: .None,
+        asset_duration_seconds: .Some(1.2),
+        words: .Some(pi_heard_words()),
+        cover_source_seconds: .Some(1.0),
+        provider_asset_id: .Some("provider-sha"),
+    }
+}
+
+priv fn pi_punch(targets: Vec<Target>) -> EditOperation {
+    EditOperation.PunchIn(pi_stored(targets))
+}
+
+priv fn pi_empty_state() -> SequenceState {
+    let items: Vec<SequenceItem> = []
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "",
+        source_id: "",
+        source_duration_seconds: 0.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn pi_applied_with(state: SequenceState, op: EditOperation, op_id: str) -> SequenceState {
+    match apply(state, op, op_id) {
+        .Applied(value) => value.clone(),
+        .Refused(_) => {
+            assert false
+            pi_empty_state()
+        }
+    }
+}
+
+priv fn pi_applied(state: SequenceState, op: EditOperation) -> SequenceState {
+    pi_applied_with(state, op, PI_OP_ID)
+}
+
+priv fn pi_refusal(result: ApplyResult) -> Refusal {
+    match result {
+        .Refused(refusal) => refusal.clone(),
+        .Applied(_) => {
+            assert false
+            Refusal { code: RefusalCode.InvalidOperation, message: "" }
+        }
+    }
+}
+
+priv fn pi_cut_range(item_id: str, in_seconds: f64, out_seconds: f64) -> EditOperation {
+    let targets: Vec<Target> = [Target.Range {
+        item_id: item_id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+    }]
+    EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false })
+}
+
+priv fn pi_find_clip_at(items: Vec<SequenceItem>, in_seconds: f64) -> Option<Clip> {
+    for item in items {
+        match item {
+            .Clip(clip) => {
+                if clip.in_seconds == in_seconds {
+                    return .Some(clip.clone())
+                }
+            }
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn pi_find_generated(items: Vec<SequenceItem>) -> Option<Generated> {
+    for item in items {
+        match item {
+            .Generated(generated) => return .Some(generated.clone()),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn pi_find_removed(items: Vec<SequenceItem>) -> Option<Removed> {
+    for item in items {
+        match item {
+            .Removed(removed) => return .Some(removed.clone()),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn pi_find_gap(items: Vec<SequenceItem>) -> Option<Gap> {
+    for item in items {
+        match item {
+            .Gap(gap) => return .Some(gap.clone()),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn pi_punched() -> SequenceState {
+    pi_applied(
+        create_sequence("seq", "src", 10.0),
+        pi_punch([Target.Range { item_id: "seq:c0", in_seconds: 1.0, out_seconds: 2.0 }]),
+    )
+}
+
+priv fn pi_item_kinds(items: Vec<SequenceItem>) -> Vec<str> {
+    let kinds: Vec<str> = []
+    for item in items {
+        match item {
+            .Clip(_) => kinds.push("clip"),
+            .Removed(_) => kinds.push("removed"),
+            .Gap(_) => kinds.push("gap"),
+            .Generated(_) => kinds.push("generated"),
+        }
+    }
+    kinds
+}
+
+priv fn pi_generated_base() -> Generated {
+    Generated {
+        id: "g",
+        asset_id: "sha",
+        asset_duration_seconds: 1.2,
+        in_seconds: 0.0,
+        out_seconds: 1.2,
+        punch_in_id: PI_OP_ID,
+        words: [pi_word("${PI_OP_ID}:w1", "fixed", 0.1, 0.5)],
+        text: "fixed",
+        cover: Cover.Auto,
+        cover_source_seconds: 1.0,
+    }
+}
+
+priv fn pi_over_state(item: Generated) -> SequenceState {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 10.0 }),
+        SequenceItem.Generated(item.clone()),
+    ]
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn pi_cover_for(item: Generated) -> CompiledCover {
+    CompiledCover.SourceVideo { source_seconds: item.cover_source_seconds + item.in_seconds }
+}
+
+priv fn pi_need_clip(value: Option<Clip>) -> Clip {
+    match value {
+        .Some(clip) => clip.clone(),
+        .None => {
+            assert false
+            Clip { id: "", in_seconds: 0.0, out_seconds: 0.0 }
+        }
+    }
+}
+
+priv fn pi_need_generated(value: Option<Generated>) -> Generated {
+    match value {
+        .Some(generated) => generated.clone(),
+        .None => {
+            assert false
+            pi_generated_base()
+        }
+    }
+}
+
+priv fn pi_need_removed(value: Option<Removed>) -> Removed {
+    match value {
+        .Some(removed) => removed.clone(),
+        .None => {
+            assert false
+            Removed { id: "", in_seconds: 0.0, out_seconds: 0.0, punch_in_id: .None }
+        }
+    }
+}
+
+priv fn pi_need_gap(value: Option<Gap>) -> Gap {
+    match value {
+        .Some(gap) => gap.clone(),
+        .None => {
+            assert false
+            Gap { id: "", seconds: 1.0 }
+        }
+    }
+}
+
+priv fn pi_need_word(value: Option<ProjectedWord>) -> ProjectedWord {
+    match value {
+        .Some(word) => word.clone(),
+        .None => {
+            assert false
+            ProjectedWord {
+                key: "",
+                word_id: "",
+                text: "",
+                start: 0.0,
+                end: 0.0,
+                state: WordState.Kept,
+                item_id: .None,
+                paragraph_start: false,
+                origin: WordOrigin.Source,
+            }
+        }
+    }
+}
+
+priv fn pi_generated_word(index: u64, text: str, start: f64, end: f64) -> SourceWord {
+    SourceWord {
+        id: "${PI_OP_ID}:w${index}",
+        text: text.clone(),
+        start: start,
+        end: end,
+    }
+}
+
+test "punchIn validation accepts one passage with removed ranges between targets" {
+    let state = create_sequence("seq", "src", 10.0)
+    let middle = pi_applied(state, pi_cut_range("seq:c0", 4.0, 6.0))
+    let after = pi_need_clip(pi_find_clip_at(middle.items.clone(), 6.0))
+    let targets: Vec<Target> = [
+        Target.Range { item_id: middle.items[0u64].id().to_owned(), in_seconds: 3.0, out_seconds: 4.0 },
+        Target.Range { item_id: after.id.clone(), in_seconds: 6.0, out_seconds: 7.0 },
+    ]
+    let result = apply(middle.clone(), pi_punch(targets), PI_OP_ID)
+    assert result is .Applied(_)
+}
+
+test "punchIn validation refuses two disjoint targets inside one clip with a kept fragment" {
+    let state = create_sequence("seq", "src", 10.0)
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "seq:c0", in_seconds: 1.0, out_seconds: 2.0 },
+        Target.Range { item_id: "seq:c0", in_seconds: 3.0, out_seconds: 4.0 },
+    ]
+    let refusal = pi_refusal(apply(state, pi_punch(targets), PI_OP_ID))
+    assert refusal.code == RefusalCode.InvalidOperation
+    assert refusal.message == "A punch-in replaces one passage."
+}
+
+test "punchIn validation accepts adjacent targets inside one clip as one passage" {
+    let state = create_sequence("seq", "src", 10.0)
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "seq:c0", in_seconds: 1.0, out_seconds: 2.0 },
+        Target.Range { item_id: "seq:c0", in_seconds: 2.0, out_seconds: 3.0 },
+    ]
+    assert apply(state, pi_punch(targets), PI_OP_ID) is .Applied(_)
+}
+
+test "punchIn validation refuses a kept clip between targets" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 4.0 }),
+        SequenceItem.Clip(Clip { id: "b", in_seconds: 4.0, out_seconds: 6.0 }),
+        SequenceItem.Clip(Clip { id: "c", in_seconds: 6.0, out_seconds: 10.0 }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 3.0, out_seconds: 4.0 },
+        Target.Range { item_id: "c", in_seconds: 6.0, out_seconds: 7.0 },
+    ]
+    let refusal = pi_refusal(apply(state, pi_punch(targets), PI_OP_ID))
+    assert refusal.code == RefusalCode.InvalidOperation
+    assert refusal.message == "A punch-in replaces one passage."
+}
+
+test "punchIn validation refuses a gap between targets" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 4.0 }),
+        SequenceItem.Gap(Gap { id: "g", seconds: 1.0 }),
+        SequenceItem.Clip(Clip { id: "c", in_seconds: 4.0, out_seconds: 10.0 }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 3.0, out_seconds: 4.0 },
+        Target.Range { item_id: "c", in_seconds: 4.0, out_seconds: 5.0 },
+    ]
+    let refusal = pi_refusal(apply(state, pi_punch(targets), PI_OP_ID))
+    assert refusal.code == RefusalCode.InvalidOperation
+    assert refusal.message == "A punch-in replaces one passage."
+}
+
+test "punchIn validation refuses a generated item between targets" {
+    let first = pi_applied(
+        create_sequence("seq", "src", 10.0),
+        pi_punch([Target.Range { item_id: "seq:c0", in_seconds: 1.0, out_seconds: 2.0 }]),
+    )
+    assert pi_find_generated(first.items.clone()) is .Some(_)
+    let after = pi_need_clip(pi_find_clip_at(first.items.clone(), 2.0))
+    let targets: Vec<Target> = [
+        Target.Range { item_id: first.items[0u64].id().to_owned(), in_seconds: 0.0, out_seconds: 1.0 },
+        Target.Range { item_id: after.id.clone(), in_seconds: 2.0, out_seconds: 3.0 },
+    ]
+    let result = apply(first, pi_punch(targets), PI_SECOND_OP_ID)
+    if result is .Applied(_) {
+        assert false
+    }
+    let refusal = pi_refusal(result)
+    assert refusal.message == "A punch-in replaces one passage."
+}
+
+test "punchIn validation sorts unsorted targets before applying" {
+    let state = create_sequence("seq", "src", 10.0)
+    let middle = pi_applied(state, pi_cut_range("seq:c0", 4.0, 6.0))
+    let clip_before = middle.items[0u64].id().to_owned()
+    let clip_after = middle.items[2u64].id().to_owned()
+    let targets: Vec<Target> = [
+        Target.Range { item_id: clip_after, in_seconds: 6.0, out_seconds: 7.0 },
+        Target.Range { item_id: clip_before, in_seconds: 3.0, out_seconds: 4.0 },
+    ]
+    assert apply(middle, pi_punch(targets), PI_OP_ID) is .Applied(_)
+}
+
+test "punchIn validation refuses a 30 s limit breach with limit-duration" {
+    let state = create_sequence("seq", "src", 60.0)
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "seq:c0", in_seconds: 0.0, out_seconds: 31.0 },
+    ]
+    let refusal = pi_refusal(apply(state, pi_punch(targets), PI_OP_ID))
+    assert refusal.code == RefusalCode.LimitDuration
+    assert refusal.message.contains("30")
+}
+
+test "punchIn validation refuses a target outside its clip and a target on a gap" {
+    let state = create_sequence("seq", "src", 10.0)
+    let outside: Vec<Target> = [
+        Target.Range { item_id: "seq:c0", in_seconds: 9.0, out_seconds: 11.0 },
+    ]
+    let outside_refusal = pi_refusal(apply(state.clone(), pi_punch(outside), PI_OP_ID))
+    assert outside_refusal.code == RefusalCode.InvalidOperation
+    assert outside_refusal.message.contains("outside")
+    let with_gap = pi_applied(
+        state,
+        EditOperation.InsertGap(InsertGapOperation { at: Point.End, seconds: 1.0 }),
+    )
+    let found_gap = pi_need_gap(pi_find_gap(with_gap.items.clone()))
+    let on_gap: Vec<Target> = [Target.Whole { item_id: found_gap.id.clone() }]
+    let gap_refusal = pi_refusal(apply(with_gap, pi_punch(on_gap), PI_OP_ID))
+    assert gap_refusal.code == RefusalCode.InvalidOperation
+    assert !gap_refusal.message.is_empty()
+}
+
+test "punchIn validation refuses a target on generated material" {
+    let first = pi_applied(
+        create_sequence("seq", "src", 10.0),
+        pi_punch([Target.Range { item_id: "seq:c0", in_seconds: 1.0, out_seconds: 2.0 }]),
+    )
+    let found_generated = pi_need_generated(pi_find_generated(first.items.clone()))
+    let targets: Vec<Target> = [
+        Target.Range { item_id: found_generated.id.clone(), in_seconds: 0.0, out_seconds: 0.5 },
+    ]
+    let refusal = pi_refusal(apply(first, pi_punch(targets), PI_SECOND_OP_ID))
+    assert refusal.code == RefusalCode.InvalidOperation
+    assert refusal.message == "Punch in recorded speech only. Undo the earlier punch-in instead."
+}
+
+test "punchIn validation refuses a client op without the stored asset facts" {
+    let state = create_sequence("seq", "src", 10.0)
+    let client = PunchInOperation {
+        targets: [Target.Range { item_id: "seq:c0", in_seconds: 1.0, out_seconds: 2.0 }],
+        asset_id: "asset-sha",
+        heard_id: "heard-1",
+        transcript_version: 1,
+        heard_settings_hash: "settings-hash",
+        text: "fixed words",
+        cover: Cover.Auto,
+        card: .None,
+        asset_duration_seconds: .None,
+        words: .None,
+        cover_source_seconds: .None,
+        provider_asset_id: .None,
+    }
+    assert apply(state, EditOperation.PunchIn(client), PI_OP_ID) is .Refused(_)
+}
+
+test "punchIn result shape gives deterministic ids, markers with punchInId, and the item before the first marker" {
+    let state = pi_punched()
+    let ids: Vec<str> = []
+    for item in state.items {
+        ids.push(item.id().to_owned())
+    }
+    assert ids == ["seq:c0", "${PI_OP_ID}:1", "${PI_OP_ID}:2", "${PI_OP_ID}:3"]
+    assert pi_item_kinds(state.items.clone()) == ["clip", "generated", "removed", "clip"]
+    let found_marker = pi_need_removed(pi_find_removed(state.items.clone()))
+    assert found_marker.punch_in_id == .Some(PI_OP_ID)
+    assert found_marker.in_seconds == 1.0
+    assert found_marker.out_seconds == 2.0
+}
+
+test "punchIn result shape stores the cover source and asset facts on the generated item" {
+    let state = pi_punched()
+    let generated = pi_need_generated(pi_find_generated(state.items.clone()))
+    assert generated.asset_duration_seconds == 1.2
+    assert generated.in_seconds == 0.0
+    assert generated.out_seconds == 1.2
+    assert generated.cover_source_seconds == 1.0
+    let word_ids: Vec<str> = []
+    for word in generated.words {
+        word_ids.push(word.id.clone())
+    }
+    assert word_ids == ["${PI_OP_ID}:w1", "${PI_OP_ID}:w2"]
+}
+
+test "punchIn result shape covers a target at the clip start, at the clip end, and over the whole clip" {
+    let state = create_sequence("seq", "src", 10.0)
+    let at_start = pi_applied(
+        state.clone(),
+        pi_punch([Target.Range { item_id: "seq:c0", in_seconds: 0.0, out_seconds: 1.0 }]),
+    )
+    assert pi_item_kinds(at_start.items) == ["generated", "removed", "clip"]
+    let at_end = pi_applied(
+        state.clone(),
+        pi_punch([Target.Range { item_id: "seq:c0", in_seconds: 9.0, out_seconds: 10.0 }]),
+    )
+    assert pi_item_kinds(at_end.items) == ["clip", "generated", "removed"]
+    let whole = pi_applied(
+        state,
+        pi_punch([Target.Range { item_id: "seq:c0", in_seconds: 0.0, out_seconds: 10.0 }]),
+    )
+    assert pi_item_kinds(whole.items) == ["generated", "removed"]
+}
+
+test "punchIn result shape places a second punch-in next to the first" {
+    let first = pi_punched()
+    let after = pi_need_clip(pi_find_clip_at(first.items.clone(), 2.0))
+    let second = pi_applied_with(
+        first,
+        pi_punch([Target.Range { item_id: after.id.clone(), in_seconds: 2.0, out_seconds: 3.0 }]),
+        PI_SECOND_OP_ID,
+    )
+    let generated_count = 0u64
+    for item in second.items.clone() {
+        match item {
+            .Generated(_) => generated_count = generated_count + 1u64,
+            _ => {},
+        }
+    }
+    assert generated_count == 2u64
+    assert validate_state(second) is .None
+}
+
+test "validateState coverage invariant accepts clips with punch-in markers and generated material" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 1.0 }),
+        SequenceItem.Generated(Generated {
+            id: "g",
+            asset_id: "sha",
+            asset_duration_seconds: 1.2,
+            in_seconds: 0.0,
+            out_seconds: 1.2,
+            punch_in_id: PI_OP_ID,
+            words: [],
+            text: "fixed",
+            cover: Cover.Auto,
+            cover_source_seconds: 1.0,
+        }),
+        SequenceItem.Removed(Removed {
+            id: "r",
+            in_seconds: 1.0,
+            out_seconds: 2.0,
+            punch_in_id: .Some(PI_OP_ID),
+        }),
+        SequenceItem.Clip(Clip { id: "b", in_seconds: 2.0, out_seconds: 10.0 }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    assert validate_state(state) is .None
+}
+
+test "validateState coverage invariant refuses a gap in the source coverage" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 1.0 }),
+        SequenceItem.Clip(Clip { id: "b", in_seconds: 2.0, out_seconds: 10.0 }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    assert validate_state(state) == .Some("Clips and removed ranges must cover the source exactly once.")
+}
+
+test "validateState coverage invariant refuses a generated item outside its asset and a word outside the asset" {
+    let base = pi_generated_base()
+    let over = pi_over_state(Generated {
+        id: base.id.clone(),
+        asset_id: base.asset_id.clone(),
+        asset_duration_seconds: base.asset_duration_seconds,
+        in_seconds: base.in_seconds,
+        out_seconds: 2.0,
+        punch_in_id: base.punch_in_id.clone(),
+        words: base.words.clone(),
+        text: base.text.clone(),
+        cover: base.cover,
+        cover_source_seconds: base.cover_source_seconds,
+    })
+    match validate_state(over) {
+        .Some(message) => assert message.contains("outside its asset"),
+        .None => assert false,
+    }
+    let with_word = pi_over_state(Generated {
+        id: base.id.clone(),
+        asset_id: base.asset_id.clone(),
+        asset_duration_seconds: base.asset_duration_seconds,
+        in_seconds: base.in_seconds,
+        out_seconds: base.out_seconds,
+        punch_in_id: base.punch_in_id.clone(),
+        words: [pi_generated_word(1u64, "fixed", 0.1, 2.0)],
+        text: base.text.clone(),
+        cover: base.cover,
+        cover_source_seconds: base.cover_source_seconds,
+    })
+    match validate_state(with_word) {
+        .Some(message) => assert message.contains("outside its asset"),
+        .None => assert false,
+    }
+    let blank_asset = pi_over_state(Generated {
+        id: base.id.clone(),
+        asset_id: " ",
+        asset_duration_seconds: base.asset_duration_seconds,
+        in_seconds: base.in_seconds,
+        out_seconds: base.out_seconds,
+        punch_in_id: base.punch_in_id.clone(),
+        words: base.words.clone(),
+        text: base.text.clone(),
+        cover: base.cover,
+        cover_source_seconds: base.cover_source_seconds,
+    })
+    match validate_state(blank_asset) {
+        .Some(message) => assert message.contains("needs an asset"),
+        .None => assert false,
+    }
+}
+
+test "validateState coverage invariant accepts a moved state that keeps the source coverage" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "b", in_seconds: 2.0, out_seconds: 4.0 }),
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 2.0 }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 4.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    assert validate_state(state) is .None
+}
+
+test "validateState coverage invariant refuses playback-adjacent targets with kept source material between them" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 2.0 }),
+        SequenceItem.Clip(Clip { id: "b", in_seconds: 4.0, out_seconds: 6.0 }),
+        SequenceItem.Clip(Clip { id: "c", in_seconds: 2.0, out_seconds: 4.0 }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 6.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let targets: Vec<Target> = [
+        Target.Range { item_id: "a", in_seconds: 0.0, out_seconds: 2.0 },
+        Target.Range { item_id: "b", in_seconds: 4.0, out_seconds: 6.0 },
+    ]
+    let refusal = pi_refusal(apply(state, pi_punch(targets), PI_OP_ID))
+    assert refusal.code == RefusalCode.InvalidOperation
+    assert refusal.message == "A punch-in replaces one passage."
+}
+
+test "restoreEligibility shared by restore and swap refuses restore and swap.restore while the generated item remains" {
+    let state = pi_punched()
+    let found_marker = pi_need_removed(pi_find_removed(state.items.clone()))
+    let targets: Vec<Target> = [Target.Whole { item_id: found_marker.id.clone() }]
+    assert restore_eligibility(state.clone(), targets.clone()) == .Some(
+        "This range is replaced by a generated clip. Undo the punch-in to restore it.",
+    )
+    let restore = pi_refusal(apply(
+        state.clone(),
+        EditOperation.Restore(RestoreOperation { targets: targets.clone() }),
+        PI_OP_ID,
+    ))
+    assert restore.code == RefusalCode.InvalidOperation
+    assert restore.message == "This range is replaced by a generated clip. Undo the punch-in to restore it."
+    let swap = pi_refusal(apply(
+        state,
+        EditOperation.Swap(SwapOperation { restore: targets, cut: [], card: .None }),
+        PI_OP_ID,
+    ))
+    assert swap.code == RefusalCode.InvalidOperation
+    assert swap.message == "This range is replaced by a generated clip. Undo the punch-in to restore it."
+}
+
+test "restoreEligibility shared by restore and swap allows restore after the last generated part is cut" {
+    let state = pi_punched()
+    let found_generated = pi_need_generated(pi_find_generated(state.items.clone()))
+    let cut = pi_applied(
+        state,
+        EditOperation.Cut(CutOperation {
+            targets: [Target.Whole { item_id: found_generated.id.clone() }],
+            card: .None,
+            cleanup: false,
+        }),
+    )
+    let has_generated = false
+    for item in cut.items.clone() {
+        match item {
+            .Generated(_) => has_generated = true,
+            _ => {},
+        }
+    }
+    assert !has_generated
+    let found_marker = pi_need_removed(pi_find_removed(cut.items.clone()))
+    assert restore_eligibility(cut.clone(), [Target.Whole { item_id: found_marker.id.clone() }]) is .None
+    let restore = apply(
+        cut,
+        EditOperation.Restore(RestoreOperation {
+            targets: [Target.Whole { item_id: found_marker.id.clone() }],
+        }),
+        PI_OP_ID,
+    )
+    match restore {
+        .Applied(restored) => {
+            for item in restored.items {
+                match item {
+                    .Clip(_) => {},
+                    _ => assert false,
+                }
+            }
+        }
+        .Refused(_) => assert false,
+    }
+}
+
+test "compile with identity, cover and offset emits the generated piece with identity, resolved cover and offset" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 1.0 }),
+        SequenceItem.Generated(Generated {
+            id: "g",
+            asset_id: "asset-sha",
+            asset_duration_seconds: 1.25,
+            in_seconds: 0.25,
+            out_seconds: 1.0,
+            punch_in_id: PI_OP_ID,
+            words: [pi_generated_word(1u64, "fixed", 0.1, 0.5)],
+            text: "fixed",
+            cover: Cover.KeepPicture,
+            cover_source_seconds: 0.5,
+        }),
+        SequenceItem.Removed(Removed {
+            id: "r",
+            in_seconds: 1.0,
+            out_seconds: 2.0,
+            punch_in_id: .Some(PI_OP_ID),
+        }),
+        SequenceItem.Clip(Clip { id: "b", in_seconds: 2.0, out_seconds: 3.0 }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let compiled = compile_sequence_with_cover(state, pi_cover_for)
+    let expected: Vec<CompiledItem> = [
+        CompiledItem.Video { start_seconds: 0.0, end_seconds: 1.0 },
+        CompiledItem.Generated(CompiledGenerated {
+            item_id: "g",
+            asset_id: "asset-sha",
+            in_seconds: 0.25,
+            duration_seconds: 0.75,
+            visual_offset_seconds: 0.25,
+            cover: CompiledCover.SourceVideo { source_seconds: 0.75 },
+        }),
+        CompiledItem.Video { start_seconds: 2.0, end_seconds: 3.0 },
+    ]
+    assert compiled == expected
+}
+
+test "compile with identity, cover and offset falls back to a text card without coverFor" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Generated(Generated {
+            id: "g",
+            asset_id: "asset-sha",
+            asset_duration_seconds: 1.2,
+            in_seconds: 0.0,
+            out_seconds: 1.2,
+            punch_in_id: PI_OP_ID,
+            words: [],
+            text: "fixed",
+            cover: Cover.Auto,
+            cover_source_seconds: 1.0,
+        }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let expected: Vec<CompiledItem> = [
+        CompiledItem.Generated(CompiledGenerated {
+            item_id: "g",
+            asset_id: "asset-sha",
+            in_seconds: 0.0,
+            duration_seconds: 1.2,
+            visual_offset_seconds: 0.0,
+            cover: CompiledCover.TextCard { text: "fixed" },
+        }),
+    ]
+    assert compile_sequence(state) == expected
+}
+
+test "projection with generated words projects midpoints with item-scoped keys and asset-local times" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 2.0 }),
+        SequenceItem.Generated(Generated {
+            id: "g",
+            asset_id: "asset-sha",
+            asset_duration_seconds: 1.2,
+            in_seconds: 0.2,
+            out_seconds: 1.0,
+            punch_in_id: PI_OP_ID,
+            words: [
+                pi_generated_word(1u64, "fixed", 0.1, 0.3),
+                pi_generated_word(2u64, "words", 0.3, 0.5),
+                pi_generated_word(3u64, "late", 1.0, 1.2),
+            ],
+            text: "fixed words late",
+            cover: Cover.Auto,
+            cover_source_seconds: 0.0,
+        }),
+        SequenceItem.Removed(Removed {
+            id: "r",
+            in_seconds: 2.0,
+            out_seconds: 3.0,
+            punch_in_id: .Some(PI_OP_ID),
+        }),
+        SequenceItem.Clip(Clip { id: "b", in_seconds: 3.0, out_seconds: 10.0 }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let view = project(state, pi_words())
+    let generated_keys: Vec<str> = []
+    let first_generated: Option<ProjectedWord> = .None
+    for entry in view.clone() {
+        if entry.origin == WordOrigin.Generated {
+            generated_keys.push(entry.key.clone())
+            if first_generated is .None {
+                first_generated = .Some(entry.clone())
+            }
+        }
+    }
+    assert generated_keys == ["${PI_OP_ID}:w1@g", "${PI_OP_ID}:w2@g"]
+    let first = pi_need_word(first_generated)
+    assert first.state == WordState.Kept
+    assert first.item_id == .Some("g")
+    assert first.start == 0.1
+    assert first.end == 0.3
+    let generated_index: i64 = -1i64
+    let source_index: i64 = -1i64
+    for index in 0..view.len() {
+        if view[index].key == "${PI_OP_ID}:w1@g" {
+            generated_index = index.to_i64()
+        }
+        if view[index].key == "w1@a" {
+            source_index = index.to_i64()
+        }
+    }
+    assert generated_index > source_index
+    for entry in view {
+        if entry.origin == WordOrigin.Generated {
+            assert !entry.paragraph_start
+        }
+    }
+}
+
+test "projection with generated words gives a split-boundary word to the later part" {
+    let items: Vec<SequenceItem> = [
+        SequenceItem.Generated(Generated {
+            id: "g",
+            asset_id: "asset-sha",
+            asset_duration_seconds: 1.2,
+            in_seconds: 0.0,
+            out_seconds: 0.5,
+            punch_in_id: PI_OP_ID,
+            words: [pi_generated_word(1u64, "fixed", 0.4, 0.6)],
+            text: "fixed",
+            cover: Cover.Auto,
+            cover_source_seconds: 0.0,
+        }),
+        SequenceItem.Generated(Generated {
+            id: "g2",
+            asset_id: "asset-sha",
+            asset_duration_seconds: 1.2,
+            in_seconds: 0.5,
+            out_seconds: 1.2,
+            punch_in_id: PI_OP_ID,
+            words: [pi_generated_word(1u64, "fixed", 0.4, 0.6)],
+            text: "fixed",
+            cover: Cover.Auto,
+            cover_source_seconds: 0.0,
+        }),
+        SequenceItem.Clip(Clip { id: "a", in_seconds: 0.0, out_seconds: 10.0 }),
+    ]
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let words: Vec<SourceWord> = []
+    let view = project(state, words)
+    let keys: Vec<str> = []
+    for entry in view {
+        keys.push(entry.key.clone())
+    }
+    assert keys == ["${PI_OP_ID}:w1@g2"]
+}
+
+test "history with a punch-in folds a stored operation without a store read and restores exact state on undo" {
+    let initial = create_sequence("seq", "src", 10.0)
+    let op = pi_stored([Target.Range { item_id: "seq:c0", in_seconds: 1.0, out_seconds: 2.0 }])
+    let edit = EditOperation.PunchIn(op.clone())
+    let undo_entry = LogEntry { seq: 2, op_id: "undo-1", op: LoggedOperation.Undo, label: .None }
+    let redo_entry = LogEntry { seq: 3, op_id: "redo-1", op: LoggedOperation.Redo, label: .None }
+    let log: Vec<LogEntry> = [
+        LogEntry {
+            seq: 1,
+            op_id: PI_OP_ID,
+            op: LoggedOperation.Edit(edit.clone()),
+            label: .Some("punch in \"fixed words\""),
+        },
+    ]
+    let view = fold(initial.clone(), log.clone(), apply)?
+    let direct = pi_applied(initial.clone(), edit)
+    assert view.state == direct
+    assert view.undo == .Some(HistoryLabel { label: "punch in \"fixed words\"" })
+    let undo_log: Vec<LogEntry> = [log[0u64].clone(), undo_entry]
+    let undone = fold(initial.clone(), undo_log.clone(), apply)?
+    assert undone.state == initial
+    assert undone.redo == .Some(HistoryLabel { label: "punch in \"fixed words\"" })
+    let redo_log: Vec<LogEntry> = [undo_log[0u64].clone(), undo_log[1u64].clone(), redo_entry]
+    let redone = fold(initial, redo_log, apply)?
+    assert redone.state == direct
+}
+
+test "history with a punch-in refuses a paragraph break inside a replaced marker but allows one at its edge" {
+    let state = pi_punched()
+    let inside = apply(
+        state.clone(),
+        EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 1.5, on: true }),
+        PI_OP_ID,
+    )
+    let refusal = pi_refusal(inside)
+    assert refusal.code == RefusalCode.InvalidOperation
+    assert refusal.message == "A paragraph break cannot split a generated replacement."
+    let edge = apply(
+        state,
+        EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 1.0, on: true }),
+        PI_OP_ID,
+    )
+    assert edge is .Applied(_)
+}

@@ -1,0 +1,104 @@
+namespace core
+
+@derive(Eq, Show, sql.Row)
+pub struct ProjectRow {
+    pub id: str,
+    pub name: str,
+    pub created_at: str,
+    pub active_source_id: Option<str>,
+    pub single_row: i64,
+    pub language: Option<str>,
+    pub voice_id: Option<str>,
+    pub voice_consent_at: Option<str>,
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct SchemaObjectRow {
+    pub name: str,
+    pub kind: str,
+    pub sql_text: Option<str>,
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct ColumnRow {
+    pub cid: i64,
+    pub name: str,
+    @sql.Row(column: "type")
+    pub col_type: str,
+    pub notnull: i64,
+    pub dflt_value: Option<str>,
+    pub pk: i64,
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct IndexRow {
+    pub name: str,
+    pub sql_text: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct VersionRow { pub user_version: i64 }
+
+@derive(sql.Row)
+priv struct CountRow { pub n: i64 }
+
+/// Reads PRAGMA user_version.
+pub fn read_user_version() -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_one<VersionRow>("PRAGMA user_version", [])?
+    row.user_version
+}
+
+/// Lists tables and indexes from sqlite_master (excludes sqlite internal objects), ordered by type then name.
+pub fn list_schema_objects() -> Vec<SchemaObjectRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SchemaObjectRow>(
+        "SELECT name, type AS kind, sql AS sql_text FROM sqlite_master WHERE type IN ('table','index') AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
+        [],
+    )?
+}
+
+/// Lists table names only, ordered by name.
+pub fn list_table_names() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<SchemaObjectRow>(
+        "SELECT name, type AS kind, sql AS sql_text FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        [],
+    )?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].name.clone())
+    }
+    out
+}
+
+priv fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+/// Lists columns for a table via pragma_table_info.
+pub fn list_columns(table: str) -> Vec<ColumnRow> needs { sql.Db } fails { sql.Error } {
+    let quoted = quote_ident(table)
+    sql.query_as<ColumnRow>("PRAGMA table_info(${quoted})", [])?
+}
+
+/// Lists non-internal indexes.
+pub fn list_indexes() -> Vec<IndexRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<IndexRow>(
+        "SELECT name, sql AS sql_text FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        [],
+    )?
+}
+
+/// Reads the one project row.
+pub fn read_project() -> ProjectRow needs { sql.Db } fails { sql.Error } {
+    sql.query_one<ProjectRow>(
+        "SELECT id, name, created_at, active_source_id, single_row, language, voice_id, voice_consent_at FROM project",
+        [],
+    )?
+}
+
+/// Counts rows in a table, with the table name quoted as an identifier.
+pub fn count_rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let quoted = quote_ident(table)
+    let row = sql.query_one<CountRow>("SELECT COUNT(*) AS n FROM ${quoted}", [])?
+    row.n
+}

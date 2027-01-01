@@ -1,0 +1,323 @@
+namespace sequence
+
+priv fn cp_clip(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Clip(Clip { id: id.clone(), in_seconds: in_seconds, out_seconds: out_seconds })
+}
+
+priv fn cp_removed(id: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    SequenceItem.Removed(Removed {
+        id: id.clone(),
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: .None,
+    })
+}
+
+priv fn cp_gap(id: str, seconds: f64) -> SequenceItem {
+    SequenceItem.Gap(Gap { id: id.clone(), seconds: seconds })
+}
+
+priv fn cp_generated(id: str, text: str, in_seconds: f64, out_seconds: f64) -> SequenceItem {
+    let words: Vec<SourceWord> = []
+    SequenceItem.Generated(Generated {
+        id: id.clone(),
+        asset_id: "asset",
+        asset_duration_seconds: out_seconds,
+        in_seconds: in_seconds,
+        out_seconds: out_seconds,
+        punch_in_id: "p",
+        words: words,
+        text: text.clone(),
+        cover: Cover.Auto,
+        cover_source_seconds: in_seconds,
+    })
+}
+
+priv fn cp_state(items: Vec<SequenceItem>) -> SequenceState {
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 300.0,
+        items: items.clone(),
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn cp_video(start: f64, end: f64) -> CompiledItem {
+    CompiledItem.Video { start_seconds: start, end_seconds: end }
+}
+
+priv fn cp_silence(seconds: f64) -> CompiledItem {
+    CompiledItem.Silence { duration_seconds: seconds }
+}
+
+priv fn cp_cover_source(item: Generated) -> CompiledCover {
+    CompiledCover.SourceVideo { source_seconds: item.cover_source_seconds }
+}
+
+priv fn cp_fps_fails(items: Vec<CompiledItem>, fps: f64) -> bool {
+    try {
+        let _bounds = frame_boundaries(items, fps)?
+        false
+    } catch {
+        InvalidFps { .. } => true,
+    }
+}
+
+test "compileSequence turns clips into video items and gaps into silences in order" {
+    let state = cp_state([
+        cp_clip("a", 10.0, 12.5),
+        cp_gap("g", 2.0),
+        cp_clip("b", 40.0, 41.0),
+    ])
+    let expected: Vec<CompiledItem> = [
+        cp_video(10.0, 12.5),
+        cp_silence(2.0),
+        cp_video(40.0, 41.0),
+    ]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence returns no items for an empty state" {
+    let empty: Vec<CompiledItem> = []
+    assert compile_sequence(cp_state([])) == empty
+    assert compiled_duration(empty) == 0.0
+}
+
+test "compileSequence merges two video items when the second starts where the first ends" {
+    let state = cp_state([cp_clip("a", 5.0, 8.0), cp_clip("b", 8.0, 11.0)])
+    let expected: Vec<CompiledItem> = [cp_video(5.0, 11.0)]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence merges video items that touch within half a microsecond" {
+    let state = cp_state([cp_clip("a", 5.0, 8.0), cp_clip("b", 8.0000002, 11.0)])
+    let expected: Vec<CompiledItem> = [cp_video(5.0, 11.0)]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence never merges two distinct microsecond values" {
+    let state = cp_state([cp_clip("a", 5.0, 8.0), cp_clip("b", 8.000001, 11.0)])
+    let expected: Vec<CompiledItem> = [cp_video(5.0, 8.0), cp_video(8.000001, 11.0)]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence keeps video items apart when a real gap stays between them" {
+    let state = cp_state([cp_clip("a", 5.0, 8.0), cp_clip("b", 8.001, 11.0)])
+    let expected: Vec<CompiledItem> = [cp_video(5.0, 8.0), cp_video(8.001, 11.0)]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence merges consecutive silences" {
+    let state = cp_state([cp_gap("g1", 1.5), cp_gap("g2", 0.5)])
+    let expected: Vec<CompiledItem> = [cp_silence(2.0)]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence never merges across a silence" {
+    let state = cp_state([
+        cp_clip("a", 0.0, 5.0),
+        cp_gap("g", 1.0),
+        cp_clip("b", 5.0, 9.0),
+    ])
+    let expected: Vec<CompiledItem> = [cp_video(0.0, 5.0), cp_silence(1.0), cp_video(5.0, 9.0)]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence drops only zero-length items and keeps a 1 µs clip" {
+    let state = cp_state([
+        cp_clip("empty", 3.0, 3.0),
+        cp_gap("zero", 0.0),
+        cp_clip("one", 1.0, 1.000001),
+        cp_gap("micro", 0.000001),
+    ])
+    let expected: Vec<CompiledItem> = [cp_video(1.0, 1.000001), cp_silence(0.000001)]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence keeps 40,000 clips of 1 µs with the exact total duration" {
+    let items: Vec<SequenceItem> = []
+    for k in 0..40000u64 {
+        let base = k.to_f64() * 0.01
+        items.push(cp_clip("c${k}", base, base + 0.000001))
+    }
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 400.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let compiled = compile_sequence(state)
+    assert compiled.len() == 40000u64
+    assert compiled_duration(compiled) == 0.04
+}
+
+test "compileSequence skips removed ranges compiles nothing for a removed range" {
+    let state = cp_state([
+        cp_clip("a", 0.0, 5.0),
+        cp_removed("r", 5.0, 6.0),
+        cp_clip("b", 6.0, 9.0),
+    ])
+    let expected: Vec<CompiledItem> = [cp_video(0.0, 5.0), cp_video(6.0, 9.0)]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence skips removed ranges merges videos that touch across a skipped removed range" {
+    let state = cp_state([
+        cp_clip("a", 0.0, 5.0),
+        cp_removed("r", 8.0, 9.0),
+        cp_clip("b", 5.0, 10.0),
+    ])
+    let expected: Vec<CompiledItem> = [cp_video(0.0, 10.0)]
+    assert compile_sequence(state) == expected
+}
+
+test "compileSequence skips removed ranges returns no items for a removed-only state" {
+    let state = cp_state([cp_removed("r", 0.0, 3.0)])
+    let expected: Vec<CompiledItem> = []
+    assert compile_sequence(state) == expected
+}
+
+test "compiledDuration sums video and silence lengths rounded to microseconds" {
+    let items: Vec<CompiledItem> = [cp_video(0.0, 0.1), cp_silence(0.2)]
+    assert compiled_duration(items) == 0.3
+}
+
+test "frameBoundaries maps each item to its cumulative frame range" {
+    let items: Vec<CompiledItem> = [cp_video(0.0, 1.0), cp_silence(1.0)]
+    let bounds = frame_boundaries(items, 30.0)?
+    let expected: Vec<FrameBoundary> = [
+        FrameBoundary { start_frame: 0.0, end_frame: 30.0 },
+        FrameBoundary { start_frame: 30.0, end_frame: 60.0 },
+    ]
+    assert bounds == expected
+}
+
+test "frameBoundaries rejects an fps that is not finite and above zero" {
+    let items: Vec<CompiledItem> = [cp_video(0.0, 1.0)]
+    assert cp_fps_fails(items.clone(), 0.0)
+    assert cp_fps_fails(items.clone(), -30.0)
+    assert cp_fps_fails(items.clone(), std.f64.NAN)
+    assert cp_fps_fails(items, std.f64.INFINITY)
+}
+
+test "frameBoundaries keeps a 500-item sequence with awkward lengths within one frame" {
+    let awkward: Vec<f64> = [0.0333333333, 0.0172, 0.058371, 0.0111111111, 0.123456]
+    let items: Vec<SequenceItem> = []
+    for i in 0..500u64 {
+        let length = awkward[i % awkward.len()]
+        if i % 7u64 == 6u64 {
+            items.push(cp_gap("g${i}", length))
+        } else {
+            let base = i.to_f64() * 0.5
+            items.push(cp_clip("c${i}", base, base + length))
+        }
+    }
+    let breaks: Vec<f64> = []
+    let state = SequenceState {
+        sequence_id: "seq",
+        source_id: "src",
+        source_duration_seconds: 251.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+    let compiled = compile_sequence(state)
+    assert compiled.len() == 500u64
+    let fps = 30.0
+    let duration = compiled_duration(compiled.clone())
+    let bounds = frame_boundaries(compiled, fps)?
+    let total_frames: f64 = 0.0
+    for bound in bounds {
+        total_frames = total_frames + (bound.end_frame - bound.start_frame)
+    }
+    assert total_frames - js_round(duration * fps) == 0.0
+    assert std.f64.abs(total_frames / fps - duration) < (1.0 / fps)
+}
+
+test "compileSequence compiles a generated item with its cover and offset" {
+    let state = cp_state([
+        cp_clip("a", 0.0, 1.0),
+        cp_generated("g", "fixed words", 0.25, 1.25),
+        cp_clip("b", 4.0, 5.0),
+    ])
+    let compiled = compile_sequence(state)
+    assert compiled.len() == 3u64
+    assert compiled[0u64] == cp_video(0.0, 1.0)
+    let expected = CompiledItem.Generated(CompiledGenerated {
+        item_id: "g",
+        asset_id: "asset",
+        in_seconds: 0.25,
+        duration_seconds: 1.0,
+        visual_offset_seconds: 0.25,
+        cover: CompiledCover.TextCard { text: "fixed words" },
+    })
+    assert compiled[1u64] == expected
+    assert compiled[2u64] == cp_video(4.0, 5.0)
+}
+
+test "compileSequence resolves a generated cover with coverFor" {
+    let state = cp_state([cp_generated("g", "fixed words", 0.25, 1.25)])
+    let compiled = compile_sequence_with_cover(state, cp_cover_source)
+    assert compiled.len() == 1u64
+    let expected = CompiledItem.Generated(CompiledGenerated {
+        item_id: "g",
+        asset_id: "asset",
+        in_seconds: 0.25,
+        duration_seconds: 1.0,
+        visual_offset_seconds: 0.25,
+        cover: CompiledCover.SourceVideo { source_seconds: 0.25 },
+    })
+    assert compiled[0u64] == expected
+}
+
+test "compileSequence never merges consecutive generated pieces" {
+    let state = cp_state([
+        cp_generated("g1", "one", 0.0, 1.0),
+        cp_generated("g2", "two", 0.0, 1.0),
+    ])
+    let compiled = compile_sequence(state)
+    assert compiled.len() == 2u64
+    match compiled[0u64] {
+        .Generated(first) => assert first.item_id == "g1",
+        _ => assert false,
+    }
+    match compiled[1u64] {
+        .Generated(second) => assert second.item_id == "g2",
+        _ => assert false,
+    }
+}
+
+test "compileSequence drops only a zero-length generated piece" {
+    let state = cp_state([
+        cp_generated("zero", "none", 0.0, 0.0),
+        cp_generated("micro", "tiny", 0.0, 0.000001),
+    ])
+    let compiled = compile_sequence(state)
+    assert compiled.len() == 1u64
+    match compiled[0u64] {
+        .Generated(piece) => {
+            assert piece.item_id == "micro"
+            assert piece.duration_seconds == 0.000001
+        }
+        _ => assert false,
+    }
+}
+
+test "compileSequence does not merge a video after a generated piece" {
+    let state = cp_state([
+        cp_clip("a", 0.0, 2.0),
+        cp_generated("g", "one", 0.0, 1.0),
+        cp_clip("b", 2.0, 4.0),
+    ])
+    let compiled = compile_sequence(state)
+    assert compiled.len() == 3u64
+    assert compiled[0u64] == cp_video(0.0, 2.0)
+    match compiled[1u64] {
+        .Generated(_) => {},
+        _ => assert false,
+    }
+    assert compiled[2u64] == cp_video(2.0, 4.0)
+}

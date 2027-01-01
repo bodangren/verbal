@@ -1,0 +1,395 @@
+namespace core
+
+/// One project as the library lists it.
+@derive(Eq, Show)
+pub struct ProjectSummary {
+    pub root: str,
+    pub name: str,
+    pub has_media: bool,
+    pub transcript_words: u64,
+    pub removed_words: u64,
+    pub duration_seconds: f64,
+    pub created_at: str,
+    pub old_version: bool,
+    pub damaged: bool,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+priv struct LibraryWord {
+    pub id: str,
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase", rename_all_fields: "camelCase")
+priv enum LibraryStateItem {
+    Clip {
+        pub in_seconds: f64,
+        pub out_seconds: f64,
+    },
+    Removed {
+        pub in_seconds: f64,
+        pub out_seconds: f64,
+    },
+    Gap {
+        pub seconds: f64,
+    },
+    Generated {
+        pub in_seconds: f64,
+        pub out_seconds: f64,
+        pub words: Vec<LibraryWord>,
+    },
+}
+
+@derive(std.Json)
+priv struct LibraryState {
+    pub items: Vec<LibraryStateItem>,
+}
+
+@derive(sql.Row)
+priv struct LibraryTranscriptRow {
+    pub version: i64,
+    pub words_json: str,
+}
+
+@derive(sql.Row)
+priv struct LibrarySourceIdRow {
+    pub id: str,
+}
+
+priv enum LibraryOutcome {
+    Ready(ProjectSummary),
+    Problem(str),
+}
+
+priv fn library_guard_message(e: ProjectOpenError) -> str {
+    match e {
+        .UnsupportedVersion => UNSUPPORTED_VERSION_MESSAGE.clone(),
+        .Unreadable => UNREADABLE_DATABASE_MESSAGE.clone(),
+        .OldProject => OLD_PROJECT_MESSAGE,
+        .NotFound => "no project at this root",
+    }
+}
+
+priv fn library_js_round(value: f64) -> f64 {
+    if std.f64.is_nan(value) || std.f64.is_infinite(value) || value == 0.0 {
+        return value
+    }
+    if value > 0.0 && value < 0.5 {
+        return 0.0
+    }
+    if value >= -0.5 && value < 0.0 {
+        return -0.0
+    }
+    if value == std.f64.trunc(value) {
+        return value
+    }
+    std.f64.floor(value + 0.5)
+}
+
+priv fn library_micro(seconds: f64) -> f64 {
+    library_js_round(seconds * 1000000.0)
+}
+
+priv fn library_round_seconds(value: f64) -> f64 {
+    library_js_round(value * 1000000.0) / 1000000.0
+}
+
+priv fn library_sequence_duration(state: LibraryState) -> f64 {
+    let sum: f64 = 0.0
+    for item in state.items {
+        match item {
+            .Clip { in_seconds, out_seconds } => sum = sum + (out_seconds - in_seconds),
+            .Removed { .. } => {},
+            .Gap { seconds } => sum = sum + seconds,
+            .Generated { in_seconds, out_seconds, .. } => sum = sum + (out_seconds - in_seconds),
+        }
+    }
+    library_round_seconds(sum)
+}
+
+priv fn library_contains(values: Vec<str>, needle: str) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn library_transcript_counts(state: LibraryState, words: Vec<LibraryWord>) -> (u64, u64) {
+    let total: u64 = 0u64
+    let removed: u64 = 0u64
+    let kept_ids: Vec<str> = []
+    let viewed_ids: Vec<str> = []
+    for item in state.items {
+        match item {
+            .Clip { in_seconds, out_seconds } => {
+                let in_doubled = 2.0 * library_micro(in_seconds)
+                let out_doubled = 2.0 * library_micro(out_seconds)
+                for word in words {
+                    let midpoint = library_micro(word.start) + library_micro(word.end)
+                    if midpoint < in_doubled || midpoint >= out_doubled {
+                        continue
+                    }
+                    total = total + 1u64
+                    if !library_contains(kept_ids, word.id) {
+                        kept_ids.push(word.id.clone())
+                    }
+                    if !library_contains(viewed_ids, word.id) {
+                        viewed_ids.push(word.id.clone())
+                    }
+                }
+            },
+            .Removed { in_seconds, out_seconds } => {
+                let in_doubled = 2.0 * library_micro(in_seconds)
+                let out_doubled = 2.0 * library_micro(out_seconds)
+                for word in words {
+                    let midpoint = library_micro(word.start) + library_micro(word.end)
+                    if midpoint < in_doubled || midpoint >= out_doubled {
+                        continue
+                    }
+                    total = total + 1u64
+                    removed = removed + 1u64
+                    if !library_contains(viewed_ids, word.id) {
+                        viewed_ids.push(word.id.clone())
+                    }
+                }
+            },
+            .Gap { .. } => {},
+            .Generated { in_seconds, out_seconds, words: generated_words } => {
+                let in_doubled = 2.0 * library_micro(in_seconds)
+                let out_doubled = 2.0 * library_micro(out_seconds)
+                for word in generated_words {
+                    let midpoint = library_micro(word.start) + library_micro(word.end)
+                    if midpoint < in_doubled || midpoint >= out_doubled {
+                        continue
+                    }
+                    total = total + 1u64
+                    if !library_contains(viewed_ids.clone(), word.id.clone()) {
+                        viewed_ids.push(word.id.clone())
+                    }
+                }
+            },
+        }
+    }
+    for word in words {
+        if library_contains(kept_ids.clone(), word.id.clone()) {
+            continue
+        }
+        if library_contains(viewed_ids.clone(), word.id.clone()) {
+            continue
+        }
+        total = total + 1u64
+        removed = removed + 1u64
+    }
+    (total, removed)
+}
+
+priv fn library_decode_state(text: str) -> LibraryState fails { sql.Error } {
+    match try std.json.decode<LibraryState>(text) {
+        .Ok(state) => state,
+        .Err(_) => fail sql.Error.Decode,
+    }
+}
+
+priv fn library_decode_words(text: str) -> Vec<LibraryWord> fails { sql.Error } {
+    match try std.json.decode<Vec<LibraryWord>>(text) {
+        .Ok(words) => words,
+        .Err(_) => fail sql.Error.Decode,
+    }
+}
+
+priv fn library_summarize_open(root: str, entry: str) -> ProjectSummary needs { sql.Db } fails { sql.Error } {
+    let project = read_project()?
+    let active_source_id = project.active_source_id.clone()
+    let has_media = match active_source_id.clone() {
+        .Some(source_id) => {
+            match sql.query_opt<LibrarySourceIdRow>(
+                "SELECT id FROM sources WHERE id = ?",
+                [sql.text(source_id)],
+            )? {
+                .Some(_) => true,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+    let duration_seconds: f64 = 0.0
+    let transcript_words: u64 = 0u64
+    let removed_words: u64 = 0u64
+    match active_source_id {
+        .Some(source_id) => {
+            match read_sequence_for_source(source_id.clone())? {
+                .Some(sequence) => {
+                    let state = library_decode_state(sequence.state_json.clone())?
+                    duration_seconds = library_sequence_duration(state.clone())
+                    let transcript = sql.query_opt<LibraryTranscriptRow>(
+                        "SELECT version, words_json FROM transcripts WHERE source_id = ? ORDER BY version DESC LIMIT 1",
+                        [sql.text(source_id)],
+                    )?
+                    match transcript {
+                        .Some(row) => {
+                            let words = library_decode_words(row.words_json.clone())?
+                            let counts = library_transcript_counts(state, words)
+                            transcript_words = counts.0 - counts.1
+                            removed_words = counts.1
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    ProjectSummary {
+        root: root.clone(),
+        name: project.name,
+        has_media: has_media,
+        transcript_words: transcript_words,
+        removed_words: removed_words,
+        duration_seconds: duration_seconds,
+        created_at: project.created_at,
+        old_version: false,
+        damaged: false,
+        error: .None,
+    }
+}
+
+priv fn library_open_project(root: str, entry: str) -> LibraryOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let db_path = std.path.join(root.clone(), PROJECT_DB_FILE)
+    let snapshot = match guarded_project_snapshot(db_path)? {
+        .Ok(value) => value,
+        .Err(error) => return LibraryOutcome.Problem(library_guard_message(error)),
+    }
+    let outcome: Result<LibraryOutcome, sql.Error> = try {
+        provide { sql.sqlite.OpenBytes(snapshot.image, .{}) } {
+            let migrated = migrate_database()?
+            match migrated {
+                .Ok(_) => LibraryOutcome.Ready(library_summarize_open(root.clone(), entry.clone())?),
+                .Err(error) => LibraryOutcome.Problem(library_guard_message(error)),
+            }
+        }
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => LibraryOutcome.Problem(UNREADABLE_DATABASE_MESSAGE.clone()),
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LibraryOldProject {
+    pub schema_version: i64,
+    pub id: str,
+    pub name: str,
+    pub created_at: str,
+}
+
+priv fn library_read_old_summary(root: str) -> (str, str) needs { std.sys.Fs } {
+    let path = std.path.join(root.clone(), PROJECT_JSON_FILE)
+    let read_result = try std.sys.Fs.read(path)
+    let bytes = match read_result {
+        .Ok(value) => value,
+        .Err(_) => return (path_basename(root), "1970-01-01T00:00:00.000Z"),
+    }
+    let decoded_text = try std.text.from_utf8(bytes)
+    let raw = match decoded_text {
+        .Ok(value) => value,
+        .Err(_) => return (path_basename(root), "1970-01-01T00:00:00.000Z"),
+    }
+    let decoded = try std.json.decode<LibraryOldProject>(raw)
+    match decoded {
+        .Ok(document) => {
+            if document.schema_version == 1i64 && document.id.trim() != "" &&
+                document.name.trim() != "" && document.created_at.trim() != "" {
+                (document.name, document.created_at)
+            } else {
+                (path_basename(root), "1970-01-01T00:00:00.000Z")
+            }
+        },
+        .Err(_) => (path_basename(root), "1970-01-01T00:00:00.000Z"),
+    }
+}
+
+priv fn library_old_summary(root: str, entry: str) -> ProjectSummary needs { std.sys.Fs } {
+    let old = library_read_old_summary(root)
+    ProjectSummary {
+        root: root.clone(),
+        name: old.0,
+        has_media: false,
+        transcript_words: 0u64,
+        removed_words: 0u64,
+        duration_seconds: 0.0,
+        created_at: old.1,
+        old_version: true,
+        damaged: false,
+        error: .None,
+    }
+}
+
+priv fn library_damaged_summary(root: str, entry: str, message: str) -> ProjectSummary {
+    ProjectSummary {
+        root: root.clone(),
+        name: entry.clone(),
+        has_media: false,
+        transcript_words: 0u64,
+        removed_words: 0u64,
+        duration_seconds: 0.0,
+        created_at: "1970-01-01T00:00:00.000Z",
+        old_version: false,
+        damaged: true,
+        error: .Some(message.clone()),
+    }
+}
+
+priv fn library_cmp_summary(a: ProjectSummary, b: ProjectSummary) -> std.Ordering needs { Collator } fails { CollationError } {
+    if a.created_at != b.created_at {
+        let order = std.text.cmp(a.created_at, b.created_at)
+        return match order {
+            .Less => std.Ordering.Greater,
+            .Greater => std.Ordering.Less,
+            .Equal => std.Ordering.Equal,
+        }
+    }
+    compare_names(a.name, b.name)?
+}
+
+/// Summarises the projects one level below a folder from an explicit entry list.
+pub fn scan_library_entries(
+    folder: str,
+    entries: Vec<str>,
+) -> Vec<ProjectSummary> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Collator } fails { std.sys.IoError, CollationError } {
+    let summaries: Vec<ProjectSummary> = []
+    for entry in entries {
+        let root = std.path.join(folder.clone(), entry.clone())
+        let db_path = std.path.join(root.clone(), PROJECT_DB_FILE)
+        if std.sys.Fs.exists(db_path)? {
+            match library_open_project(root.clone(), entry.clone())? {
+                .Ready(summary) => summaries.push(summary),
+                .Problem(message) => summaries.push(library_damaged_summary(root, entry, message)),
+            }
+            continue
+        }
+        let json_path = std.path.join(root.clone(), PROJECT_JSON_FILE)
+        if std.sys.Fs.exists(json_path)? {
+            summaries.push(library_old_summary(root, entry))
+        }
+    }
+    summaries.sort_by(library_cmp_summary)?
+    summaries
+}
+
+/// Summarises the projects one level below a folder.
+pub fn scan_library(folder: str) -> Vec<ProjectSummary> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Collator } fails { std.sys.IoError, CollationError } {
+    let entries = std.sys.Fs.list(folder.clone())?
+    let names: Vec<str> = []
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    scan_library_entries(folder, names)?
+}

@@ -1,0 +1,531 @@
+namespace sequence
+
+priv fn ht_base_state() -> SequenceState {
+    let items: Vec<SequenceItem> = []
+    let breaks: Vec<f64> = []
+    SequenceState {
+        sequence_id: "seq_1",
+        source_id: "src_1",
+        source_duration_seconds: 10.0,
+        items: items,
+        paragraph_breaks: breaks,
+    }
+}
+
+priv fn ht_cut_op(item_id: str) -> EditOperation {
+    let targets: Vec<Target> = [
+        Target.Range { item_id: item_id.clone(), in_seconds: 0.0, out_seconds: 1.0 },
+    ]
+    EditOperation.Cut(CutOperation { targets: targets, card: .None, cleanup: false })
+}
+
+priv fn ht_insert_op(seconds: f64) -> EditOperation {
+    EditOperation.InsertGap(InsertGapOperation { at: Point.End, seconds: seconds })
+}
+
+priv fn ht_fake_apply(
+    state: SequenceState,
+    op: EditOperation,
+    op_id: str,
+) -> ApplyResult {
+    let too_long = match op {
+        .InsertGap(gap) => gap.seconds > 60.0,
+        _ => false,
+    }
+    if too_long {
+        return ApplyResult.Refused(Refusal {
+            code: RefusalCode.InvalidOperation,
+            message: "The gap is too long.",
+        })
+    }
+    let items = state.items.clone()
+    items.push(SequenceItem.Clip(Clip {
+        id: op_id.clone(),
+        in_seconds: 0.0,
+        out_seconds: 1.0,
+    }))
+    ApplyResult.Applied(SequenceState {
+        sequence_id: state.sequence_id.clone(),
+        source_id: state.source_id.clone(),
+        source_duration_seconds: state.source_duration_seconds,
+        items: items,
+        paragraph_breaks: state.paragraph_breaks.clone(),
+    })
+}
+
+priv fn ht_edit(
+    seq: i64,
+    op_id: str,
+    op: EditOperation,
+    label: Option<str>,
+) -> LogEntry {
+    LogEntry {
+        seq: seq,
+        op_id: op_id.clone(),
+        op: LoggedOperation.Edit(op.clone()),
+        label: label.clone(),
+    }
+}
+
+priv fn ht_undo(seq: i64) -> LogEntry {
+    LogEntry {
+        seq: seq,
+        op_id: "undo_${seq}",
+        op: LoggedOperation.Undo,
+        label: .None,
+    }
+}
+
+priv fn ht_redo(seq: i64) -> LogEntry {
+    LogEntry {
+        seq: seq,
+        op_id: "redo_${seq}",
+        op: LoggedOperation.Redo,
+        label: .None,
+    }
+}
+
+priv fn ht_applied_ids(state: SequenceState) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in state.items {
+        ids.push(item.id().to_owned())
+    }
+    ids
+}
+
+priv fn ht_fold_failure(initial: SequenceState, log: Vec<LogEntry>) -> str {
+    try {
+        let _view = fold(initial, log, ht_fake_apply)?
+        ""
+    } catch {
+        CorruptLog { message } => message.clone(),
+    }
+}
+
+priv fn ht_check_undo_failure(log: Vec<LogEntry>) -> str {
+    try {
+        let _result = check_undo(log)?
+        ""
+    } catch {
+        CorruptLog { message } => message.clone(),
+    }
+}
+
+priv fn ht_check_redo_failure(log: Vec<LogEntry>) -> str {
+    try {
+        let _result = check_redo(log)?
+        ""
+    } catch {
+        CorruptLog { message } => message.clone(),
+    }
+}
+
+priv fn ht_undo_label(view: HistoryView) -> str {
+    match view.undo {
+        .Some(label) => label.label.clone(),
+        .None => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn ht_redo_label(view: HistoryView) -> str {
+    match view.redo {
+        .Some(label) => label.label.clone(),
+        .None => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "fold returns the initial state for an empty log" {
+    let initial = ht_base_state()
+    let log: Vec<LogEntry> = []
+    let view = fold(initial.clone(), log, ht_fake_apply)?
+    assert view.state == initial
+    assert view.undo is .None
+    assert view.redo is .None
+}
+
+test "fold replays edits in log order with their own opIds" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+    ]
+    let view = fold(ht_base_state(), log, ht_fake_apply)?
+    assert ht_applied_ids(view.state.clone()) == ["op_a", "op_b"]
+    assert ht_undo_label(view.clone()) == "insertGap"
+    assert view.redo is .None
+}
+
+test "fold uses the entry label when present" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .Some("cut \"very\"")),
+    ]
+    let view = fold(ht_base_state(), log, ht_fake_apply)?
+    assert ht_undo_label(view) == "cut \"very\""
+}
+
+test "fold removes the newest edit on undo and offers it for redo" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_undo(3),
+    ]
+    let view = fold(ht_base_state(), log, ht_fake_apply)?
+    assert ht_applied_ids(view.state.clone()) == ["op_a"]
+    assert ht_undo_label(view.clone()) == "cut"
+    assert ht_redo_label(view) == "insertGap"
+}
+
+test "fold restores an undone edit on redo" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_undo(3),
+        ht_redo(4),
+    ]
+    let view = fold(ht_base_state(), log, ht_fake_apply)?
+    assert ht_applied_ids(view.state.clone()) == ["op_a", "op_b"]
+    assert ht_undo_label(view.clone()) == "insertGap"
+    assert view.redo is .None
+}
+
+test "fold clears the redo stack when a new edit follows an undo" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_undo(3),
+        ht_edit(4, "op_c", ht_insert_op(2.0), .None),
+    ]
+    let view = fold(ht_base_state(), log, ht_fake_apply)?
+    assert ht_applied_ids(view.state.clone()) == ["op_a", "op_c"]
+    assert ht_undo_label(view.clone()) == "insertGap"
+    assert view.redo is .None
+}
+
+test "fold walks multiple undos and redos in order" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_edit(3, "op_c", ht_insert_op(2.0), .None),
+        ht_undo(4),
+        ht_undo(5),
+    ]
+    let view = fold(ht_base_state(), log.clone(), ht_fake_apply)?
+    assert ht_applied_ids(view.state.clone()) == ["op_a"]
+    assert ht_undo_label(view.clone()) == "cut"
+    assert ht_redo_label(view) == "insertGap"
+
+    let with_redo = log.clone()
+    with_redo.push(ht_redo(6))
+    let redone = fold(ht_base_state(), with_redo.clone(), ht_fake_apply)?
+    assert ht_applied_ids(redone.state.clone()) == ["op_a", "op_b"]
+    assert ht_undo_label(redone.clone()) == "insertGap"
+    assert ht_redo_label(redone) == "insertGap"
+
+    let all_redone_log = with_redo.clone()
+    all_redone_log.push(ht_redo(7))
+    let all_redone = fold(ht_base_state(), all_redone_log, ht_fake_apply)?
+    assert ht_applied_ids(all_redone.state.clone()) == ["op_a", "op_b", "op_c"]
+    assert ht_undo_label(all_redone.clone()) == "insertGap"
+    assert all_redone.redo is .None
+}
+
+test "fold gives a deep-equal state for the same log twice" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_undo(3),
+        ht_edit(4, "op_c", ht_insert_op(2.0), .None),
+    ]
+    let first = fold(ht_base_state(), log.clone(), ht_fake_apply)?
+    let second = fold(ht_base_state(), log, ht_fake_apply)?
+    assert second.state == first.state
+    assert second.undo == first.undo
+    assert second.redo == first.redo
+}
+
+test "fold does not change the initial state or the log" {
+    let initial = ht_base_state()
+    let snapshot = ht_base_state()
+    let log: Vec<LogEntry> = [ht_edit(1, "op_a", ht_cut_op("clip_1"), .None)]
+    let _view = fold(initial.clone(), log.clone(), ht_fake_apply)?
+    assert initial == snapshot
+    assert log.len() == 1u64
+}
+
+test "fold throws on an undo with an empty stack" {
+    let log: Vec<LogEntry> = [ht_undo(1)]
+    let message = ht_fold_failure(ht_base_state(), log)
+    assert message.contains("seq 1")
+}
+
+test "fold throws on a redo with an empty redo stack" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_undo(2),
+        ht_redo(3),
+        ht_redo(4),
+    ]
+    let message = ht_fold_failure(ht_base_state(), log)
+    assert message.contains("seq 4")
+}
+
+test "fold throws on a replayed edit that the apply function refuses, naming the seq" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(61.0), .None),
+    ]
+    let message = ht_fold_failure(ht_base_state(), log)
+    assert message.contains("seq 2")
+}
+
+test "checkUndo refuses with nothing-to-undo on an empty log" {
+    let log: Vec<LogEntry> = []
+    let result = check_undo(log)?
+    match result {
+        .Err(refusal) => assert refusal.code == RefusalCode.NothingToUndo,
+        .Ok(_) => assert false,
+    }
+}
+
+test "checkUndo targets the newest effective edit" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(7, "op_b", ht_insert_op(1.0), .None),
+    ]
+    let result = check_undo(log)?
+    match result {
+        .Ok(target) => {
+            assert target.target_seq == 7
+            assert target.label == "insertGap"
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "checkUndo skips undone edits" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(5, "op_b", ht_insert_op(1.0), .None),
+        ht_undo(6),
+    ]
+    let result = check_undo(log)?
+    match result {
+        .Ok(target) => {
+            assert target.target_seq == 1
+            assert target.label == "cut"
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "checkUndo refuses when every edit is undone" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_undo(2),
+    ]
+    let result = check_undo(log)?
+    match result {
+        .Err(refusal) => assert refusal.code == RefusalCode.NothingToUndo,
+        .Ok(_) => assert false,
+    }
+}
+
+test "checkUndo throws on a corrupt log" {
+    let log: Vec<LogEntry> = [ht_undo(1)]
+    assert ht_check_undo_failure(log).contains("seq 1")
+}
+
+test "checkRedo refuses with nothing-to-redo when no edit is undone" {
+    let log: Vec<LogEntry> = [ht_edit(1, "op_a", ht_cut_op("clip_1"), .None)]
+    let result = check_redo(log)?
+    match result {
+        .Err(refusal) => assert refusal.code == RefusalCode.NothingToRedo,
+        .Ok(_) => assert false,
+    }
+}
+
+test "checkRedo targets the newest undone edit" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_undo(3),
+        ht_undo(4),
+        ht_redo(5),
+    ]
+    let result = check_redo(log)?
+    match result {
+        .Ok(target) => {
+            assert target.target_seq == 2
+            assert target.label == "insertGap"
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "checkRedo clears the target when a new edit follows an undo" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_undo(2),
+        ht_edit(3, "op_b", ht_insert_op(1.0), .None),
+    ]
+    let result = check_redo(log)?
+    match result {
+        .Err(refusal) => assert refusal.code == RefusalCode.NothingToRedo,
+        .Ok(_) => assert false,
+    }
+}
+
+test "checkRedo throws on a corrupt log" {
+    let log: Vec<LogEntry> = [ht_redo(1)]
+    assert ht_check_redo_failure(log).contains("seq 1")
+}
+
+test "historyWindow lists the edits newest first and marks the current one and the undone ones" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .Some("a")),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .Some("b")),
+        ht_edit(3, "op_c", ht_insert_op(2.0), .Some("c")),
+        ht_undo(4),
+    ]
+    let window = history_window(log, 20u64)?
+    assert window.len() == 3u64
+    assert window[0u64].seq == 3 && !window[0u64].applied && !window[0u64].current
+    assert window[1u64].seq == 2 && window[1u64].applied && window[1u64].current
+    assert window[2u64].seq == 1 && window[2u64].applied && !window[2u64].current
+}
+
+test "historyWindow keeps the newest entries of a long log" {
+    let long: Vec<LogEntry> = []
+    for index in 0..30u64 {
+        long.push(ht_edit(
+            index.to_i64() + 1,
+            "op_${index}",
+            ht_insert_op(1.0),
+            .None,
+        ))
+    }
+    let window = history_window(long, 20u64)?
+    assert window.len() == 20u64
+    assert window[0u64].seq == 30
+    assert window[19u64].seq == 11
+}
+
+test "historyWindow keeps the current edit in the list after many undos" {
+    let long: Vec<LogEntry> = []
+    for index in 0..40u64 {
+        long.push(ht_edit(
+            index.to_i64() + 1,
+            "op_${index}",
+            ht_insert_op(1.0),
+            .None,
+        ))
+    }
+    for index in 0..25u64 {
+        long.push(ht_undo(41 + index.to_i64()))
+    }
+    let window = history_window(long, 20u64)?
+    assert window.len() == 20u64
+    let current_seq: i64 = 0
+    for entry in window.clone() {
+        if entry.current {
+            current_seq = entry.seq
+        }
+    }
+    assert current_seq == 15
+    let has_undone = false
+    let has_applied = false
+    for entry in window {
+        if !entry.applied {
+            has_undone = true
+        }
+        if entry.applied && !entry.current {
+            has_applied = true
+        }
+    }
+    assert has_undone
+    assert has_applied
+}
+
+test "planJump undoes newest first back to the named edit" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_edit(3, "op_c", ht_insert_op(2.0), .None),
+    ]
+    let plan = plan_jump(log, 1)?
+    match plan {
+        .Ok(found) => {
+            let steps: Vec<JumpStep> = [
+                JumpStep { kind: JumpKind.Undo, target_seq: 3 },
+                JumpStep { kind: JumpKind.Undo, target_seq: 2 },
+            ]
+            assert found.steps == steps
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "planJump redoes up to and including the named undone edit" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_edit(3, "op_c", ht_insert_op(2.0), .None),
+        ht_undo(4),
+        ht_undo(5),
+    ]
+    let plan = plan_jump(log, 3)?
+    match plan {
+        .Ok(found) => {
+            let steps: Vec<JumpStep> = [
+                JumpStep { kind: JumpKind.Redo, target_seq: 2 },
+                JumpStep { kind: JumpKind.Redo, target_seq: 3 },
+            ]
+            assert found.steps == steps
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "planJump refuses the current edit and an edit that a new edit replaced" {
+    let log: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_edit(3, "op_c", ht_insert_op(2.0), .None),
+    ]
+    let current = plan_jump(log.clone(), 3)?
+    match current {
+        .Err(refusal) => {
+            assert refusal.code == RefusalCode.InvalidOperation
+            assert refusal.message == "That edit is already the current one."
+        }
+        .Ok(_) => assert false,
+    }
+    let replaced: Vec<LogEntry> = [
+        ht_edit(1, "op_a", ht_cut_op("clip_1"), .None),
+        ht_edit(2, "op_b", ht_insert_op(1.0), .None),
+        ht_edit(3, "op_c", ht_insert_op(2.0), .None),
+        ht_undo(4),
+        ht_edit(5, "op_d", ht_insert_op(3.0), .None),
+    ]
+    let gone = plan_jump(replaced, 3)?
+    match gone {
+        .Err(refusal) => {
+            assert refusal.code == RefusalCode.InvalidOperation
+            assert refusal.message == "That edit is not in the history."
+        }
+        .Ok(_) => assert false,
+    }
+    let unknown = plan_jump(log, 99)?
+    match unknown {
+        .Err(refusal) => {
+            assert refusal.code == RefusalCode.InvalidOperation
+            assert refusal.message == "That edit is not in the history."
+        }
+        .Ok(_) => assert false,
+    }
+}

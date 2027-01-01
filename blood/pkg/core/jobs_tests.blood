@@ -1,0 +1,900 @@
+namespace core
+
+pub struct RecordingStore {
+    pub state: std.sync.Shared<std.sync.Mutex<RecordingState>>,
+}
+
+pub struct RecordingState {
+    pub records: Vec<JobRecord>,
+    pub save_log: Vec<Vec<JobRecord>>,
+    pub calls: u64,
+    pub fail_on_call: u64,
+}
+
+priv fn recording_store(initial: Vec<JobRecord>, fail_on_call: u64) -> RecordingStore {
+    RecordingStore {
+        state: std.sync.Shared.new_mutex(RecordingState {
+            records: initial.clone(),
+            save_log: [],
+            calls: 0u64,
+            fail_on_call: fail_on_call,
+        }),
+    }
+}
+
+priv fn recording_share(store: RecordingStore) -> RecordingStore {
+    RecordingStore { state: store.state.share() }
+}
+
+priv fn recording_records(store: RecordingStore) -> Vec<JobRecord> {
+    store.state.with_mutex { st => st.records.clone() }
+}
+
+priv fn recording_snapshots(store: RecordingStore) -> Vec<Vec<JobRecord>> {
+    store.state.with_mutex { st => st.save_log.clone() }
+}
+
+priv fn recording_close(move store: RecordingStore) {
+    std.sync.Shared.release_mutex_with(move store.state) { move st =>
+        let _ = st
+    }
+}
+
+priv layer JobStore.Recording(move store: RecordingStore): JobStore {
+    defer recording_close(move store)
+
+    fn load() -> Vec<JobRecord> fails { JobError } {
+        recording_records(store)
+    }
+
+    fn save(jobs: Vec<JobRecord>) -> () fails { JobError } {
+        store.state.with_mutex { mut st =>
+            st.calls = st.calls + 1u64
+            if st.fail_on_call == st.calls {
+                fail JobError { code: .Store, message: "disk full".clone() }
+            }
+            st.records = jobs.clone()
+            st.save_log.push(jobs.clone())
+        }
+    }
+}
+
+priv fn jobs_record(
+    id: str,
+    kind: JobKind,
+    status: JobStatus,
+    progress: f64,
+    message: Option<str>,
+) -> JobRecord {
+    JobRecord {
+        id: id.clone(),
+        kind: kind,
+        status: status,
+        created_at: "2026-11-20T00:00:00.000Z".clone(),
+        updated_at: "2026-11-20T00:00:00.000Z".clone(),
+        progress: progress,
+        message: message.clone(),
+        result: std.json.Value.Null,
+        error: .None,
+    }
+}
+
+priv fn running_job() -> JobRecord {
+    jobs_record("job-running", .Export, .Running, 0.4, .Some("encoding".clone()))
+}
+
+priv fn queued_job() -> JobRecord {
+    jobs_record("job-queued", .Transcribe, .Queued, 0.0, .None)
+}
+
+priv fn jobs_result_output() -> std.json.Value {
+    std.json.decode<std.json.Value>("{\"output\":\"/out.mp4\"}") ?? std.json.Value.Null
+}
+
+priv fn jobs_expect_record(result: Result<JobRecord, JobError>) -> JobRecord {
+    match result {
+        .Ok(record) => record.clone(),
+        .Err(e) => {
+            assert false
+            jobs_record("", .Probe, .Queued, 0.0, .None)
+        },
+    }
+}
+
+priv fn jobs_expect_error(result: Result<JobRecord, JobError>) -> JobError {
+    match result {
+        .Ok(_) => {
+            assert false
+            JobError { code: .Internal, message: "expected failure".clone() }
+        },
+        .Err(e) => JobError { code: e.code, message: e.message.clone() },
+    }
+}
+
+priv fn jobs_expect_code(result: Result<JobRecord, JobError>, code: JobErrorCode) {
+    let e = jobs_expect_error(result)
+    assert e.code == code
+}
+
+priv fn jobs_next_event(sub: JobSubscription, timeout_ns: u64) -> Vec<JobRecord> {
+    match sub.next(timeout_ns) {
+        .Ok(jobs) => jobs,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+}
+
+test "JobRegistry creates a queued job and persists it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+
+            assert job.status == .Queued
+            assert job.kind == .Export
+            assert job.progress == 0.0
+            assert job.message is .None
+            assert job.result is .Null
+            assert job.error is .None
+            assert job.created_at == "1970-01-01T00:00:00.000Z"
+            assert job.updated_at == job.created_at
+            assert job.id.len() == 36u64
+            let persisted = store.snapshot()
+            assert persisted.len() == 1u64
+            assert persisted[0u64].id == job.id
+            assert persisted[0u64].status == .Queued
+        }
+    }
+}
+
+test "JobRegistry reloads persisted jobs when reopened" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        let job_id = provide { JobStore.Memory(store.share()) } {
+            let first = JobRegistry.open()?
+            defer JobRegistry.close(move first)
+            let job = first.create(.Probe)?
+            job.id.clone()
+        }
+        provide { JobStore.Memory(store.share()) } {
+            let second = JobRegistry.open()?
+            defer JobRegistry.close(move second)
+            let jobs = second.list()
+            assert jobs.len() == 1u64
+            assert jobs[0u64].id == job_id
+            assert jobs[0u64].kind == .Probe
+        }
+    }
+}
+
+test "JobRegistry moves a queued job to running" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let started = registry.start(job.id.clone())?
+
+            assert started.status == .Running
+            assert registry.get(job.id.clone()) is .Some(_)
+            match registry.get(job.id) {
+                .Some(record) => assert record.status == .Running,
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "JobRegistry records progress and clamps it to 0..1" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+
+            let first = registry.progress(job.id.clone(), 0.25, .Some("half".clone()))?
+            assert first.progress == 0.25
+            let second = registry.progress(job.id.clone(), 4.0, .None)?
+            assert second.progress == 1.0
+            assert second.message == .Some("half".clone())
+            let third = registry.progress(job.id.clone(), -2.0, .None)?
+            assert third.progress == 0.0
+            assert third.message == .Some("half".clone())
+        }
+    }
+}
+
+test "JobRegistry completes a running job with a result" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+            let result = jobs_result_output()
+            let done = registry.complete(job.id.clone(), result.clone())?
+
+            assert done.status == .Done
+            assert done.result == result
+            assert done.progress == 1.0
+            assert done.error is .None
+        }
+    }
+}
+
+test "JobRegistry fails a running job with an error message" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+            let failed = registry.fail(job.id.clone(), "ffmpeg exited with 1".clone())?
+
+            assert failed.status == .Failed
+            assert failed.error == .Some("ffmpeg exited with 1".clone())
+        }
+    }
+}
+
+test "JobRegistry cancels a queued or running job" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let queued = registry.create(.Probe)?
+            let running = registry.create(.Export)?
+            let _ = registry.start(running.id.clone())?
+
+            assert registry.cancel(queued.id.clone())?.status == .Cancelled
+            assert registry.cancel(running.id.clone())?.status == .Cancelled
+        }
+    }
+}
+
+test "JobRegistry aborts the signal owned by a cancelled job" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let signal = match registry.signal_of(job.id.clone()) {
+                .Some(value) => value,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            defer JobSignal.close(move signal)
+            assert !signal.aborted()
+            let _ = registry.cancel(job.id.clone())?
+            assert signal.aborted()
+        }
+    }
+}
+
+test "JobRegistry removes terminal job controllers after cancellation" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let cancelled = registry.create(.Export)?
+            let completed = registry.create(.Export)?
+            let failed = registry.create(.Export)?
+            let _ = registry.start(completed.id.clone())?
+            let _ = registry.start(failed.id.clone())?
+
+            let _ = registry.cancel(cancelled.id.clone())?
+            let _ = registry.complete(completed.id.clone(), std.json.Value.Null)?
+            let _ = registry.fail(failed.id.clone(), "failed".clone())?
+
+            match move registry.signal_of(cancelled.id.clone()) {
+                .Some(value) => {
+                    JobSignal.close(move value)
+                    assert false
+                },
+                .None => {},
+            }
+            match move registry.signal_of(completed.id.clone()) {
+                .Some(value) => {
+                    JobSignal.close(move value)
+                    assert false
+                },
+                .None => {},
+            }
+            match move registry.signal_of(failed.id.clone()) {
+                .Some(value) => {
+                    JobSignal.close(move value)
+                    assert false
+                },
+                .None => {},
+            }
+        }
+    }
+}
+
+test "JobRegistry rejects an illegal transition" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+            let _ = registry.complete(job.id.clone(), std.json.Value.Null)?
+
+            jobs_expect_code(try registry.start(job.id.clone()), .IllegalTransition)
+            let error = jobs_expect_error(try registry.complete(job.id.clone(), std.json.Value.Null))
+            assert error.code == .IllegalTransition
+            assert error.message == "cannot move job ${job.id} from done to done"
+        }
+    }
+}
+
+test "JobRegistry rejects progress on a queued job" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+
+            let error = jobs_expect_error(try registry.progress(job.id.clone(), 0.5, .None))
+            assert error.code == .IllegalTransition
+            assert error.message == "job ${job.id} is queued, not running"
+        }
+    }
+}
+
+test "JobRegistry reports an unknown job as not-found" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+
+            let start_error = jobs_expect_error(try registry.start("nope".clone()))
+            assert start_error.code == .NotFound
+            assert start_error.message == "unknown job: nope"
+            let cancel_error = jobs_expect_error(try registry.cancel("nope".clone()))
+            assert cancel_error.code == .NotFound
+            assert cancel_error.message == "unknown job: nope"
+        }
+    }
+}
+
+test "JobRegistry marks jobs interrupted by a restart as failed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([running_job()])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            match registry.get("job-running".clone()) {
+                .Some(job) => {
+                    assert job.status == .Failed
+                    assert job.error == .Some("server restarted".clone())
+                },
+                .None => assert false,
+            }
+            let persisted = store.snapshot()
+            assert persisted[0u64].status == .Failed
+            assert persisted[0u64].error == .Some("server restarted".clone())
+        }
+    }
+}
+
+test "JobRegistry marks running and queued jobs failed after a restart" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_jobs_restart")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("jobs.json")?
+        let initial: Vec<JobRecord> = [running_job(), queued_job()]
+        let encoded = std.json.encode(initial)
+        let pretty = std.json.format_pretty(encoded)?
+        std.sys.write_text(path.clone(), "${pretty}\n")?
+
+        provide { JobStore.File(path.clone()) } {
+            let registry = JobRegistry.open()?
+            match registry.get("job-running".clone()) {
+                .Some(job) => {
+                    assert job.status == .Failed
+                    assert job.error == .Some("server restarted".clone())
+                },
+                .None => assert false,
+            }
+            match registry.get("job-queued".clone()) {
+                .Some(job) => {
+                    assert job.status == .Failed
+                    assert job.error == .Some("server restarted".clone())
+                },
+                .None => assert false,
+            }
+            JobRegistry.close(move registry)
+
+            let raw = std.sys.Fs.read_text(path.clone())?
+            let persisted = std.json.decode<Vec<JobRecord>>(raw)?
+            assert persisted.len() == 2u64
+            assert persisted[0u64].status == .Failed
+            assert persisted[0u64].error == .Some("server restarted".clone())
+            assert persisted[1u64].status == .Failed
+            assert persisted[1u64].error == .Some("server restarted".clone())
+        }
+    }
+}
+
+test "JobRegistry writes ten parallel updates in call order" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = recording_store([], 0u64)
+        defer recording_close(move store)
+        provide { JobStore.Recording(recording_share(store)) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+
+            for index in 0..10u64 {
+                let _ = registry.progress(
+                    job.id.clone(),
+                    index.to_f64() / 10.0,
+                    .Some("step ${index}".clone()),
+                )?
+            }
+
+            let snapshots = recording_snapshots(store)
+            assert snapshots.len() == 12u64
+            let last = snapshots[snapshots.len() - 1u64]
+            assert last[0u64].message == .Some("step 9".clone())
+            assert last[0u64].progress == 0.9
+            for index in 0..10u64 {
+                let entry = snapshots[2u64 + index]
+                assert entry[0u64].message == .Some("step ${index}".clone())
+            }
+        }
+    }
+}
+
+test "JobRegistry keeps saving after a save fails" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = recording_store([], 2u64)
+        defer recording_close(move store)
+        provide { JobStore.Recording(recording_share(store)) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+
+            let failed_save = jobs_expect_error(try registry.start(job.id.clone()))
+            assert failed_save.code == .Store
+            assert failed_save.message == "disk full"
+            let failed = registry.fail(job.id.clone(), "boom".clone())?
+
+            assert failed.status == .Failed
+            let records = recording_records(store)
+            assert records[0u64].status == .Failed
+            assert records[0u64].error == .Some("boom".clone())
+        }
+    }
+}
+
+test "JobRegistry notifies subscribers on every change" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let sub = registry.subscribe()
+            let job = match try registry.create(.Export) {
+                .Ok(value) => value,
+                .Err(error) => {
+                    JobSubscription.close(move sub)
+                    fail error
+                },
+            }
+            let first = jobs_next_event(sub, 1_000_000_000u64)
+            assert first.len() == 1u64
+            assert first[0u64].id == job.id
+            assert first[0u64].status == .Queued
+
+            let started = match try registry.start(job.id.clone()) {
+                .Ok(value) => value,
+                .Err(error) => {
+                    JobSubscription.close(move sub)
+                    fail error
+                },
+            }
+            assert started.status == .Running
+            let second = jobs_next_event(sub, 1_000_000_000u64)
+            assert second.len() == 1u64
+            assert second[0u64].status == .Running
+
+            JobSubscription.close(move sub)
+            let next = registry.subscribe()
+            let another = match try registry.create(.Probe) {
+                .Ok(value) => value,
+                .Err(error) => {
+                    JobSubscription.close(move next)
+                    fail error
+                },
+            }
+            let third = jobs_next_event(next, 1_000_000_000u64)
+            assert third.len() == 2u64
+            assert third[1u64].id == another.id
+            JobSubscription.close(move next)
+        }
+    }
+}
+
+test "JobRegistry returns false from beginPublish after a cancel" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+            let _ = registry.cancel(job.id.clone())?
+
+            assert !registry.begin_publish(job.id.clone())
+        }
+    }
+}
+
+test "JobRegistry rejects a cancel after beginPublish and lets the job end done" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+
+            assert registry.begin_publish(job.id.clone())
+            let error = jobs_expect_error(try registry.cancel(job.id.clone()))
+            assert error.code == .Publishing
+            assert error.message == "The job is already publishing its result."
+            match registry.get(job.id.clone()) {
+                .Some(record) => assert record.status == .Running,
+                .None => assert false,
+            }
+
+            let done = registry.complete(job.id.clone(), jobs_result_output())?
+            assert done.status == .Done
+        }
+    }
+}
+
+test "JobRegistry returns false from beginPublish on a finished job" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+            let _ = registry.complete(job.id.clone(), std.json.Value.Null)?
+
+            assert !registry.begin_publish(job.id.clone())
+        }
+    }
+}
+
+test "JobRegistry lets endPublish clear the publication mark" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+
+            assert registry.begin_publish(job.id.clone())
+            registry.end_publish(job.id.clone())
+            let cancelled = registry.cancel(job.id.clone())?
+            assert cancelled.status == .Cancelled
+        }
+    }
+}
+
+test "JobRegistry protects terminal job state" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let done_job = registry.create(.Export)?
+            let _ = registry.start(done_job.id.clone())?
+            let _ = registry.complete(done_job.id.clone(), std.json.Value.Null)?
+            jobs_expect_code(try registry.progress(done_job.id.clone(), 0.5, .None), .IllegalTransition)
+            jobs_expect_code(try registry.fail(done_job.id.clone(), "late".clone()), .IllegalTransition)
+            jobs_expect_code(try registry.cancel(done_job.id.clone()), .IllegalTransition)
+            jobs_expect_code(try registry.complete(done_job.id.clone(), std.json.Value.Null), .IllegalTransition)
+
+            let failed_job = registry.create(.Export)?
+            let _ = registry.start(failed_job.id.clone())?
+            let _ = registry.fail(failed_job.id.clone(), "boom".clone())?
+            jobs_expect_code(try registry.complete(failed_job.id.clone(), std.json.Value.Null), .IllegalTransition)
+            jobs_expect_code(try registry.cancel(failed_job.id.clone()), .IllegalTransition)
+
+            let cancelled_job = registry.create(.Export)?
+            let _ = registry.cancel(cancelled_job.id.clone())?
+            jobs_expect_code(try registry.start(cancelled_job.id.clone()), .IllegalTransition)
+            jobs_expect_code(try registry.complete(cancelled_job.id.clone(), std.json.Value.Null), .IllegalTransition)
+            jobs_expect_code(try registry.fail(cancelled_job.id.clone(), "late".clone()), .IllegalTransition)
+        }
+    }
+}
+
+test "JobRegistry serializes progress saves before completion" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let store = recording_store([], 0u64)
+        defer recording_close(move store)
+        provide { JobStore.Recording(recording_share(store)) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let _ = registry.start(job.id.clone())?
+            let _ = registry.progress(job.id.clone(), 0.2, .Some("one".clone()))?
+            let _ = registry.progress(job.id.clone(), 0.4, .Some("two".clone()))?
+            let _ = registry.complete(job.id.clone(), jobs_result_output())?
+
+            let before = recording_snapshots(store)
+            assert before.len() == 5u64
+            assert before[2u64][0u64].message == .Some("one".clone())
+            assert before[3u64][0u64].message == .Some("two".clone())
+            let last = before[4u64][0u64]
+            assert last.status == .Done
+            assert last.progress == 1.0
+            assert last.result == jobs_result_output()
+
+            jobs_expect_code(try registry.progress(job.id.clone(), 0.1, .None), .IllegalTransition)
+            assert recording_snapshots(store).len() == 5u64
+        }
+    }
+}
+
+test "JobRegistry persists jobs to a file and reloads them on a private temp fixture" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_jobs_file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("cache/jobs.json")?
+        let result = jobs_result_output()
+
+        let job_id = provide { JobStore.File(path.clone()) } {
+            let first = JobRegistry.open()?
+            defer JobRegistry.close(move first)
+            let job = first.create(.Transcribe)?
+            let _ = first.start(job.id.clone())?
+            let _ = first.progress(job.id.clone(), 0.4, .Some("encoding".clone()))?
+            let done = first.complete(job.id.clone(), result.clone())?
+            assert done.status == .Done
+            job.id.clone()
+        }
+
+        assert std.sys.Fs.exists(path.clone())?
+        let entries = std.sys.Fs.list(td.join("cache")?)?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "jobs.json"
+        let raw = std.sys.Fs.read_text(path.clone())?
+        let persisted = std.json.decode<Vec<JobRecord>>(raw)?
+        assert persisted.len() == 1u64
+        assert persisted[0u64].id == job_id
+        assert persisted[0u64].status == .Done
+        assert persisted[0u64].progress == 1.0
+        assert persisted[0u64].result == result
+
+        provide { JobStore.File(path.clone()) } {
+            let second = JobRegistry.open()?
+            defer JobRegistry.close(move second)
+            match second.get(job_id) {
+                .Some(record) => {
+                    assert record.status == .Done
+                    assert record.progress == 1.0
+                    assert record.result == result
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "JobStore.File reads missing and corrupt job files as empty" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_jobs_corrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("jobs.json")?
+
+        provide { JobStore.File(path.clone()) } {
+            let missing = JobRegistry.open()?
+            defer JobRegistry.close(move missing)
+            assert missing.list().len() == 0u64
+        }
+
+        std.sys.write_text(path.clone(), "{")?
+        provide { JobStore.File(path.clone()) } {
+            let corrupt = JobRegistry.open()?
+            defer JobRegistry.close(move corrupt)
+            assert corrupt.list().len() == 0u64
+        }
+        assert std.sys.Fs.read_text(path.clone())? == "{"
+
+        provide { JobStore.File(path.clone()) } {
+            let third = JobRegistry.open()?
+            defer JobRegistry.close(move third)
+            let job = third.create(.Probe)?
+            let repaired = std.json.decode<Vec<JobRecord>>(std.sys.Fs.read_text(path.clone())?)?
+            assert repaired.len() == 1u64
+            assert repaired[0u64].id == job.id
+        }
+    }
+}
+
+test "JobRegistry runs worker tasks off the calling thread and cancellation stops the worker" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("core_jobs_worker_cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("jobs.json")?
+        let job_id = provide { JobStore.File(path.clone()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let job_id = job.id.clone()
+            let ready = std.sync.WaitFlag.new()
+            let ticks = std.sync.Atomic.new<u64>(0u64)
+            let final_record: Option<JobRecord> = .None
+
+            scope {
+                let task = fork {
+                    run_worker(registry, job_id.clone(), { w =>
+                        loop {
+                            let _ = ticks.fetch_add(1u64, std.sync.Ordering.Acquire)
+                            match w.progress(0.5, .Some("tick".clone())) {
+                                .Ok(_) => {},
+                                .Err(_) => break .Err("progress stopped".clone()),
+                            }
+                            if ticks.load(std.sync.Ordering.Acquire) == 1u64 {
+                                ready.notify_all()
+                            }
+                            if w.wait_cancel(5_000_000u64) {
+                                break .Err("cancelled".clone())
+                            }
+                        }
+                    })?
+                }
+                assert ready.wait_timeout(5_000_000_000u64)
+                assert ticks.load(std.sync.Ordering.Acquire) > 0u64
+                let cancelled = match try registry.cancel(job_id.clone()) {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        std.tasks.Task.cancel(move task)
+                        fail error
+                    },
+                }
+                assert cancelled.status == .Cancelled
+                match task.join() {
+                    .Ok(record) => final_record = .Some(record),
+                    .Err(_) => assert false,
+                }
+            }
+
+            let stopped = ticks.load(std.sync.Ordering.Acquire)
+            let settle = std.sync.WaitFlag.new()
+            let _ = settle.wait_timeout(20_000_000u64)
+            std.sync.WaitFlag.close(move settle)
+            assert ticks.load(std.sync.Ordering.Acquire) == stopped
+            match final_record {
+                .Some(record) => assert record.status == .Cancelled,
+                .None => assert false,
+            }
+            match registry.get(job_id.clone()) {
+                .Some(record) => assert record.status == .Cancelled,
+                .None => assert false,
+            }
+            std.sync.WaitFlag.close(move ready)
+            let _ = std.sync.Atomic.into_inner<u64>(move ticks)
+            job_id
+        }
+
+        let entries = std.sys.Fs.list(td.path())?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "jobs.json"
+        provide { JobStore.File(path.clone()) } {
+            let reloaded = JobRegistry.open()?
+            defer JobRegistry.close(move reloaded)
+            match reloaded.get(job_id) {
+                .Some(record) => assert record.status == .Cancelled,
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "JobRegistry worker publishes a result and refuses cancel during publication" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.tasks.PoolTasks,
+    } {
+        let store = MemoryJobStore.new([])
+        defer MemoryJobStore.close(move store)
+        provide { JobStore.Memory(store.share()) } {
+            let registry = JobRegistry.open()?
+            defer JobRegistry.close(move registry)
+            let job = registry.create(.Export)?
+            let job_id = job.id.clone()
+            let publishing = std.sync.WaitFlag.new()
+            let release = std.sync.WaitFlag.new()
+            let result = jobs_result_output()
+            let final_record: Option<JobRecord> = .None
+
+            scope {
+                let task = fork {
+                    run_worker(registry, job_id.clone(), { w =>
+                        if !w.begin_publish() {
+                            return .Err("not running".clone())
+                        }
+                        publishing.notify_all()
+                        let _ = release.wait_timeout(5_000_000_000u64)
+                        .Ok(result.clone())
+                    })?
+                }
+                assert publishing.wait_timeout(5_000_000_000u64)
+                let error = jobs_expect_error(try registry.cancel(job_id.clone()))
+                assert error.code == .Publishing
+                assert error.message == "The job is already publishing its result."
+                release.notify_all()
+                match task.join() {
+                    .Ok(record) => final_record = .Some(record),
+                    .Err(_) => assert false,
+                }
+            }
+
+            match final_record {
+                .Some(record) => {
+                    assert record.status == .Done
+                    assert record.progress == 1.0
+                    assert record.result == result
+                },
+                .None => assert false,
+            }
+            std.sync.WaitFlag.close(move publishing)
+            std.sync.WaitFlag.close(move release)
+        }
+    }
+}

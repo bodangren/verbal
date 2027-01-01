@@ -1,0 +1,1419 @@
+namespace core
+
+/// A shareable view of the installed collator for scan workers.
+pub shareable extern service BrowserCollator {
+    fn verbal_collate_compare(
+        a: [u8],
+        b: [u8],
+        mut comparison: i32,
+    ) -> i32 = "verbal_collate_compare";
+}
+
+/// The message a damaged row shows when its scan carried no error text.
+pub const BROWSER_DAMAGED_FALLBACK_MESSAGE: str = "This project's data is damaged and cannot be opened."
+
+/// The settings file name inside the user config directory.
+pub const BROWSER_SETTINGS_FILE: str = "browser.json"
+
+/// One project or plain folder row in the project browser.
+@derive(Eq, Show)
+pub struct BrowserEntry {
+    pub name: str,
+    pub path: str,
+    pub is_project: bool,
+    pub summary: Option<ProjectSummary>,
+}
+
+/// One browsed folder with its project and folder rows.
+@derive(Eq, Show)
+pub struct BrowserListing {
+    pub path: str,
+    pub parent: Option<str>,
+    pub entries: Vec<BrowserEntry>,
+}
+
+/// A created project with its folder root and project document.
+@derive(Eq, Show)
+pub struct CreatedProject {
+    pub root: str,
+    pub document: ProjectDocument,
+}
+
+/// Reads a folder's visible subdirectories in byte order.
+priv fn browser_visible_dirs(folder: str) -> Result<Vec<str>, ProjectError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listed = try std.sys.Fs.list(folder.clone())
+    let entries = match listed {
+        .Ok(value) => value,
+        .Err(error) => {
+            if error.kind is .NotFound {
+                return .Err(ProjectError {
+                    code: "not-found",
+                    message: "no folder at ${folder}",
+                })
+            }
+            fail error
+        },
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .Dir && !entry.name.starts_with(".") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    .Ok(names)
+}
+
+priv fn browser_build_listing_with<E>(
+    normalized: str,
+    names: Vec<str>,
+    summaries: Vec<ProjectSummary>,
+    compare: |BrowserEntry, BrowserEntry| -> std.Ordering fails E,
+) -> Result<BrowserListing, ProjectError> fails E {
+    let entries: Vec<BrowserEntry> = []
+    for name in names {
+        let entry_name = name.clone()
+        let child = path_join_lexical(normalized, entry_name)
+        let found: Option<ProjectSummary> = .None
+        for index in 0..summaries.len() {
+            if summaries[index].root == child {
+                found = .Some(summaries[index].clone())
+            }
+        }
+        entries.push(BrowserEntry {
+            name: entry_name,
+            path: child,
+            is_project: found.is_some(),
+            summary: found,
+        })
+    }
+    entries.sort_by(compare)?
+    let parent: Option<str> = if std.path.is_root(normalized.clone()) {
+        .None
+    } else {
+        match std.path.parent_view(normalized.clone()) {
+            .Some(value) => .Some(value.to_owned()),
+            .None => .None,
+        }
+    }
+    .Ok(BrowserListing {
+        path: normalized.clone(),
+        parent: parent,
+        entries: entries,
+    })
+}
+
+/// Summarises the projects one level below an absolute folder.
+pub fn browse_folder(
+    folder: str,
+) -> Result<BrowserListing, ProjectError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Collator } fails { std.sys.IoError, CollationError } {
+    if !folder.starts_with("/") {
+        return .Err(ProjectError {
+            code: "invalid-path",
+            message: "path must be an absolute folder",
+        })
+    }
+    let normalized = path_normalize_resolved(folder)
+    let names = match browser_visible_dirs(normalized.clone())? {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let summaries: Vec<ProjectSummary> = []
+    for name in names.clone() {
+        match browser_scan_one(normalized, name) {
+            .Ok(one) => for summary in one { summaries.push(summary.clone()) },
+            .Err(.Cancelled) => {},
+            .Err(.Failed(failure)) => return .Err(ProjectError {
+                code: failure.code.clone(),
+                message: failure.message.clone(),
+            }),
+        }
+    }
+    browser_build_listing_with<CollationError>(normalized.clone(), names, summaries, { a, b =>
+        if a.is_project != b.is_project {
+            if a.is_project { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            compare_names(a.name, b.name)?
+        }
+    })?
+}
+
+/// Returns why a scanned project row cannot be opened, or none for a good row.
+pub fn browser_summary_blocked_reason(summary: ProjectSummary) -> Option<str> {
+    if summary.old_version {
+        return .Some(OLD_PROJECT_MESSAGE.clone())
+    }
+    if summary.damaged {
+        return .Some(match summary.error {
+            .Some(message) => message.clone(),
+            .None => BROWSER_DAMAGED_FALLBACK_MESSAGE.clone(),
+        })
+    }
+    .None
+}
+
+/// Returns why a browser row cannot be opened, or none for a good project row.
+pub fn browser_entry_blocked_reason(entry: BrowserEntry) -> Option<str> {
+    match entry.summary {
+        .Some(summary) => browser_summary_blocked_reason(summary),
+        .None => .Some(project_error_message(.NotFound)),
+    }
+}
+
+/// True when the row is a project that the guard accepts without opening it.
+pub fn browser_entry_openable(entry: BrowserEntry) -> bool {
+    entry.is_project && browser_entry_blocked_reason(entry.clone()) is .None
+}
+
+/// Refuses old and damaged rows, guards the rest, and returns the root for the editor open.
+pub fn open_browser_project(
+    entry: BrowserEntry,
+) -> Result<str, ProjectError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let blocked = browser_entry_blocked_reason(entry.clone())
+    if blocked is .Some(message) {
+        let code = match entry.summary {
+            .Some(summary) => if summary.old_version {
+                "old-project"
+            } else {
+                "invalid-document"
+            },
+            .None => "not-found",
+        }
+        return .Err(ProjectError { code: code, message: message })
+    }
+    match guard_project_folder(entry.path.clone())? {
+        .Ok(_) => .Ok(entry.path.clone()),
+        .Err(error) => .Err(ProjectError {
+            code: project_error_code(error),
+            message: project_error_message(error),
+        }),
+    }
+}
+
+/// Builds the folder name for a project created inside the browsed folder.
+pub fn browser_project_folder_name(name: str) -> Result<str, ProjectError> {
+    let trimmed = name.trim()
+    if trimmed == "" {
+        return .Err(ProjectError {
+            code: "invalid-document",
+            message: "project name must not be empty",
+        })
+    }
+    let out = std.bytes.Bytes.new()
+    let index = 0u64
+    while index < trimmed.len() {
+        let byte = trimmed.byte(index)
+        if byte == 0u8 {
+            return .Err(ProjectError {
+                code: "invalid-path",
+                message: "path contains a null byte",
+            })
+        }
+        if byte == 47u8 || byte == 92u8 {
+            if out.len() == 0u64 || out.view_of()[out.len() - 1u64] != 45u8 {
+                out.push_byte(45u8)
+            }
+            while index < trimmed.len() {
+                let next_byte = trimmed.byte(index)
+                if next_byte != 47u8 && next_byte != 92u8 {
+                    break
+                }
+                index = index + 1u64
+            }
+            continue
+        }
+        out.push_byte(byte)
+        index = index + 1u64
+    }
+    let folder_result = try out.to_str()
+    let folder = match folder_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return .Err(ProjectError {
+                code: "invalid-path",
+                message: "project folder is not valid text",
+            })
+        },
+    }
+    if folder == "." || folder == ".." {
+        return .Err(ProjectError {
+            code: "invalid-path",
+            message: "project folder must stay inside the browsed folder: ${name}",
+        })
+    }
+    .Ok(folder)
+}
+
+priv fn browser_session_path(config_dir: str) -> str {
+    path_join_lexical(config_dir.clone(), "verbal/${BROWSER_SETTINGS_FILE}")
+}
+
+/// The settings file path for a config directory.
+pub fn browser_settings_path(config_dir: str) -> str {
+    browser_session_path(config_dir)
+}
+
+/// The settings file path for the current user.
+pub fn browser_settings_path_from_env() -> str needs { std.sys.Env } {
+    let config = std.sys.config_dir() ?? ""
+    if config.trim() != "" {
+        return browser_session_path(path_normalize_resolved(config.trim().clone()))
+    }
+    let home = std.sys.home_dir() ?? ""
+    if home.trim() != "" {
+        return browser_session_path(path_join_lexical(home.trim().clone(), ".config"))
+    }
+    BROWSER_SETTINGS_FILE.clone()
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BrowserSettingsFile {
+    pub last_folder: Option<str>,
+}
+
+/// Reads the remembered browsing folder, or none when the file is missing or corrupt.
+pub fn read_last_folder(settings_path: str) -> Option<str> needs { std.sys.Fs } {
+    let read_result = try std.sys.Fs.read(settings_path)
+    let bytes = match read_result {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let text_result = try std.text.from_utf8(bytes)
+    let text = match text_result {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let decoded = try std.json.decode<BrowserSettingsFile>(text)
+    match decoded {
+        .Ok(file) => match file.last_folder {
+            .Some(folder) => if folder.trim() != "" { .Some(folder) } else { .None },
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Reads the remembered browsing folder from the user settings file.
+pub fn read_saved_last_folder() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    read_last_folder(browser_settings_path_from_env())
+}
+
+/// Writes the browsing folder to the settings file through an atomic rename.
+pub fn remember_last_folder(
+    settings_path: str,
+    folder: str,
+) -> Result<(), ProjectError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !folder.starts_with("/") {
+        return .Err(ProjectError {
+            code: "invalid-path",
+            message: "path must be an absolute folder",
+        })
+    }
+    let encoded = std.json.encode(BrowserSettingsFile { last_folder: .Some(folder.clone()) })
+    let parent_view = std.path.parent_view(settings_path.clone())
+    if parent_view is .Some(value) {
+        let parent = value.to_owned()
+        if parent != "" && parent != "." && parent != "/" {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    write_file_atomic(settings_path, "${encoded}\n")?
+    .Ok(())
+}
+
+/// Writes the browsing folder to the user settings file through an atomic rename.
+pub fn remember_saved_last_folder(folder: str) -> Result<(), ProjectError> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    remember_last_folder(browser_settings_path_from_env(), folder)?
+}
+
+/// Chooses the folder the browser opens: the remembered folder when present, else home.
+pub fn initial_browser_folder(last: Option<str>, home: str) -> str {
+    match last {
+        .Some(value) => if value.trim() != "" { value.clone() } else { home.clone() },
+        .None => home.clone(),
+    }
+}
+
+priv fn browser_timestamp() -> str needs { std.sys.Clock } {
+    let raw = std.time.format_rfc3339(std.sys.Clock.wall())
+    if raw.len() == 0u64 || raw[raw.len() - 1u64..raw.len()] != "Z" {
+        return raw
+    }
+    let body = raw[0u64..raw.len() - 1u64]
+    let dot: Option<u64> = match try body.find(".") {
+        .Ok(index) => .Some(index),
+        .Err(_) => .None,
+    }
+    match dot {
+        .Some(index) => {
+            let whole = body[0u64..index]
+            let frac = body[index + 1u64..body.len()]
+            let three = if frac.len() > 3u64 { frac[0u64..3u64].clone() } else { frac.clone() }
+            let millis = if three.len() == 3u64 {
+                three.clone()
+            } else if three.len() == 2u64 {
+                "${three}0"
+            } else if three.len() == 1u64 {
+                "${three}00"
+            } else {
+                "000"
+            }
+            "${whole}.${millis}Z"
+        },
+        .None => "${body}.000Z",
+    }
+}
+
+priv fn browser_remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let result = try std.sys.Fs.remove_tree(path)
+    match result {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn browser_cleanup_stage(stage_dir: str) needs { std.sys.Fs } {
+    let _ = browser_remove_tree_quiet(stage_dir)
+}
+
+priv fn browser_publish_directory(
+    stage_path: str,
+    final_path: str,
+    label: str,
+) -> Result<bool, ProjectError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(final_path.clone())? {
+        match try std.sys.Fs.stat(final_path.clone()) {
+            .Ok(stat) => {
+                if stat.kind == .Symlink {
+                    return .Err(ProjectError {
+                        code: "invalid-path",
+                        message: "project folder must not contain symbolic links: ${label}",
+                    })
+                }
+                if !(stat.kind == .Dir) {
+                    return .Err(ProjectError {
+                        code: "invalid-path",
+                        message: "project path is not a folder: ${label}",
+                    })
+                }
+                return .Ok(false)
+            },
+            .Err(error) => fail error,
+        }
+    }
+    let renamed = try std.sys.Fs.rename(stage_path.clone(), final_path.clone())
+    match renamed {
+        .Ok(_) => .Ok(true),
+        .Err(error) => {
+            if std.sys.Fs.exists(final_path.clone())? {
+                match try std.sys.Fs.stat(final_path.clone()) {
+                    .Ok(stat) => {
+                        if stat.kind == .Symlink {
+                            return .Err(ProjectError {
+                                code: "invalid-path",
+                                message: "project folder must not contain symbolic links: ${label}",
+                            })
+                        }
+                        if stat.kind == .Dir {
+                            return .Ok(false)
+                        }
+                        return .Err(ProjectError {
+                            code: "invalid-path",
+                            message: "project path is not a folder: ${label}",
+                        })
+                    },
+                    .Err(stat_error) => fail stat_error,
+                }
+            }
+            fail error
+        },
+    }
+}
+
+priv fn browser_recheck_existing_empty_db(
+    root: str,
+    db_path: str,
+    original_id: Option<std.sys.FileId>,
+) -> Result<(), ProjectError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    match browser_refuse_recovery_files(db_path.clone())? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    if !(std.sys.Fs.exists(db_path.clone())?) {
+        return .Err(ProjectError {
+            code: "already-exists",
+            message: "a project already exists at ${root}",
+        })
+    }
+    match try std.sys.Fs.stat(db_path.clone()) {
+        .Ok(stat) => {
+            if stat.kind == .Symlink {
+                return .Err(ProjectError {
+                    code: "invalid-path",
+                    message: "project database must not be a symbolic link: ${db_path}",
+                })
+            }
+            if !(stat.kind == .File) {
+                return .Err(ProjectError {
+                    code: "invalid-path",
+                    message: "project database path is not a file: ${db_path}",
+                })
+            }
+            if stat.file_id() != original_id {
+                return .Err(ProjectError {
+                    code: "already-exists",
+                    message: "a project already exists at ${root}",
+                })
+            }
+        },
+        .Err(error) => fail error,
+    }
+    if !browser_existing_db_creatable(db_path.clone())? {
+        return .Err(ProjectError {
+            code: "already-exists",
+            message: "a project already exists at ${root}",
+        })
+    }
+    .Ok(())
+}
+
+priv fn browser_refuse_recovery_files(db_path: str) -> Result<(), ProjectError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let suffixes: [str; 3] = ["-wal", "-shm", "-journal"]
+    for suffix in suffixes {
+        let path = "${db_path}${suffix}"
+        if std.sys.Fs.exists(path.clone())? {
+            return .Err(ProjectError {
+                code: "already-exists",
+                message: "project database recovery files already exist: ${path}",
+            })
+        }
+    }
+    .Ok(())
+}
+
+priv fn browser_check_directory_target(path: str, label: str) -> Result<(), ProjectError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(path.clone())?) {
+        return .Ok(())
+    }
+    match try std.sys.Fs.stat(path.clone()) {
+        .Ok(stat) => {
+            if stat.kind == .Symlink {
+                return .Err(ProjectError {
+                    code: "invalid-path",
+                    message: "project folder must not contain symbolic links: ${label}",
+                })
+            }
+            if !(stat.kind == .Dir) {
+                return .Err(ProjectError {
+                    code: "invalid-path",
+                    message: "project path is not a folder: ${label}",
+                })
+            }
+            .Ok(())
+        },
+        .Err(error) => fail error,
+    }
+}
+
+priv fn browser_preflight_project_folders(root: str) -> Result<(), ProjectError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let assets = path_join_lexical(root.clone(), "assets")
+    match browser_check_directory_target(assets.clone(), "assets")? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    let sources = path_join_lexical(assets, "sources")
+    match browser_check_directory_target(sources, "assets/sources")? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    let cache = path_join_lexical(root.clone(), "cache")
+    match browser_check_directory_target(cache, "cache")? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    let exports = path_join_lexical(root.clone(), "exports")
+    match browser_check_directory_target(exports, "exports")? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    .Ok(())
+}
+
+priv fn browser_existing_db_creatable(db_path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let read_result = try std.sys.Fs.read(db_path.clone())
+    let bytes = match read_result {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let outcome: Result<bool, sql.Error> = try {
+        provide { sql.sqlite.OpenBytes(bytes.clone(), .{}) } {
+            let version = read_user_version()?
+            let tables = list_table_names()?
+            let version_ok = version == 0i64 || (version >= 2i64 && version <= PROJECT_DB_VERSION)
+            version_ok && tables.len() == 0u64
+        }
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+}
+
+priv fn browser_exec_script_tx(tx: sql.Tx, script: str) -> () needs { sql.Db } fails { sql.Error } {
+    let statements = std.text.split(script, ";")
+    for index in 0..statements.len() {
+        let statement = std.text.trim(statements[index].clone())
+        if statement.len() > 0u64 {
+            let _ = tx.exec(sql.unsafe_raw(statement))?
+        }
+    }
+}
+
+priv fn browser_query(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let builder: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for index in 0..parts.len() {
+        builder.lit(parts[index])
+        if index < params.len() {
+            builder.push_val(params[index].clone())
+        }
+    }
+    builder.finish()
+}
+
+/// Creates a v5 project in its own folder inside an existing browsed folder.
+pub fn create_browser_project(
+    browsed_folder: str,
+    name: str,
+) -> Result<CreatedProject, ProjectError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+    let folder_name = match browser_project_folder_name(name.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    if !browsed_folder.starts_with("/") {
+        return .Err(ProjectError {
+            code: "invalid-path",
+            message: "path must be an absolute folder",
+        })
+    }
+    let browsed = path_normalize_resolved(browsed_folder.clone())
+    let stat_result = try std.sys.Fs.stat(browsed.clone())
+    match stat_result {
+        .Ok(stat) => if !(stat.kind == .Dir) {
+            return .Err(ProjectError {
+                code: "not-found",
+                message: "no folder at ${browsed_folder}",
+            })
+        },
+        .Err(error) => {
+            if error.kind is .NotFound {
+                return .Err(ProjectError {
+                    code: "not-found",
+                    message: "no folder at ${browsed_folder}",
+                })
+            }
+            fail error
+        },
+    }
+    let root = path_join_lexical(browsed.clone(), folder_name.clone())
+    let prefix = if browsed.ends_with("/") { browsed.clone() } else { "${browsed}/" }
+    if root == browsed || !root.starts_with(prefix) {
+        return .Err(ProjectError {
+            code: "invalid-path",
+            message: "project folder must stay inside the browsed folder: ${name}",
+        })
+    }
+    if std.sys.Fs.exists(root.clone())? {
+        let child_stat = try std.sys.Fs.stat(root.clone())
+        match child_stat {
+            .Ok(stat) => {
+                if stat.kind == .Symlink {
+                    return .Err(ProjectError {
+                        code: "invalid-path",
+                        message: "project folder must stay inside the browsed folder: ${name}",
+                    })
+                }
+                if !(stat.kind == .Dir) {
+                    return .Err(ProjectError {
+                        code: "invalid-path",
+                        message: "project path is not a folder: ${root}",
+                    })
+                }
+            },
+            .Err(error) => fail error,
+        }
+    }
+    if std.sys.Fs.exists(path_join_lexical(root.clone(), PROJECT_JSON_FILE))? {
+        return .Err(ProjectError {
+            code: "already-exists",
+            message: "a project already exists at ${root}",
+        })
+    }
+    let db_path = path_join_lexical(root.clone(), PROJECT_DB_FILE)
+    match browser_refuse_recovery_files(db_path.clone())? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    let db_exists = std.sys.Fs.exists(db_path.clone())?
+    let existing_id: Option<std.sys.FileId> = .None
+    if db_exists {
+        match try std.sys.Fs.stat(db_path.clone()) {
+            .Ok(stat) => {
+                if stat.kind == .Symlink {
+                    return .Err(ProjectError {
+                        code: "invalid-path",
+                        message: "project database must not be a symbolic link: ${db_path}",
+                    })
+                }
+                if !(stat.kind == .File) {
+                    return .Err(ProjectError {
+                        code: "invalid-path",
+                        message: "project database path is not a file: ${db_path}",
+                    })
+                }
+                existing_id = stat.file_id()
+            },
+            .Err(error) => fail error,
+        }
+    }
+    if db_exists && !browser_existing_db_creatable(db_path.clone())? {
+        return .Err(ProjectError {
+            code: "already-exists",
+            message: "a project already exists at ${root}",
+        })
+    }
+    match browser_preflight_project_folders(root.clone())? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    let trimmed_name = name.trim().clone()
+    let uuid_result = try std.Uuid.v4()
+    let id = match uuid_result {
+        .Ok(uuid) => uuid.text(),
+        .Err(_) => {
+            return .Err(ProjectError {
+                code: "invalid-document",
+                message: "random bytes unavailable",
+            })
+        },
+    }
+    let created_at = browser_timestamp()
+    if db_exists {
+        match browser_recheck_existing_empty_db(root.clone(), db_path.clone(), existing_id)? {
+            .Ok(_) => {},
+            .Err(error) => return .Err(error),
+        }
+        std.sys.Fs.make_dir_all(path_join_lexical(path_join_lexical(root.clone(), "assets"), "sources"))?
+        std.sys.Fs.make_dir_all(path_join_lexical(root.clone(), "cache"))?
+        std.sys.Fs.make_dir_all(path_join_lexical(root.clone(), "exports"))?
+        match browser_recheck_existing_empty_db(root.clone(), db_path.clone(), existing_id)? {
+            .Ok(_) => {},
+            .Err(error) => return .Err(error),
+        }
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let _ = write_transaction<bool, sql.Error>(|mut tx: sql.Tx| -> bool {
+                browser_exec_script_tx(tx, SCHEMA_SQL)?
+                let _ = tx.exec(sql.unsafe_raw("PRAGMA user_version = 5"))?
+                let _ = tx.exec(browser_query(
+                    "INSERT INTO project (id, name, created_at, active_source_id, language) VALUES (?, ?, ?, NULL, 'auto')",
+                    [
+                        sql.text(id.clone()),
+                        sql.text(trimmed_name.clone()),
+                        sql.text(created_at.clone()),
+                    ],
+                ))?
+                true
+            })?
+        }
+        return .Ok(CreatedProject {
+            root: root,
+            document: ProjectDocument {
+                schema_version: 1i64,
+                id: id,
+                name: trimmed_name,
+                created_at: created_at,
+                media: .None,
+            },
+        })
+    }
+    std.sys.Fs.make_dir_all(root.clone())?
+    let stage_dir = path_join_lexical(root.clone(), ".verbal-stage-${id}")
+    let create_stage_result = try std.sys.Fs.create_dir_mode(stage_dir.clone(), 448u32)
+    match create_stage_result {
+        .Ok(_) => {},
+        .Err(error) => fail error,
+    }
+    defer browser_cleanup_stage(stage_dir.clone())
+    let stage_assets = path_join_lexical(stage_dir.clone(), "assets")
+    let stage_sources = path_join_lexical(stage_assets.clone(), "sources")
+    std.sys.Fs.make_dir_all(stage_sources)?
+    std.sys.Fs.make_dir_all(path_join_lexical(stage_dir.clone(), "cache"))?
+    std.sys.Fs.make_dir_all(path_join_lexical(stage_dir.clone(), "exports"))?
+    let stage_db = path_join_lexical(stage_dir.clone(), PROJECT_DB_FILE)
+    let open_result = try std.sys.Fs.open(stage_db.clone(), std.sys.OpenHow.CreateNew)
+    let fd = match open_result {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    provide { sql.sqlite.Open(stage_db.clone(), .{}) } {
+        let _ = write_transaction<bool, sql.Error>(|mut tx: sql.Tx| -> bool {
+            browser_exec_script_tx(tx, SCHEMA_SQL)?
+            let _ = tx.exec(sql.unsafe_raw("PRAGMA user_version = 5"))?
+            let _ = tx.exec(browser_query(
+                "INSERT INTO project (id, name, created_at, active_source_id, language) VALUES (?, ?, ?, NULL, 'auto')",
+                [
+                    sql.text(id.clone()),
+                    sql.text(trimmed_name.clone()),
+                    sql.text(created_at.clone()),
+                ],
+            ))?
+            true
+        })?
+    }
+    match browser_refuse_recovery_files(db_path.clone())? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    if std.sys.Fs.exists(db_path.clone())? {
+        return .Err(ProjectError {
+            code: "already-exists",
+            message: "a project already exists at ${root}",
+        })
+    }
+    match browser_preflight_project_folders(root.clone())? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    let final_assets = path_join_lexical(root.clone(), "assets")
+    let assets_published = match browser_publish_directory(stage_assets.clone(), final_assets.clone(), "assets")? {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    if !assets_published {
+        let final_sources = path_join_lexical(final_assets, "sources")
+        match browser_publish_directory(stage_sources, final_sources, "assets/sources")? {
+            .Ok(_) => {},
+            .Err(error) => return .Err(error),
+        }
+    }
+    let stage_cache = path_join_lexical(stage_dir.clone(), "cache")
+    let final_cache = path_join_lexical(root.clone(), "cache")
+    match browser_publish_directory(stage_cache, final_cache, "cache")? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    let stage_exports = path_join_lexical(stage_dir.clone(), "exports")
+    let final_exports = path_join_lexical(root.clone(), "exports")
+    match browser_publish_directory(stage_exports, final_exports, "exports")? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    match browser_refuse_recovery_files(db_path.clone())? {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    if std.sys.Fs.exists(db_path.clone())? {
+        match try std.sys.Fs.stat(db_path.clone()) {
+            .Ok(stat) => {
+                if stat.kind == .Symlink {
+                    return .Err(ProjectError {
+                        code: "invalid-path",
+                        message: "project database must not be a symbolic link: ${db_path}",
+                    })
+                }
+                if !(stat.kind == .File) {
+                    return .Err(ProjectError {
+                        code: "invalid-path",
+                        message: "project database path is not a file: ${db_path}",
+                    })
+                }
+            },
+            .Err(error) => fail error,
+        }
+        return .Err(ProjectError {
+            code: "already-exists",
+            message: "a project already exists at ${root}",
+        })
+    }
+    let link_result = try std.sys.Fs.link_os(
+        std.path.OsPath.from_str(stage_db.clone()),
+        std.path.OsPath.from_str(db_path.clone()),
+    )
+    match link_result {
+        .Ok(_) => {},
+        .Err(error) => {
+            if error.kind is .Exists {
+                return .Err(ProjectError {
+                    code: "already-exists",
+                    message: "a project already exists at ${root}",
+                })
+            }
+            fail error
+        },
+    }
+    .Ok(CreatedProject {
+        root: root,
+        document: ProjectDocument {
+            schema_version: 1i64,
+            id: id,
+            name: trimmed_name,
+            created_at: created_at,
+            media: .None,
+        },
+    })
+}
+
+/// The lifecycle state of one browser scanner.
+@derive(Copy, Eq, Show)
+pub enum BrowserScanStatus {
+    Idle,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// One event published by a folder scan worker.
+@derive(Eq, Show)
+pub enum BrowserScanEvent {
+    Started {
+        id: u64,
+        folder: str,
+    },
+    Progress {
+        id: u64,
+        folder: str,
+        scanned: u64,
+        total: u64,
+    },
+    Finished {
+        id: u64,
+        folder: str,
+        listing: BrowserListing,
+    },
+    Failed {
+        id: u64,
+        folder: str,
+        code: str,
+        message: str,
+    },
+    Cancelled {
+        id: u64,
+        folder: str,
+    },
+}
+
+/// The result of a scan worker task.
+@derive(Eq, Show)
+pub enum BrowserScanOutcome {
+    Completed(BrowserListing),
+    Cancelled,
+    Failed(str),
+}
+
+/// A shared cancellation handle for one running scan.
+pub struct BrowserScanSignal {
+    pub source: std.tasks.CancelSource,
+}
+
+pub fn BrowserScanSignal.aborted(signal: BrowserScanSignal) -> bool {
+    signal.source.is_cancelled()
+}
+
+pub fn BrowserScanSignal.wait_timeout(signal: BrowserScanSignal, timeout_ns: u64) -> bool needs { std.tasks.Tasks } {
+    let token = signal.source.token()
+    token.wait_timeout(timeout_ns)
+}
+
+pub fn BrowserScanSignal.close(move signal: BrowserScanSignal) {
+    std.tasks.CancelSource.close(move signal.source)
+}
+
+/// A receiver for scan events.
+pub struct BrowserScanSubscription {
+    pub channel: std.sync.Channel<BrowserScanEvent>,
+    pub receiver: std.sync.Receiver<BrowserScanEvent>,
+}
+
+pub fn BrowserScanSubscription.next(sub: BrowserScanSubscription, timeout_ns: u64) -> Result<BrowserScanEvent, std.sync.RecvTimeoutError> {
+    sub.receiver.recv_timeout(timeout_ns)
+}
+
+pub fn BrowserScanSubscription.try_next(sub: BrowserScanSubscription) -> Result<BrowserScanEvent, std.sync.TryRecvError> {
+    sub.receiver.try_recv()
+}
+
+pub fn BrowserScanSubscription.close(move sub: BrowserScanSubscription) {
+    let BrowserScanSubscription { channel, receiver } = move sub
+    std.sync.Receiver.release(move receiver)
+    std.sync.Channel.release(move channel)
+}
+
+priv struct BrowserScanCancelEntry {
+    pub id: u64,
+    pub source: std.tasks.CancelSource,
+}
+
+priv struct BrowserScanSubEntry {
+    pub sink: std.sync.Sink<BrowserScanEvent>,
+}
+
+priv struct BrowserScannerState {
+    pub next_id: u64,
+    pub active_id: Option<u64>,
+    pub status: BrowserScanStatus,
+    pub cancels: Vec<BrowserScanCancelEntry>,
+    pub last: Option<BrowserListing>,
+    pub subscribers: Vec<BrowserScanSubEntry>,
+}
+
+/// One browser scanner with a worker cancellation signal and an event channel.
+pub struct BrowserScanner {
+    pub state: std.sync.Shared<std.sync.Mutex<BrowserScannerState>>,
+}
+
+/// One started scan run's id and folder.
+pub struct BrowserScanRun {
+    pub id: u64,
+    pub folder: str,
+}
+
+@derive(Eq, Show)
+priv struct BrowserScanFailure {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Eq, Show)
+priv enum BrowserScanAbort {
+    Cancelled,
+    Failed(BrowserScanFailure),
+}
+
+priv fn browser_find_cancel(cancels: Vec<BrowserScanCancelEntry>, id: u64) -> Option<u64> {
+    let view = cancels.view_linear()
+    for index in 0..view.len() {
+        if view[index].id == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn browser_remove_cancel_entry(mut cancels: Vec<BrowserScanCancelEntry>, id: u64, cancel_first: bool) {
+    let index = match browser_find_cancel(cancels, id) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let entry = match try cancels.remove(index) {
+        .Ok(value) => value,
+        .Err(_) => return,
+    }
+    if cancel_first {
+        entry.source.cancel()
+    }
+    std.tasks.CancelSource.close(move entry.source)
+}
+
+priv fn browser_notify_subscribers(mut st: BrowserScannerState, event: BrowserScanEvent) {
+    let old = move st.subscribers
+    let kept: Vec<BrowserScanSubEntry> = Vec.new_linear<BrowserScanSubEntry>()
+    old.drain_with { move entry =>
+        let item = event.clone()
+        match move entry.sink.try_send(move item) {
+            .Ok(_) => kept.push_linear(entry),
+            .Err(error) => match move error {
+                .Closed { item } => {
+                    let _ = item
+                    std.sync.Sink.release(move entry.sink)
+                },
+                .Full { item } => {
+                    let _ = item
+                    kept.push_linear(entry)
+                },
+            },
+        }
+    }
+    st.subscribers = move kept
+}
+
+pub fn BrowserScanner.new() -> BrowserScanner {
+    BrowserScanner {
+        state: std.sync.Shared.new_mutex(BrowserScannerState {
+            next_id: 0u64,
+            active_id: .None,
+            status: .Idle,
+            cancels: Vec.new_linear<BrowserScanCancelEntry>(),
+            last: .None,
+            subscribers: Vec.new_linear<BrowserScanSubEntry>(),
+        }),
+    }
+}
+
+pub fn BrowserScanner.share(scanner: BrowserScanner) -> BrowserScanner {
+    BrowserScanner { state: scanner.state.share() }
+}
+
+pub fn BrowserScanner.status(scanner: BrowserScanner) -> BrowserScanStatus {
+    scanner.state.with_mutex { st => st.status }
+}
+
+pub fn BrowserScanner.last_listing(scanner: BrowserScanner) -> Option<BrowserListing> {
+    scanner.state.with_mutex { st => st.last.clone() }
+}
+
+pub fn BrowserScanner.subscribe(scanner: BrowserScanner) -> BrowserScanSubscription {
+    let channel = std.sync.Channel.unbounded<BrowserScanEvent>()
+    let sink = channel.sink()
+    let receiver = channel.with_receiver { r => r.share() }
+    scanner.state.with_mutex { mut st =>
+        st.subscribers.push_linear(BrowserScanSubEntry { sink: move sink })
+    }
+    BrowserScanSubscription { channel: channel, receiver: receiver }
+}
+
+pub fn BrowserScanner.signal_of(scanner: BrowserScanner, id: u64) -> Option<BrowserScanSignal> {
+    scanner.state.with_mutex { st =>
+        match browser_find_cancel(st.cancels, id) {
+            .Some(index) => .Some(BrowserScanSignal {
+                source: st.cancels.view_linear()[index].source.share(),
+            }),
+            .None => .None,
+        }
+    }
+}
+
+pub fn BrowserScanner.start(scanner: BrowserScanner, folder: str) -> BrowserScanRun {
+    let id = scanner.state.with_mutex { mut st =>
+        let old_active = st.active_id
+        match old_active {
+            .Some(old_id) => browser_remove_cancel_entry(mut st.cancels, old_id, true),
+            .None => {},
+        }
+        st.next_id = st.next_id + 1u64
+        let new_id = st.next_id
+        st.active_id = .Some(new_id)
+        st.status = .Running
+        st.cancels.push_linear(BrowserScanCancelEntry {
+            id: new_id,
+            source: std.tasks.CancelSource.new(),
+        })
+        new_id
+    }
+    BrowserScanRun {
+        id: id,
+        folder: folder.clone(),
+    }
+}
+
+pub fn BrowserScanner.cancel(scanner: BrowserScanner) -> bool {
+    scanner.state.with_mutex { st =>
+        match st.active_id {
+            .Some(id) => match browser_find_cancel(st.cancels, id) {
+                .Some(index) => {
+                    st.cancels.view_linear()[index].source.cancel()
+                    true
+                },
+                .None => false,
+            },
+            .None => false,
+        }
+    }
+}
+
+priv fn browser_dispose_scanner_state(move st: BrowserScannerState) {
+    let BrowserScannerState { next_id, active_id, status, cancels, last, subscribers } = move st
+    let _ = next_id
+    let _ = active_id
+    let _ = status
+    let _ = last
+    cancels.drain_with { move entry =>
+        entry.source.cancel()
+        std.tasks.CancelSource.close(move entry.source)
+    }
+    subscribers.drain_with { move entry =>
+        std.sync.Sink.release(move entry.sink)
+    }
+}
+
+priv fn browser_scanner_shutdown_state(scanner: BrowserScanner) {
+    scanner.state.with_mutex { mut st =>
+        let old_active = st.active_id
+        match old_active {
+            .Some(id) => browser_remove_cancel_entry(mut st.cancels, id, true),
+            .None => {},
+        }
+        st.active_id = .None
+        if st.status is .Running {
+            st.status = .Cancelled
+        }
+        let old_cancels = std.mem.replace(mut st.cancels, Vec.new_linear<BrowserScanCancelEntry>())
+        old_cancels.drain_with { move entry =>
+            entry.source.cancel()
+            std.tasks.CancelSource.close(move entry.source)
+        }
+        let old_subscribers = std.mem.replace(mut st.subscribers, Vec.new_linear<BrowserScanSubEntry>())
+        old_subscribers.drain_with { move entry =>
+            std.sync.Sink.release(move entry.sink)
+        }
+    }
+}
+
+/// Cancels the active worker and closes every subscription.
+pub fn BrowserScanner.shutdown(scanner: BrowserScanner) {
+    browser_scanner_shutdown_state(scanner)
+}
+
+pub fn BrowserScanner.close(move scanner: BrowserScanner) {
+    browser_scanner_shutdown_state(scanner)
+    std.sync.Shared.release_mutex_with(move scanner.state) { move st =>
+        browser_dispose_scanner_state(move st)
+    }
+}
+
+priv fn browser_scanner_detach(move scanner: BrowserScanner) {
+    std.sync.Shared.release_mutex_with(move scanner.state) { move st =>
+        browser_dispose_scanner_state(move st)
+    }
+}
+
+priv fn browser_scanner_emit(scanner: BrowserScanner, id: u64, event: BrowserScanEvent) {
+    scanner.state.with_mutex { mut st =>
+        if st.active_id != .Some(id) {
+            return
+        }
+        if !(st.status is .Running) {
+            return
+        }
+        browser_notify_subscribers(mut st, event)
+    }
+}
+
+priv fn browser_scanner_terminal(
+    scanner: BrowserScanner,
+    id: u64,
+    event: BrowserScanEvent,
+    status: BrowserScanStatus,
+    listing: Option<BrowserListing>,
+) -> bool {
+    scanner.state.with_mutex { mut st =>
+        if st.active_id != .Some(id) {
+            return false
+        }
+        st.active_id = .None
+        st.status = status
+        if listing is .Some(value) {
+            st.last = .Some(value.clone())
+        }
+        browser_remove_cancel_entry(mut st.cancels, id, false)
+        browser_notify_subscribers(mut st, event)
+        true
+    }
+}
+
+priv fn browser_compare_names_worker(a: str, b: str) -> std.Ordering needs { BrowserCollator } fails { CollationError } {
+    let a_bytes = std.bytes.of_str(a)
+    let b_bytes = std.bytes.of_str(b)
+    let comparison: i32 = 0i32
+    let status = BrowserCollator.verbal_collate_compare(
+        a_bytes.view_of(),
+        b_bytes.view_of(),
+        mut comparison,
+    )
+    if status != 0i32 {
+        fail CollationError {
+            code: "collation-unavailable",
+            message: "native string comparison failed with status ${status}",
+        }
+    }
+    if comparison < 0i32 {
+        return std.Ordering.Less
+    }
+    if comparison > 0i32 {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn browser_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let result = try std.sys.Fs.exists(path)
+    match result {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+}
+
+priv fn browser_scan_one(folder: str, entry: str) -> Result<Vec<ProjectSummary>, BrowserScanAbort> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let root = path_join_lexical(folder.clone(), entry.clone())
+        let db_path = path_join_lexical(root.clone(), PROJECT_DB_FILE)
+        let one: Vec<ProjectSummary> = []
+        if browser_exists_quiet(db_path) {
+            match library_open_project(root.clone(), entry.clone())? {
+                .Ready(summary) => one.push(summary),
+                .Problem(message) => one.push(library_damaged_summary(root, entry, message)),
+            }
+        } else {
+            let json_path = path_join_lexical(root.clone(), PROJECT_JSON_FILE)
+            if browser_exists_quiet(json_path) {
+                one.push(library_old_summary(root, entry))
+            }
+        }
+        .Ok(one)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(BrowserScanAbort.Failed(BrowserScanFailure {
+            code: "io",
+            message: std.sys.IoKind.message(kind),
+        })),
+    }
+}
+
+priv fn browser_build_listing_or_abort(
+    normalized: str,
+    names: Vec<str>,
+    summaries: Vec<ProjectSummary>,
+) -> Result<BrowserListing, BrowserScanAbort> needs { BrowserCollator } {
+    try {
+        let built = browser_build_listing_with<CollationError>(normalized, names, summaries, { a, b =>
+            if a.is_project != b.is_project {
+                if a.is_project { std.Ordering.Less } else { std.Ordering.Greater }
+            } else {
+                browser_compare_names_worker(a.name, b.name)?
+            }
+        })?
+        match built {
+            .Ok(listing) => .Ok(listing),
+            .Err(error) => .Err(BrowserScanAbort.Failed(BrowserScanFailure {
+                code: error.code.clone(),
+                message: error.message.clone(),
+            })),
+        }
+    } catch {
+        CollationError { message, .. } => .Err(BrowserScanAbort.Failed(BrowserScanFailure {
+            code: "collation-unavailable",
+            message: message.clone(),
+        })),
+    }
+}
+
+priv fn browser_scan_worker_body(
+    scanner: BrowserScanner,
+    id: u64,
+    folder: str,
+    signal: BrowserScanSignal,
+) -> Result<BrowserListing, BrowserScanAbort> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserCollator } {
+    if signal.aborted() {
+        return .Err(BrowserScanAbort.Cancelled)
+    }
+    if !folder.starts_with("/") {
+        return .Err(BrowserScanAbort.Failed(BrowserScanFailure {
+            code: "invalid-path",
+            message: "path must be an absolute folder",
+        }))
+    }
+    let normalized = path_normalize_resolved(folder.clone())
+    let listed = try std.sys.Fs.list(normalized.clone())
+    let dir_entries = match listed {
+        .Ok(value) => value,
+        .Err(error) => {
+            if error.kind is .NotFound {
+                return .Err(BrowserScanAbort.Failed(BrowserScanFailure {
+                    code: "not-found",
+                    message: "no folder at ${folder}",
+                }))
+            }
+            return .Err(BrowserScanAbort.Failed(BrowserScanFailure {
+                code: "io",
+                message: std.sys.IoKind.message(error.kind),
+            }))
+        },
+    }
+    let names: Vec<str> = []
+    for entry in dir_entries {
+        if entry.kind == .Dir && !entry.name.starts_with(".") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let total = names.len()
+    let summaries: Vec<ProjectSummary> = []
+    let scanned = 0u64
+    for name in names {
+        if signal.aborted() {
+            return .Err(BrowserScanAbort.Cancelled)
+        }
+        match browser_scan_one(normalized, name) {
+            .Ok(one) => {
+                for summary in one {
+                    summaries.push(summary.clone())
+                }
+            },
+            .Err(abort) => return .Err(abort),
+        }
+        scanned = scanned + 1u64
+        if signal.aborted() {
+            return .Err(BrowserScanAbort.Cancelled)
+        }
+        browser_scanner_emit(scanner, id, BrowserScanEvent.Progress {
+            id: id,
+            folder: folder.clone(),
+            scanned: scanned,
+            total: total,
+        })
+    }
+    if signal.aborted() {
+        return .Err(BrowserScanAbort.Cancelled)
+    }
+    browser_build_listing_or_abort(normalized.clone(), names, summaries)
+}
+
+/// Runs one scan in the calling task, publishing lifecycle events and honouring cancellation.
+pub fn run_browser_scan(
+    scanner: BrowserScanner,
+    id: u64,
+    folder: str,
+) -> BrowserScanOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserCollator } {
+    let scanner = scanner.share()
+    defer browser_scanner_detach(move scanner)
+    let signal_match = scanner.signal_of(id)
+    let signal = match signal_match {
+        .Some(value) => value,
+        .None => return BrowserScanOutcome.Cancelled,
+    }
+    defer BrowserScanSignal.close(move signal)
+    browser_scanner_emit(scanner, id, BrowserScanEvent.Started {
+        id: id,
+        folder: folder.clone(),
+    })
+    match browser_scan_worker_body(scanner, id, folder.clone(), signal) {
+        .Ok(listing) => {
+            let event = BrowserScanEvent.Finished {
+                id: id,
+                folder: folder.clone(),
+                listing: listing.clone(),
+            }
+            let _ = browser_scanner_terminal(scanner, id, event, .Completed, .Some(listing.clone()))
+            BrowserScanOutcome.Completed(listing)
+        },
+        .Err(.Cancelled) => {
+            let event = BrowserScanEvent.Cancelled {
+                id: id,
+                folder: folder.clone(),
+            }
+            let _ = browser_scanner_terminal(scanner, id, event, .Cancelled, .None)
+            BrowserScanOutcome.Cancelled
+        },
+        .Err(.Failed(failure)) => {
+            let event = BrowserScanEvent.Failed {
+                id: id,
+                folder: folder.clone(),
+                code: failure.code.clone(),
+                message: failure.message.clone(),
+            }
+            let _ = browser_scanner_terminal(scanner, id, event, .Failed, .None)
+            BrowserScanOutcome.Failed(failure.message)
+        },
+    }
+}

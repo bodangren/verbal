@@ -1,0 +1,389 @@
+namespace sequence
+
+priv const FACTS_SHOWN_WORDS: u64 = 3
+
+priv struct FactsPassage {
+    words: Vec<str>,
+    at_seconds: Option<f64>,
+}
+
+priv fn facts_target_item_id(target: Target) -> str {
+    match target {
+        .Range { item_id, .. } => item_id.clone(),
+        .Whole { item_id } => item_id.clone(),
+    }
+}
+
+priv fn facts_words_in(
+    item: SequenceItem,
+    target: Target,
+    source: Vec<SourceWord>,
+) -> Vec<SourceWord> {
+    let is_gap = match item.clone() {
+        .Gap(_) => true,
+        _ => false,
+    }
+    if is_gap {
+        return Vec.new<SourceWord>()
+    }
+    let words: Vec<SourceWord> = match item.clone() {
+        .Generated(generated) => generated.words.clone(),
+        _ => source.clone(),
+    }
+    let (item_in, item_out): (f64, f64) = match item.clone() {
+        .Clip(clip) => (clip.in_seconds, clip.out_seconds),
+        .Removed(removed) => (removed.in_seconds, removed.out_seconds),
+        .Generated(generated) => (generated.in_seconds, generated.out_seconds),
+        .Gap(_) => (0.0, 0.0),
+    }
+    let (from, to) = match target {
+        .Range { in_seconds, out_seconds, .. } => (in_seconds, out_seconds),
+        .Whole { .. } => (item_in, item_out),
+    }
+    let found: Vec<SourceWord> = []
+    for word in words {
+        let middle = (word.start + word.end) / 2.0
+        if middle >= from && middle < to {
+            found.push(word.clone())
+        }
+    }
+    found
+}
+
+priv fn facts_passage(
+    before: SequenceState,
+    source: Vec<SourceWord>,
+    targets: Vec<Target>,
+) -> FactsPassage {
+    let words: Vec<str> = []
+    let at_seconds: Option<f64> = .None
+    for target in targets.clone() {
+        let item_id = facts_target_item_id(target.clone())
+        let found_item: Option<SequenceItem> = .None
+        for index in 0..before.items.len() {
+            let candidate = before.items[index].clone()
+            if candidate.id() == item_id {
+                found_item = .Some(candidate)
+                break
+            }
+        }
+        let item = match found_item {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let is_gap = match item.clone() {
+            .Gap(_) => true,
+            _ => false,
+        }
+        if is_gap {
+            continue
+        }
+        let found = facts_words_in(item.clone(), target.clone(), source)
+        for word in found.clone() {
+            words.push(word.text.clone())
+        }
+        if at_seconds.is_some() {
+            continue
+        }
+        let is_generated = match item.clone() {
+            .Generated(_) => true,
+            _ => false,
+        }
+        if is_generated {
+            let cover = match item {
+                .Generated(generated) => generated.cover_source_seconds,
+                _ => 0.0,
+            }
+            at_seconds = .Some(cover)
+        } else if found.len() > 0u64 {
+            at_seconds = .Some(found[0u64].start)
+        } else {
+            let fallback = match target {
+                .Range { in_seconds, .. } => in_seconds,
+                .Whole { .. } => match item {
+                    .Clip(clip) => clip.in_seconds,
+                    .Removed(removed) => removed.in_seconds,
+                    .Generated(generated) => generated.in_seconds,
+                    .Gap(_) => 0.0,
+                },
+            }
+            at_seconds = .Some(fallback)
+        }
+    }
+    FactsPassage { words: words, at_seconds: at_seconds }
+}
+
+priv fn facts_named(kind: EditKind, passage: FactsPassage) -> EditFacts {
+    let shown: Vec<str> = []
+    let count = passage.words.len()
+    let limit = if count > FACTS_SHOWN_WORDS { FACTS_SHOWN_WORDS } else { count }
+    for index in 0..limit {
+        shown.push(passage.words[index].clone())
+    }
+    EditFacts {
+        kind: kind,
+        words: shown,
+        word_count: count.to_i64(),
+        at_seconds: passage.at_seconds,
+        seconds: .None,
+        direction: .None,
+        cleanup: false,
+        on: .None,
+        beat: .None,
+    }
+}
+
+priv fn facts_item_index(before: SequenceState, item_id: str) -> i64 {
+    for index in 0..before.items.len() {
+        if before.items[index].id() == item_id {
+            return index.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn facts_direction_of(
+    before: SequenceState,
+    targets: Vec<Target>,
+    to: Point,
+) -> EditDirection {
+    if match to { .End => true, _ => false } {
+        return EditDirection.Later
+    }
+    let first: Option<Target> = if targets.len() > 0u64 {
+        .Some(targets[0u64].clone())
+    } else {
+        .None
+    }
+    let first_id = match first.clone() {
+        .Some(target) => facts_target_item_id(target),
+        .None => "",
+    }
+    let from = facts_item_index(before.clone(), first_id)
+    let to_id = match to.clone() {
+        .At { item_id, .. } => item_id,
+        .Before { item_id } => item_id,
+        .End => "",
+    }
+    let dest = facts_item_index(before, to_id)
+    if dest != from {
+        if dest < from {
+            return EditDirection.Earlier
+        }
+        return EditDirection.Later
+    }
+    let is_before = match to.clone() {
+        .Before { .. } => true,
+        _ => false,
+    }
+    if is_before {
+        return EditDirection.Earlier
+    }
+    let at_seconds = match to {
+        .At { at_seconds, .. } => at_seconds,
+        _ => 0.0,
+    }
+    let first_in: Option<f64> = match first {
+        .Some(target) => match target {
+            .Range { in_seconds, .. } => .Some(in_seconds),
+            .Whole { .. } => .None,
+        },
+        .None => .None,
+    }
+    match first_in {
+        .Some(in_seconds) => {
+            if at_seconds > in_seconds {
+                EditDirection.Later
+            } else {
+                EditDirection.Earlier
+            }
+        }
+        .None => EditDirection.Earlier,
+    }
+}
+
+priv fn facts_time_of(before: SequenceState, at: Point) -> Option<f64> {
+    match at.clone() {
+        .At { at_seconds, .. } => .Some(at_seconds),
+        .End => {
+            for offset in 0..before.items.len() {
+                let index = before.items.len() - 1u64 - offset
+                let item = before.items[index].clone()
+                match item {
+                    .Clip(clip) => return .Some(clip.out_seconds),
+                    _ => {},
+                }
+            }
+            .None
+        }
+        .Before { item_id } => {
+            for item in before.items.clone() {
+                if item.id() == item_id {
+                    return match item {
+                        .Clip(clip) => .Some(clip.in_seconds),
+                        .Removed(removed) => .Some(removed.in_seconds),
+                        _ => .None,
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn facts_beat_of(beat_id: str) -> Option<f64> {
+    if beat_id.len() < 2u64 || beat_id.byte(0u64) != 98u8 {
+        return .None
+    }
+    for index in 1..beat_id.len() {
+        let byte = beat_id.byte(index)
+        if byte < 48u8 || byte > 57u8 {
+            return .None
+        }
+    }
+    let digits = beat_id[1..].clone()
+    let parsed: Option<f64> = try std.num.parse_f64(digits)
+    match parsed {
+        .Some(value) => .Some(value + 1.0),
+        .None => .None,
+    }
+}
+
+priv fn facts_whitespace_len(text: str, index: u64) -> u64 {
+    let available = text.len() - index
+    if available == 0u64 {
+        return 0u64
+    }
+    let first = text.byte(index)
+    if first == 9u8 || first == 10u8 || first == 11u8 || first == 12u8 || first == 13u8 || first == 32u8 {
+        return 1u64
+    }
+    if available >= 2u64 && first == 0xC2u8 {
+        if text.byte(index + 1u64) == 0xA0u8 {
+            return 2u64
+        }
+    }
+    if available >= 3u64 {
+        let second = text.byte(index + 1u64)
+        let third = text.byte(index + 2u64)
+        if first == 0xE1u8 && second == 0x9Au8 && third == 0x80u8 {
+            return 3u64
+        }
+        if first == 0xE2u8 {
+            if second == 0x80u8 {
+                if third == 0xA8u8 || third == 0xA9u8 || third == 0xAFu8 || (third >= 0x80u8 && third <= 0x8Au8) {
+                    return 3u64
+                }
+            }
+            if second == 0x81u8 && third == 0x9Fu8 {
+                return 3u64
+            }
+        }
+        if first == 0xE3u8 && second == 0x80u8 && third == 0x80u8 {
+            return 3u64
+        }
+        if first == 0xEFu8 && second == 0xBBu8 && third == 0xBFu8 {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+priv fn facts_split_words(text: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let start = 0u64
+    let index = 0u64
+    while index < text.len() {
+        let width = facts_whitespace_len(text, index)
+        if width > 0u64 {
+            if index > start {
+                result.push(text[start..index].clone())
+            }
+            index = index + width
+            start = index
+        } else {
+            index = index + 1u64
+        }
+    }
+    if text.len() > start {
+        result.push(text[start..text.len()].clone())
+    }
+    result
+}
+
+pub fn describe_edit(
+    before: SequenceState,
+    source: Vec<SourceWord>,
+    op: EditOperation,
+) -> EditFacts {
+    match op {
+        .Cut(cut) => {
+            let passage = facts_passage(before, source, cut.targets.clone())
+            let facts = facts_named(EditKind.Cut, passage)
+            facts.cleanup = cut.cleanup
+            match cut.card {
+                .Some(card) => match facts_beat_of(card.beat_id) {
+                    .Some(beat) => facts.beat = .Some(beat),
+                    .None => {},
+                },
+                .None => {},
+            }
+            facts
+        }
+        .Swap(swap) => {
+            let passage = facts_passage(before, source, swap.cut.clone())
+            let facts = facts_named(EditKind.Swap, passage)
+            match swap.card {
+                .Some(card) => match facts_beat_of(card.beat_id) {
+                    .Some(beat) => facts.beat = .Some(beat),
+                    .None => {},
+                },
+                .None => {},
+            }
+            facts
+        }
+        .Restore(restore) => {
+            let passage = facts_passage(before, source, restore.targets.clone())
+            facts_named(EditKind.Restore, passage)
+        }
+        .Move(moved) => {
+            let passage = facts_passage(before.clone(), source, moved.targets.clone())
+            let facts = facts_named(EditKind.Move, passage)
+            facts.direction = .Some(facts_direction_of(before, moved.targets, moved.to))
+            facts
+        }
+        .InsertGap(gap) => {
+            let words: Vec<str> = []
+            let passage = FactsPassage {
+                words: words,
+                at_seconds: facts_time_of(before, gap.at),
+            }
+            let facts = facts_named(EditKind.InsertGap, passage)
+            facts.seconds = .Some(gap.seconds)
+            facts
+        }
+        .SetParagraphBreak(paragraph) => {
+            let words: Vec<str> = []
+            let passage = FactsPassage {
+                words: words,
+                at_seconds: .Some(paragraph.at_seconds),
+            }
+            let facts = facts_named(EditKind.SetParagraphBreak, passage)
+            facts.on = .Some(paragraph.on)
+            facts
+        }
+        .PunchIn(punch) => {
+            let words = facts_split_words(punch.text)
+            let at_seconds: Option<f64> = if punch.targets.len() > 0u64 {
+                match punch.targets[0u64].clone() {
+                    .Range { in_seconds, .. } => .Some(in_seconds),
+                    .Whole { .. } => .None,
+                }
+            } else {
+                .None
+            }
+            let passage = FactsPassage { words: words, at_seconds: at_seconds }
+            facts_named(EditKind.PunchIn, passage)
+        }
+    }
+}

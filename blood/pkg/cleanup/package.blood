@@ -1,0 +1,8 @@
+Package {
+    name: "cleanup"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "verbal", source: .Path { path: "../sequence" }, caps: [.Clock, .Fs, .Random, .Stdio] },
+        Dep { name: "transcript", source: .Path { path: "../transcript" }, caps: [] },
+    ]
+}

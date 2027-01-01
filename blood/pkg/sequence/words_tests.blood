@@ -1,0 +1,124 @@
+namespace sequence
+
+priv fn wd_word(id: str, text: str, start: f64, end: f64) -> SourceWord {
+    SourceWord { id: id.clone(), text: text.clone(), start: start, end: end }
+}
+
+test "normalizeWords merges crossed words into the earlier word" {
+    let words: Vec<SourceWord> = [wd_word("a", "one", 1.0, 2.0), wd_word("b", "two", 1.2, 1.7)]
+    let expected: Vec<SourceWord> = [wd_word("a", "one two", 1.0, 2.0)]
+    assert normalize_words(words) == expected
+}
+
+test "normalizeWords merges words with equal midpoints" {
+    let words: Vec<SourceWord> = [wd_word("a", "one", 1.0, 2.0), wd_word("b", "two", 1.0, 2.0)]
+    let expected: Vec<SourceWord> = [wd_word("a", "one two", 1.0, 2.0)]
+    assert normalize_words(words) == expected
+}
+
+test "normalizeWords merges a nested word into the word that starts before it" {
+    let words: Vec<SourceWord> = [wd_word("a", "one", 0.0, 4.0), wd_word("b", "two", 1.0, 1.5)]
+    let expected: Vec<SourceWord> = [wd_word("a", "one two", 0.0, 4.0)]
+    assert normalize_words(words) == expected
+}
+
+test "normalizeWords recomputes the merged midpoint before it tests the next word" {
+    let words: Vec<SourceWord> = [
+        wd_word("a", "a", 0.0, 2.0),
+        wd_word("b", "b", 0.1, 1.0),
+        wd_word("c", "c", 0.5, 1.500001),
+    ]
+    let expected: Vec<SourceWord> = [wd_word("a", "a b c", 0.0, 2.0)]
+    assert normalize_words(words) == expected
+}
+
+test "normalizeWords sorts the words by start, then end" {
+    let words: Vec<SourceWord> = [
+        wd_word("c", "three", 3.0, 4.0),
+        wd_word("a", "one", 0.0, 1.0),
+        wd_word("b", "two", 2.0, 3.0),
+    ]
+    let expected: Vec<SourceWord> = [
+        wd_word("a", "one", 0.0, 1.0),
+        wd_word("b", "two", 2.0, 3.0),
+        wd_word("c", "three", 3.0, 4.0),
+    ]
+    assert normalize_words(words) == expected
+}
+
+test "normalizeWords joins two Latin texts with one space" {
+    let words: Vec<SourceWord> = [wd_word("a", "one", 1.0, 2.0), wd_word("b", "two", 1.2, 1.7)]
+    let merged = normalize_words(words)
+    assert merged[0u64].text == "one two"
+}
+
+test "normalizeWords returns already normalised words unchanged" {
+    let words: Vec<SourceWord> = [
+        wd_word("a", "one", 0.0, 1.0),
+        wd_word("b", "two", 2.0, 3.0),
+        wd_word("c", "three", 3.5, 4.0),
+    ]
+    assert normalize_words(words.clone()) == words
+}
+
+test "normalizeWords is idempotent" {
+    let words: Vec<SourceWord> = [
+        wd_word("a", "one", 0.0, 2.0),
+        wd_word("b", "two", 0.5, 1.0),
+        wd_word("c", "three", 0.5, 1.500001),
+    ]
+    let once = normalize_words(words)
+    assert normalize_words(once.clone()) == once
+}
+
+test "normalizeWords does not change its input" {
+    let words: Vec<SourceWord> = [wd_word("a", "one", 1.0, 2.0), wd_word("b", "two", 1.2, 1.7)]
+    let copy: Vec<SourceWord> = [wd_word("a", "one", 1.0, 2.0), wd_word("b", "two", 1.2, 1.7)]
+    let _ = normalize_words(words.clone())
+    assert words == copy
+}
+
+test "normalizeWords rounds times to whole microseconds" {
+    let words: Vec<SourceWord> = [wd_word("a", "one", 0.0000001, 1.0), wd_word("b", "two", 2.0, 3.0)]
+    let merged = normalize_words(words)
+    let expected: Vec<SourceWord> = [wd_word("a", "one", 0.0, 1.0), wd_word("b", "two", 2.0, 3.0)]
+    assert merged == expected
+}
+
+test "isNormalized accepts normalised words" {
+    let words: Vec<SourceWord> = [wd_word("a", "one", 0.0, 1.0), wd_word("b", "two", 2.0, 3.0)]
+    assert is_normalized(words)
+    let empty: Vec<SourceWord> = []
+    assert is_normalized(empty)
+}
+
+test "isNormalized accepts the output of normalizeWords" {
+    let words: Vec<SourceWord> = [wd_word("a", "one", 1.0, 2.0), wd_word("b", "two", 1.2, 1.7)]
+    assert is_normalized(normalize_words(words))
+}
+
+test "isNormalized rejects crossed, equal and nested midpoints" {
+    assert !is_normalized([wd_word("a", "one", 1.0, 2.0), wd_word("b", "two", 1.2, 1.7)])
+    assert !is_normalized([wd_word("a", "one", 1.0, 2.0), wd_word("b", "two", 1.0, 2.0)])
+    assert !is_normalized([wd_word("a", "one", 0.0, 4.0), wd_word("b", "two", 1.0, 1.5)])
+}
+
+test "isNormalized rejects words out of start order" {
+    assert !is_normalized([wd_word("a", "one", 2.0, 3.0), wd_word("b", "two", 0.0, 1.0)])
+}
+
+test "isNormalized rejects times that are not whole microseconds" {
+    assert !is_normalized([wd_word("a", "one", 0.0000001, 1.0)])
+}
+
+test "Thai script codepoint ranges match the Unicode Script property" {
+    assert !word_is_thai_code(0x0041u32)
+    assert !word_is_thai_code(0x0E00u32)
+    assert word_is_thai_code(0x0E01u32)
+    assert word_is_thai_code(0x0E3Au32)
+    assert !word_is_thai_code(0x0E3Bu32)
+    assert !word_is_thai_code(0x0E3Fu32)
+    assert word_is_thai_code(0x0E40u32)
+    assert word_is_thai_code(0x0E5Bu32)
+    assert !word_is_thai_code(0x0E5Cu32)
+}

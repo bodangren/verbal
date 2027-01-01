@@ -1,0 +1,401 @@
+namespace sequence
+
+test "a new sequence's first clip uses the sequence id and c0" {
+    assert initial_clip_id("s") == "s:c0"
+    assert initial_clip_id("seq_d57428a5990e") == "seq_d57428a5990e:c0"
+}
+
+test "fresh item ids number from one in result order" {
+    assert fresh_item_id("op-1", 1) == "op-1:1"
+    assert fresh_item_id("op-1", 2) == "op-1:2"
+    assert fresh_item_id("op-1", 10) == "op-1:10"
+    assert fresh_item_id("op-2", 1) == "op-2:1"
+    assert fresh_item_id("op-1", 1) == fresh_item_id("op-1", 1)
+    assert fresh_item_id("op-1", 1) != fresh_item_id("op-1", 2)
+}
+
+test "generated words get op-scoped ids" {
+    assert generated_word_id("p1", 1) == "p1:w1"
+    assert generated_word_id("p1", 2) == "p1:w2"
+    assert generated_word_id("p1", 1) != generated_word_id("p1", 2)
+    assert generated_word_id("p1", 1) != generated_word_id("p2", 1)
+    assert fresh_item_id("p1", 1) != generated_word_id("p1", 1)
+}
+
+test "item variants carry their ids and fields" {
+    let clip = SequenceItem.Clip(Clip { id: "s:c0", in_seconds: 0.0, out_seconds: 10.0 })
+    let removed = SequenceItem.Removed(Removed {
+        id: "op:1",
+        in_seconds: 3.0,
+        out_seconds: 4.0,
+        punch_in_id: .None,
+    })
+    let marked = SequenceItem.Removed(Removed {
+        id: "op:2",
+        in_seconds: 4.0,
+        out_seconds: 5.0,
+        punch_in_id: .Some("pi-1"),
+    })
+    let gap = SequenceItem.Gap(Gap { id: "op:3", seconds: 20.0 })
+    let words: Vec<SourceWord> = [
+        SourceWord { id: generated_word_id("pi-1", 1), text: "fixed", start: 0.1, end: 0.5 },
+        SourceWord { id: generated_word_id("pi-1", 2), text: "line", start: 0.5, end: 1.0 },
+    ]
+    let generated = Generated {
+        id: fresh_item_id("pi-1", 1),
+        asset_id: "sha256",
+        asset_duration_seconds: 2.0,
+        in_seconds: 0.0,
+        out_seconds: 1.5,
+        punch_in_id: "pi-1",
+        words: words,
+        text: "fixed line",
+        cover: Cover.KeepPicture,
+        cover_source_seconds: 4.25,
+    }
+    assert generated.id == "pi-1:1"
+    assert generated.words.len() == 2u64
+    assert generated.words[0u64].id == "pi-1:w1"
+    assert generated.words[1u64].text == "line"
+    assert generated.cover == Cover.KeepPicture
+    assert generated.cover_source_seconds == 4.25
+    assert generated.in_seconds == 0.0
+    assert generated.out_seconds == 1.5
+    let generated_item = SequenceItem.Generated(generated)
+
+    assert clip.id() == "s:c0"
+    assert removed.id() == "op:1"
+    assert marked.id() == "op:2"
+    assert gap.id() == "op:3"
+    assert generated_item.id() == "pi-1:1"
+
+    match removed {
+        .Removed(r) => {
+            assert r.punch_in_id is .None
+            assert r.in_seconds == 3.0
+            assert r.out_seconds == 4.0
+        }
+        _ => assert false,
+    }
+    match marked {
+        .Removed(r) => {
+            if r.punch_in_id is .Some(punch_in_id) {
+                assert punch_in_id == "pi-1"
+            } else {
+                assert false
+            }
+        }
+        _ => assert false,
+    }
+    match gap {
+        .Gap(g) => assert g.seconds == 20.0,
+        _ => assert false,
+    }
+    match generated_item {
+        .Generated(g) => {
+            assert g.asset_id == "sha256"
+            assert g.asset_duration_seconds == 2.0
+            assert g.punch_in_id == "pi-1"
+            assert g.text == "fixed line"
+        }
+        _ => assert false,
+    }
+}
+
+test "two items with the same source range stay distinct by id" {
+    let first = SequenceItem.Clip(Clip { id: fresh_item_id("cut", 1), in_seconds: 2.0, out_seconds: 5.0 })
+    let second = SequenceItem.Clip(Clip { id: fresh_item_id("cut", 2), in_seconds: 2.0, out_seconds: 5.0 })
+    let copy = SequenceItem.Clip(Clip { id: fresh_item_id("cut", 1), in_seconds: 2.0, out_seconds: 5.0 })
+    assert first != second
+    assert first.id() != second.id()
+    assert first == copy
+    assert first.id() == copy.id()
+}
+
+test "max gap and boundary handle constants match the TypeScript port" {
+    assert MAX_GAP_SECONDS == 60.0
+    assert BOUNDARY_HANDLE_SECONDS == 0.05
+}
+
+test "operation and request types carry their fields" {
+    let card = CardIdentity {
+        take_id: "take",
+        script_revision: "rev",
+        beat_id: "beat",
+        attempt_index: .Some(2),
+    }
+    let range = Target.Range { item_id: "s:c0", in_seconds: 1.0, out_seconds: 2.0 }
+    let whole = Target.Whole { item_id: "g" }
+    let cut = CutOperation { targets: [range.clone()], card: .Some(card.clone()), cleanup: true }
+    let restore = RestoreOperation { targets: [whole.clone()] }
+    let swap = SwapOperation { restore: [whole.clone()], cut: [range], card: .None }
+    let moved = MoveOperation {
+        targets: [whole.clone()],
+        to: Point.At { item_id: "s:c0", at_seconds: 4.0 },
+    }
+    let inserted = InsertGapOperation { at: Point.Before { item_id: "g" }, seconds: 1.25 }
+    let split = SetParagraphBreakOperation { at_seconds: 2.5, on: true }
+    let punch = PunchInOperation {
+        targets: [Target.Range { item_id: "s:c0", in_seconds: 2.0, out_seconds: 3.0 }],
+        asset_id: "sha256",
+        heard_id: "heard",
+        transcript_version: 3,
+        heard_settings_hash: "hash",
+        text: "fixed",
+        cover: Cover.Auto,
+        card: .None,
+        asset_duration_seconds: .None,
+        words: .None,
+        cover_source_seconds: .None,
+        provider_asset_id: .None,
+    }
+    let stored_punch = StoredPunchInOperation {
+        targets: [Target.Range { item_id: "s:c0", in_seconds: 2.0, out_seconds: 3.0 }],
+        asset_id: "sha256",
+        heard_id: "heard",
+        transcript_version: 3,
+        heard_settings_hash: "hash",
+        text: "fixed",
+        cover: Cover.Auto,
+        card: .Some(card),
+        asset_duration_seconds: 1.5,
+        words: [SourceWord { id: "p:w1", text: "fixed", start: 0.0, end: 0.5 }],
+        cover_source_seconds: 2.0,
+        provider_asset_id: "fake",
+    }
+    assert cut.cleanup
+    assert cut.targets.len() == 1u64
+    assert cut.card is .Some(_)
+    assert restore.targets.len() == 1u64
+    assert swap.restore.len() == 1u64
+    assert moved.to == Point.At { item_id: "s:c0", at_seconds: 4.0 }
+    assert inserted.at == Point.Before { item_id: "g" }
+    assert inserted.seconds == 1.25
+    assert split.at_seconds == 2.5
+    assert split.on
+    assert punch.asset_duration_seconds is .None
+    assert stored_punch.asset_duration_seconds == 1.5
+    assert stored_punch.words.len() == 1u64
+    assert stored_punch.provider_asset_id == "fake"
+
+    let cut_edit = EditOperation.Cut(CutOperation { targets: [Target.Whole { item_id: "g" }], card: .None, cleanup: false })
+    assert cut_edit == EditOperation.Cut(CutOperation { targets: [Target.Whole { item_id: "g" }], card: .None, cleanup: false })
+    let restore_edit = EditOperation.Restore(RestoreOperation { targets: [Target.Whole { item_id: "r" }] })
+    let swap_edit = EditOperation.Swap(SwapOperation {
+        restore: [Target.Whole { item_id: "r" }],
+        cut: [Target.Whole { item_id: "g" }],
+        card: .None,
+    })
+    let move_edit = EditOperation.Move(MoveOperation { targets: [Target.Whole { item_id: "g" }], to: Point.End })
+    let gap_edit = EditOperation.InsertGap(InsertGapOperation { at: Point.End, seconds: 0.5 })
+    let paragraph_edit = EditOperation.SetParagraphBreak(SetParagraphBreakOperation { at_seconds: 1.0, on: false })
+    let punch_edit = EditOperation.PunchIn(punch.clone())
+    assert punch_edit is .PunchIn(_)
+    assert restore_edit is .Restore(_)
+    assert swap_edit is .Swap(_)
+    assert move_edit is .Move(_)
+    assert gap_edit is .InsertGap(_)
+    assert paragraph_edit is .SetParagraphBreak(_)
+
+    let request = OperationRequest {
+        op_id: "op-uuid",
+        sequence_id: "seq",
+        expected_revision: 4,
+        op: Operation.Edit(cut_edit),
+    }
+    assert request.op_id == "op-uuid"
+    assert request.expected_revision == 4
+    assert request.op == Operation.Edit(EditOperation.Cut(CutOperation {
+        targets: [Target.Whole { item_id: "g" }],
+        card: .None,
+        cleanup: false,
+    }))
+    assert Operation.Undo != Operation.Redo
+    assert Operation.Jump(JumpOperation { target_seq: 2 }) == Operation.Jump(JumpOperation { target_seq: 2 })
+}
+
+test "refusal codes, facts and history types carry their fields" {
+    assert RefusalCode.InvalidOperation.text() == "invalid-operation"
+    assert RefusalCode.NothingToUndo.text() == "nothing-to-undo"
+    assert RefusalCode.NothingToRedo.text() == "nothing-to-redo"
+    assert RefusalCode.LimitDuration.text() == "limit-duration"
+    let refusal = Refusal { code: RefusalCode.LimitDuration, message: "too long" }
+    let state = SequenceState {
+        sequence_id: "s",
+        source_id: "src",
+        source_duration_seconds: 10.0,
+        items: [],
+        paragraph_breaks: [2.0],
+    }
+    let applied = ApplyResult.Applied(state.clone())
+    let refused = ApplyResult.Refused(refusal.clone())
+    assert applied != refused
+    match refusal {
+        Refusal { code, message } => {
+            assert code == RefusalCode.LimitDuration
+            assert message == "too long"
+        }
+    }
+    assert EditKind.Cut.text() == "cut"
+    assert EditKind.Restore.text() == "restore"
+    assert EditKind.Swap.text() == "swap"
+    assert EditKind.Move.text() == "move"
+    assert EditKind.InsertGap.text() == "insertGap"
+    assert EditKind.SetParagraphBreak.text() == "setParagraphBreak"
+    assert EditKind.PunchIn.text() == "punchIn"
+    let facts = EditFacts {
+        kind: EditKind.Cut,
+        words: ["very", "good"],
+        word_count: 2,
+        at_seconds: .Some(3.0),
+        seconds: .None,
+        direction: .None,
+        cleanup: true,
+        on: .None,
+        beat: .None,
+    }
+    assert facts.words.len() == 2u64
+    assert facts.at_seconds is .Some(_)
+    let entry = HistoryEntry {
+        seq: 3,
+        applied: true,
+        current: true,
+        kind: EditKind.Cut,
+        words: ["very", "good"],
+        word_count: 2,
+        at_seconds: .Some(3.0),
+        seconds: .None,
+        direction: .Some(EditDirection.Earlier),
+        cleanup: true,
+        on: .None,
+        beat: .None,
+    }
+    assert entry.seq == 3
+    assert entry.kind == EditKind.Cut
+    assert entry.words.len() == 2u64
+    assert entry.at_seconds is .Some(_)
+    assert entry.direction == .Some(EditDirection.Earlier)
+    let stored_edit = StoredEditOperation {
+        operation: EditOperation.Cut(cut_op_value()),
+        facts: .Some(facts),
+    }
+    assert stored_edit.facts is .Some(_)
+    assert stored_edit.operation == EditOperation.Cut(cut_op_value())
+    let view = HistoryView {
+        state: state,
+        undo: .Some(HistoryLabel { label: "cut \"very\"" }),
+        redo: .None,
+    }
+    assert view.undo is .Some(_)
+    assert view.redo is .None
+    let logged = LogEntry { seq: 3, op_id: "op", op: LoggedOperation.Edit(EditOperation.Cut(cut_op_value())), label: .Some("cut") }
+    assert logged.seq == 3
+    assert logged.label is .Some(_)
+}
+
+fn cut_op_value() -> CutOperation {
+    CutOperation { targets: [Target.Whole { item_id: "g" }], card: .None, cleanup: false }
+}
+
+test "compiled and projected word types carry their discriminants" {
+    let props = std.json.Value.parse("{\"label\":\"x\"}")?
+    let video = CompiledItem.Video { start_seconds: 0.0, end_seconds: 1.0 }
+    let silence = CompiledItem.Silence { duration_seconds: 0.25 }
+    let generated = CompiledItem.Generated(CompiledGenerated {
+        item_id: "g:1",
+        asset_id: "sha256",
+        in_seconds: 0.5,
+        duration_seconds: 1.0,
+        visual_offset_seconds: 0.5,
+        cover: CompiledCover.SourceVideo { source_seconds: 2.0 },
+    })
+    assert video == CompiledItem.Video { start_seconds: 0.0, end_seconds: 1.0 }
+    assert silence == CompiledItem.Silence { duration_seconds: 0.25 }
+    assert generated is .Generated(_)
+    let slide = CompiledCover.Slide { template: "case-file", props: props }
+    let asset = CompiledCover.Asset { asset_id: "asset", asset_kind: AssetKind.Image }
+    let text = CompiledCover.TextCard { text: "card" }
+    match slide {
+        .Slide { .. } => {},
+        _ => assert false,
+    }
+    assert asset == CompiledCover.Asset { asset_id: "asset", asset_kind: AssetKind.Image }
+    assert text == CompiledCover.TextCard { text: "card" }
+    let word = ProjectedWord {
+        key: "w1@s:c0",
+        word_id: "w1",
+        text: "hello",
+        start: 0.0,
+        end: 0.4,
+        state: WordState.Kept,
+        item_id: .Some("s:c0"),
+        paragraph_start: true,
+        origin: WordOrigin.Source,
+    }
+    assert word.state == WordState.Kept
+    assert word.origin == WordOrigin.Source
+    assert word.item_id is .Some(_)
+    assert ProjectedWord { origin: WordOrigin.Generated, ..word }.origin == WordOrigin.Generated
+}
+
+test "rounds seconds to microseconds" {
+    assert round_seconds(0.1 + 0.2) == 0.3
+    assert round_seconds(0.3) == 0.3
+    assert round_seconds(1.0000004) == 1.0
+    assert round_seconds(1.0000006) == 1.000001
+    assert round_seconds(123.4567895) == 123.45679
+    assert round_seconds(-123.4567895) == -123.456789
+    assert round_seconds(0.000001) == 0.000001
+    assert round_seconds(2.675) == 2.675
+}
+
+test "rounds positive half-microsecond ties up" {
+    assert round_seconds(0.0000005) == 0.000001
+    assert round_seconds(0.0000015) == 0.000002
+    assert round_seconds(0.0000025) == 0.000003
+    assert round_seconds(1.0000015) == 1.000002
+    assert round_seconds(0.0000004999999999) == 0.0
+    assert round_seconds(0.0000005000000001) == 0.000001
+}
+
+test "matches JavaScript Math.round for negative half-microsecond ties" {
+    assert std.f64.to_bits(round_seconds(-0.0000005)) == std.f64.to_bits(-0.0)
+    assert round_seconds(-0.0000015) == -0.000001
+    assert round_seconds(-0.0000025) == -0.000002
+    assert std.f64.to_bits(round_seconds(-0.0)) == std.f64.to_bits(-0.0)
+}
+
+test "rounds near-boundary floating point cases like the TypeScript port" {
+    assert round_seconds(1.0000005) == 1.000001
+    assert round_seconds(1.0000025) == 1.000002
+    assert round_seconds(1.0000004999999999) == 1.0
+    assert round_seconds(0.0000004999999999) == 0.0
+    assert round_seconds(0.0000005000000001) == 0.000001
+    assert round_seconds(4.9e-7) == 0.0
+    assert round_seconds(5.1e-7) == 0.000001
+    assert round_seconds(9.999999e-7) == 0.000001
+    assert round_seconds(1.0000004999) == 1.0
+    assert round_seconds(1.0000005001) == 1.000001
+    assert round_seconds((0.1 + 0.2) - 0.3) == 0.0
+}
+
+test "preserves NaN and infinite values and large integers" {
+    assert std.f64.is_nan(round_seconds(std.f64.NAN))
+    assert round_seconds(std.f64.INFINITY) == std.f64.INFINITY
+    assert round_seconds(std.f64.NEG_INFINITY) == std.f64.NEG_INFINITY
+    assert round_seconds(9007199254740991.0) == 9007199254740991.0
+    assert round_seconds(-9007199254740991.0) == -9007199254740991.0
+}
+
+test "microsecond conversion helpers keep whole microseconds" {
+    assert to_microseconds(0.0000005) == 1.0
+    assert to_microseconds(1.0000005) == 1000001.0
+    assert to_microseconds(-0.0000015) == -1.0
+    assert from_microseconds(300000.0) == 0.3
+    assert round_seconds(2.5) == from_microseconds(to_microseconds(2.5))
+    assert SEQUENCE_MICROSECONDS == 1000000.0
+    assert EPSILON == 5e-7
+    assert EPSILON == 0.0000005
+    assert 0.000001 > EPSILON
+    assert 0.000001 - 0.0 > EPSILON
+}

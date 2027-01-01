@@ -1,0 +1,167 @@
+namespace core
+
+priv fn transcript_spoken() -> Vec<sequence.SpokenWord> {
+    [
+        sequence.SpokenWord { text: "hello", start: 0.0, end: 0.4 },
+        sequence.SpokenWord { text: "world", start: 0.45, end: 0.9 },
+        sequence.SpokenWord { text: "again", start: 1.8, end: 2.2 },
+        sequence.SpokenWord { text: "now", start: 2.25, end: 2.6 },
+    ]
+}
+
+priv fn transcript_word_ids(document: sequence.TranscriptDocument) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in document.words {
+        out.push(word.id.clone())
+    }
+    out
+}
+
+priv fn transcript_error_of_create(words: Vec<sequence.SpokenWord>) -> sequence.TranscriptError {
+    match try create_transcript(words) {
+        .Ok(_) => {
+            assert false
+            sequence.TranscriptError { code: "missing".clone(), message: "missing".clone() }
+        },
+        .Err(error) => error,
+    }
+}
+
+priv fn transcript_error_of_validate(document: sequence.TranscriptDocument) -> sequence.TranscriptError {
+    match try validate_transcript(document) {
+        .Ok(_) => {
+            assert false
+            sequence.TranscriptError { code: "missing".clone(), message: "missing".clone() }
+        },
+        .Err(error) => error,
+    }
+}
+
+priv fn transcript_error_of_json(text: str) -> sequence.TranscriptError {
+    match try validate_transcript_json(text) {
+        .Ok(_) => {
+            assert false
+            sequence.TranscriptError { code: "missing".clone(), message: "missing".clone() }
+        },
+        .Err(error) => error,
+    }
+}
+
+test "createTranscript assigns sequential stable ids" {
+    let transcript = create_transcript(transcript_spoken())?
+    assert transcript_word_ids(transcript.clone()) == ["w0", "w1", "w2", "w3"]
+    assert transcript.schema_version == TRANSCRIPT_SCHEMA_VERSION
+    assert transcript.removed_word_ids.len() == 0u64
+}
+
+test "createTranscript groups words into segments at a silence gap" {
+    let transcript = create_transcript(transcript_spoken())?
+    let first = sequence.TranscriptSegment { id: "s0".clone(), word_ids: ["w0".clone(), "w1".clone()] }
+    let second = sequence.TranscriptSegment { id: "s1".clone(), word_ids: ["w2".clone(), "w3".clone()] }
+    let expected: Vec<sequence.TranscriptSegment> = [first, second]
+    assert transcript.segments == expected
+}
+
+test "createTranscript keeps one segment when the words are continuous" {
+    let words: Vec<sequence.SpokenWord> = [
+        sequence.SpokenWord { text: "a", start: 0.0, end: 0.2 },
+        sequence.SpokenWord { text: "b", start: 0.21, end: 0.4 },
+    ]
+    let transcript = create_transcript(words)?
+    let expected: Vec<sequence.TranscriptSegment> = [
+        sequence.TranscriptSegment { id: "s0".clone(), word_ids: ["w0".clone(), "w1".clone()] },
+    ]
+    assert transcript.segments == expected
+}
+
+test "createTranscript rejects a word whose end precedes its start" {
+    let words: Vec<sequence.SpokenWord> = [
+        sequence.SpokenWord { text: "bad", start: 1.0, end: 0.5 },
+    ]
+    let error = transcript_error_of_create(words)
+    assert error.code == "invalid-document"
+}
+
+test "createTranscript rejects an empty transcript" {
+    let words: Vec<sequence.SpokenWord> = []
+    let error = transcript_error_of_create(words)
+    assert error.code == "invalid-document"
+    assert error.message.contains("empty")
+}
+
+test "groupSegments splits when the gap exceeds the threshold" {
+    let words: Vec<sequence.TranscriptWord> = [
+        sequence.TranscriptWord { id: "w0".clone(), text: "a".clone(), start: 0.0, end: 0.5, origin: .None },
+        sequence.TranscriptWord { id: "w1".clone(), text: "b".clone(), start: 1.4, end: 1.8, origin: .None },
+    ]
+    let expected: Vec<sequence.TranscriptSegment> = [
+        sequence.TranscriptSegment { id: "s0".clone(), word_ids: ["w0".clone()] },
+        sequence.TranscriptSegment { id: "s1".clone(), word_ids: ["w1".clone()] },
+    ]
+    assert group_segments(words, 0.75) == expected
+}
+
+test "validateTranscript accepts a document built by createTranscript" {
+    let created = create_transcript(transcript_spoken())?
+    let validated = validate_transcript(created.clone())?
+    assert validated == created
+}
+
+test "validateTranscript rejects a newer schema version" {
+    let created = create_transcript(transcript_spoken())?
+    created.schema_version = TRANSCRIPT_SCHEMA_VERSION + 1i64
+    let error = transcript_error_of_validate(created)
+    assert error.code == "unsupported-version"
+    assert error.message.contains("newer")
+}
+
+test "validateTranscript rejects removed ids that do not exist" {
+    let created = create_transcript(transcript_spoken())?
+    created.removed_word_ids = ["w42".clone()]
+    let error = transcript_error_of_validate(created)
+    assert error.code == "unknown-word"
+    assert error.message.contains("unknown word")
+}
+
+test "validateTranscript rejects a value that is not an object" {
+    let error = transcript_error_of_json("{nope")
+    assert error.code == "invalid-document"
+    assert error.message == "transcript document must be an object"
+}
+
+test "validateTranscript accepts a silence entry and drops an empty silence list" {
+    let base = create_transcript(transcript_spoken())?
+    let with_silence = base.clone()
+    with_silence.silences = [sequence.TranscriptSilence { after_word_id: "w1".clone(), seconds: 1.5 }]
+    let validated_with = validate_transcript(with_silence)?
+    let expected: Vec<sequence.TranscriptSilence> = [
+        sequence.TranscriptSilence { after_word_id: "w1".clone(), seconds: 1.5 },
+    ]
+    assert validated_with.silences == expected
+    let empty = base.clone()
+    empty.silences = []
+    let validated_empty = validate_transcript(empty)?
+    assert validated_empty.silences.len() == 0u64
+}
+
+test "validateTranscript rejects an unknown silence anchor" {
+    let base = create_transcript(transcript_spoken())?
+    base.silences = [sequence.TranscriptSilence { after_word_id: "w9".clone(), seconds: 1.0 }]
+    let error = transcript_error_of_validate(base)
+    assert error.code == "invalid-document"
+}
+
+test "validateTranscript rejects non-positive and non-finite silence durations" {
+    let base = create_transcript(transcript_spoken())?
+    let zero = base.clone()
+    zero.silences = [sequence.TranscriptSilence { after_word_id: "w0".clone(), seconds: 0.0 }]
+    assert transcript_error_of_validate(zero).code == "invalid-document"
+    let negative = base.clone()
+    negative.silences = [sequence.TranscriptSilence { after_word_id: "w0".clone(), seconds: -1.0 }]
+    assert transcript_error_of_validate(negative).code == "invalid-document"
+    let nan = base.clone()
+    nan.silences = [sequence.TranscriptSilence { after_word_id: "w0".clone(), seconds: std.f64.NAN }]
+    assert transcript_error_of_validate(nan).code == "invalid-document"
+    let text = "{\"schemaVersion\":1,\"words\":[{\"id\":\"w0\",\"text\":\"one\",\"start\":0,\"end\":1}],\"segments\":[{\"id\":\"s0\",\"wordIds\":[\"w0\"]}],\"removedWordIds\":[],\"silences\":[{\"afterWordId\":\"w0\",\"seconds\":\"1\"}]}"
+    assert transcript_error_of_json(text).code == "invalid-document"
+}
