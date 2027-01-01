@@ -1,0 +1,129 @@
+namespace playback
+
+@derive(Copy, Eq)
+pub enum Msg { Quit }
+
+@derive(Copy)
+pub struct Stage {
+    pub clip: Clip,
+    pub source_s: f64,
+    pub image: ui.ImageId,
+    pub quit: bool = false,
+}
+
+/// `1.0` seconds as `1.000s` for the position line.
+pub fn fmt_s(seconds: f64) -> str {
+    let ms = (seconds * 1000.0).to_u64()
+    let secs = ms / 1000u64
+    let rem = ms % 1000u64
+    let r = if rem < 10u64 { "00${rem}" } else if rem < 100u64 { "0${rem}" } else { "${rem}" }
+    "${secs}.${r}s"
+}
+
+pub fn draw(s: Stage, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.text("title", "Playback spike — t=1.0s frame", v.style(ui.Style { font: ui.Font { scale: 1.5 } }))
+        v.text(
+            "meta",
+            "${s.clip.width}x${s.clip.height} @ ${s.clip.fps_num}/${s.clip.fps_den} · showing ${fmt_s(s.source_s)}",
+            v.style(ui.Style { color: .Some(t.muted) }),
+        )
+        v.image("frame", ui.Size { w: 640.0, h: 360.0 }, s.image)
+        v.text("hint", "Esc quits", v.style(ui.Style { color: .Some(t.muted) }))
+    }
+}
+
+fn on(mut s: Stage, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Quit => { s.quit = true; cmds.quit() }
+    }
+}
+
+impl ui.App<Msg> for Stage {
+    fn draw(s: Stage, mut v: ui.View<Msg>) { playback.draw(s, mut v) }
+    fn on(mut s: Stage, msg: Msg, mut cmds: ui.Cmds<Msg>) { playback.on(mut s, msg, mut cmds) }
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+/// The argument after `--frames`, or `8`.
+priv fn flag_frames(args: Vec<str>) -> u64 {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == "--frames" { return std.text.parse_u64(args[i + 1u64]) catch { _ => 8u64 } }
+        i = i + 1u64
+    }
+    8u64
+}
+
+/// The first argument that is neither a `--flag` nor a flag value, or "".
+/// `--headless-render` and `--frames` each take one following value.
+priv fn first_operand(args: Vec<str>) -> str {
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--headless-render" || a == "--frames" {
+            i = i + 2u64
+            continue
+        }
+        if a.len() == 0u64 || a.byte(0u64) != '-' { return a.clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
+/// Decodes the frame at `seek_s`, opens a window, and shows it. With `--headless-render <png>`
+/// on the command line the shell renders headless and saves a PNG at close.
+pub fn main() -> u8 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let operand = first_operand(args)
+        let clip_path = if operand.len() > 0u64 { operand } else { "build/test-clip.mp4" }
+        if operand.len() == 0u64 { make_test_clip(clip_path)? }
+        let clip = probe(clip_path)?
+        let seek_s = 1.0
+        let rgba = decode(clip_path, clip, seek_s, 1u64)?
+        provide { ui.WindowHost } {
+            let sh = ui.Window.open(960.0, 540.0, "Verbal playback spike", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+            if !sh.is_open() { return 2u8 }
+            defer sh.close()
+            let image = sh.upload_image(rgba.view_of(), clip.width, clip.height)
+            let app = Stage { clip, source_s: seek_s, image }
+            let scene = ui.Scene.new<Msg>(960.0, 540.0)
+            let ev_buf = std.buf.filled<ui.engine.HostEvent>(
+                32u64,
+                ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+            )
+            let text = ui.OutlineText {}
+            let headless = has_flag(args, "--headless-render")
+            let max_paint = flag_frames(args)
+            let painted = 0u64
+            while sh.is_open() && !app.quit {
+                let evs = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                let n = sh.poll_window(16u64, mut evs, mut scene, text)
+                let i = 0u64
+                while i < n {
+                    let ev = evs[i]
+                    if !sh.route_event(ev, mut scene, mut app) { app.quit = true }
+                    i = i + 1u64
+                }
+                scene.invalidate()
+                let kind = scene.step_host(app, mut sh)
+                let _ = ui.Window.present(mut sh, mut scene, kind, true)
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    painted = painted + 1u64
+                    if headless && painted >= max_paint { app.quit = true }
+                }
+            }
+            0u8
+        }
+    }
+}

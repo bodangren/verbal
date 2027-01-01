@@ -1,0 +1,133 @@
+namespace playback
+
+priv fn test_clip() -> Clip {
+    Clip { width: 320u64, height: 180u64, fps_num: 30u64, fps_den: 1u64, frames: 90u64, duration_s: 3.0 }
+}
+
+priv fn frames_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    std.bytes.cmp(a, b) is .Equal
+}
+
+test "decode argv is an argv array with no shell string" {
+    let argv = decode_argv("in.mp4", 1.0, 5u64)
+    assert argv.len() == 16u64
+    assert argv[0u64] == "ffmpeg"
+    assert argv[1u64] == "-v"
+    assert argv[2u64] == "error"
+    assert argv[3u64] == "-ss"
+    assert argv[4u64] == "1000ms"
+    assert argv[5u64] == "-i"
+    assert argv[6u64] == "in.mp4"
+    assert argv[7u64] == "-map"
+    assert argv[8u64] == "0:v:0"
+    assert argv[9u64] == "-f"
+    assert argv[10u64] == "rawvideo"
+    assert argv[11u64] == "-pix_fmt"
+    assert argv[12u64] == "rgba"
+    assert argv[13u64] == "-vframes"
+    assert argv[14u64] == "5"
+    assert argv[15u64] == "-"
+    let joined = std.text.join(argv.clone(), " ")
+    assert !joined.contains(";") && !joined.contains("|")
+}
+
+test "audio argv requests stereo pcm of an exact length" {
+    let argv = audio_argv("in.mp4", 0.0, 1.0)
+    assert argv[0u64] == "ffmpeg"
+    assert argv.contains("-ac")
+    assert argv.contains("2")
+    assert argv.contains("-t")
+    assert argv.contains("1000ms")
+    assert !std.text.join(argv.clone(), " ").contains(";")
+}
+
+test "frame math maps source seconds to frame index" {
+    let c = test_clip()
+    assert frame_bytes(c) == 230400u64
+    let dur = frame_dur_s(c)
+    assert dur > 0.0332 && dur < 0.0334
+    assert frame_at(c, 0.0) == 0u64
+    assert frame_at(c, 1.0) == 30u64
+    assert frame_at(c, 2.99) == 89u64
+    assert frame_at(c, 99.0) == 89u64
+}
+
+test "player clock seeks inside the clip and stops at the end" {
+    let p = Player { clip: test_clip(), source_s: 0.0 }
+    assert advance(mut p, 0.5)
+    assert p.source_s == 0.5
+    seek(mut p, 99.0)
+    assert p.source_s == 3.0
+    seek(mut p, -2.0)
+    assert p.source_s == 0.0
+    p.source_s = 2.9
+    assert !(advance(mut p, 0.2))
+    assert p.source_s == 3.0
+}
+
+test "probe and decode the generated test clip" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_spike")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("clip.mp4")?
+        make_test_clip(path)?
+        let c = probe(path)?
+        assert c.width == 320u64 && c.height == 180u64
+        assert c.fps_num == 30u64 && c.fps_den == 1u64
+        assert c.frames == 90u64
+        let dur = c.duration_s
+        assert dur > 2.9 && dur < 3.1
+
+        let fb = frame_bytes(c)
+        let five = decode(path, c, 0.0, 5u64)?
+        assert five.len() == 5u64 * fb
+        assert !frames_equal(five[0u64..fb], five[4u64 * fb..5u64 * fb])
+
+        let full = decode(path, c, 0.0, 90u64)?
+        assert full.len() == 90u64 * fb
+        let one = decode(path, c, 1.0, 1u64)?
+        assert one.len() == fb
+        let found = false
+        for ix in 29u64..32u64 {
+            if frames_equal(one.view_of(), full[ix * fb..(ix + 1u64) * fb]) { found = true }
+        }
+        assert found
+    }
+}
+
+test "audio decodes to one second of stereo pcm with a tone" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_spike_audio")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("clip.mp4")?
+        make_test_clip(path)?
+        let wav = decode_wav(path, 0.0, 1.0)?
+        assert wav.len() == 192000u64
+        let energy = 0u64
+        let i = 0u64
+        while i < wav.len() {
+            let b = wav[i]
+            energy = energy + b.to_u64()
+            i = i + 2u64
+        }
+        assert energy > 1000u64
+    }
+}
+
+test "draw renders the frame image and the title" {
+    let app = Stage {
+        clip: test_clip(),
+        source_s: 1.0,
+        image: ui.ImageId { raw: 7u32 },
+        quit: false,
+    }
+    let w = ui.Scene.open<Msg>(64u64, 960.0, 540.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let kind = w.step_with(app, mut sh, text, draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    let root = ui.key("root")
+    assert w.rect_of(root.child("frame")) is .Some(_)
+    assert w.rect_of(root.child("title")) is .Some(_)
+}

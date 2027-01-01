@@ -33,16 +33,36 @@ jobs:
           blood check
           blood test
 
+      - name: Check and test the playback spike
+        working-directory: blood/spikes/playback
+        run: |
+          blood check
+          blood test
+
       - name: Build
         working-directory: blood
         run: blood build verbal.main -o build/verbal-blood
 
+      - name: Build the playback spike
+        working-directory: blood/spikes/playback
+        run: blood build playback.main -o build/playback
+
       - name: Render a frame headlessly
         working-directory: blood
         run: ./build/verbal-blood sample/project.db --headless-render build/shot.png --frames 2
+
+      - name: Render a decoded clip frame headlessly
+        working-directory: blood/spikes/playback
+        run: ./build/playback --headless-render build/shot.png --frames 8
 
       - name: Upload the rendered frame
         uses: actions/upload-artifact@v4
         with:
           name: verbal-blood-macos-frame
           path: blood/build/shot.png
+
+      - name: Upload the decoded clip frame
+        uses: actions/upload-artifact@v4
+        with:
+          name: playback-spike-macos-frame
+          path: blood/spikes/playback/build/shot.png

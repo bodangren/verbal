@@ -1,0 +1,210 @@
+namespace playback
+
+/// Metadata for one playable clip, read with ffprobe.
+@derive(Copy)
+pub struct Clip {
+    pub width: u64,
+    pub height: u64,
+    pub fps_num: u64,
+    pub fps_den: u64,
+    pub frames: u64,
+    pub duration_s: f64,
+}
+
+/// One decoded RGBA frame is `frame_bytes(c)` bytes.
+pub fn frame_bytes(c: Clip) -> u64 { c.width * c.height * 4u64 }
+
+/// Source seconds one frame spans.
+pub fn frame_dur_s(c: Clip) -> f64 {
+    if c.fps_num == 0u64 { return 0.0 }
+    c.fps_den.to_f64() / c.fps_num.to_f64()
+}
+
+/// The source frame index shown at `source_s`: the frame whose time range holds `source_s`.
+pub fn frame_at(c: Clip, source_s: f64) -> u64 {
+    let ix = (source_s * c.fps_num.to_f64() / c.fps_den.to_f64()).floor().to_u64()
+    if ix >= c.frames { c.frames - 1u64 } else { ix }
+}
+
+/// Playback state: a source clock in seconds over one clip.
+pub struct Player {
+    pub clip: Clip,
+    pub source_s: f64 = 0.0,
+}
+
+pub fn seek(mut p: Player, source_s: f64) {
+    p.source_s = std.f64.clamp(source_s, 0.0, p.clip.duration_s)
+}
+
+/// Move the source clock forward; reports false once the end passed.
+pub fn advance(mut p: Player, dt_s: f64) -> bool {
+    p.source_s = p.source_s + dt_s
+    if p.source_s >= p.clip.duration_s {
+        p.source_s = p.clip.duration_s
+        return false
+    }
+    true
+}
+
+// Every media path is an argv array, never a shell string.
+
+/// argv that generates the spike test clip: a moving counter and a 440 Hz tone, 3 s, H.264/AAC.
+pub fn clip_argv(out_path: str) -> Vec<str> {
+    [
+        "ffmpeg", "-y",
+        "-f", "lavfi", "-i", "testsrc2=duration=3:size=320x180:rate=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-shortest",
+        out_path.clone(),
+    ]
+}
+
+/// argv that reports clip metadata as JSON.
+pub fn probe_argv(path: str) -> Vec<str> {
+    [
+        "ffprobe", "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate,duration,nb_frames",
+        "-of", "json",
+        path.clone(),
+    ]
+}
+
+/// argv that decodes `frames` RGBA frames at `seek_s` to stdout.
+pub fn decode_argv(path: str, seek_s: f64, frames: u64) -> Vec<str> {
+    let argv: Vec<str> = ["ffmpeg", "-v", "error"]
+    if seek_s > 0.0 {
+        argv.push("-ss")
+        argv.push(ms_arg(seek_s))
+    }
+    argv.push("-i")
+    argv.push(path.clone())
+    for a in ["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba", "-vframes"] { argv.push(a.clone()) }
+    argv.push("${frames}")
+    argv.push("-")
+    argv
+}
+
+/// argv that decodes `seconds` of stereo 48 kHz s16 PCM audio at `seek_s` to stdout.
+pub fn audio_argv(path: str, seek_s: f64, seconds: f64) -> Vec<str> {
+    let argv: Vec<str> = ["ffmpeg", "-v", "error"]
+    if seek_s > 0.0 {
+        argv.push("-ss")
+        argv.push(ms_arg(seek_s))
+    }
+    argv.push("-i")
+    argv.push(path.clone())
+    for a in ["-map", "0:a:0", "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", "48000", "-t"] {
+        argv.push(a.clone())
+    }
+    argv.push(ms_arg(seconds))
+    argv.push("-")
+    argv
+}
+
+/// `1.0` seconds as the FFmpeg duration argument `1000ms`.
+fn ms_arg(seconds: f64) -> str { "${(seconds * 1000.0).to_u64()}ms" }
+
+@derive(std.Json)
+priv struct ProbeStreams {
+    pub streams: Vec<ProbeStream>,
+}
+
+@derive(std.Json)
+priv struct ProbeStream {
+    pub width: u64,
+    pub height: u64,
+    pub r_frame_rate: str,
+    pub duration: str,
+    pub nb_frames: str,
+}
+
+/// Runs `argv`, streams its stdout to EOF, requires exit code 0, and answers the stdout bytes.
+/// Uses `spawn_io` streaming: the `run_bytes`/`Process.run` capture path answers empty stdout
+/// on Blood 0.0.30 Linux (found by this spike, 2027-01-01).
+priv fn run_capture(argv: Vec<str>, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), opts)?
+    let buf = std.bytes.Bytes.with_capacity(if limit < 65536u64 { limit } else { 65536u64 })
+    let total = 0u64
+    let done = false
+    while !done {
+        let n = try { std.sys.IoChild.read_stdout_some(mut child, mut buf)? } catch { e => {
+            let _ = std.sys.IoChild.close(move child) catch { _ =>
+                std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" }
+            }
+            fail e
+        } }
+        if n == 0u64 { done = true }
+        total = total + n
+        if total > limit {
+            let _ = std.sys.IoChild.abort(move child)
+            fail std.sys.io(std.sys.IoKind.Invalid, "child wrote past the capture limit")
+        }
+    }
+    let out = std.sys.IoChild.close(move child)?
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        fail std.sys.io(std.sys.IoKind.Other { code: 1 }, "media tool exited nonzero")
+    }
+    buf.into_vec()
+}
+
+/// Generates the spike test clip at `out_path` (H.264/AAC MP4, 3 s).
+pub fn make_test_clip(out_path: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = run_capture(clip_argv(out_path), 65536u64)?
+    0u8
+}
+
+/// Reads clip metadata with ffprobe.
+pub fn probe(path: str) -> Clip needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    let raw = run_capture(probe_argv(path), 1048576u64)?
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let parsed = std.json.decode<ProbeStreams>(text)?
+    if parsed.streams.len() == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "no video stream")
+    }
+    let s = parsed.streams[0u64]
+    let fps = std.text.split_once(s.r_frame_rate, "/")?
+    let num = std.text.parse_u64(fps.before)?
+    let den = std.text.parse_u64(fps.after)?
+    if num == 0u64 || den == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "bad frame rate")
+    }
+    let frames = std.text.parse_u64(s.nb_frames)?
+    Clip {
+        width: s.width,
+        height: s.height,
+        fps_num: num,
+        fps_den: den,
+        frames,
+        duration_s: frames.to_f64() * den.to_f64() / num.to_f64(),
+    }
+}
+
+/// Decodes `frames` RGBA frames of `c` at `seek_s`; answers `frames * frame_bytes(c)` bytes.
+pub fn decode(path: str, c: Clip, seek_s: f64, frames: u64) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let want = frame_bytes(c) * frames
+    let out = run_capture(decode_argv(path, seek_s, frames), want + 4096u64)?
+    if out.len() != want {
+        fail std.sys.io(std.sys.IoKind.Invalid, "decoded frame count mismatch")
+    }
+    out
+}
+
+/// Decodes `seconds` of stereo 48 kHz s16 PCM from `path` at `seek_s`.
+pub fn decode_wav(path: str, seek_s: f64, seconds: f64) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let want = (seconds * 48000.0).to_u64() * 4u64
+    let out = run_capture(audio_argv(path, seek_s, seconds), want + 4096u64)?
+    if out.len() != want {
+        fail std.sys.io(std.sys.IoKind.Invalid, "decoded audio length mismatch")
+    }
+    out
+}
