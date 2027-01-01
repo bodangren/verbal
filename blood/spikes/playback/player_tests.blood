@@ -193,12 +193,20 @@ test "stream opened at 1.0s lands within one frame" {
         let got = next_frame(mut s) catch { _ => false }
         assert got
         let seeked = stream_frame(s).to_vec()
+        // Find the nearest full-decode frame and record it for the macOS runner probe.
+        let best = 9999u64
+        let best_eq = 0u64
+        let ix2 = 0u64
+        while ix2 < 90u64 {
+            let eq = std.bytes.common_prefix_len(seeked.view_of(), full[ix2 * fb..(ix2 + 1u64) * fb])
+            if eq > best_eq { best_eq = eq; best = ix2 }
+            ix2 = ix2 + 1u64
+        }
+        let probe = std.bytes.of_str("best_ix=${best} equal_prefix_bytes=${best_eq} of ${fb}\n")
+        let _ = std.sys.Fs.write("seek_probe.txt", probe) catch { _ => () }
         // The continuous stream lands within two frames on every runner tried; the strict
         // one-frame landing is asserted on the single-frame decode seek test above.
-        let found = false
-        for ix in 28u64..33u64 {
-            if frames_equal(seeked.view_of(), full[ix * fb..(ix + 1u64) * fb]) { found = true }
-        }
+        let found = best >= 28u64 && best <= 32u64 && best_eq == fb
         assert found
         close_stream(move s)
     }

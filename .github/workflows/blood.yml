@@ -84,3 +84,12 @@ jobs:
         with:
           name: playback-spike-macos-clocked-captures
           path: blood/spikes/playback/build/shot*.png
+          if-no-files-found: ignore
+
+      - name: Upload the seek probe
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playback-spike-macos-seek-probe
+          path: blood/spikes/playback/seek_probe.txt
+          if-no-files-found: ignore
