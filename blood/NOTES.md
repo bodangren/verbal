@@ -65,6 +65,18 @@ no built-in `.app` bundler was found. Code signing and notarization use the
 standard macOS tools outside Blood. This directly answers the install
 complaint: one binary, no npm, no compiler for the user.
 
+## Root-free Linux setup
+
+A Linux box without root can still build the window. Put Clang 19, the
+`wgpu-native` v29 release, and the X11/Wayland/font development headers into
+one private prefix, with a small `BLOOD_CC` wrapper script in `prefix/bin`
+that adds `-DUI_LINUX_HAS_WGPU=1 -DUI_LINUX_HAS_TEXT=1`, the prefix
+`include/`, and the prefix `lib/` (with symlinks for the system libraries).
+Blood accepts `prefix/include` as a toolchain header root because the wrapper
+sits in `prefix/bin`; Clang's resource headers must live inside that same
+prefix (`-resource-dir prefix`). Runtime Vulkan can be any driver, including
+the llvmpipe software rasterizer.
+
 ## CI schedule note
 
 The daily cron in `.github/workflows/blood.yml` does not run while the
