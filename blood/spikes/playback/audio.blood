@@ -1,0 +1,180 @@
+namespace playback
+
+/// A device that accepts interleaved s16 PCM chunks in playback order. The queue is the test
+/// double for the device; the model stands in for a chunk-fed device (miniaudio/CoreAudio FFI)
+/// until one is proven on real hardware.
+pub struct ChunkQueue {
+    pub chunks: Vec<Vec<u8>> = [],
+    pub flushed: bool = false,
+    pub fed_bytes: u64 = 0,
+}
+
+pub fn queue_feed(mut q: ChunkQueue, move pcm: Vec<u8>) {
+    q.fed_bytes = q.fed_bytes + pcm.len()
+    q.chunks.push(move pcm)
+}
+
+pub fn queue_flush(mut q: ChunkQueue) {
+    q.flushed = true
+}
+
+/// Whole-clip sound through the macOS `afplay` player: the spec fallback when no chunk-fed
+/// device is available. The temporary WAV file starts at the current source position.
+pub fn afplay_argv(path: str) -> Vec<str> {
+    ["afplay", path.clone()]
+}
+
+/// What the audio child must do after a playback state change.
+@derive(Copy)
+pub enum AudioAction {
+    Keep,
+    Start { at_s: f64 },
+    Stop,
+    Restart { at_s: f64 },
+}
+
+/// Audio child state in the model: whether a sound is running and from which source second.
+@derive(Copy)
+pub struct AudioCue {
+    pub running: bool = false,
+    pub started_at_s: f64 = 0.0,
+}
+
+/// Maps playback state to one audio action. A running sound keeps playing unless playback
+/// pauses, audio is disabled, or a seek moves the source position.
+pub fn audio_cue_step(mut c: AudioCue, want_audio: bool, playing: bool, source_s: f64, seeked: bool) -> AudioAction {
+    let want = want_audio && playing
+    if !want {
+        if c.running {
+            c.running = false
+            c.started_at_s = 0.0
+            return .Stop
+        }
+        return .Keep
+    }
+    if !c.running {
+        c.running = true
+        c.started_at_s = source_s
+        return .Start { at_s: source_s }
+    }
+    if seeked {
+        c.started_at_s = source_s
+        return .Restart { at_s: source_s }
+    }
+    .Keep
+}
+
+/// One running sound process plus the temporary WAV file it plays.
+pub enum AudioChild {
+    Off,
+    On { child: std.sys.IoChild, wav_path: str },
+}
+
+/// WAV (PCM s16le, stereo, 48 kHz) bytes of `pcm` starting at `from_s` source seconds.
+pub fn wav_from_s(pcm: [u8], from_s: f64) -> Vec<u8> {
+    let clamped = std.f64.max(from_s, 0.0)
+    let start = (clamped * 48000.0).to_u64() * 4u64
+    let s = if start > pcm.len() { pcm.len() } else { start }
+    let data = pcm[s..pcm.len()]
+    let out = std.bytes.Bytes.with_capacity(44u64 + data.len())
+    out.push_str("RIFF")
+    out.push_u32_le((36u64 + data.len()).to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
+    out.push_u32_le(48000u32)
+    out.push_u32_le(192000u32)
+    out.push_u16_le(4u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+/// Writes `wav` to `wav_path` and starts the program named in `argv` on it.
+pub fn start_audio_program(move argv: Vec<str>, wav_path: str, wav: [u8]) -> AudioChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write(wav_path, wav.to_vec())?
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = try { std.sys.spawn_io(std.sys.argv_command(argv), opts)? } catch { e => {
+        let _ = std.sys.Fs.remove(wav_path) catch { _ => () }
+        fail e
+    } }
+    .On { child, wav_path: wav_path.clone() }
+}
+
+/// Stops the `afplay` child.
+pub fn stop_afplay(move c: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move c)
+}
+
+priv fn close_audio_child(move c: std.sys.IoChild, wav_path: str) needs { std.sys.Fs, std.sys.Process } {
+    stop_afplay(move c)
+    let _ = std.sys.Fs.remove(wav_path) catch { _ => () }
+}
+
+/// Stops the running child and removes its temporary wav file.
+pub fn audio_stop(move a: AudioChild) needs { std.sys.Fs, std.sys.Process } {
+    match move a {
+        .On { child, wav_path } => close_audio_child(move child, wav_path),
+        .Off => (),
+    }
+}
+
+priv fn audio_begin(wav_path: str, at_s: f64, pcm: [u8]) -> AudioChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let wav = wav_from_s(pcm, at_s)
+    start_audio_program(afplay_argv(wav_path), wav_path, wav.view_of())?
+}
+
+/// Applies one audio action, consuming the old child and answering the new state.
+pub fn audio_apply(move a: AudioChild, action: AudioAction, wav_path: str, pcm: [u8]) -> AudioChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    match move a {
+        .On { child, wav_path: old_path } => {
+            match action {
+                .Keep => .On { child, wav_path: old_path },
+                .Stop => {
+                    close_audio_child(move child, old_path)
+                    .Off
+                }
+                .Start { at_s } => {
+                    close_audio_child(move child, old_path)
+                    audio_begin(wav_path, at_s, pcm)?
+                }
+                .Restart { at_s } => {
+                    close_audio_child(move child, old_path)
+                    audio_begin(wav_path, at_s, pcm)?
+                }
+            }
+        }
+        .Off => {
+            match action {
+                .Start { at_s } => audio_begin(wav_path, at_s, pcm)?,
+                .Restart { at_s } => audio_begin(wav_path, at_s, pcm)?,
+                .Keep => .Off,
+                .Stop => .Off,
+            }
+        }
+    }
+}
+
+/// Offset between the audio clock and the video clock in the whole-clip model, in nanoseconds.
+/// The video clock starts at `start_ns`; the audio device starts `start_late_ns` behind it.
+/// Both then run at the source rate, so the offset never exceeds `start_late_ns`.
+pub fn sync_offset_ns(now_ns: u64, start_ns: u64, start_late_ns: u64, clip_dur_ns: u64) -> u64 {
+    let video = std.f64.min((now_ns - start_ns).to_f64(), clip_dur_ns.to_f64())
+    let audio = std.f64.min(
+        std.f64.max(0.0, (now_ns - start_ns).to_f64() - start_late_ns.to_f64()),
+        clip_dur_ns.to_f64(),
+    )
+    let d = video - audio
+    let abs = if d < 0.0 { 0.0 - d } else { d }
+    abs.to_u64()
+}

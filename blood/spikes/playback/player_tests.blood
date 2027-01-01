@@ -6,7 +6,7 @@ priv fn test_clip() -> Clip {
 
 priv fn frames_equal(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
-    std.bytes.cmp(a, b) is .Equal
+    std.bytes.common_prefix_len(a, b) == a.len()
 }
 
 test "decode argv is an argv array with no shell string" {
@@ -116,11 +116,15 @@ test "audio decodes to one second of stereo pcm with a tone" {
 }
 
 test "draw renders the frame image and the title" {
+    let play = playback_start(test_clip(), 1000000000u64)
+    playback_seek(mut play, 1.0)
     let app = Stage {
-        clip: test_clip(),
-        source_s: 1.0,
+        play,
         image: ui.ImageId { raw: 7u32 },
         quit: false,
+        recording: false,
+        preview: ui.ImageId { raw: 8u32 },
+        has_preview: false,
     }
     let w = ui.Scene.open<Msg>(64u64, 960.0, 540.0)
     let sh = ui.FakeShell {}
@@ -130,6 +134,22 @@ test "draw renders the frame image and the title" {
     let root = ui.key("root")
     assert w.rect_of(root.child("frame")) is .Some(_)
     assert w.rect_of(root.child("title")) is .Some(_)
+    assert w.rect_of(root.child("record")) is .Some(_)
+    let rec = Stage {
+        play,
+        image: ui.ImageId { raw: 7u32 },
+        quit: false,
+        recording: true,
+        preview: ui.ImageId { raw: 8u32 },
+        has_preview: true,
+    }
+    let w2 = ui.Scene.open<Msg>(64u64, 960.0, 540.0)
+    let sh2 = ui.FakeShell {}
+    let kind2 = w2.step_with(rec, mut sh2, text, draw)
+    assert !(kind2 is ui.engine.FrameKind.Idle)
+    let root2 = ui.key("root")
+    assert w2.rect_of(root2.child("preview")) is .Some(_)
+    assert w2.rect_of(root2.child("record")) is .Some(_)
 }
 
 test "ticker paces frames at the clip rate and tracks the clock" {
@@ -148,6 +168,117 @@ test "ticker paces frames at the clip rate and tracks the clock" {
     let clock_s = clock_ns.to_f64() / 1e9
     let diff = if pos > clock_s { pos - clock_s } else { clock_s - pos }
     assert diff < frame_dur_s(c)
+}
+
+test "playback pauses, resumes, and seeks without a clock burst" {
+    let c = test_clip()
+    let t0 = 1000000000u64
+    let p = playback_start(c, t0)
+    assert p.playing
+    assert !playback_needs_reopen(p)
+    assert playback_due(mut p, t0) == 1u64
+    let now = t0
+    let i = 0u64
+    while i < 9u64 {
+        now = now + p.ticker.frame_dur_ns
+        assert playback_due(mut p, now) == 1u64
+        i = i + 1u64
+    }
+    playback_toggle(mut p)
+    assert !p.playing
+    let paused_until = now + 5000000000u64
+    assert playback_due(mut p, paused_until) == 0u64
+    playback_toggle(mut p)
+    assert p.playing
+    playback_sync_clock(mut p, paused_until)
+    assert playback_due(mut p, paused_until) == 1u64
+    playback_seek(mut p, 1.0)
+    assert p.source_s == 1.0
+    assert p.stream_base_s == 1.0
+    assert p.stream_frames == 0u64
+    assert playback_needs_reopen(p)
+    playback_opened(mut p)
+    assert !playback_needs_reopen(p)
+    let seek_t = paused_until + 2000000000u64
+    playback_sync_clock(mut p, seek_t)
+    assert playback_due(mut p, seek_t) == 1u64
+    playback_pulled(mut p)
+    let dur = frame_dur_s(c)
+    let diff = p.source_s - (1.0 + dur)
+    let abs = if diff < 0.0 { 0.0 - diff } else { diff }
+    assert abs < 0.0001
+    assert !playback_needs_reopen(p)
+    playback_toggle(mut p)
+    assert !p.playing
+    playback_seek(mut p, 2.0)
+    playback_sync_clock(mut p, seek_t)
+    assert playback_due(mut p, seek_t) == 0u64
+}
+
+test "playback shows consecutive distinct frames without reopening on each frame" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_step")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("clip.mp4")?
+        make_test_clip(path)?
+        let c = probe(path)?
+        let fb = frame_bytes(c)
+        let dur = frame_dur_s(c)
+        let full = decode(path, c, 0.0, 90u64)?
+        let p = playback_start(c, 1000000000u64)
+        let opens = 1u64
+        let s = open_stream(path, c, p.stream_base_s)?
+        let i = 0u64
+        while i < 10u64 {
+            assert !playback_needs_reopen(p)
+            let got = next_frame(mut s) catch { _ => false }
+            assert got
+            playback_pulled(mut p)
+            assert !playback_needs_reopen(p)
+            assert stream_frame(s).len() == fb
+            assert frames_equal(stream_frame(s), full[i * fb..(i + 1u64) * fb])
+            if i > 0u64 {
+                assert !frames_equal(stream_frame(s), full[(i - 1u64) * fb..i * fb])
+            }
+            let expected = (i + 1u64).to_f64() * dur
+            let diff = p.source_s - expected
+            let abs = if diff < 0.0 { 0.0 - diff } else { diff }
+            assert abs < dur
+            i = i + 1u64
+        }
+        playback_seek(mut p, 1.0)
+        assert p.source_s == 1.0
+        assert p.stream_base_s == 1.0
+        assert playback_needs_reopen(p)
+        if playback_needs_reopen(p) {
+            close_stream(move s)
+            s = open_stream(path, c, p.stream_base_s)?
+            playback_opened(mut p)
+            opens = opens + 1u64
+        }
+        assert !playback_needs_reopen(p)
+        assert opens == 2u64
+        let got = next_frame(mut s) catch { _ => false }
+        assert got
+        playback_pulled(mut p)
+        let found = false
+        let ix = 28u64
+        while ix <= 32u64 {
+            if frames_equal(stream_frame(s), full[ix * fb..(ix + 1u64) * fb]) { found = true }
+            ix = ix + 1u64
+        }
+        assert found
+        let k = 0u64
+        while k < 5u64 {
+            assert !playback_needs_reopen(p)
+            let more = next_frame(mut s) catch { _ => false }
+            assert more
+            playback_pulled(mut p)
+            assert !playback_needs_reopen(p)
+            k = k + 1u64
+        }
+        close_stream(move s)
+    }
 }
 
 test "stream yields advancing frames and tracks the source position" {

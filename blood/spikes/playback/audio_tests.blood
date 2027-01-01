@@ -1,0 +1,130 @@
+namespace playback
+
+test "afplay argv plays one whole clip file" {
+    let argv = afplay_argv("in.mp4")
+    assert argv.len() == 2u64
+    assert argv[0u64] == "afplay"
+    assert argv[1u64] == "in.mp4"
+    assert !std.text.join(argv.clone(), " ").contains(";")
+}
+
+test "chunk queue feeds chunks in order and flushes on stop" {
+    let q = ChunkQueue {}
+    queue_feed(mut q, [1u8, 2u8, 3u8])
+    queue_feed(mut q, [4u8, 5u8])
+    queue_feed(mut q, [6u8])
+    assert q.chunks.len() == 3u64
+    assert q.chunks[0u64][0u64] == 1u8
+    assert q.chunks[1u64][1u64] == 5u8
+    assert q.chunks[2u64][0u64] == 6u8
+    assert q.fed_bytes == 6u64
+    assert !q.flushed
+    queue_flush(mut q)
+    assert q.flushed
+}
+
+test "sync offset stays under 40 ms when audio starts within 40 ms" {
+    let dur_ns = 3000000000u64
+    let start = 1000000000u64
+    let late_ns = 20000000u64
+    let t = start
+    let ok = true
+    while t <= start + dur_ns {
+        if sync_offset_ns(t, start, late_ns, dur_ns) >= 40000000u64 { ok = false; break }
+        t = t + 33333333u64
+    }
+    assert ok
+}
+
+test "sync offset exceeds 40 ms when audio starts 60 ms late" {
+    let dur_ns = 3000000000u64
+    let start = 1000000000u64
+    let late_ns = 60000000u64
+    let over = sync_offset_ns(start + 90000000u64, start, late_ns, dur_ns) > 40000000u64
+    assert over
+}
+
+test "audio cue starts at position, stops on pause, and restarts at seek and resume" {
+    let cue = AudioCue {}
+    let a0 = audio_cue_step(mut cue, true, true, 0.0, false)
+    assert match a0 { .Start { at_s } => at_s == 0.0, _ => false }
+    assert cue.running
+    let a1 = audio_cue_step(mut cue, true, true, 0.5, false)
+    assert match a1 { .Keep => true, _ => false }
+    let a2 = audio_cue_step(mut cue, true, false, 0.5, false)
+    assert match a2 { .Stop => true, _ => false }
+    assert !cue.running
+    let a3 = audio_cue_step(mut cue, true, true, 1.2, false)
+    assert match a3 { .Start { at_s } => at_s == 1.2, _ => false }
+    let a4 = audio_cue_step(mut cue, true, true, 0.5, true)
+    assert match a4 { .Restart { at_s } => at_s == 0.5, _ => false }
+    let a5 = audio_cue_step(mut cue, false, true, 0.5, false)
+    assert match a5 { .Stop => true, _ => false }
+    assert !cue.running
+}
+
+test "wav from source position starts at that second of the clip audio" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_wav")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("clip.mp4")?
+        make_test_clip(path)?
+        let c = probe(path)?
+        let pcm = decode_wav(path, 0.0, c.duration_s)?
+        assert pcm.len() == 576000u64
+        let wav1 = wav_from_s(pcm.view_of(), 0.5)
+        assert wav1.len() == 44u64 + 576000u64 - 96000u64
+        let wav_path = td.join("at-half.wav")?
+        std.sys.Fs.write(wav_path, wav1)?
+        let from_wav = decode_wav(wav_path, 0.0, 0.5)?
+        let direct = decode_wav(path, 0.5, 0.5)?
+        assert from_wav.len() == direct.len()
+        assert std.bytes.common_prefix_len(from_wav.view_of(), direct.view_of()) == direct.len()
+    }
+}
+
+test "audio helper removes its wav file on stop and on spawn failure" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_afplay")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("tone.wav")?
+        let wav = wav_from_s([0u8, 0u8, 0u8, 0u8], 0.0)
+        let a = start_audio_program(["/usr/bin/true", path.clone()], path.clone(), wav.view_of())?
+        let existed = std.sys.Fs.exists(path) catch { _ => false }
+        audio_stop(move a)
+        assert existed
+        let still_there = std.sys.Fs.exists(path) catch { _ => true }
+        assert !still_there
+        let failed = try {
+            let b = start_audio_program(["/nonexistent-afplay-probe", path.clone()], path.clone(), wav.view_of())?
+            audio_stop(move b)
+            false
+        } catch { _ => true }
+        assert failed
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+test "decode_wav chunks feed the queue in playback order" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_audio")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("clip.mp4")?
+        make_test_clip(path)?
+        let q = ChunkQueue {}
+        let a = decode_wav(path, 0.0, 0.5)?
+        let b = decode_wav(path, 0.5, 0.5)?
+        queue_feed(mut q, a)
+        queue_feed(mut q, b)
+        assert q.chunks.len() == 2u64
+        assert q.fed_bytes == 192000u64
+        let energy = 0u64
+        let wav = q.chunks[1u64]
+        let i = 0u64
+        while i < wav.len() {
+            energy = energy + wav[i].to_u64()
+            i = i + 2u64
+        }
+        assert energy > 1000u64
+    }
+}

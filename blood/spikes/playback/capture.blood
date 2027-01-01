@@ -1,0 +1,263 @@
+namespace playback
+
+/// `12.5` seconds as `12.500` for the FFmpeg duration argument.
+pub fn fmt_seconds3(seconds: f64) -> str {
+    let ms = (seconds * 1000.0 + 0.5).to_u64()
+    let whole = ms / 1000u64
+    let frac = ms % 1000u64
+    let f = if frac < 10u64 { "00${frac}" } else if frac < 100u64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${f}"
+}
+
+/// One capture request: a private temporary file, a duration, and platform device names.
+pub struct CaptureRequest {
+    pub temp_path: str,
+    pub duration_s: f64,
+    pub fps: u64,
+    pub width: u64,
+    pub height: u64,
+    pub video_device: str,
+    pub audio_device: str,
+}
+
+/// argv that lists camera devices for the chosen platform.
+pub fn device_list_argv(macos: bool) -> Vec<str> {
+    if macos {
+        ["ffmpeg", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""]
+    } else {
+        ["ffmpeg", "-hide_banner", "-f", "v4l2", "-list_formats", "all", "-i", "/dev/video0"]
+    }
+}
+
+/// argv that records camera and microphone to `request.temp_path` with the capture codec shape.
+pub fn capture_argv(request: CaptureRequest, macos: bool) -> Vec<str> {
+    let argv: Vec<str> = ["ffmpeg", "-y"]
+    if macos {
+        argv.push("-f")
+        argv.push("avfoundation")
+        argv.push("-framerate")
+        argv.push("${request.fps}")
+        argv.push("-video_size")
+        argv.push("${request.width}x${request.height}")
+        argv.push("-i")
+        argv.push(request.video_device.clone())
+    } else {
+        argv.push("-f")
+        argv.push("v4l2")
+        argv.push("-video_size")
+        argv.push("${request.width}x${request.height}")
+        argv.push("-framerate")
+        argv.push("${request.fps}")
+        argv.push("-i")
+        argv.push(request.video_device.clone())
+        argv.push("-f")
+        argv.push("pulse")
+        argv.push("-i")
+        argv.push(request.audio_device.clone())
+    }
+    argv.push("-t")
+    argv.push(fmt_seconds3(request.duration_s))
+    for a in [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-c:a", "aac", "-b:a", "192k", "-progress", "pipe:1", "-nostats",
+    ] { argv.push(a.clone()) }
+    argv.push(request.temp_path.clone())
+    argv
+}
+
+/// argv that records the generated test pattern and tone as the fake camera source.
+pub fn fake_capture_argv(temp_path: str, duration_s: f64, fps: u64, width: u64, height: u64) -> Vec<str> {
+    let dur = fmt_seconds3(duration_s)
+    let video = "testsrc2=duration=${dur}:size=${width}x${height}:rate=${fps}"
+    let audio = "sine=frequency=440:sample_rate=48000:duration=${dur}"
+    let argv: Vec<str> = ["ffmpeg", "-y", "-f", "lavfi", "-i", video, "-f", "lavfi", "-i", audio, "-t", dur]
+    for a in [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-progress", "pipe:1", "-nostats",
+    ] { argv.push(a.clone()) }
+    argv.push(temp_path.clone())
+    argv
+}
+
+/// argv that re-encodes `input_path` to a normalized H.264/AAC stereo 48 kHz MP4.
+pub fn normalize_argv(input_path: str, output_path: str) -> Vec<str> {
+    let argv: Vec<str> = [
+        "ffmpeg", "-y", "-i", input_path.clone(),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", "-progress", "pipe:1", "-nostats",
+    ]
+    argv.push(output_path.clone())
+    argv
+}
+
+/// The private temporary capture path inside `root`.
+pub fn capture_temp_path(root: str, stamp: str) -> str { "${root}/.capture-${stamp}.part.mp4" }
+
+/// The normalized output path inside `root`.
+pub fn capture_output_path(root: str, stamp: str) -> str { "${root}/captured-${stamp}.mp4" }
+
+/// A running capture child, or Off.
+pub enum CaptureChild {
+    Off,
+    On { child: std.sys.IoChild },
+}
+
+/// Whether a capture child is running.
+pub fn capture_running(a: CaptureChild) -> bool {
+    match a {
+        .On { .. } => true,
+        .Off => false,
+    }
+}
+
+/// Starts an FFmpeg capture subprocess writing to `temp_path`; removes a stale temp file first.
+pub fn capture_start(move argv: Vec<str>, temp_path: str) -> CaptureChild needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.remove(temp_path) catch { _ => () }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = try { std.sys.spawn_io(std.sys.argv_command(argv), opts)? } catch { e => {
+        let _ = std.sys.Fs.remove(temp_path) catch { _ => () }
+        fail e
+    } }
+    .On { child }
+}
+
+/// Waits for the capture to end on its own; reports true for exit code 0.
+pub fn capture_finish(move a: CaptureChild) -> bool needs { std.sys.Process } {
+    match move a {
+        .On { child } => {
+            let exit = try { std.sys.IoChild.wait(move child)? } catch { _ => return false }
+            exit is std.sys.Exit.Code { code: 0 }
+        }
+        .Off => false,
+    }
+}
+
+priv fn stop_capture_child(move child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    let _ = std.sys.IoChild.write_all(mut child, std.bytes.of_str("q")) catch { _ => () }
+    std.sys.IoChild.close_stdin(mut child)
+    let exit = try { std.sys.IoChild.wait(move child)? } catch { _ => return false }
+    exit is std.sys.Exit.Code { code: 0 }
+}
+
+/// Asks FFmpeg to stop cleanly so the partial MP4 finalizes; reports true for exit code 0.
+pub fn capture_stop(move a: CaptureChild) -> bool needs { std.sys.Process } {
+    match move a {
+        .On { child } => stop_capture_child(move child),
+        .Off => false,
+    }
+}
+
+/// Aborts the capture child and removes its temporary file.
+pub fn capture_cancel(move a: CaptureChild, temp_path: str) needs { std.sys.Process, std.sys.Fs } {
+    match move a {
+        .On { child } => std.sys.IoChild.abort(move child),
+        .Off => (),
+    }
+    let _ = std.sys.Fs.remove(temp_path) catch { _ => () }
+}
+
+/// Low-resolution preview frame width.
+pub const PREVIEW_W: u64 = 160u64
+/// Low-resolution preview frame height.
+pub const PREVIEW_H: u64 = 90u64
+
+/// argv that decodes the camera device to low-res RGBA rawvideo frames on stdout.
+pub fn preview_argv(request: CaptureRequest, macos: bool, width: u64, height: u64) -> Vec<str> {
+    let argv: Vec<str> = ["ffmpeg", "-v", "error"]
+    if macos {
+        argv.push("-f")
+        argv.push("avfoundation")
+        argv.push("-framerate")
+        argv.push("${request.fps}")
+        argv.push("-video_size")
+        argv.push("${request.width}x${request.height}")
+    } else {
+        argv.push("-f")
+        argv.push("v4l2")
+        argv.push("-video_size")
+        argv.push("${request.width}x${request.height}")
+        argv.push("-framerate")
+        argv.push("${request.fps}")
+    }
+    argv.push("-i")
+    argv.push(request.video_device.clone())
+    for a in [
+        "-map", "0:v:0", "-vf", "scale=${width}:${height}",
+        "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+    ] { argv.push(a.clone()) }
+    argv
+}
+
+/// argv that decodes the generated test pattern as the fake camera preview stream.
+pub fn fake_preview_argv(width: u64, height: u64, fps: u64) -> Vec<str> {
+    [
+        "ffmpeg", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=${width}x${height}:rate=${fps}",
+        "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+    ]
+}
+
+/// Clip metadata for a preview stream at `width` x `height` and `fps`.
+pub fn preview_clip(width: u64, height: u64, fps: u64) -> Clip {
+    Clip { width, height, fps_num: fps, fps_den: 1u64, frames: 1000000u64, duration_s: 3600.0 }
+}
+
+/// A running preview decode subprocess, or Off.
+pub enum PreviewHandle {
+    Off,
+    On { stream: VideoStream },
+}
+
+/// Opens the preview stream for `argv`.
+pub fn preview_open(argv: Vec<str>, width: u64, height: u64, fps: u64) -> PreviewHandle needs { std.sys.Process } fails { std.sys.IoError } {
+    let s = open_argv_stream(argv, preview_clip(width, height, fps))?
+    .On { stream: s }
+}
+
+/// One preview pull result: whether a frame arrived and the next handle.
+pub struct PreviewStep {
+    pub got: bool,
+    pub handle: PreviewHandle,
+}
+
+/// Pulls the next preview frame; a read error ends the preview.
+pub fn preview_pull(move h: PreviewHandle) -> PreviewStep needs { std.sys.Process } {
+    match move h {
+        .Off => PreviewStep { got: false, handle: .Off },
+        .On { stream } => {
+            let got = next_frame(mut stream) catch { _ => false }
+            PreviewStep { got, handle: .On { stream } }
+        }
+    }
+}
+
+/// Closes the preview decode subprocess.
+pub fn preview_close(move h: PreviewHandle) needs { std.sys.Process } {
+    match move h {
+        .On { stream } => close_stream(move stream),
+        .Off => (),
+    }
+}
+
+/// Whether the preview stream is running.
+pub fn preview_running(h: PreviewHandle) -> bool {
+    match h {
+        .On { .. } => true,
+        .Off => false,
+    }
+}
+
+/// A copy of the current preview frame bytes.
+pub fn preview_frame(h: PreviewHandle) -> Vec<u8> {
+    match h {
+        .On { stream } => stream_frame(stream).to_vec(),
+        .Off => Vec.new<u8>(),
+    }
+}

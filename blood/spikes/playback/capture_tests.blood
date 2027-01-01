@@ -1,0 +1,222 @@
+namespace playback
+
+priv fn capture_req(temp_path: str) -> CaptureRequest {
+    CaptureRequest {
+        temp_path: temp_path.clone(),
+        duration_s: 10.0,
+        fps: 30u64,
+        width: 320u64,
+        height: 180u64,
+        video_device: "/dev/video0",
+        audio_device: "default",
+    }
+}
+
+priv fn joined_has_shell(argv: Vec<str>) -> bool {
+    let j = std.text.join(argv.clone(), " ")
+    j.contains(";") || j.contains("|") || j.contains("&&")
+}
+
+priv fn arg_after(argv: Vec<str>, flag: str) -> str {
+    let i = 0u64
+    while i + 1u64 < argv.len() {
+        if argv[i] == flag { return argv[i + 1u64].clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
+test "capture argv uses v4l2 and pulse and stays an argv array" {
+    let argv = capture_argv(capture_req("/root/.capture-1.part.mp4"), false)
+    let joined = std.text.join(argv.clone(), " ")
+    assert joined.contains("-f v4l2")
+    assert joined.contains("-i /dev/video0")
+    assert joined.contains("-f pulse")
+    assert joined.contains("-i default")
+    assert joined.contains("-c:v libx264")
+    assert joined.contains("-c:a aac")
+    assert argv[argv.len() - 1u64] == "/root/.capture-1.part.mp4"
+    assert !joined_has_shell(argv.clone())
+    assert argv.contains("-progress")
+    assert argv.contains("-nostats")
+    let args2 = capture_argv(capture_req("/root/.capture-1.part.mp4"), false)
+    assert std.text.join(argv, " ") == std.text.join(args2, " ")
+}
+
+test "capture argv uses avfoundation on macos and keeps a hostile path in argv" {
+    let req = CaptureRequest {
+        temp_path: "/tmp/\"; rm -rf / #.mp4",
+        duration_s: 12.5,
+        fps: 30u64,
+        width: 1920u64,
+        height: 1080u64,
+        video_device: "0:0",
+        audio_device: "0",
+    }
+    let argv = capture_argv(req, true)
+    let joined = std.text.join(argv.clone(), " ")
+    assert joined.contains("-f avfoundation")
+    assert joined.contains("-i 0:0")
+    assert joined.contains("-video_size 1920x1080")
+    assert joined.contains("-framerate 30")
+    assert argv[argv.len() - 1u64] == "/tmp/\"; rm -rf / #.mp4"
+    assert !joined.contains("&&")
+}
+
+test "capture argv limits duration with three decimals" {
+    let req = CaptureRequest {
+        temp_path: "/out/c.mp4",
+        duration_s: 12.5,
+        fps: 25u64,
+        width: 640u64,
+        height: 480u64,
+        video_device: "/dev/video2",
+        audio_device: "alsa_input.usb",
+    }
+    let argv = capture_argv(req, false)
+    assert arg_after(argv.clone(), "-t") == "12.500"
+    assert argv.contains("/dev/video2")
+    assert argv.contains("alsa_input.usb")
+    assert !joined_has_shell(argv)
+}
+
+test "device list argv differs by platform" {
+    let mac = device_list_argv(true)
+    let joined = std.text.join(mac.clone(), " ")
+    assert joined.contains("-f avfoundation")
+    assert joined.contains("-list_devices true")
+    let lin = device_list_argv(false)
+    let lj = std.text.join(lin.clone(), " ")
+    assert lj.contains("-f v4l2")
+    assert lj.contains("/dev/video0")
+    assert !joined_has_shell(lin)
+}
+
+test "capture paths stay inside the chosen root" {
+    let root = "/tmp/verbal-capture-root"
+    let temp = capture_temp_path(root, "run1")
+    let out = capture_output_path(root, "run1")
+    assert temp.starts_with("/tmp/verbal-capture-root/")
+    assert out.starts_with("/tmp/verbal-capture-root/")
+    assert !temp.contains("..")
+    assert !out.contains("..")
+    assert temp.ends_with(".part.mp4")
+    assert out.ends_with(".mp4")
+}
+
+test "fake camera capture normalizes to an mp4 that ffprobe reads and the player opens" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_capture")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let temp = capture_temp_path(root, "fake")
+        let out = capture_output_path(root, "fake")
+        let argv = fake_capture_argv(temp.clone(), 3.0, 30u64, 320u64, 180u64)
+        assert !joined_has_shell(argv.clone())
+        let cap = capture_start(argv, temp.clone())?
+        assert capture_finish(move cap)
+        let raw_size = std.sys.Fs.read(temp)?
+        assert raw_size.len() > 1000u64
+        let norm = normalize_argv(temp.clone(), out.clone())
+        assert !joined_has_shell(norm.clone())
+        let _ = run_capture(norm, 65536u64)?
+        let _ = std.sys.Fs.remove(temp) catch { _ => () }
+        assert !(std.sys.Fs.exists(temp) catch { _ => true })
+        let c = probe(out)?
+        assert c.width == 320u64 && c.height == 180u64
+        assert c.fps_num == 30u64 && c.fps_den == 1u64
+        assert c.frames >= 89u64 && c.frames <= 91u64
+        let dur = c.duration_s
+        assert dur > 2.9 && dur < 3.1
+        let fb = frame_bytes(c)
+        let f0 = decode(out, c, 0.0, 1u64)?
+        assert f0.len() == fb
+        let s = open_stream(out, c, 0.0)?
+        let got = next_frame(mut s) catch { _ => false }
+        assert got
+        assert std.bytes.common_prefix_len(stream_frame(s), f0.view_of()) == fb
+        close_stream(move s)
+    }
+}
+
+test "capture stop asks ffmpeg to finish and keeps the partial mp4" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("playback_stop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let temp = capture_temp_path(root, "stop")
+        let argv = fake_capture_argv(temp.clone(), 30.0, 30u64, 320u64, 180u64)
+        let cap = capture_start(argv, temp.clone())?
+        std.time.sleep(std.time.millis(200))
+        assert capture_running(cap)
+        let ok = capture_stop(move cap)
+        assert ok
+        let bytes = std.sys.Fs.read(temp)?
+        assert bytes.len() > 1000u64
+        let _ = std.sys.Fs.remove(temp) catch { _ => () }
+        assert !(std.sys.Fs.exists(temp) catch { _ => true })
+    }
+}
+
+test "preview argv decodes the camera to low-res raw frames" {
+    let req = capture_req("/root/.capture-1.part.mp4")
+    let lin = preview_argv(req, false, PREVIEW_W, PREVIEW_H)
+    let lj = std.text.join(lin.clone(), " ")
+    assert lj.contains("-f v4l2")
+    assert lj.contains("-vf scale=160:90")
+    assert lj.contains("-f rawvideo")
+    assert lj.contains("-pix_fmt rgba")
+    assert lin[lin.len() - 1u64] == "-"
+    assert !joined_has_shell(lin)
+    let req2 = CaptureRequest {
+        temp_path: "/root/c.mp4",
+        duration_s: 3.0,
+        fps: 30u64,
+        width: 1280u64,
+        height: 720u64,
+        video_device: "0:0",
+        audio_device: "0",
+    }
+    let mac = preview_argv(req2, true, PREVIEW_W, PREVIEW_H)
+    let mj = std.text.join(mac.clone(), " ")
+    assert mj.contains("-f avfoundation")
+    assert mj.contains("-i 0:0")
+    assert mj.contains("-vf scale=160:90")
+    assert !joined_has_shell(mac)
+    let fake = fake_preview_argv(PREVIEW_W, PREVIEW_H, 30u64)
+    assert joined_has_shell(fake.clone()) == false
+    assert fake[fake.len() - 1u64] == "-"
+}
+
+test "fake preview stream yields low-res distinct frames for the window" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let argv = fake_preview_argv(PREVIEW_W, PREVIEW_H, 30u64)
+        let hnd = preview_open(argv, PREVIEW_W, PREVIEW_H, 30u64)?
+        let step1 = preview_pull(move hnd)
+        assert step1.got
+        let h1 = step1.handle
+        let f1 = preview_frame(h1)
+        assert f1.len() == PREVIEW_W * PREVIEW_H * 4u64
+        let step2 = preview_pull(move h1)
+        assert step2.got
+        let h2 = step2.handle
+        let f2 = preview_frame(h2)
+        assert std.bytes.common_prefix_len(f1.view_of(), f2.view_of()) < f1.len()
+        preview_close(move h2)
+    }
+}
+
+test "cancel stops the fake capture and removes its temp file" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let temp = capture_temp_path(root, "cancel")
+        let argv = fake_capture_argv(temp.clone(), 30.0, 30u64, 320u64, 180u64)
+        let cap = capture_start(argv, temp.clone())?
+        capture_cancel(move cap, temp.clone())
+        assert !(std.sys.Fs.exists(temp) catch { _ => true })
+        let out = capture_output_path(root, "cancel")
+        assert !(std.sys.Fs.exists(out) catch { _ => true })
+    }
+}
