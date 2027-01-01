@@ -1,0 +1,125 @@
+namespace verbal
+
+/// The transcript tables a Verbal project database has (subset of packages/core/src/project-db.ts).
+priv const VERBAL_SCHEMA: str = """
+CREATE TABLE project (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  active_source_id TEXT,
+  single_row INTEGER NOT NULL DEFAULT 1 CHECK (single_row = 1) UNIQUE,
+  language TEXT CHECK (language IN ('th', 'en', 'auto')),
+  voice_id TEXT,
+  voice_consent_at TEXT
+);
+CREATE TABLE transcripts (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  engine TEXT NOT NULL,
+  language TEXT NOT NULL,
+  words_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (source_id, version)
+);
+"""
+
+priv const WORDS_JSON: str = """
+[
+  {"id": "w1", "text": "Hello", "start": 0.0, "end": 0.4},
+  {"id": "w2", "text": "from", "start": 0.4, "end": 0.7},
+  {"id": "w3", "text": "Verbal", "start": 0.7, "end": 1.2}
+]
+"""
+
+test "loads the newest transcript words from a verbal project db" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        sql.exec_script(VERBAL_SCHEMA)?
+        let _ = sql.exec(
+            "INSERT INTO project(id, name, created_at) VALUES(?, ?, ?)",
+            [sql.text("p1"), sql.text("Demo project"), sql.text("2027-01-01T00:00:00Z")],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO transcripts(id, source_id, version, engine, language, words_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [sql.text("t1"), sql.text("s1"), sql.int(1), sql.text("whisper"), sql.text("en"), sql.text(WORDS_JSON), sql.text("2027-01-01T00:00:01Z")],
+        )?
+        let pw = load_project_words()?
+        assert pw.project_name == "Demo project"
+        assert pw.engine == "whisper"
+        assert pw.language == "en"
+        assert pw.words.len() == 3
+        assert pw.words[0].text == "Hello"
+        assert pw.words[2].end == 1.2
+    }
+}
+
+test "loads the newest transcript version when several exist" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        sql.exec_script(VERBAL_SCHEMA)?
+        let _ = sql.exec(
+            "INSERT INTO project(id, name, created_at) VALUES(?, ?, ?)",
+            [sql.text("p1"), sql.text("Demo project"), sql.text("2027-01-01T00:00:00Z")],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO transcripts(id, source_id, version, engine, language, words_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [sql.text("t1"), sql.text("s1"), sql.int(1), sql.text("whisper"), sql.text("en"), sql.text(WORDS_JSON), sql.text("2027-01-01T00:00:01Z")],
+        )?
+        let newer = """
+[{"id": "n1", "text": "newer", "start": 0.0, "end": 0.3}]
+"""
+        let _ = sql.exec(
+            "INSERT INTO transcripts(id, source_id, version, engine, language, words_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [sql.text("t2"), sql.text("s1"), sql.int(2), sql.text("whisper"), sql.text("en"), sql.text(newer), sql.text("2027-01-01T00:10:00Z")],
+        )?
+        let pw = load_project_words()?
+        assert pw.words.len() == 1
+        assert pw.words[0].text == "newer"
+    }
+}
+
+test "keeps unicode and thai word text intact" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        sql.exec_script(VERBAL_SCHEMA)?
+        let _ = sql.exec(
+            "INSERT INTO project(id, name, created_at) VALUES(?, ?, ?)",
+            [sql.text("p1"), sql.text("ตัวอย่าง"), sql.text("2027-01-01T00:00:00Z")],
+        )?
+        let thai = """
+[{"id": "t1", "text": "สวัสดี", "start": 0.0, "end": 0.5}, {"id": "t2", "text": "crème-brûlée", "start": 0.5, "end": 1.0}]
+"""
+        let _ = sql.exec(
+            "INSERT INTO transcripts(id, source_id, version, engine, language, words_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [sql.text("t1"), sql.text("s1"), sql.int(1), sql.text("whisper"), sql.text("th"), sql.text(thai), sql.text("2027-01-01T00:00:01Z")],
+        )?
+        let pw = load_project_words()?
+        assert pw.project_name == "ตัวอย่าง"
+        assert pw.language == "th"
+        assert pw.words.len() == 2
+        assert pw.words[0].text == "สวัสดี"
+        assert pw.words[1].text == "crème-brûlée"
+    }
+}
+
+test "fmt_time renders mm:ss.mmm" {
+    assert fmt_time(0.0) == "00:00.000"
+    assert fmt_time(83.25) == "01:23.250"
+    assert fmt_time(600.0) == "10:00.000"
+}
+
+test "draw renders the title and one row per word" {
+    let words: Vec<SourceWord> = [
+        SourceWord { id: "a", text: "one", start: 0.0, end: 0.3 },
+        SourceWord { id: "b", text: "two", start: 0.3, end: 0.6 },
+        SourceWord { id: "c", text: "three", start: 0.6, end: 1.0 },
+    ]
+    let app = Window { project: ProjectWords { project_name: "Demo", engine: "whisper", language: "en", words } }
+    let w = ui.Scene.open<Msg>(64, 720.0, 480.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let kind = w.step_with(app, mut sh, text, draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert sh.runs >= 6
+    let root = ui.key("root")
+    assert w.rect_of(root.child("title")) is .Some(_)
+    assert w.rect_of(root.child("words").child("w2")) is .Some(_)
+}

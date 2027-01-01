@@ -1,0 +1,48 @@
+name: blood-spike
+
+on:
+  push:
+    branches: [blood-spike-ci]
+  workflow_dispatch:
+  # Scheduled runs only execute from a repository's default branch.
+  # This workflow lives on the orphan branch blood-spike-ci, so this cron
+  # does not run here; it is kept for when the workflow reaches the default branch.
+  schedule:
+    - cron: "23 3 * * *"
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the latest Blood release
+        run: |
+          chmod +x blood/scripts/install_blood.sh
+          blood/scripts/install_blood.sh "$HOME/.local/blood-current"
+          echo "$HOME/.local/blood-current" >> "$GITHUB_PATH"
+
+      - name: Record the Blood version
+        run: |
+          blood --version
+          cat "$(dirname "$HOME/.local/blood-current")/blood-version.txt" | tail -1 >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check and test
+        working-directory: blood
+        run: |
+          blood check
+          blood test
+
+      - name: Build
+        working-directory: blood
+        run: blood build verbal.main -o build/verbal-blood
+
+      - name: Render a frame headlessly
+        working-directory: blood
+        run: ./build/verbal-blood sample/project.db --headless-render build/shot.png --frames 2
+
+      - name: Upload the rendered frame
+        uses: actions/upload-artifact@v4
+        with:
+          name: verbal-blood-macos-frame
+          path: blood/build/shot.png

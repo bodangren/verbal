@@ -1,0 +1,61 @@
+namespace verbal
+
+/// One transcript word in source seconds, as stored in a Verbal transcript version
+/// (`words_json` in the `transcripts` table of a Verbal `project.db`).
+@derive(std.Json)
+pub struct SourceWord {
+    pub id: str,
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// The transcript view a window renders: the project name plus the newest transcript.
+pub struct ProjectWords {
+    pub project_name: str,
+    pub engine: str,
+    pub language: str,
+    pub words: Vec<SourceWord>,
+}
+
+@derive(sql.Row)
+priv struct NameRow { pub name: str }
+
+@derive(sql.Row)
+priv struct TranscriptRow {
+    pub engine: str,
+    pub language: str,
+    pub words_json: str,
+}
+
+/// Reads the project name and the newest transcript from an open Verbal project database.
+pub fn load_project_words() -> ProjectWords needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let name = sql.query_one<NameRow>("SELECT name FROM project", [])?
+    let t = sql.query_opt<TranscriptRow>(
+        "SELECT engine, language, words_json FROM transcripts ORDER BY version DESC LIMIT 1",
+        [],
+    )?
+    if t is .Some(row) {
+        ProjectWords {
+            project_name: name.name,
+            engine: row.engine,
+            language: row.language,
+            words: std.json.decode<Vec<SourceWord>>(row.words_json)?,
+        }
+    } else {
+        ProjectWords { project_name: name.name, engine: "", language: "", words: [] }
+    }
+}
+
+/// `12.3` seconds as `00:12.300` for one word row.
+pub fn fmt_time(seconds: f64) -> str {
+    let total_ms = (seconds * 1000.0).to_u64()
+    let minutes = total_ms / 60000u64
+    let rest_ms = total_ms % 60000u64
+    let secs = rest_ms / 1000u64
+    let ms = rest_ms % 1000u64
+    let mm = if minutes < 10u64 { "0${minutes}" } else { "${minutes}" }
+    let ss = if secs < 10u64 { "0${secs}" } else { "${secs}" }
+    let mmm = if ms < 10u64 { "00${ms}" } else if ms < 100u64 { "0${ms}" } else { "${ms}" }
+    "${mm}:${ss}.${mmm}"
+}
