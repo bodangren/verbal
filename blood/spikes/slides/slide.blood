@@ -1,0 +1,82 @@
+namespace slides
+
+/// Frame clock: map source seconds to a frame number at the given fps.
+/// Uses pkg/timeline (ns conversion) so the mapping is explicit.
+pub fn frame_at(seconds: f64, fps: timeline.Fps) -> u64 {
+    let t_ns = timeline.sec(seconds)
+    timeline.ns_to_frame(t_ns, fps)
+}
+
+pub struct FrameWindow {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Share of scene length, clamped so reveal ends by 70% (REVEAL_END_SHARE).
+pub fn share_window(duration_frames: u64, from_share: f64, to_share: f64) -> FrameWindow {
+    let reveal_end_share = 0.7
+    let end_share = to_share
+    if to_share > reveal_end_share { end_share = reveal_end_share }
+    let start = round_u64(duration_frames.to_f64() * from_share)
+    let end = round_u64(duration_frames.to_f64() * end_share)
+    FrameWindow { start: start, end: end }
+}
+
+/// Linear 0..1 progress across a window, clamped.
+pub fn window_progress(frame: u64, w: FrameWindow) -> f64 {
+    if w.end <= w.start {
+        if frame >= w.end { return 1.0 }
+        return 0.0
+    }
+    let t = (frame.to_f64() - w.start.to_f64()) / (w.end.to_f64() - w.start.to_f64())
+    clamp01(t)
+}
+
+pub fn clamp01(value: f64) -> f64 {
+    if value < 0.0 { return 0.0 }
+    if value > 1.0 { return 1.0 }
+    value
+}
+
+/// Cubic ease-out for a 0..1 value.
+pub fn ease_out_cubic(value: f64) -> f64 {
+    let t = clamp01(value)
+    let inv = 1.0 - t
+    1.0 - (inv * inv * inv)
+}
+
+pub fn round_u64(value: f64) -> u64 {
+    if value <= 0.0 { return 0u64 }
+    (value + 0.5).to_u64()
+}
+
+/// Pixels per design pixel: templates designed at 1920 px wide.
+pub fn unit(width: f64) -> f64 {
+    width / 1920.0
+}
+
+/// Side padding that keeps text inside the safe frame.
+pub fn safe_inset(width: f64) -> f64 {
+    let inset = width * 0.07
+    if inset > 134.0 { return 134.0 }
+    inset
+}
+
+/// Average glyph width of the condensed face, in em, with its tracking.
+fn condensed_glyph_em() -> f64 { 0.46 }
+
+/// Condensed run never shrinks below this share of its base size.
+fn condensed_floor_share() -> f64 { 0.4 }
+
+/// Font size that keeps a condensed run on `lines` lines inside `usable_width`.
+pub fn condensed_font_size(text: str, usable_width: f64, base: f64, lines: f64) -> f64 {
+    let glyphs = if text.len() < 1u64 { 1.0 } else { text.len().to_f64() }
+    let fit = (usable_width * lines) / (glyphs * condensed_glyph_em())
+    let floor = (base * condensed_floor_share()).to_u64().to_f64()
+    let result = fit
+    if base < result { result = base }
+    if result < floor { result = floor }
+    // floor to integer like TS Math.floor
+    let floored = result.to_u64().to_f64()
+    floored
+}

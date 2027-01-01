@@ -1,0 +1,155 @@
+namespace slides
+
+test "frame clock maps source seconds to frame numbers at 30 fps" {
+    let fps: timeline.Fps = 30u32
+    assert frame_at(0.0, fps) == 0u64
+    assert frame_at(0.5, fps) == 15u64
+    assert frame_at(1.0, fps) == 30u64
+}
+
+test "format_thousands groups digits like the Remotion stat counter" {
+    assert format_thousands(0i64) == "0"
+    assert format_thousands(1000i64) == "1,000"
+    assert format_thousands(2400000i64) == "2,400,000"
+    assert format_thousands(-42i64) == "-42"
+}
+
+test "ease_out_cubic matches the TS stat counter endpoints" {
+    assert ease_out_cubic(0.0) == 0.0
+    assert ease_out_cubic(1.0) == 1.0
+    let mid = ease_out_cubic(0.5)
+    assert mid > 0.8
+    assert mid < 0.9
+}
+
+test "count up value follows the default stat counter window" {
+    // Default stat window for 90 frames at 30fps: start=round(90*0.08)=7, end=round(90*0.55)=50
+    let w = stat_window_default(90u64)
+    assert w.start == 7u64
+    assert w.end == 50u64
+    assert count_up_value(0u64, w, 1000i64) == 0i64
+    assert count_up_value(7u64, w, 1000i64) == 0i64
+    assert count_up_value(50u64, w, 1000i64) == 1000i64
+    assert count_up_value(60u64, w, 1000i64) == 1000i64
+}
+
+test "suppressed count cue shows the final value at every frame (TS case)" {
+    let props = StatCounterProps {
+        value: 1000i64,
+        prefix: "",
+        suffix: "",
+        label: "",
+        sublabel: .None,
+        count_cue_suppressed: true,
+    }
+    assert shown_stat_value(0u64, 30u32, 90u64, props) == "1,000"
+    assert shown_stat_value(10u64, 30u32, 90u64, props) == "1,000"
+    assert shown_stat_value(60u64, 30u32, 90u64, props) == "1,000"
+}
+
+test "default count-up shows 0 then final value (TS case)" {
+    let props = StatCounterProps {
+        value: 1000i64,
+        prefix: "",
+        suffix: "",
+        label: "",
+        sublabel: .None,
+        count_cue_suppressed: false,
+    }
+    assert shown_stat_value(0u64, 30u32, 90u64, props) == "0"
+    assert shown_stat_value(60u64, 30u32, 90u64, props) == "1,000"
+}
+
+test "stat windows default layout for 90 frames at 30fps" {
+    let w = stat_windows_default(90u64)
+    assert w.count.start == 7u64
+    assert w.count.end == 50u64
+    assert w.label.start == 45u64
+    assert w.label.end == 59u64
+    assert w.sub.start == 54u64
+    assert w.sub.end == 63u64
+}
+
+test "typed_char_count reveals label across its window" {
+    let w = FrameWindow { start: 45u64, end: 59u64 }
+    assert typed_char_count(0u64, w, 5u64) == 0u64
+    assert typed_char_count(45u64, w, 5u64) == 0u64
+    assert typed_char_count(59u64, w, 5u64) == 5u64
+    let mid = typed_char_count(52u64, w, 5u64)
+    assert mid > 0u64
+    assert mid < 5u64
+}
+
+test "safe_inset and condensed_font_size match TS layout cases" {
+    // safeInset
+    let s1280 = safe_inset(1280.0)
+    assert s1280 > 89.0
+    assert s1280 < 91.0
+    let s1920 = safe_inset(1920.0)
+    assert s1920 > 133.0
+    assert s1920 < 135.0
+    // condensedFontSize: short text keeps base
+    let short = condensed_font_size("1000", 1652.0, 340.0, 1.0)
+    assert short == 340.0
+    // long text shrinks but not below 40%
+    let long = condensed_font_size("99999999999999999999", 1652.0, 340.0, 1.0)
+    assert long < 340.0
+    assert long >= 136.0
+}
+
+test "end-state frame shows final number, full label, full sublabel progress" {
+    let props = StatCounterProps {
+        value: 1000i64,
+        prefix: "",
+        suffix: "",
+        label: "CASES",
+        sublabel: .Some("and counting"),
+        count_cue_suppressed: false,
+    }
+    // frame 89/90 = end of 90-frame scene (3s@30fps), all windows complete
+    assert shown_stat_value(90u64, 30u32, 90u64, props) == "1,000"
+    let w = stat_windows_default(90u64)
+    assert typed_char_count(90u64, w.label, 5u64) == 5u64
+    assert window_progress(90u64, w.sub) == 1.0
+}
+
+test "srgb_to_linear converts CRIME bg to near-linear" {
+    // #0B0D10 = 11,13,16 sRGB
+    let r = srgb_to_linear(11.0 / 255.0)
+    let g = srgb_to_linear(13.0 / 255.0)
+    let b = srgb_to_linear(16.0 / 255.0)
+    // linear should be very small (much less than sRGB value)
+    assert r > 0.003
+    assert r < 0.004
+    assert g > 0.004
+    assert g < 0.006
+    assert b > 0.005
+    assert b < 0.008
+    // round-trip sanity: linear -> sRGB approx back
+    // (we only test forward direction; renderer does linear->sRGB)
+}
+
+test "end-state uses final frame 89 for 90-frame scene" {
+    let props = StatCounterProps {
+        value: 1000i64,
+        prefix: "",
+        suffix: "",
+        label: "CASES",
+        sublabel: .Some("and counting"),
+        count_cue_suppressed: false,
+    }
+    // last frame of a 90-frame (0-indexed 0..89) scene
+    assert shown_stat_value(89u64, 30u32, 90u64, props) == "1,000"
+    let w = stat_windows_default(90u64)
+    assert typed_char_count(89u64, w.label, 5u64) == 5u64
+    assert window_progress(89u64, w.sub) == 1.0
+}
+
+test "bar block width is fixed to final text width" {
+    // "1,000" = 5 chars, 340px base, 0.358em per glyph => 608.6px
+    let w = condensed_font_size("1,000", 1652.0, 340.0, 1.0)
+    let glyphs = 5.0
+    let block_w = glyphs * w * 0.358
+    assert block_w > 600.0
+    assert block_w < 620.0
+}

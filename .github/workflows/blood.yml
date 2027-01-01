@@ -93,3 +93,24 @@ jobs:
           name: playback-spike-macos-seek-probe
           path: blood/spikes/playback/seek_probe.txt
           if-no-files-found: ignore
+
+      - name: Check and render the stat counter
+        working-directory: blood/spikes/slides
+        env:
+          BEBAS_FONT: ${{ github.workspace }}/blood/spikes/slides/fonts/BebasNeue-Regular.ttf
+        run: |
+          blood check
+          blood test
+          bash render_refs.sh
+
+      - name: Compare the three frames with Remotion
+        working-directory: blood/spikes/slides
+        run: bash compare_refs.sh
+
+      - name: Save the macOS frames for comparison
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stat-counter-macos-frames
+          path: blood/spikes/slides/build/frames-1080p/*.png
+          if-no-files-found: error

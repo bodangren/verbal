@@ -1,0 +1,106 @@
+namespace slides
+
+pub struct StatCounterProps {
+    pub value: i64,
+    pub prefix: str,
+    pub suffix: str,
+    pub label: str,
+    pub sublabel: Option<str>,
+    pub count_cue_suppressed: bool,
+}
+
+pub struct StatWindows {
+    pub count: FrameWindow,
+    pub label: FrameWindow,
+    pub sub: FrameWindow,
+}
+
+/// Default stat windows for no cue.
+/// Matches TS statWindows(durationFrames, fps, undefined):
+/// count=shareWindow(durationFrames,0.08,0.55), label=shareWindow(durationFrames,0.5,0.66), sub=shareWindow(durationFrames,0.6,0.7)
+pub fn stat_windows_default(duration_frames: u64) -> StatWindows {
+    StatWindows {
+        count: share_window(duration_frames, 0.08, 0.55),
+        label: share_window(duration_frames, 0.5, 0.66),
+        sub: share_window(duration_frames, 0.6, 0.7),
+    }
+}
+
+/// Default count window for a stat counter with no cue.
+pub fn stat_window_default(duration_frames: u64) -> FrameWindow {
+    stat_windows_default(duration_frames).count
+}
+
+/// Counted value at a frame, ease-out across its window.
+pub fn count_up_value(frame: u64, w: FrameWindow, target: i64) -> i64 {
+    let p = ease_out_cubic(window_progress(frame, w))
+    let v = p * target.to_f64()
+    if v <= 0.0 { return 0i64 }
+    (v + 0.5).to_i64()
+}
+
+/// Whole number with a comma every three digits.
+pub fn format_thousands(value: i64) -> str {
+    let negative = value < 0i64
+    let abs: u64 = if negative { (0i64 - value).to_u64() } else { value.to_u64() }
+    let digits: str = ""
+    std.text.push_u64(mut digits, abs)
+    let grouped = group_digits(move digits)
+    if negative && grouped != "0" { return "-${grouped}" }
+    grouped
+}
+
+fn group_digits(move digits: str) -> str {
+    let n = digits.len()
+    if n <= 3u64 { return digits }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        let pos_from_end = n - i
+        if i > 0u64 && pos_from_end % 3u64 == 0u64 {
+            out.push(",")
+        }
+        let part = digits[i..(i + 1u64)]
+        out.push(part)
+        i = i + 1u64
+    }
+    out
+}
+
+/// How many characters of a text show at a frame.
+pub fn typed_char_count(frame: u64, w: FrameWindow, length: u64) -> u64 {
+    let p = window_progress(frame, w)
+    (p * length.to_f64()).to_u64()
+}
+
+/// Red glow strength from 0 to 1. 0 before landedFrame, ramps up, then breathes.
+pub fn glow_pulse(frame: u64, landed_frame: u64, fps: u32) -> f64 {
+    if frame < landed_frame { return 0.0 }
+    let seconds = (frame - landed_frame).to_f64() / fps.to_f64()
+    clamp01(seconds / 0.5)
+}
+
+/// On for half of each period, starting on.
+pub fn blink_on(frame: u64, fps: u32, period_seconds: f64) -> bool {
+    let half = period_seconds / 2.0
+    let idx = (frame.to_f64() / fps.to_f64() / half).to_u64()
+    idx % 2u64 == 0u64
+}
+
+/// Final number text (prefix + formatted value + suffix).
+pub fn final_number_text(props: StatCounterProps) -> str {
+    let n = format_thousands(props.value)
+    "${props.prefix}${n}${props.suffix}"
+}
+
+/// The shown number string for a stat counter at a given frame.
+pub fn shown_stat_value(frame: u64, _fps_u32: u32, duration_frames: u64, props: StatCounterProps) -> str {
+    let shown = if props.count_cue_suppressed {
+        props.value
+    } else {
+        let w = stat_window_default(duration_frames)
+        count_up_value(frame, w, props.value)
+    }
+    let n = format_thousands(shown)
+    "${props.prefix}${n}${props.suffix}"
+}

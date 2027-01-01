@@ -1,0 +1,105 @@
+namespace slides
+
+@derive(Copy, Eq)
+pub enum Msg { Quit }
+
+/// The value after `--flag`, or "".
+fn flag_value(args: Vec<str>, flag: str) -> str {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return args[i + 1u64].clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
+fn flag_u64(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    let v = flag_value(args, flag)
+    if v.len() == 0u64 { return fallback }
+    std.text.parse_u64(v) catch { _ => fallback }
+}
+
+fn flag_i64(args: Vec<str>, flag: str, fallback: i64) -> i64 {
+    let v = flag_value(args, flag)
+    if v.len() == 0u64 { return fallback }
+    std.text.parse_i64(v) catch { _ => fallback }
+}
+
+/// Render one stat-counter frame to a PNG.
+/// Usage: --headless-render <png> --frame <n> [--fps 30] [--duration-frames 90]
+///        [--value 1000] [--label CASES] [--sublabel "and counting"]
+/// The Linux host also reads --headless-render and saves the PNG on close.
+pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let png_path = flag_value(args, "--headless-render")
+        if png_path.len() == 0u64 {
+            // No render requested; S2 tests use `blood test`.
+            return 0u8
+        }
+        let frame = flag_u64(args, "--frame", 0u64)
+        let fps = flag_u64(args, "--fps", 30u64).to_u32()
+        let duration_frames = flag_u64(args, "--duration-frames", 90u64)
+        let value = flag_i64(args, "--value", 1000i64)
+        let label = flag_value(args, "--label")
+        let sublabel_raw = flag_value(args, "--sublabel")
+        let sublabel: Option<str> = if sublabel_raw.len() > 0u64 { Option.Some(sublabel_raw) } else { Option.None }
+
+        let props = StatCounterProps {
+            value: value,
+            prefix: "",
+            suffix: "",
+            label: if label.len() > 0u64 { label } else { "CASES" },
+            sublabel: sublabel,
+            count_cue_suppressed: false,
+        }
+        let app = StatFrame {
+            frame: frame,
+            fps: fps,
+            duration_frames: duration_frames,
+            props: props,
+            width: 1920.0,
+            height: 1080.0,
+        }
+
+        provide { ui.WindowHost } {
+            let sh = ui.Window.open(1920.0, 1080.0, "Verbal slide spike", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+            if !sh.is_open() { return 2u8 }
+            defer sh.close()
+            // Register bundled Bebas Neue for the number (best-effort; host may ignore).
+            let font_bebas = flag_value(args, "--font-bebas")
+            let bebas_path = if font_bebas.len() > 0u64 { font_bebas } else { "../../../tools/remotion/public/fonts/bebas-neue/BebasNeue-Regular.ttf" }
+            let font_ok = ui.Window.font(mut sh, 16u8, bebas_path, 0u8)
+            if !font_ok { std.sys.Stdio.eprintln("font register failed: ${bebas_path}") } else { std.sys.Stdio.eprintln("font registered: ${bebas_path}") }
+            let scene = ui.Scene.new<Msg>(1920.0, 1080.0)
+            let ev_buf = std.buf.filled<ui.engine.HostEvent>(
+                32u64,
+                ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+            )
+            let text = ui.OutlineText {}
+            let painted = 0u64
+            let quit = false
+            while sh.is_open() && !quit {
+                let evs = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                let n = sh.poll_window(16u64, mut evs, mut scene, text)
+                let i = 0u64
+                while i < n {
+                    let ev = evs[i]
+                    let _ = sh.route_event(ev, mut scene, mut app)
+                    i = i + 1u64
+                }
+                scene.invalidate()
+                let kind = scene.step_host(app, mut sh)
+                let _ = ui.Window.present(mut sh, mut scene, kind, true)
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    painted = painted + 1u64
+                    if painted >= 1u64 {
+                        // Host saves PNG on close when --headless-render is in argv.
+                        quit = true
+                    }
+                }
+            }
+            0u8
+        }
+    }
+}
