@@ -208,3 +208,131 @@ pub fn decode_wav(path: str, seek_s: f64, seconds: f64) -> Vec<u8> needs { std.s
     }
     out
 }
+
+/// argv that streams every RGBA frame of a clip from `seek_s` to stdout, in order.
+pub fn stream_argv(path: str, seek_s: f64) -> Vec<str> {
+    let argv: Vec<str> = ["ffmpeg", "-v", "error"]
+    if seek_s > 0.0 {
+        argv.push("-ss")
+        argv.push(ms_arg(seek_s))
+    }
+    argv.push("-i")
+    argv.push(path.clone())
+    for a in ["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba"] { argv.push(a.clone()) }
+    argv.push("-")
+    argv
+}
+
+priv fn capture_opts() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+}
+
+/// A sequential RGBA frame stream over one FFmpeg subprocess.
+pub struct VideoStream {
+    priv child: std.Option<std.sys.IoChild>,
+    pub clip: Clip,
+    pub frames_read: u64 = 0,
+    priv frame: Vec<u8>,
+}
+
+/// Opens the stream at `seek_s` source seconds.
+pub fn open_stream(path: str, c: Clip, seek_s: f64) -> VideoStream needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.argv_command(stream_argv(path, seek_s)), capture_opts())?
+    VideoStream { child: .Some(child), clip: c, frame: Vec.with_capacity<u8>(frame_bytes(c)) }
+}
+
+priv fn close_child(move c: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = std.sys.IoChild.close(move c) catch { _ =>
+        std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" }
+    }
+}
+
+/// Fills `frame` with the next frame; reports false at a clean end of stream.
+priv fn pull_frame(mut c: std.sys.IoChild, clip: Clip, mut frame: Vec<u8>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    frame.clear()
+    let want = frame_bytes(clip)
+    while frame.len() < want {
+        let scratch = std.bytes.Bytes.with_capacity(65536u64)
+        let n = std.sys.IoChild.read_stdout_some(mut c, mut scratch)?
+        if n == 0u64 {
+            if frame.len() == 0u64 { return false }
+            fail std.sys.io(std.sys.IoKind.UnexpectedEof, "truncated frame")
+        }
+        frame.push_bytes(scratch.view_of()[0u64..n])
+    }
+    true
+}
+
+/// Pulls the next frame into the stream; reports false at end of stream or after a read error.
+pub fn next_frame(mut s: VideoStream) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let slot = move s.child
+    let c = match move slot {
+        .Some(c) => c
+        .None => {
+            s.child = .None
+            return false
+        }
+    }
+    let got = try { pull_frame(mut c, s.clip, mut s.frame)? } catch { e => {
+        close_child(move c)
+        s.child = .None
+        fail e
+    } }
+    if got {
+        s.child = .Some(move c)
+        s.frames_read = s.frames_read + 1u64
+        true
+    } else {
+        close_child(move c)
+        s.child = .None
+        false
+    }
+}
+
+/// The current frame bytes (`frame_bytes(s.clip)` long).
+pub fn stream_frame(s: VideoStream) -> [u8] { s.frame.view_of() }
+
+/// The source position after the last pulled frame, in seconds.
+pub fn stream_position_s(s: VideoStream) -> f64 {
+    s.frames_read.to_f64() * frame_dur_s(s.clip)
+}
+
+/// Closes the decode subprocess.
+pub fn close_stream(move s: VideoStream) needs { std.sys.Process } {
+    let slot = move s.child
+    match move slot {
+        .Some(c) => close_child(move c)
+        .None => ()
+    }
+}
+
+/// Pace source frames against a wall clock: one frame per `frame_dur`.
+pub struct Ticker {
+    pub frame_dur_ns: u64,
+    pub next_due_ns: u64 = 0,
+    pub frames_shown: u64 = 0,
+}
+
+pub fn ticker_start(c: Clip, now_ns: u64) -> Ticker {
+    Ticker { frame_dur_ns: (frame_dur_s(c) * 1e9).to_u64(), next_due_ns: now_ns }
+}
+
+/// Advances the ticker to `now_ns`; answers how many frames came due.
+pub fn ticker_due(mut t: Ticker, now_ns: u64) -> u64 {
+    if now_ns < t.next_due_ns { return 0u64 }
+    let due = (now_ns - t.next_due_ns) / t.frame_dur_ns + 1u64
+    t.next_due_ns = t.next_due_ns + due * t.frame_dur_ns
+    t.frames_shown = t.frames_shown + due
+    due
+}
+
+/// The source position the ticker has reached, in seconds.
+pub fn ticker_position_s(t: Ticker) -> f64 {
+    t.frames_shown.to_f64() * t.frame_dur_ns.to_f64() / 1e9
+}

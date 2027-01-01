@@ -131,3 +131,73 @@ test "draw renders the frame image and the title" {
     assert w.rect_of(root.child("frame")) is .Some(_)
     assert w.rect_of(root.child("title")) is .Some(_)
 }
+
+test "ticker paces frames at the clip rate and tracks the clock" {
+    let c = test_clip()
+    let t = ticker_start(c, 1000000u64)
+    assert t.frame_dur_ns > 33000000u64 && t.frame_dur_ns < 33400000u64
+    assert ticker_due(mut t, 1000000u64) == 1u64
+    let pos0 = ticker_position_s(t)
+    assert pos0 > 0.0332 && pos0 < 0.0334
+    // less than one frame later: nothing due
+    assert ticker_due(mut t, 1000000u64 + t.frame_dur_ns - 1u64) == 0u64
+    // ten frames later: exactly ten come due and the position matches the clock
+    let clock_ns = 1000000u64 + t.frame_dur_ns * 11u64 - 1u64
+    assert ticker_due(mut t, clock_ns) == 10u64
+    let pos = ticker_position_s(t)
+    let clock_s = clock_ns.to_f64() / 1e9
+    let diff = if pos > clock_s { pos - clock_s } else { clock_s - pos }
+    assert diff < frame_dur_s(c)
+}
+
+test "stream yields advancing frames and tracks the source position" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_stream")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("clip.mp4")?
+        make_test_clip(path)?
+        let c = probe(path)?
+        let s = open_stream(path, c, 0.0)?
+        let got1 = next_frame(mut s) catch { _ => false }
+        assert got1
+        let f1 = stream_frame(s).to_vec()
+        let got2 = next_frame(mut s) catch { _ => false }
+        assert got2
+        let f2 = stream_frame(s).to_vec()
+        assert !frames_equal(f1, f2)
+        let i = 2u64
+        let all = true
+        while i < 30u64 {
+            let got = next_frame(mut s) catch { _ => false }
+            if !got { all = false; break }
+            i = i + 1u64
+        }
+        assert all
+        assert s.frames_read == 30u64
+        let pos = stream_position_s(s)
+        assert pos > 0.966 && pos < 1.034
+        close_stream(move s)
+    }
+}
+
+test "stream opened at 1.0s lands within one frame" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("playback_seek")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("clip.mp4")?
+        make_test_clip(path)?
+        let c = probe(path)?
+        let fb = frame_bytes(c)
+        let full = decode(path, c, 0.0, 90u64)?
+        let s = open_stream(path, c, 1.0)?
+        let got = next_frame(mut s) catch { _ => false }
+        assert got
+        let seeked = stream_frame(s).to_vec()
+        let found = false
+        for ix in 29u64..32u64 {
+            if frames_equal(seeked.view_of(), full[ix * fb..(ix + 1u64) * fb]) { found = true }
+        }
+        assert found
+        close_stream(move s)
+    }
+}

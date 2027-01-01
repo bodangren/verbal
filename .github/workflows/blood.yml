@@ -58,6 +58,15 @@ jobs:
         working-directory: blood/spikes/playback
         run: ./build/playback --headless-render build/shot.png --frames 8
 
+      - name: Verify two captures 0.5 s apart differ and track the clock
+        working-directory: blood/spikes/playback
+        run: |
+          ./build/playback --headless-render build/shot15.png --frames 15
+          ./build/playback --headless-render build/shot30.png --frames 30
+          cmp build/shot15.png build/shot30.png && { echo "captures are identical"; exit 1; } || true
+          test "$(cat build/shot15.png.position.txt)" = "0.500s"
+          test "$(cat build/shot30.png.position.txt)" = "1.000s"
+
       - name: Upload the rendered frame
         uses: actions/upload-artifact@v4
         with:
@@ -69,3 +78,9 @@ jobs:
         with:
           name: playback-spike-macos-frame
           path: blood/spikes/playback/build/shot.png
+
+      - name: Upload the two clocked captures
+        uses: actions/upload-artifact@v4
+        with:
+          name: playback-spike-macos-clocked-captures
+          path: blood/spikes/playback/build/shot*.png

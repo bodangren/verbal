@@ -1,19 +1,20 @@
 namespace playback
 
 @derive(Copy, Eq)
-pub enum Msg { Quit }
+pub enum Msg { Quit, Toggle, Back, Forward }
 
 @derive(Copy)
 pub struct Stage {
     pub clip: Clip,
     pub source_s: f64,
     pub image: ui.ImageId,
+    pub playing: bool = true,
     pub quit: bool = false,
 }
 
 /// `1.0` seconds as `1.000s` for the position line.
 pub fn fmt_s(seconds: f64) -> str {
-    let ms = (seconds * 1000.0).to_u64()
+    let ms = (seconds * 1000.0 + 0.5).to_u64()
     let secs = ms / 1000u64
     let rem = ms % 1000u64
     let r = if rem < 10u64 { "00${rem}" } else if rem < 100u64 { "0${rem}" } else { "${rem}" }
@@ -24,21 +25,28 @@ pub fn draw(s: Stage, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
     v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+    v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Toggle)
+    v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Back)
+    v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Forward)
     v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
-        v.text("title", "Playback spike — t=1.0s frame", v.style(ui.Style { font: ui.Font { scale: 1.5 } }))
+        let state = if s.playing { "playing" } else { "paused" }
+        v.text("title", "Playback spike — ${state}", v.style(ui.Style { font: ui.Font { scale: 1.5 } }))
         v.text(
             "meta",
-            "${s.clip.width}x${s.clip.height} @ ${s.clip.fps_num}/${s.clip.fps_den} · showing ${fmt_s(s.source_s)}",
+            "${s.clip.width}x${s.clip.height} @ ${s.clip.fps_num}/${s.clip.fps_den} · ${fmt_s(s.source_s)} of ${fmt_s(s.clip.duration_s)}",
             v.style(ui.Style { color: .Some(t.muted) }),
         )
         v.image("frame", ui.Size { w: 640.0, h: 360.0 }, s.image)
-        v.text("hint", "Esc quits", v.style(ui.Style { color: .Some(t.muted) }))
+        v.text("hint", "Space pauses · Left/Right seek 1 s · Esc quits", v.style(ui.Style { color: .Some(t.muted) }))
     }
 }
 
 fn on(mut s: Stage, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match msg {
         .Quit => { s.quit = true; cmds.quit() }
+        .Toggle => { s.playing = !s.playing }
+        .Back => { s.source_s = std.f64.clamp(s.source_s - 1.0, 0.0, s.clip.duration_s) }
+        .Forward => { s.source_s = std.f64.clamp(s.source_s + 1.0, 0.0, s.clip.duration_s) }
     }
 }
 
@@ -64,6 +72,16 @@ priv fn flag_frames(args: Vec<str>) -> u64 {
     8u64
 }
 
+/// The value after `--flag`, or "".
+priv fn flag_value(args: Vec<str>, flag: str) -> str {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return args[i + 1u64].clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
 /// The first argument that is neither a `--flag` nor a flag value, or "".
 /// `--headless-render` and `--frames` each take one following value.
 priv fn first_operand(args: Vec<str>) -> str {
@@ -80,31 +98,35 @@ priv fn first_operand(args: Vec<str>) -> str {
     ""
 }
 
-/// Decodes the frame at `seek_s`, opens a window, and shows it. With `--headless-render <png>`
-/// on the command line the shell renders headless and saves a PNG at close.
-pub fn main() -> u8 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+/// Plays a clip in a window at the clip frame rate. With `--headless-render <png>` on the
+/// command line the shell renders headless, saves a PNG at close, and the final source
+/// position is written next to it as `<png>.position.txt`.
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let operand = first_operand(args)
         let clip_path = if operand.len() > 0u64 { operand } else { "build/test-clip.mp4" }
         if operand.len() == 0u64 { make_test_clip(clip_path)? }
         let clip = probe(clip_path)?
-        let seek_s = 1.0
-        let rgba = decode(clip_path, clip, seek_s, 1u64)?
+        let png_path = flag_value(args, "--headless-render")
+        let first = decode(clip_path, clip, 0.0, 1u64)?
+        let stream = open_stream(clip_path, clip, 0.0)?
         provide { ui.WindowHost } {
             let sh = ui.Window.open(960.0, 540.0, "Verbal playback spike", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
-            if !sh.is_open() { return 2u8 }
+            if !sh.is_open() { close_stream(move stream); return 2u8 }
             defer sh.close()
-            let image = sh.upload_image(rgba.view_of(), clip.width, clip.height)
-            let app = Stage { clip, source_s: seek_s, image }
+            let image = sh.upload_image(first.view_of(), clip.width, clip.height)
+            let app = Stage { clip, source_s: 0.0, image }
             let scene = ui.Scene.new<Msg>(960.0, 540.0)
             let ev_buf = std.buf.filled<ui.engine.HostEvent>(
                 32u64,
                 ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
             )
             let text = ui.OutlineText {}
-            let headless = has_flag(args, "--headless-render")
+            let headless = png_path.len() > 0u64
             let max_paint = flag_frames(args)
+            let ticker = ticker_start(clip, std.perf.now_ns())
+            let stream_base = 0.0
             let painted = 0u64
             while sh.is_open() && !app.quit {
                 let evs = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
@@ -115,6 +137,29 @@ pub fn main() -> u8 needs { std.sys.Process } fails { std.sys.IoError, std.sys.N
                     if !sh.route_event(ev, mut scene, mut app) { app.quit = true }
                     i = i + 1u64
                 }
+                if app.source_s != stream_base {
+                    // Left/Right seek: reopen the decode subprocess at the new position.
+                    close_stream(move stream)
+                    stream = open_stream(clip_path, clip, app.source_s)?
+                    stream_base = app.source_s
+                }
+                if app.playing {
+                    // Headless shells do not pace polls by wall time, so step one source
+                    // frame per painted frame; live windows pace by the wall clock.
+                    let due = if headless { 1u64 } else { ticker_due(mut ticker, std.perf.now_ns()) }
+                    let k = 0u64
+                    let got = false
+                    while k < due {
+                        let advanced = next_frame(mut stream) catch { _ => false }
+                        if !advanced { app.playing = false; break }
+                        got = true
+                        k = k + 1u64
+                    }
+                    if got {
+                        app.source_s = stream_base + stream_position_s(stream)
+                        let _new_id = sh.replace_image(app.image, stream_frame(stream), clip.width, clip.height)
+                    }
+                }
                 scene.invalidate()
                 let kind = scene.step_host(app, mut sh)
                 let _ = ui.Window.present(mut sh, mut scene, kind, true)
@@ -123,6 +168,11 @@ pub fn main() -> u8 needs { std.sys.Process } fails { std.sys.IoError, std.sys.N
                     if headless && painted >= max_paint { app.quit = true }
                 }
             }
+            if headless {
+                let pos = std.bytes.of_str("${fmt_s(app.source_s)}\n")
+                let _ = std.sys.Fs.write("${png_path}.position.txt", pos) catch { _ => () }
+            }
+            close_stream(move stream)
             0u8
         }
     }
