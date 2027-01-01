@@ -33,6 +33,9 @@ jobs:
           blood check
           blood test
 
+      - name: Install FFmpeg for the playback spike
+        run: brew install --quiet ffmpeg
+
       - name: Check and test the playback spike
         working-directory: blood/spikes/playback
         run: |
